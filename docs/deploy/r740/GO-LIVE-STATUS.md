@@ -1,5 +1,12 @@
 # R740 deployment and business acceptance
 
+**29 November 2026 — Budget Plan suites, unified 103/104/WGHD ops, 2569 policy defaults, and App Settings consolidation (migrations 292–298).**
+Release `a5110af4` is deployed on UAT (`origin/uat`) and PROD (`origin/main`). Official apply receipts are `20261129-003031-uat-apply-a5110af.txt` (preceded by `20261129-002358-uat-apply-17822f9.txt`, where 292–297 committed and 298 was fixed to widen `wf.SystemSetting`) and `20261129-004045-prod-apply-a5110af.txt`. Both primary environments (`dbwins_worldfert9_uat`, `dbwins_worldfert9`) and company 2 (`dbwins_worldfert2`) have ledger 294, migrations through 298 (`292`–`298` applied), pending 0, and drift 0.
+
+Pre-deploy verified `COPY_ONLY` + `CHECKSUM` + `RESTORE VERIFYONLY` backups were created and verified on R740-SRV before database migrations (`dbwins_worldfert9_predeploy_20261129-003206.bak` and `dbwins_worldfert2_predeploy_20261129-003224.bak`). Company 2 was migrated first via `migrate-company.sh dbwins_worldfert2` (`287 unchanged; 7 applied; 4 excluded`, `pending=0 drift=0`) with `wf.fn_IsNativeDocumentTarget() = 0` preserved. Post-deploy read-only checks confirm `https://172.16.30.169:8444/api/health` and `https://172.16.30.169/api/health` return `ok: true` (`sqlserver: up`, `weighing: winspeed:WGHD`), `wf.fn_IsNativeDocumentTarget() = 1` on UAT and PROD (`0` on CO2), and `GLOBAL_DATA_START_DATE = 2026-01-01` and `CREDIT_AGING_MAX_DAYS = 120` active in all three databases (`BUDGET_SECTION_SUPERVISORS_JSON` length 216 in primary UAT/PROD, resolved from active `wf.AppUser` records).
+
+Pre-commit verification (CI-equivalent local mode) passed: backend `1,518/1,518`, 15 new backend suites `65/65`, global data window CI suite `427/427`, rebate authoritative price `142/142`, rebate customer overview `61/61`, offline migration rehearsal `99/99`, frontend trace `2/2`, `tsc -b && vite build` (0 errors), zero non-ASCII batch files, zero tracked secrets, and zero PII/staff names. Untracked local assets (`Products/`, `pricelist.xlsx`) remain excluded from Git.
+
 **27 November 2026 — native116 numbering and admission remediation.**
 Release777f22f is deployed on UAT and PROD. Hosted promotion CI45969897152
 and CI45971757357 passed. Official apply receipts are
