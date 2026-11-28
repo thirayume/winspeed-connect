@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Plus, Receipt, Trash2, X } from 'lucide-react';
 import { req } from '../../services/api';
+import { ThaiDatePicker } from '../ui/ThaiDatePicker';
+import { ThaiMoneyInput } from '../ui/ThaiMoneyInput';
 import {
   ANNUAL_BUDGET_SECTION_DEFS,
   formatReportNumber,
@@ -72,24 +74,32 @@ export function BudgetDisbursementFormModal({
   }, [initialEdit, initialPreset, regions, pb.salesEvents]);
 
   const currentMonth = Number(new Date().getMonth() + 1) || 1;
+  const initialScope: DisbursementScopeType =
+    initialEdit?.scopeType || initialPreset?.scopeType || 'PROMO_CUSTOMER';
 
   const [disburseMonth, setDisburseMonth] = useState<number>(
     initialEdit?.disburseMonth || initialPreset?.disburseMonth || currentMonth,
   );
   const [disburseDate, setDisburseDate] = useState<string>(initialEdit?.disburseDate || '');
   const [pvNumber, setPvNumber] = useState<string>(initialEdit?.pvNumber || '');
-  const [scopeType, setScopeType] = useState<DisbursementScopeType>(
-    initialEdit?.scopeType || initialPreset?.scopeType || 'PROMO_CUSTOMER',
-  );
+  const [scopeType, setScopeType] = useState<DisbursementScopeType>(initialScope);
   const [region, setRegion] = useState<string>(defaultRegion);
   const [description, setDescription] = useState<string>(
-    initialEdit?.description || initialPreset?.description || 'จัดงานขาย',
+    initialEdit?.description ?? initialPreset?.description ?? (initialScope === 'PROMO_CUSTOMER' ? 'จัดงานขาย' : ''),
   );
   const [remark, setRemark] = useState<string>(initialEdit?.remark || '');
   const [lines, setLines] = useState<DraftLine[]>([]);
   const [customCustInput, setCustomCustInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const presetRowRef = useRef<HTMLTableRowElement | null>(null);
+  const scrolledPresetRef = useRef(false);
+
+  useEffect(() => {
+    if (scrolledPresetRef.current || !initialPreset?.targetKey || !presetRowRef.current) return;
+    scrolledPresetRef.current = true;
+    presetRowRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [lines, initialPreset?.targetKey]);
 
   // Exclude the item being edited from "already spent" so user sees true remaining
   const rollupWithoutSelf = useMemo(() => {
@@ -424,11 +434,16 @@ export function BudgetDisbursementFormModal({
             </div>
             <div>
               <label className="block font-semibold text-slate-700 mb-1">วันที่เอกสาร (ถ้ามี)</label>
-              <input
-                type="date"
+              <ThaiDatePicker
                 value={disburseDate}
-                onChange={e => setDisburseDate(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm"
+                onChange={val => {
+                  setDisburseDate(val);
+                  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(val);
+                  if (m) setDisburseMonth(Number(m[2]));
+                }}
+                placeholder="วว/ดด/ปปปป"
+                ariaLabel="วันที่เอกสาร"
+                className="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
               />
             </div>
             <div className="sm:col-span-2">
@@ -589,8 +604,19 @@ export function BudgetDisbursementFormModal({
                       const remBefore = l.plannedBudget != null ? l.plannedBudget - l.alreadySpent : null;
                       const remAfter = remBefore != null ? remBefore - amt : null;
                       const isOver = remAfter != null && remAfter < -0.005 && amt > 0;
+                      const isPresetTarget = Boolean(initialPreset?.targetKey && l.targetKey === initialPreset.targetKey);
                       return (
-                        <tr key={l.targetKey} className={amt > 0 ? 'bg-blue-50/40' : 'hover:bg-slate-50'}>
+                        <tr
+                          key={l.targetKey}
+                          ref={isPresetTarget ? presetRowRef : undefined}
+                          className={
+                            isPresetTarget
+                              ? 'bg-blue-100/70 ring-1 ring-inset ring-[#0C447C]'
+                              : amt > 0
+                                ? 'bg-blue-50/40'
+                                : 'hover:bg-slate-50'
+                          }
+                        >
                           <td className="p-2 font-medium text-slate-800">
                             <div className="flex items-center justify-between gap-1">
                               <span>{l.targetLabel}</span>
@@ -646,17 +672,14 @@ export function BudgetDisbursementFormModal({
                             </td>
                           )}
                           <td className="p-1.5">
-                            <input
-                              type="number"
-                              min="0"
-                              step="0.01"
+                            <ThaiMoneyInput
                               value={l.amount}
-                              onChange={e => {
-                                const v = e.target.value;
+                              onChange={v => {
                                 setLines(prev =>
                                   prev.map((row, i) => (i === idx ? { ...row, amount: v } : row)),
                                 );
                               }}
+                              ariaLabel={`ตัดใช้ ${l.targetLabel}`}
                               placeholder="0.00"
                               className={`w-full rounded border px-2 py-1 text-right tabular-nums font-semibold ${
                                 isOver

@@ -8,8 +8,8 @@ function classify(req){
  const path=String(req.path||''),method=String(req.method||'');
  if(req.baseUrl==='/api/auth'&&method==='GET'&&['/scope-groups','/sales-territories'].includes(path))return 'organization-read';
  if(req.baseUrl==='/api/budget'){
-  if(method==='GET'&&(/^(\/plans|\/branches|\/staff|\/customers|\/approvers|\/expenditure)$/.test(path)||/^\/plans\/[1-9]\d*(\/(history|report|export))?$/.test(path)||/^\/reports\/(annual|projects)(\/export)?$/.test(path)))return 'budget-read';
-  if(method==='POST'&&path==='/plans'||['PUT','DELETE'].includes(method)&&/^\/plans\/[1-9]\d*$/.test(path)||method==='POST'&&/^\/plans\/[1-9]\d*\/(submit|review|approve|reject|cancel|restore)$/.test(path))return 'budget-write';
+  if(method==='GET'&&(/^(\/plans|\/plans\/previous-year|\/branches|\/staff|\/customers|\/approvers|\/expenditure|\/org-directory|\/promo-templates)$/.test(path)||/^\/plans\/[1-9]\d*(\/(history|report|export|promo-breakdown\/export|disbursements(\/export)?))?$/.test(path)||/^\/reports\/(annual|projects)(\/export)?$/.test(path)))return 'budget-read';
+  if(method==='POST'&&(/^\/(plans|promo-templates)$/.test(path)||/^\/plans\/[1-9]\d*\/disbursements$/.test(path)||/^\/plans\/[1-9]\d*\/(submit|review|approve|reject|cancel|restore)$/.test(path))||method==='PUT'&&(/^\/plans\/[1-9]\d*(\/(promo-breakdown|disbursements\/[1-9]\d*))?$/.test(path)||/^\/promo-templates\/[1-9]\d*$/.test(path))||method==='DELETE'&&(/^\/plans\/[1-9]\d*(\/disbursements\/[1-9]\d*)?$/.test(path)||/^\/promo-templates\/[1-9]\d*$/.test(path)))return 'budget-write';
  }
  if(req.baseUrl==='/api/reports'&&method==='GET'){
   if(['/types','/catalog-config','/pricelist-periods','/costlist-periods'].includes(path))return 'report-read';

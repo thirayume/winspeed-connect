@@ -801,17 +801,18 @@ export function BudgetDisbursementWorkspace({
                             <button
                               type="button"
                               disabled={!tableReady}
-                              onClick={() =>
-                                setFormState({
-                                  open: true,
-                                  edit: null,
-                                  preset: {
-                                    scopeType: s.key === 'promo_gifts' ? 'PROMO_CATEGORY' : 'ANNUAL_SECTION',
-                                    targetKey: s.key,
-                                    region: regions[0],
-                                  },
-                                })
-                              }
+                                onClick={() =>
+                                  setFormState({
+                                    open: true,
+                                    edit: null,
+                                    preset: {
+                                      scopeType: s.key === 'promo_gifts' ? 'PROMO_CATEGORY' : 'ANNUAL_SECTION',
+                                      targetKey: s.key,
+                                      region: regions[0],
+                                      description: s.key === 'promo_gifts' ? '' : s.title,
+                                    },
+                                  })
+                                }
                               className="px-2 py-1 rounded border border-blue-200 bg-blue-50 text-[#0C447C] font-semibold hover:bg-blue-100 disabled:opacity-40"
                             >
                               + ตัดงบ

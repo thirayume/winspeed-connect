@@ -405,6 +405,7 @@ export function PromoBreakdownWorkspace({
       await req('/budget/promo-templates', {
         method: 'POST',
         body: JSON.stringify({
+          expectedDatabase: database,
           templateType: 'CUSTOMER_SET',
           name: tplName,
           region: eventRegion,
@@ -1731,6 +1732,7 @@ export function PromoBreakdownWorkspace({
       {templateModalMode && (
         <PromoTemplateManagerModal
           mode={templateModalMode}
+          database={database}
           regions={regions}
           currentBagItems={pb.bagItems}
           currentBagMeta={{ bagSectionSubtitle: pb.bagSectionSubtitle, bagUnitPriceLabel: pb.bagUnitPriceLabel }}

@@ -23,7 +23,26 @@ test.before(async()=>{const app=express();app.use(express.json());app.use((req,r
 test.after(()=>new Promise(r=>server.close(r)));test.beforeEach(()=>{clearAccountStatusCache();failAudit=false;binding=true;targetActive=true;targetRole=null;targetPermissions=null;primaryRole='ADMIN';attempts.length=0;});
 async function call(path,method='GET',body,claims={}){const token=h.token({sub:17,role:primaryRole,...claims});const r=await fetch(base+path,{method,headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});return {status:r.status,body:await r.json()};}
 test('reviewed Budget CRUD routes carry translated IDs and a durable primary attempt audit',async()=>{
- for(const [method,path]of [['GET','/plans'],['POST','/plans'],['PUT','/plans/111'],['DELETE','/plans/111'],...['submit','review','approve','reject','cancel','restore'].map(k=>['POST','/plans/111/'+k])]){
+ for(const [method,path]of [
+  ['GET','/plans'],
+  ['GET','/plans/previous-year'],
+  ['GET','/org-directory'],
+  ['GET','/promo-templates'],
+  ['GET','/plans/111/promo-breakdown/export'],
+  ['GET','/plans/111/disbursements'],
+  ['GET','/plans/111/disbursements/export'],
+  ['POST','/plans'],
+  ['PUT','/plans/111'],
+  ['PUT','/plans/111/promo-breakdown'],
+  ['POST','/promo-templates'],
+  ['PUT','/promo-templates/5'],
+  ['DELETE','/promo-templates/5'],
+  ['POST','/plans/111/disbursements'],
+  ['PUT','/plans/111/disbursements/9'],
+  ['DELETE','/plans/111/disbursements/9'],
+  ['DELETE','/plans/111'],
+  ...['submit','review','approve','reject','cancel','restore'].map(k=>['POST','/plans/111/'+k]),
+ ]){
   const r=await call('/api/budget'+path,method,method==='GET'?undefined:{expectedDatabase:'secondary'});assert.equal(r.status,200,path);assert.equal(r.body.ids.effective,117);assert.equal(r.body.actor,117);assert.equal(r.body.context.userId,117);const audit=attempts.at(-1);assert.equal(audit.database,'primary');assert.equal(audit.effective,17);assert.equal(audit.businessEffective,117);assert.equal(audit.method,method);
  }
 });

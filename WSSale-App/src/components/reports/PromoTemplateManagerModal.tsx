@@ -29,6 +29,7 @@ const LOCAL_FALLBACK_KEY = 'wf_budget_promo_templates_v1';
 
 interface PromoTemplateManagerModalProps {
   mode: 'BAG_SET' | 'CUSTOMER_SET';
+  database?: string;
   regions: string[];
   currentBagItems: PromoBreakdownBagItem[];
   currentBagMeta: { bagSectionSubtitle: string; bagUnitPriceLabel: string };
@@ -67,6 +68,7 @@ function writeLocalTemplates(allForType: BudgetPromoTemplate[], type: 'BAG_SET' 
 
 export function PromoTemplateManagerModal({
   mode,
+  database,
   regions,
   currentBagItems,
   currentBagMeta,
@@ -270,14 +272,15 @@ export function PromoTemplateManagerModal({
         return;
       }
       const isNew = selectedId === 'NEW' || selectedId == null;
+      const bodyJson = JSON.stringify({ ...payload, expectedDatabase: database });
       const saved = isNew
         ? await req<BudgetPromoTemplate>('/budget/promo-templates', {
             method: 'POST',
-            body: JSON.stringify(payload),
+            body: bodyJson,
           })
         : await req<BudgetPromoTemplate>(`/budget/promo-templates/${selectedId}`, {
             method: 'PUT',
-            body: JSON.stringify(payload),
+            body: bodyJson,
           });
       const next = isNew
         ? [saved, ...templates]
@@ -309,7 +312,10 @@ export function PromoTemplateManagerModal({
         loadTemplateIntoEditor(next[0] || null);
         return;
       }
-      await req(`/budget/promo-templates/${selectedId}`, { method: 'DELETE' });
+      await req(`/budget/promo-templates/${selectedId}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ expectedDatabase: database }),
+      });
       const next = templates.filter(t => t.templateId !== selectedId);
       setTemplates(next);
       loadTemplateIntoEditor(next[0] || null);
