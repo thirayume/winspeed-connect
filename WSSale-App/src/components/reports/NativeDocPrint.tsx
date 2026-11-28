@@ -18,6 +18,7 @@ import { fetchNativeSlipPrint, fetchNativeInvoicePrint, fetchNativeDeliveryOrder
 import { thaiBahtText } from '../../utils/thaiBahtText';
 import { useCan } from '../../utils/capabilities';
 import { DeliveryOrderPages, DELIVERY_ORDER_PRINT_CSS } from './DeliveryOrderForm';
+import { formatThaiDate } from '../../utils/date';
 
 export type NativeDocType = 104 | 116 | 107;
 
@@ -100,8 +101,8 @@ function SlipBody({ d }: { d: NativeSlipDoc }) {
       {d.scale && (
         <table className="mt-6 w-full text-[15px]">
           <tbody>
-            <tr><td className="py-1 pr-4">ชั่งเข้า (รถเปล่า)</td><td className="py-1 pr-8 text-right tabular-nums">{nf(d.scale.WeightIn, 0)} กก.</td><td className="py-1 text-gray-600">{d.scale.DateIn || ''}</td></tr>
-            <tr><td className="py-1 pr-4">ชั่งออก (รถ + สินค้า)</td><td className="py-1 pr-8 text-right tabular-nums">{nf(d.scale.WeightOut, 0)} กก.</td><td className="py-1 text-gray-600">{d.scale.DateOut || ''}</td></tr>
+            <tr><td className="py-1 pr-4">ชั่งเข้า (รถเปล่า)</td><td className="py-1 pr-8 text-right tabular-nums">{nf(d.scale.WeightIn, 0)} กก.</td><td className="py-1 text-gray-600">{d.scale.DateIn ? formatThaiDate(d.scale.DateIn, true) : ''}</td></tr>
+            <tr><td className="py-1 pr-4">ชั่งออก (รถ + สินค้า)</td><td className="py-1 pr-8 text-right tabular-nums">{nf(d.scale.WeightOut, 0)} กก.</td><td className="py-1 text-gray-600">{d.scale.DateOut ? formatThaiDate(d.scale.DateOut, true) : ''}</td></tr>
             <tr className="border-t border-gray-300 font-semibold">
               <td className="py-1.5 pr-4">น้ำหนักสุทธิ</td>
               <td className="py-1.5 pr-8 text-right tabular-nums">{nf(d.scale.WeightNet, 0)} กก.</td>
@@ -247,7 +248,6 @@ function InvoiceBody({ d }: { d: NativeInvoiceDoc }) {
             {n(d.BillDiscAmnt) > 0 && sum('หลังหักส่วนลด', d.BillAftrDiscAmnt)}
             {sum('หักเงินมัดจำ', n(d.AdvnAmnt) > 0 ? d.AdvnAmnt : null)}
             {sum('รวมเงิน', d.AftrAdvnAmnt ?? d.BillAftrDiscAmnt)}
-            {sum('ภาษีมูลค่าเพิ่ม', d.VATAmnt, `${nf(d.VATRate, 0)}%${Number(d.VATType) === 2 ? ' (รวมในราคา)' : ''}`)}
             <tr className="border-t border-gray-500 font-semibold"><td className="py-1">จำนวนเงินทั้งสิ้น</td><td /><td className="py-1 text-right tabular-nums">{nf(d.NetAmnt)}</td></tr>
           </tbody>
         </table>

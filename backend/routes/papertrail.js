@@ -19,6 +19,7 @@ const boardCache = createReadCache(64);
 const BOARD_SHARE_MS = 5000;
 const { approvalIdentity, bothHaveRole } = require('../services/approval-identity');
 const { businessIds, actorPerspective } = require('../services/business-identity');
+const { hasColumn } = require('../services/request-context');
 
 router.use(requireAuth);
 
@@ -77,7 +78,17 @@ async function requirePaperInScope(req, res, next) {
   } catch (e) { res.status(e.status || 500).json({ message: e.message }); }
 }
 
-const STAGES = ['DRAFT', 'PENDING_APPROVAL', 'CONFIRMED', 'PICKING', 'LOADED', 'SHIPPED', 'IMPORTED'];
+const {
+  enrichNativeOrdersWithBookingPlateAndWghd,
+  reconcileStatusWithWghd,
+} = require('../services/native-plate-and-wghd');
+const STAGES = ['DRAFT', 'CONFIRMED', 'PICKING', 'LOADED', 'SHIPPED', 'IMPORTED'];
+
+function reconcilePaperBoardStatus(card) {
+  const baseStatus = card?.status === 'PENDING_APPROVAL' ? 'CONFIRMED' : card?.status;
+  return reconcileStatusWithWghd(baseStatus, card?.docStage, card?.wghd);
+}
+
 // ใบจ่ายของ (ISSUE) 4 สี ตามเอกสารจริง
 const ISSUE_COPIES = [
   { color: 'WHITE',  label: 'ต้นฉบับ (บัญชี)' },
@@ -89,19 +100,34 @@ const ISSUE_COPIES = [
 // ── GET /api/papertrail/board ──────────────────────────────────
 router.get('/board', async (req, res) => {
   try {
+    const rawPickupFrom = req.query?.pickupFrom ? String(req.query.pickupFrom).trim() : '';
+    const rawPickupTo = req.query?.pickupTo ? String(req.query.pickupTo).trim() : '';
+    if (rawPickupFrom && !/^\d{4}-\d{2}-\d{2}$/.test(rawPickupFrom)) {
+      return res.status(400).json({ message: 'pickupFrom ต้องเป็น YYYY-MM-DD' });
+    }
+    if (rawPickupTo && !/^\d{4}-\d{2}-\d{2}$/.test(rawPickupTo)) {
+      return res.status(400).json({ message: 'pickupTo ต้องเป็น YYYY-MM-DD' });
+    }
     // R12 O-4: SALES/MANAGER see their own + team bills; operational roles and ADMIN/C_LEVEL/ACCOUNTING see all
     const sf = paperScopeFilter(await paperScopes(req.user), { userCol: 'SalesUserId', empCol: 'OwnerEmpId' }, 'pt');
     const dataWindow = await readGlobalDataWindow();
     // 20 Nov 2026 load test: at 30 users the board's P95 was 5 s, and every open board reloads at once when a bill
     // changes (socket event). Identical requests (same database, scope and start date) now share one read for 5 s.
     const db = require('../db');
-    const boardKey = JSON.stringify([db.getTarget(), db.getDbName(), sf.sql, sf.inputs, dataWindow.businessDate]);
+    const boardKey = JSON.stringify([db.getTarget(), db.getDbName(), sf.sql, sf.inputs, dataWindow.businessDate, rawPickupFrom, rawPickupTo]);
     const payload = await boardCache.get(boardKey, async () => {
+    const pickupFilterSql = [
+      rawPickupFrom ? 'st_f.PickupDueDate >= @pickupFrom' : '',
+      rawPickupTo ? 'st_f.PickupDueDate <= @pickupTo' : '',
+    ].filter(Boolean).join(' AND ');
+    const hasReservedSoid = await hasColumn(wfQuery, 'wf.SalesOrder', 'ReservedSOID');
+    const reservedFilterSql = hasReservedSoid ? ' AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)' : '';
     const r = await wfQuery(`
       WITH Orders AS (
         SELECT
           CAST(so.Id AS VARCHAR(50)) AS Id,
           so.WfRef,
+          CAST(so.CustId AS VARCHAR(20)) AS CustId,
           so.CustName,
           so.Status,
           so.TruckPlate,
@@ -115,9 +141,10 @@ router.get('/board', async (req, res) => {
           so.TripId,
           so.SoPrefix,
           so.NoTruckRequired,
-          CAST(NULL AS VARCHAR(20)) AS OwnerEmpId
+          CAST(NULL AS VARCHAR(20)) AS OwnerEmpId,
+          CAST(ISNULL(so.PSling, 0) AS BIT) AS PSling
         FROM wf.SalesOrder so WITH (NOLOCK)
-        WHERE so.Status IN ('DRAFT', 'CONFIRMED', 'PICKING', 'LOADED', 'SHIPPED', 'IMPORTED')
+        WHERE so.Status IN ('DRAFT', 'PENDING_APPROVAL', 'CONFIRMED', 'PICKING', 'LOADED', 'SHIPPED', 'IMPORTED')
           AND so.CreatedAt >= @globalStartUtc
 
         UNION ALL
@@ -125,6 +152,7 @@ router.get('/board', async (req, res) => {
         SELECT
           CAST(w.SOID AS VARCHAR(50)) AS Id,
           ISNULL(w.WfRef, w.DocuNo) AS WfRef,
+          w.CustId,
           w.CustName,
           w.Status,
           w.TruckPlate,
@@ -138,12 +166,14 @@ router.get('/board', async (req, res) => {
           w.TripId,
           w.SoPrefix,
           w.NoTruckRequired,
-          w.OwnerEmpId
+          w.OwnerEmpId,
+          w.PSling
         FROM (
           SELECT
             hd.SOID,
             hd.DocuNo,
             ext.WfRef,
+            CAST(hd.CustID AS VARCHAR(20)) AS CustId,
             hd.CustName,
             hd.TransRegistration AS TruckPlate,
             ext.ControlTicketNo,
@@ -155,16 +185,13 @@ router.get('/board', async (req, res) => {
             ext.SoPrefix,
             ext.NoTruckRequired,
             CAST(hd.EmpID AS VARCHAR(20)) AS OwnerEmpId,
+            CAST(ISNULL(ext.PSling, 0) AS BIT) AS PSling,
             CASE
               WHEN hd.DocuStatus = 'C' THEN 'CANCELLED'
               WHEN ext.WeighOutWeight IS NOT NULL OR hd.clearflag = 'Y' THEN 'SHIPPED'
-              WHEN hd.DocuType = 104 THEN 'IMPORTED'
               WHEN ext.IsLoaded = 1 THEN 'LOADED'
-              WHEN hd.PkgStatus = 'Y' THEN 'PICKING'
+              WHEN hd.PkgStatus = 'Y' OR hd.DocuType = 104 THEN 'PICKING'
               WHEN ext.IsUnlocked = 1 THEN 'DRAFT'
-              -- same rule as wf.v_AllSalesOrders: confirmed in the app, not yet approved in WinSpeed (the board
-              -- showed these as "waiting for delivery" and its WinSpeed column stayed empty — UAT batch 6)
-              WHEN hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 'PENDING_APPROVAL'
               ELSE 'CONFIRMED'
             END AS Status,
             hd.DocuType,
@@ -173,21 +200,24 @@ router.get('/board', async (req, res) => {
           FROM dbo.SOHD hd WITH (NOLOCK)
           LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
             ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), hd.SOID)
-          WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})}
+          WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql}
         ) w
         WHERE w.DedupRN = 1
           AND (w.Status IN ('DRAFT', 'PENDING_APPROVAL', 'CONFIRMED', 'PICKING', 'LOADED')
                OR (w.Status IN ('SHIPPED', 'IMPORTED') AND w.CreatedAt >= DATEADD(day, -7, GETDATE())))
       ),
       RankedSO AS (
-        SELECT *, ROW_NUMBER() OVER(PARTITION BY Status ORDER BY CreatedAt DESC, Id DESC) as RN
+        SELECT Orders.*, ROW_NUMBER() OVER(PARTITION BY Orders.Status ORDER BY Orders.CreatedAt DESC, Orders.Id DESC) as RN
         FROM Orders
-        WHERE ${sf.sql}
+        ${pickupFilterSql ? 'LEFT JOIN wf.SalesTrip st_f WITH (NOLOCK) ON st_f.TripId = Orders.TripId' : ''}
+        WHERE ${sf.sql}${pickupFilterSql ? ` AND ${pickupFilterSql}` : ''}
       ),
       ActiveSO AS ( SELECT * FROM RankedSO WHERE RN <= 100 )
-      SELECT so.Id, so.WfRef, so.CustName, so.Status, so.TruckPlate, so.ControlTicketNo,
+      SELECT so.Id, so.WfRef, so.CustId, RTRIM(cu.CustCode) AS CustCode, so.CustName, so.Status, so.TruckPlate, so.ControlTicketNo,
              so.ImportedDocuNo, so.CreatedAt,so.DocuDate, so.DeliveryDate, u.DisplayName AS SalesName,
-             so.DocuType, so.TripId, so.SoPrefix, so.NoTruckRequired,
+             so.DocuType, so.TripId, st.TripCode, st.PickupDueDate AS TripPickupDueDate, RTRIM(ISNULL(st.TransRegistration, '')) AS TripPlate, so.SoPrefix, so.NoTruckRequired,
+             CAST(CASE WHEN ISNULL(so.PSling, 0) = 1 OR ISNULL(st.PreSlingRequired, 0) = 1 THEN 1 ELSE 0 END AS BIT) AS PSling,
+             CAST(MAX(CASE WHEN (so.SourceType = 'DRAFT' AND sol.LoadSequence IS NOT NULL) OR (so.SourceType = 'WINSPEED' AND sle.LoadSequence IS NOT NULL) THEN 1 ELSE 0 END) AS BIT) AS LoadInOrder,
              SUM(CASE
                    WHEN so.SourceType = 'DRAFT' AND ISNULL(sol.IsGiveaway, 0) = 0 THEN ISNULL(sol.QtyTon, 0)
                    WHEN so.SourceType = 'WINSPEED' AND ISNULL(sle.IsGiveaway, CASE WHEN dt.FreeFlag = 'Y' THEN 1 ELSE 0 END) = 0 THEN ISNULL(dt.GoodQty2, 0)
@@ -227,29 +257,37 @@ router.get('/board', async (req, res) => {
              ) AS OwnerCustCode
       FROM ActiveSO so
       LEFT JOIN wf.AppUser u ON u.Id = so.SalesUserId
+      LEFT JOIN wf.SalesTrip st WITH (NOLOCK) ON st.TripId = so.TripId
+      LEFT JOIN dbo.EMCust cu WITH (NOLOCK)
+        ON cu.CustID = CASE WHEN LTRIM(RTRIM(so.CustId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(so.CustId))) BETWEEN 1 AND 9 THEN CAST(LTRIM(RTRIM(so.CustId)) AS INT) END
       LEFT JOIN wf.SalesOrderLine sol WITH (NOLOCK)
         ON so.SourceType = 'DRAFT' AND CONVERT(VARCHAR(50), sol.SoId) = so.Id
       LEFT JOIN dbo.SODT dt WITH (NOLOCK)
         ON so.SourceType = 'WINSPEED' AND CONVERT(VARCHAR(50), dt.SOID) = so.Id
       LEFT JOIN wf.SalesOrderLineExt sle WITH (NOLOCK)
         ON so.SourceType = 'WINSPEED' AND CONVERT(VARCHAR(50), sle.SOID) = so.Id AND sle.ListNo = dt.ListNo
-      GROUP BY so.Id, so.WfRef, so.CustName, so.Status, so.TruckPlate, so.ControlTicketNo,
+      GROUP BY so.Id, so.WfRef, so.CustId, cu.CustCode, so.CustName, so.Status, so.TruckPlate, so.ControlTicketNo,
                so.ImportedDocuNo, so.CreatedAt,so.DocuDate, so.DeliveryDate, u.DisplayName, so.DocuType,
-               so.TripId, so.SoPrefix, so.NoTruckRequired
+               so.TripId, st.TripCode, st.PickupDueDate, st.TransRegistration, so.SoPrefix, so.NoTruckRequired, so.PSling, st.PreSlingRequired
       ORDER BY so.CreatedAt DESC
       -- 18 Nov 2026: plan for the actual dates and scope; a cached plan timed out at 30 s, this one runs in 0.3 s
       OPTION (RECOMPILE)
     `, { ...sf.inputs, ...(await legacyCutoffInput()),
+      ...(rawPickupFrom ? { pickupFrom: { type: sql.Date, value: rawPickupFrom } } : {}),
+      ...(rawPickupTo ? { pickupTo: { type: sql.Date, value: rawPickupTo } } : {}),
       globalStartDate:{type:sql.Date,value:dataWindow.businessDate},
       globalStartUtc:{type:sql.DateTime2,value:dataWindow.utcInstant} });
     const cards = [];
     for (const row of r.recordset || []) {
       const card = {
-        id: row.Id, wfRef: row.WfRef, custName: row.CustName, status: row.Status,
-        truckPlate: row.TruckPlate, controlTicketNo: row.ControlTicketNo,
+        id: row.Id, wfRef: row.WfRef, custId: row.CustId || null, custCode: row.CustCode || null, custName: row.CustName, status: row.Status,
+        truckPlate: row.TruckPlate, tripPlate: row.TripPlate || null, controlTicketNo: row.ControlTicketNo,
         importedDocuNo: row.ImportedDocuNo, createdAt: row.CreatedAt,
-        deliveryDate: row.DeliveryDate, salesName: row.SalesName, docuType: row.DocuType,docuDate:row.DocuDate,
+        deliveryDate: row.DeliveryDate, tripPickupDueDate: row.TripPickupDueDate || null, tripCode: row.TripCode || null,
+        salesName: row.SalesName, docuType: row.DocuType,docuDate:row.DocuDate,
         tripId: row.TripId, soPrefix: row.SoPrefix, noTruckRequired: row.NoTruckRequired,
+        pSling: Boolean(row.PSling),
+        loadInOrder: Boolean(row.LoadInOrder),
         totalQtyTon: row.TotalQtyTon, drawnQtyTon: row.DrawnQtyTon,
         qtyTon: Math.max(0, (row.TotalQtyTon || 0) - (row.DrawnQtyTon || 0)),
         lineCnt: row.LineCnt, copyCnt: row.CopyCnt, lostCnt: row.LostCnt, verifiedAt: row.VerifiedAt,
@@ -263,9 +301,21 @@ router.get('/board', async (req, res) => {
     // Rows have already passed the actor/effective scope and date window.
     try { await require('../services/document-stage').attachDocumentStages(cards, { query: wfQuery, sql, dataWindow }); }
     catch (stageError) { console.warn('[paper-board] document stage unavailable:', stageError.code || '', stageError.message); }
+    try {
+      await enrichNativeOrdersWithBookingPlateAndWghd(cards, {
+        query: wfQuery, sql, dataWindow, allowWghdPlateFallback: true,
+      });
+    } catch (wghdErr) {
+      console.warn('[paper-board] wghd/plate enrichment unavailable:', wghdErr.code || '', wghdErr.message);
+    }
+    for (const card of cards) {
+      card.status = reconcilePaperBoardStatus(card);
+    }
     const board = {};
     for (const st of STAGES) board[st] = [];
-    for (const card of cards) (board[card.status] ||= []).push(card);
+    for (const card of cards) {
+      if (board[card.status]) board[card.status].push(card);
+    }
     return { stages: STAGES, board };
     }, { ttl: BOARD_SHARE_MS, force: req.query.fresh === '1' });
     res.json(payload);

@@ -134,7 +134,7 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
   COUPON_GOLIVE_CUTOFF_DATE: {
     policyName: 'COUPON_SETTLEMENT_POLICY',
     type: 'DATE',
-    default: '2000-01-01',
+    default: '2026-01-01',
     description: 'วันเริ่มใช้งานระบบ (YYYY-MM-DD) — ใบตัดตั๋วที่ลงวันที่ก่อนวันนี้จะไม่ถูกแสดงหรือจับคู่',
   },
   GIVEAWAY_BORROW_MAX_PCT: {
@@ -160,11 +160,11 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 500,
     description: 'เลิกใช้ 18 พ.ย. 2569: สีราคาใช้ REBATE_STANDARD_LIMIT_PER_TON และ REBATE_MAX_LIMIT_PER_TON แทน',
   },
-  // owner 2026-10-09: hide old WinSpeed bookings (2019–2021 never used WinSpeed approval)
+  // owner 2026-10-09 & 2026-11-28: unified cutoff date synced with GLOBAL_DATA_START_DATE (2026-01-01)
   LEGACY_DOC_CUTOFF_DATE: {
     policyName: 'LEGACY_DOC_POLICY',
     type: 'DATE',
-    default: '2022-01-01',
+    default: '2026-01-01',
     description: 'ซ่อนใบสั่งจองของ WinSpeed ที่ลงวันที่ก่อนวันนี้ออกจากกระดาน รายการบิล และรายงาน (ตั๋วคุมที่ยังมียอดค้างแสดงเสมอ)',
   },
   // Historical compatibility only. Owner 2026-11-13 allows unused opening
@@ -202,8 +202,8 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     type: 'INT',
     min: 0,
     max: 730,
-    default: 90,
-    description: 'เกณฑ์ Aging สูงสุดตามนโยบายบริษัท (วัน, ค่าเริ่มต้น 90 วัน) ใช้แจ้งเตือนเมื่อกำหนดค่าลูกค้าเกินหรือมีหนี้ค้างเกินเกณฑ์',
+    default: 120,
+    description: 'เกณฑ์ Aging สูงสุดตามนโยบายบริษัท (วัน, ค่าเริ่มต้น 120 วัน) ใช้แจ้งเตือนเมื่อกำหนดค่าลูกค้าเกินหรือมีหนี้ค้างเกินเกณฑ์',
   },
   CREDIT_AGING_ALERT_POPUP: {
     policyName: 'CREDIT_POLICY',
@@ -261,6 +261,102 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 12,
     description: 'ระยะเวลารอบสะสม Rebate Pool ก่อนเข้าคิวแปลงเป็นตั๋วปุ๋ย (เดือน)',
   },
+  BUDGET_INSPECTOR_MONTHLY_LIMIT: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'FLOAT',
+    min: 0,
+    max: 10000000,
+    default: 30000,
+    description: 'วงเงินลิมิตงานรับรองดูแลสารวัตรประจำเขตต่างๆ (บาท/เดือน, ค่าเริ่มต้น 30,000 บาท/เดือน)',
+  },
+  BUDGET_LOCAL_POLICE_DEFAULT: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'FLOAT',
+    min: 0,
+    max: 100000000,
+    default: 10000,
+    description: 'ตัวเลขตั้งต้นเงินดูแลตำรวจในท้องที่ (**, บาท/ปี, ปรับเปลี่ยนได้ในแผนรายปี)',
+  },
+  BUDGET_DEFAULT_SIGNER_REQUESTER: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 150,
+    default: '',
+    description: 'ชื่อผู้ขอพิจารณาอนุมัติ (ค่าเริ่มต้นในแผนงบประมาณรายปี)',
+  },
+  BUDGET_DEFAULT_SIGNER_APPROVER: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 150,
+    default: '',
+    description: 'ชื่อผู้อนุมัติ กรรมการบริหารฝ่ายขาย (ค่าเริ่มต้นในแผนงบประมาณรายปี)',
+  },
+  BUDGET_DEFAULT_SIGNER_ACKNOWLEDGER: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 150,
+    default: '',
+    description: 'ชื่อผู้รับทราบ กรรมการบริหารบัญชีและการเงิน (ค่าเริ่มต้นในแผนงบประมาณรายปี)',
+  },
+  BUDGET_SECTION_SUPERVISORS_JSON: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 450,
+    default: '{}',
+    description: 'รายชื่อผู้กำกับดูแลค่าเริ่มต้นของหมวดงบประมาณ 2–8 (JSON)',
+  },
+  BUDGET_SIGNER_REQUESTER_POSITION: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: 'AMD-MKT',
+    description: 'รหัสตำแหน่งผังองค์กรของ ผู้ขอพิจารณาอนุมัติ (ค่าเริ่มต้น AMD-MKT)',
+  },
+  BUDGET_SIGNER_APPROVER_POSITION: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: 'EXEC-SALE',
+    description: 'รหัสตำแหน่งผังองค์กรของ ผู้อนุมัติ (ค่าเริ่มต้น EXEC-SALE)',
+  },
+  BUDGET_SIGNER_ACKNOWLEDGER_POSITION: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: 'EXEC',
+    description: 'รหัสตำแหน่งผังองค์กรของ ผู้รับทราบ (ค่าเริ่มต้น EXEC หากว่างจะใช้ตำแหน่งลำดับถัดมาแทน)',
+  },
+  BUDGET_SIGNER_REQUESTER_FALLBACK_POSITION: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: '',
+    description: 'รหัสตำแหน่งสำรองลำดับถัดมาของ ผู้ขอพิจารณาอนุมัติ กรณีตำแหน่งหลักไม่มีผู้ครองตำแหน่ง',
+  },
+  BUDGET_SIGNER_APPROVER_FALLBACK_POSITION: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: '',
+    description: 'รหัสตำแหน่งสำรองลำดับถัดมาของ ผู้อนุมัติ กรณีตำแหน่งหลักไม่มีผู้ครองตำแหน่ง',
+  },
+  BUDGET_SIGNER_ACKNOWLEDGER_FALLBACK_POSITION: {
+    policyName: 'BUDGET_PLAN_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: 'EXEC-FIN-HR',
+    description: 'รหัสตำแหน่งสำรองลำดับถัดมาของ ผู้รับทราบ กรณีตำแหน่งหลักไม่มีผู้ครองตำแหน่ง (ค่าเริ่มต้น EXEC-FIN-HR)',
+  },
 }));
 
 // Read one setting with its default; cached briefly because bill and board queries call it per request
@@ -299,6 +395,17 @@ function validateSetting(key, val) {
   const def = POLICY_DEFINITIONS[key];
   if (!def) {
     return { valid: false, error: `ไม่อนุญาตให้แก้ไขการตั้งค่าที่ไม่ได้รับอนุญาต: ${key}` };
+  }
+
+  if (def.type === 'STRING') {
+    const s = val === null || val === undefined ? '' : String(val).trim();
+    if (!s && !def.allowEmpty) {
+      return { valid: false, error: `ค่าของการตั้งค่า ${key} ต้องไม่เป็นค่าว่าง` };
+    }
+    if (def.maxLength !== undefined && s.length > def.maxLength) {
+      return { valid: false, error: `${key} ยาวได้ไม่เกิน ${def.maxLength} ตัวอักษร` };
+    }
+    return { valid: true, formattedValue: s, policyName: def.policyName };
   }
 
   if (val === null || val === undefined || String(val).trim() === '') {

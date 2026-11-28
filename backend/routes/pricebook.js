@@ -12,6 +12,7 @@ const { assertPricesAboveCost } = require('../services/cost-authority');
 const { getBangkokDateString } = require('../services/so-pickup-policy');
 const { broadcast } = require('../services/socket');
 const { businessIds } = require('../services/business-identity');
+const { approvalIdentity, isSubmitter, managerApprovesOwn } = require('../services/approval-identity');
 const {
   parseDateOnly,
   parseSetIds,
@@ -1051,7 +1052,7 @@ router.patch('/special/:spId', requireRole(...SPECIAL_APPROVE_ROLES), async (req
       WHERE sp.Id=@id AND ${visibility.sql}
     `, { id: { type: sql.Int, value: spId }, ...visibility.inputs })).recordset[0];
     if (!sp) throw Object.assign(new Error('ไม่พบคำขอราคาพิเศษ'), { status: 404 });
-    if ([businessIds(req.user).effective, businessIds(req.user).actor].includes(Number(sp.RequestedBy)) && req.user.role !== 'ADMIN') {
+    if (isSubmitter(approvalIdentity(req.user), sp.RequestedBy) && !managerApprovesOwn(approvalIdentity(req.user))) {
       throw Object.assign(new Error('ไม่อนุญาตให้อนุมัติคำขอของตัวเอง (ใช้บัญชีผู้อนุมัติคนอื่น)'), { status: 403 });
     }
 

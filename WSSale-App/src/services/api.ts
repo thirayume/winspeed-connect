@@ -531,8 +531,15 @@ export interface CustomerTopGood {
 export const fetchCustomerTopGoods = (custId: string) =>
   req<CustomerTopGood[]>(`/master/customers/${encodeURIComponent(custId)}/top-goods`);
 
-export const fetchTruckPlates = (custId: string) =>
-  req<string[]>(`/master/truck-plates?custId=${custId}`);
+export const fetchTruckPlates = (custIdOrIds: string | string[]) => {
+  if (Array.isArray(custIdOrIds)) {
+    const clean = [...new Set(custIdOrIds.map(s => String(s || '').trim()).filter(Boolean))];
+    if (clean.length === 0) return Promise.resolve([] as string[]);
+    if (clean.length === 1) return req<string[]>(`/master/truck-plates?custId=${encodeURIComponent(clean[0])}`);
+    return req<string[]>(`/master/truck-plates?custIds=${encodeURIComponent(clean.join(','))}`);
+  }
+  return req<string[]>(`/master/truck-plates?custId=${encodeURIComponent(custIdOrIds)}`);
+};
 
 export const fetchTruckStats = (q?: string) => 
   req<TruckStats[]>(`/master/trucks-stats${q ? `?q=${encodeURIComponent(q)}` : ''}`);
@@ -541,6 +548,12 @@ export const fetchTruckHistory = (plate: string) =>
   req<TruckHistoryItem[]>(`/master/trucks/${encodeURIComponent(plate)}/history`);
 
 export const fetchTruckTypes = () => req<import('../types').TruckType[]>('/master/truck-types');
+export const fetchTruckPlateProfiles = () => req<import('../types').TruckPlateProfile[]>('/master/truck-plate-profiles');
+export const upsertTruckPlateProfile = (truckPlate: string, truckTypeId: string) =>
+  req<import('../types').TruckPlateProfile>('/master/truck-plate-profiles', {
+    method: 'PUT',
+    body: JSON.stringify({ truckPlate, truckTypeId }),
+  });
 export const createTruckType = (data: Partial<import('../types').TruckType>) => req('/master/truck-types', { method: 'POST', body: JSON.stringify(data) });
 export const updateTruckType = (id: string, data: Partial<import('../types').TruckType>) => req(`/master/truck-types/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(data) });
 export const deleteTruckType = (id: string) => req(`/master/truck-types/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -571,13 +584,15 @@ export const searchAgingOrders = (params: {
 // ── Sales Orders ──────────────────────────────────────────────
 export const fetchSalesOrders = (params?: {
   sortBy?:'docuDate'|'docuNo'|'docuType'|'status'|'deliveryDate';sortDirection?:'asc'|'desc';
-  status?: string; custId?: string; search?: string; dateFrom?: string; dateTo?: string; page?: number; limit?: number; silent?: boolean;
+  status?: string; custId?: string; search?: string; dateFrom?: string; dateTo?: string;
+  plateFilter?: 'assigned' | 'unassigned' | 'all'; includePlateCounts?: 1;
+  page?: number; limit?: number; silent?: boolean;
 }) => {
   const { silent, ...queryParams } = params || {};
   const qs = new URLSearchParams(
     Object.fromEntries(Object.entries(queryParams).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]))
   ).toString();
-  return req<PaginatedResult<SalesOrder>>(`/so${qs ? `?${qs}` : ''}`, { silent });
+  return req<PaginatedResult<SalesOrder> & { plateCounts?: { assigned: number; unassigned: number } }>(`/so${qs ? `?${qs}` : ''}`, { silent });
 };
 
 export const fetchSalesOrder = (id: number | string) => req<SalesOrder>(`/so/${id}`);
@@ -626,11 +641,24 @@ export const approveGiveawayLine = (id: number | string, lineNum: number, note?:
   });
 
 export const moveToPicking = (id: number | string) =>
-  req<{ id: number; status: SOStatus }>(`/so/${id}/picking`, { method: 'PATCH', body: '{}' });
+  req<{
+    id: number;
+    status: SOStatus;
+    aiNo?: string | null;
+    deliveryNo?: string | null;
+    deliverySoid?: number | null;
+    financeSoInvId?: number | null;
+    alreadyIssued?: boolean;
+  }>(`/so/${id}/picking`, { method: 'PATCH', body: '{}' });
 
 export const confirmLoading = (id: number, sequences: { lineNum: number, seq: number }[], overloadReason?: string) =>
   req<{ id: number; status: SOStatus }>(`/so/${id}/load`, {
     method: 'PATCH', body: JSON.stringify({ sequences, overloadReason }),
+  });
+
+export const confirmWghdPlate = (id: number | string, actualPlate: string) =>
+  req<{ ok: boolean; id: string | number; truckPlate: string }>(`/so/${id}/confirm-wghd-plate`, {
+    method: 'POST', body: JSON.stringify({ actualPlate }),
   });
 
 export const unlockSO = (id: number, note?: string) =>
@@ -2394,9 +2422,17 @@ export const fetchWeighLive = (type?: WgType, sinceHours = 24) => {
 export const fetchWeighAnomalies = () =>
   req<{ rows: any[]; count: number }>('/weighing/anomalies');
 
-export const fetchWeighingReport = (report: string, from: string, to: string, type?: WgType) => {
+export const fetchWeighingReport = (
+  report: string,
+  from: string,
+  to: string,
+  type?: WgType,
+  opts?: { status?: string; search?: string },
+) => {
   const q = new URLSearchParams({ from, to });
   if (type) q.set('type', type);
+  if (opts?.status) q.set('status', opts.status);
+  if (opts?.search) q.set('search', opts.search);
   return req<{ rows: any[]; count: number; from: string; to: string }>(`/weighing/${report}?${q}`);
 };
 
@@ -2422,6 +2458,32 @@ export type WeighingTicket = {
   totals: { ton: number; kasob: number; kgFromSacks: number };
 };
 export const fetchWeighingTicket = (id: number) => req<WeighingTicket>(`/weighing/tickets/${id}`);
+
+/**
+ * Resolve native 103/104 rows to actual WGHD evidence.  This is read-only:
+ * a scale plate is displayed as observed evidence and does not rewrite the
+ * vehicle printed on an issued WinSpeed document.
+ */
+export type SalesOrderWeighingLink = {
+  linkStatus: 'LINKED' | 'AMBIGUOUS' | 'UNLINKED';
+  bookingSoid: number | null;
+  weighingCount: number;
+  waitingCount: number;
+  weighedInCount: number;
+  weighedOutCount: number;
+  vehicleStatus: 'NO_WEIGHING' | 'SINGLE_VEHICLE' | 'MULTIPLE_VEHICLES' | 'PLATE_MISSING';
+  actualPlate: string | null;
+  lastWeighing: {
+    id: number; status: number; statusText: string; plate: string | null; moveBill: string | null;
+    dateReg: string | null; dateIn: string | null; dateOut: string | null;
+    weightNet: number | null; totalTon: number | null;
+  } | null;
+};
+
+export const fetchSalesOrderWeighingLinks = (documents: Array<{ soid: number; docuType: 103 | 104 }>) => {
+  const joined = documents.map(d => `${d.soid}:${d.docuType}`).join(',');
+  return req<{ data: Record<string, SalesOrderWeighingLink> }>(`/weighing/sales-links?documents=${encodeURIComponent(joined)}`, { silent: true });
+};
 
 // W2: พิมพ์เอกสาร WinSpeed จาก Sale-App (ใบ 116 ใบขน/ใบตัดตั๋ว · ใบ 107 ใบส่งของ) — อ่านอย่างเดียว
 export type NativeSlipItem = {
@@ -2502,6 +2564,7 @@ export type TripLine = {
   memberKind: 'DRAFT' | 'CONFIRMED';
   memberId: string;
   listNo: number;
+  goodId?: number | string | null;
   goodCode: string | null;
   goodName: string | null;
   qtyTon: number | null;
@@ -2529,6 +2592,7 @@ export type TripPendingRequest = {
   id: number | string;
   memberId: string;
   stageAtRequest: string;
+  requestType?: string | null;
   reasonCode: string;
   reasonText: string | null;
   reasonDetail: string | null;
@@ -2548,13 +2612,21 @@ export type TripBooking = {
   status: string | null;
   soid: number | null;
   deliveryDate: string | null;
+  pkgStatus?: string | null;
+  isLoaded?: boolean;
+  aiNo?: string | null;
+  deliveryNo?: string | null;
+  deliverySoid?: number | null;
+  truckTypeId?: string | null;
+  workflowStatus?: 'PENDING_APPROVAL' | 'CONFIRMED' | 'PICKING' | 'LOADED';
   totalTon: number;
+  totalAmt?: number;
   weighing: TripWeighRow[];
   pendingRequests: TripPendingRequest[];
   lines: TripLine[];
 };
 
-export type TripCustomer = { custId: string | null; custName: string | null; bookings: TripBooking[] };
+export type TripCustomer = { custId: string | null; custCode?: string | null; custName: string | null; bookings: TripBooking[] };
 
 export type TripBoardRow = {
   tripId: number | string;
@@ -2566,7 +2638,10 @@ export type TripBoardRow = {
   preSlingRequired: boolean | number;
   tripRemark: string | null;
   createdByName: string | null;
+  createdAt?: string | null;
   orderCount: number;
+  totalAmt?: number;
+  isStandalone?: boolean;
   capacity: {
     capacityTon: number; tolerancePct: number; maxTon: number;
     plannedTon: number; giveawayTon: number;
@@ -2663,10 +2738,14 @@ export const fetchIncident = (id: number) => req<IncidentDetail>(`/incidents/${i
 export const ackIncident = (id: number, note: string) =>
   req<{ id: number; status: string }>(`/incidents/${id}/ack`, { method: 'PATCH', body: JSON.stringify({ note }) });
 
-export const fetchTripBoard = (params?: { status?: string; search?: string }) => {
+export const fetchTripBoard = (params?: { status?: string; search?: string; dateFrom?: string; dateTo?: string; includeStandalone103?: boolean; warehouseQueue?: boolean }) => {
   const q = new URLSearchParams();
   if (params?.status) q.set('status', params.status);
   if (params?.search) q.set('search', params.search);
+  if (params?.dateFrom) q.set('dateFrom', params.dateFrom);
+  if (params?.dateTo) q.set('dateTo', params.dateTo);
+  if (params?.includeStandalone103) q.set('includeStandalone103', '1');
+  if (params?.warehouseQueue) q.set('warehouseQueue', '1');
   const qs = q.toString();
   return req<{ data: TripBoardRow[] }>(`/trips/board${qs ? `?${qs}` : ''}`);
 };
@@ -2713,6 +2792,7 @@ export type EditRequestRow = {
   id: number | string;
   soid: string | null;
   tripId: number | string | null;
+  requestType?: 'EDIT' | 'CANCEL' | 'UNLOCK' | string;
   stageAtRequest: EditStage;
   reasonCode: string;
   reasonText: string | null;
@@ -2726,14 +2806,20 @@ export type EditRequestRow = {
   reviewedAt: string | null;
   reviewNote: string | null;
   docuNo: string | null;
+  issuedDeliveryNo?: string | null;
   custName: string | null;
   tripCode: string | null;
   transRegistration: string | null;
+  truckPlate?: string | null;
 };
 
 export type EditStageInfo = {
   soid: string;
   docuNo: string | null;
+  docuType?: number;
+  aiNo?: string | null;
+  issuedDeliveryNo?: string | null;
+  issuedDeliverySoid?: number | null;
   custName: string | null;
   tripId: number | string | null;
   tripCode: string | null;
@@ -2742,7 +2828,14 @@ export type EditStageInfo = {
   stageLabel: string;
   editable: boolean;
   weighRows: number;
-  pendingRequest: { id: number | string; reasonCode: string; holdTruck: boolean | number } | null;
+  pendingRequest: {
+    id: number | string;
+    reasonCode: string;
+    reasonText?: string | null;
+    reasonDetail?: string | null;
+    requestType?: string | null;
+    holdTruck: boolean | number;
+  } | null;
 };
 
 export const fetchEditReasons = (stage?: EditStage | string) =>
@@ -2761,13 +2854,33 @@ export const fetchEditRequests = (params?: { status?: string; soid?: string; tri
   return req<{ data: EditRequestRow[] }>(`/edit-requests${qs ? `?${qs}` : ''}`);
 };
 
-export const createEditRequest = (body: { soid: string | number; reasonCode: string; reasonDetail?: string }) =>
-  req<{ id: number; stage: EditStage; stageLabel: string; holdTruck: boolean; message: string; holdWarning?: string | null }>(
-    '/edit-requests', { method: 'POST', body: JSON.stringify(body) });
+export const createEditRequest = (body: {
+  soid: string | number;
+  reasonCode: string;
+  reasonDetail?: string;
+  requestType?: 'EDIT' | 'CANCEL';
+}) =>
+  req<{
+    id: number;
+    requestType?: string;
+    stage: EditStage;
+    stageLabel: string;
+    holdTruck: boolean;
+    issuedDeliveryNo?: string | null;
+    message: string;
+    holdWarning?: string | null;
+  }>('/edit-requests', { method: 'POST', body: JSON.stringify(body) });
 
 export const approveEditRequest = (id: number | string, note?: string) =>
-  req<{ id: number; status: string; unlocked: boolean; message: string; holdReleaseWarning?: string | null }>(
-    `/edit-requests/${id}/approve`, { method: 'PATCH', body: JSON.stringify({ note }) });
+  req<{
+    id: number;
+    status: string;
+    unlocked: boolean;
+    winspeedActionRequired?: boolean;
+    deliveryNo?: string | null;
+    message: string;
+    holdReleaseWarning?: string | null;
+  }>(`/edit-requests/${id}/approve`, { method: 'PATCH', body: JSON.stringify({ note }) });
 
 export const rejectEditRequest = (id: number | string, note: string) =>
   req<{ id: number; status: string; message: string; holdReleaseWarning?: string | null }>(
@@ -2934,7 +3047,8 @@ export const confirmTrip = (tripId: number | string, data: {
   confirmedOrderIds: (number | string)[];
   transRegistration: string | null;
   driverName?: string;
-  pickupDueDate?: string;
+  pickupDueDate?: string | null;
+  allowMissingPickupDate?: boolean;
   idempotencyKey?: string;
   expectedRevision?: number;
 }) => req<{
@@ -3212,9 +3326,9 @@ export const postNativeDelivery = (payload: {
 
 
 export const updateTrip = (tripId: number, data: {
-  transRegistration: string | null; deliveryDate: string; pSling: boolean;
+  transRegistration: string | null; deliveryDate?: string; pickupDueDate?: string | null; truckTypeId?: string | null; pSling: boolean;
   loadInOrder: boolean; remark: string; expectedRevision: number;
-}) => req<{ tripId: number; tripCode: string; documentRevision: number; warning?: string | null }>(
+}) => req<{ tripId: number; tripCode: string; documentRevision: number; pickupDueDate?: string | null; warning?: string | null }>(
   `/trips/${tripId}`, { method: 'PUT', body: JSON.stringify(data) });
 
 // Budget downloads keep authentication and the selected database, like report exports.

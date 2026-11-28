@@ -20,7 +20,7 @@ let copiesBeforeWindow = false;
 let boardStageFixture = false;
 const db = h.installDbStub(({ text, inputs }) => {
   if (boardStageFixture && /WITH Orders AS/.test(text)) return [
-    {Id:'501',WfRef:'QA-501',ImportedDocuNo:'QA-501',Status:'CONFIRMED',CreatedAt:'2026-06-01',TotalQtyTon:1},
+    {Id:'501',WfRef:'QA-501',ImportedDocuNo:'QA-501',Status:'PENDING_APPROVAL',CreatedAt:'2026-06-01',TotalQtyTon:1},
     {Id:'502',WfRef:'DRAFT-QA',ImportedDocuNo:null,Status:'DRAFT',CreatedAt:'2026-06-01',TotalQtyTon:1},
   ];
   if (boardStageFixture && /FROM dbo\.SOHD h WITH \(NOLOCK\)/.test(text))
@@ -130,20 +130,20 @@ test('SO-11: the counter keying a bill for a salesperson can draw the coupon it 
   await validateAndLockCouponReservations(tx, lines, '1158', null, { userId: 64, altUserIds: [36], role: 'COUNTER_SALES' }, 'I');
 });
 
-// UAT batch 6 — the board shows bills still waiting for WinSpeed approval in their own column (same rule as
-// wf.v_AllSalesOrders), and the remark scan for drawn tons runs for control tickets only (8.8 s → 0.7 s)
-test('board: WinSpeed-pending column and a drawn-tons scan limited to control tickets', async () => {
+// The board keeps 103 in CONFIRMED (merged ready-for-pickup column), and the
+// remark scan for drawn tons runs for control tickets only (8.8 s → 0.7 s).
+test('board: merges 103 into CONFIRMED and limits drawn-tons scan to control tickets', async () => {
   const before = db.calls.length;
   const r = await app.call('GET', '/api/papertrail/board', { user: { sub: 12, role: 'ACCOUNTING' } });
   assert.equal(r.status, 200, JSON.stringify(r.body));
-  assert.deepEqual(r.body.stages.slice(0, 3), ['DRAFT', 'PENDING_APPROVAL', 'CONFIRMED']);
+  assert.deepEqual(r.body.stages.slice(0, 3), ['DRAFT', 'CONFIRMED', 'PICKING']);
+  assert.equal(r.body.stages.includes('PENDING_APPROVAL'), false);
   const sqlText = db.calls.slice(before).find(c => /WITH Orders AS/.test(c.text)).text;
   const boardCall = db.calls.slice(before).find(c => /WITH Orders AS/.test(c.text));
   assert.match(sqlText, /so\.CreatedAt >= @globalStartUtc/);
   assert.match(sqlText, /hd\.DocuDate >= @globalStartDate/);
   assert.equal(boardCall.inputs.globalStartDate,'2026-01-01');
   assert.equal(boardCall.inputs.globalStartUtc.toISOString(),'2025-12-31T17:00:00.000Z');
-  assert.match(sqlText, /WHEN hd\.AppvFlag = 'W' AND hd\.AppvDocuNo IS NULL THEN 'PENDING_APPROVAL'/);
   assert.match(sqlText, /CASE WHEN so\.ImportedDocuNo IS NOT NULL\s+AND \(so\.SoPrefix = 'AI' OR so\.TruckPlate = N'ตั๋วคุม' OR so\.NoTruckRequired = 1\) THEN \(/);
 });
 

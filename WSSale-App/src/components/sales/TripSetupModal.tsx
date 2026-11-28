@@ -1,21 +1,26 @@
 import { bookingNoteError } from '../../utils/bookingNotes';
 import { useState, useEffect, useRef } from 'react';
-import { X, Truck, MapPin } from 'lucide-react';
+import { X, Truck, MapPin, AlertTriangle } from 'lucide-react';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
-import { fetchTruckStats, createTrip, updateTrip } from '../../services/api';
+import { fetchTruckPlates, fetchTruckStats, fetchTruckTypes, createTrip, updateTrip } from '../../services/api';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
 import { appConfirm } from '../ui/AppAlert';
+import { bangkokDate } from '../../utils/date';
+import type { TruckType } from '../../types';
 
 export type TripSetupData = {
   tripId?: number;
   tripCode?: string;
   expectedRevision?: number;
   truckPlate?: string;
+  truckTypeId?: string;
   deliveryDate: string;
+  pickupDueDate?: string | null;
   pSling?: boolean;
   loadInOrder?: boolean;
   remark?: string;
+  customerIds?: string[];
   // bills of a window that has no trip yet: a new trip takes them in (without them the trip was created empty and
   // the plate was lost when the window reloaded — UAT 2026-10-09, quotation bill I69-04237)
   orderIds?: (number | string)[];
@@ -34,9 +39,11 @@ export function TripSetupModal({
 }) {
   const [truckPlates, setTruckPlates] = useState<string[]>([]);
   const [truckPlate, setTruckPlate] = useState(initialData?.truckPlate || '');
+  const [truckTypes, setTruckTypes] = useState<TruckType[]>([]);
+  const [truckTypeId, setTruckTypeId] = useState(initialData?.truckTypeId || '');
   const [isTruckOpen, setIsTruckOpen] = useState(false);
 
-  const [deliveryDate, setDeliveryDate] = useState(initialData?.deliveryDate || '');
+  const [deliveryDate, setDeliveryDate] = useState(initialData?.pickupDueDate ?? initialData?.deliveryDate ?? '');
 
   const [pSling, setPSling] = useState(initialData?.pSling || false);
   const [loadInOrder, setLoadInOrder] = useState(initialData?.loadInOrder || false);
@@ -47,7 +54,7 @@ export function TripSetupModal({
   const [baseline, setBaseline] = useState<string | null>(null);
   // Keep the revision that the editor actually opened, even if its parent refreshes.
   const openedData = useRef(initialData);
-  const snapshot = JSON.stringify([truckPlate, deliveryDate, pSling, loadInOrder, remark]);
+  const snapshot = JSON.stringify([truckPlate, truckTypeId, deliveryDate, pSling, loadInOrder, remark]);
   const dirty = isOpen && baseline !== null && snapshot !== baseline;
   const releaseGuard = useUnsavedChanges(dirty || (isOpen && submitting));
 
@@ -58,19 +65,27 @@ export function TripSetupModal({
     if (opening) {
       openedData.current = initialData;
       const plate = ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(initialData?.truckPlate || '') ? '' : initialData?.truckPlate || '';
-      const date = initialData?.deliveryDate || new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+      const date = (initialData?.pickupDueDate ?? initialData?.deliveryDate ?? '').slice(0, 10);
+      const tTypeId = initialData?.truckTypeId || '';
       setTruckPlate(plate);
+      setTruckTypeId(tTypeId);
       setDeliveryDate(date);
       setPSling(initialData?.pSling || false);
       setLoadInOrder(initialData?.loadInOrder || false);
       setRemark(initialData?.remark || '');
       setError('');
       setSubmitting(false);
-      setBaseline(JSON.stringify([plate, date, initialData?.pSling || false, initialData?.loadInOrder || false, initialData?.remark || '']));
+      setBaseline(JSON.stringify([plate, tTypeId, date, initialData?.pSling || false, initialData?.loadInOrder || false, initialData?.remark || '']));
 
-      fetchTruckStats().then(stats => {
-        setTruckPlates(stats.map(s => s.truckPlate).filter(Boolean));
-      }).catch(console.error);
+      const custIds = (initialData?.customerIds || []).filter(Boolean);
+      if (custIds.length > 0) {
+        fetchTruckPlates(custIds).then(setTruckPlates).catch(console.error);
+      } else {
+        fetchTruckStats().then(stats => {
+          setTruckPlates(stats.map(s => s.truckPlate).filter(Boolean));
+        }).catch(console.error);
+      }
+      fetchTruckTypes().then(types => setTruckTypes((types || []).filter(t => t.IsActive !== false))).catch(() => {});
     }
   }, [isOpen, initialData]);
 
@@ -90,15 +105,26 @@ export function TripSetupModal({
     try {
       const plate = (!truckPlate.trim() || ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(truckPlate.trim())) ? null : truckPlate.trim();
       const original = openedData.current;
+      const cleanDate = deliveryDate ? deliveryDate.slice(0, 10) : '';
       const res = original?.tripId
-        ? await updateTrip(original.tripId, { transRegistration: plate, deliveryDate, pSling, loadInOrder, remark, expectedRevision: original.expectedRevision! })
+        ? await updateTrip(original.tripId, {
+            transRegistration: plate,
+            truckTypeId: truckTypeId || null,
+            pickupDueDate: cleanDate || null,
+            pSling,
+            loadInOrder,
+            remark,
+            expectedRevision: original.expectedRevision!
+          })
         : await createTrip({
-        transRegistration: plate,
-        deliveryDate,
-        truckCapacityTon: 30,
-        pSling, remark,
-        ...(original?.orderIds?.length ? { orderIds: original.orderIds } : {}),
-      });
+            transRegistration: plate,
+            truckTypeId: truckTypeId || null,
+            deliveryDate: cleanDate || undefined,
+            truckCapacityTon: 30,
+            pSling,
+            remark,
+            ...(original?.orderIds?.length ? { orderIds: original.orderIds } : {}),
+          });
 
       setBaseline(snapshot);
       releaseGuard();
@@ -107,7 +133,9 @@ export function TripSetupModal({
         tripId: res.tripId,
         tripCode: res.tripCode,
         truckPlate: plate || undefined,
-        deliveryDate,
+        truckTypeId: truckTypeId || undefined,
+        deliveryDate: cleanDate,
+        pickupDueDate: cleanDate || null,
         pSling,
         loadInOrder,
         remark
@@ -164,11 +192,42 @@ export function TripSetupModal({
                 ))}
               </div>
             )}
+            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1 flex items-center gap-1.5 mt-1">
+              <AlertTriangle size={12} className="shrink-0" />
+              การเปลี่ยนรถจะมีผลกับบิลทุกใบในเที่ยวรถนี้ทันที
+            </p>
           </div>
 
           <div className="space-y-1">
-            <label className="text-sm font-bold text-gray-700">วันที่เอกสารเที่ยวรถ</label>
-            <ThaiDatePicker value={deliveryDate} onChange={setDeliveryDate} className="w-full border border-gray-300 rounded-xl px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-[#0C447C] transition-all" />
+            <label className="text-sm font-bold text-gray-700">ชนิดรถขนส่ง (ระบุถ้าทราบ)</label>
+            <select
+              value={truckTypeId}
+              onChange={e => setTruckTypeId(e.target.value)}
+              className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+            >
+              <option value="">-- ยังไม่ระบุชนิดรถ (รอคลังยืนยัน) --</option>
+              {truckTypes.map(t => (
+                <option key={t.Id} value={String(t.Id)}>
+                  {t.Name} (แม่ {t.MaxWeightMain || 0} ตัน{t.MaxWeightTrailer ? ` + ลูก ${t.MaxWeightTrailer} ตัน` : ''})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <label className="text-sm font-bold text-gray-700">วันนัดรับสินค้าของเที่ยว (เว้นว่างได้)</label>
+              {deliveryDate && (
+                <button
+                  type="button"
+                  onClick={() => setDeliveryDate('')}
+                  className="text-xs font-semibold text-gray-500 hover:text-red-600 underline"
+                >
+                  ล้างวันนัดรับ
+                </button>
+              )}
+            </div>
+            <ThaiDatePicker value={deliveryDate} onChange={setDeliveryDate} min={bangkokDate()} className="w-full border border-gray-300 rounded-xl px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-[#0C447C] transition-all" />
           </div>
 
           <div className="flex gap-6 items-center pt-2">

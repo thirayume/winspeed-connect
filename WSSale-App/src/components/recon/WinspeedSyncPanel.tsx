@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { req } from '../../services/api';
+import { formatThaiDate } from '../../utils/date';
 
 type Sample = { ref: string; docuNo: string | null; appQty: number | null; winspeedQty: number | null; detail: string };
 type Issue = { count: number; sample: Sample[] };
@@ -20,7 +21,7 @@ const ISSUE_LABEL: Record<string, string> = {
   useOnCancelledBooking: 'Rebate: ใช้ตั๋วกับใบจองที่ถูกยกเลิก หรือบรรทัดเหลือน้อยกว่าที่ใช้',
 };
 const n = (v: number, d = 2) => v.toLocaleString('th-TH', { maximumFractionDigits: d });
-const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok', dateStyle: 'medium', timeStyle: 'short' }) : '-');
+const when = (iso: string | null) => (iso ? formatThaiDate(iso, true) : '-');
 
 /**
  * Owner, 21 Nov 2026: Sale-App giveaway and Rebate counts must agree with WinSpeed, on every company database.

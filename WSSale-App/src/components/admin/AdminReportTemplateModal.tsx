@@ -17,6 +17,7 @@ import {
   type ReportAuditEventItem
 } from '../../services/api';
 import { appAlert, appPrompt } from '../ui/AppAlert';
+import { formatThaiDate } from '../../utils/date';
 
 interface Props {
   isOpen: boolean;
@@ -871,7 +872,7 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
                   <tbody className="divide-y divide-gray-100">
                     {audits.map(au => (
                       <tr key={au.EventId} className="hover:bg-gray-50 text-[11px]">
-                        <td className="py-2 px-3 font-mono text-gray-500">{au.CreatedAt?.slice(0, 19).replace('T', ' ')}</td>
+                        <td className="py-2 px-3 font-mono text-gray-500">{formatThaiDate(au.CreatedAt, true)}</td>
                         <td className="py-2 px-3 font-semibold text-gray-700">{au.EntityType}</td>
                         <td className="py-2 px-3 font-mono text-gray-800">{au.EntityId}</td>
                         <td className="py-2 px-3">

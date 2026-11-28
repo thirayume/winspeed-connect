@@ -49,8 +49,19 @@ async function saveGlobalDataWindow({value, expectedValue, actorId}) {
       .query(`MERGE wf.SystemSetting WITH (HOLDLOCK) AS t USING (SELECT @key AS SettingKey) AS s ON t.SettingKey=s.SettingKey
         WHEN MATCHED THEN UPDATE SET SettingValue=@value,UpdatedAt=GETUTCDATE()
         WHEN NOT MATCHED THEN INSERT(SettingKey,SettingValue,Description) VALUES(@key,@value,N'Global data start date, Bangkok');`);
-    await tx.request().input('actor',db.sql.Int,actorId).input('detail',db.sql.NVarChar(db.sql.MAX),JSON.stringify({before:current,after:value}))
+    // Keep Go-Live coupon cutoff and legacy WinSpeed booking hide date unified with GLOBAL_DATA_START_DATE.
+    for (const [syncKey, syncDesc] of [
+      ['COUPON_GOLIVE_CUTOFF_DATE', 'วันเริ่มใช้งานระบบ (YYYY-MM-DD) — ใบตัดตั๋วที่ลงวันที่ก่อนวันนี้จะไม่ถูกแสดงหรือจับคู่'],
+      ['LEGACY_DOC_CUTOFF_DATE', 'ซ่อนใบสั่งจองของ WinSpeed ที่ลงวันที่ก่อนวันนี้ออกจากกระดาน รายการบิล และรายงาน'],
+    ]) {
+      await tx.request().input('key',db.sql.NVarChar(100),syncKey).input('value',db.sql.NVarChar(200),value).input('desc',db.sql.NVarChar(500),syncDesc)
+        .query(`MERGE wf.SystemSetting WITH (HOLDLOCK) AS t USING (SELECT @key AS SettingKey) AS s ON t.SettingKey=s.SettingKey
+          WHEN MATCHED THEN UPDATE SET SettingValue=@value,UpdatedAt=GETUTCDATE()
+          WHEN NOT MATCHED THEN INSERT(SettingKey,SettingValue,Description) VALUES(@key,@value,@desc);`);
+    }
+    await tx.request().input('actor',db.sql.Int,actorId).input('detail',db.sql.NVarChar(db.sql.MAX),JSON.stringify({before:current,after:value,syncedKeys:['COUPON_GOLIVE_CUTOFF_DATE','LEGACY_DOC_CUTOFF_DATE']}))
       .query("INSERT wf.AdminChangeAudit(ActorId,Action,Target,Detail) VALUES(@actor,'GLOBAL_DATA_START_DATE','system',@detail)");
+    try { require('./policy-contract').clearSettingCache(); } catch { /* ignore in isolated tests */ }
     return {value,changed:true};
   }),primary);
 }

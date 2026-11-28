@@ -88,13 +88,24 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  if(lines.some(l=>l.IsGiveaway && l.GiveawayApprovalStatus!=='APPROVED'))fail('ของแถมยังไม่ได้รับอนุมัติ');
  const credit=(await confirmationQuery('SELECT CreditHold FROM wf.CreditMaster WITH (UPDLOCK,HOLDLOCK) WHERE CustId=@c',{c:{type:sql.NVarChar(20),value:String(so.CustId)}})).recordset[0];
  if(credit?.CreditHold) {const policy=await resolveApprovalPolicy('CREDIT_OVERRIDE');if(user.role!=='ADMIN' && user.role!==policy?.RequiredRole)fail('ลูกค้าถูกระงับเครดิต ต้องอนุมัติก่อน');}
- const collision=(await confirmationQuery('SELECT TOP 1 SOID FROM dbo.SOHD WHERE DocuType=103 AND DocuNo=@ref',{ref:{type:sql.NVarChar(30),value:so.WfRef}})).recordset[0];
- // R12 K-F1: WINSpeed may have issued this number since the draft was saved (its counter passed it)
- const counterPassed=await bookCounterPassed(confirmationQuery,so.SoPrefix,so.WfRef);
- if(collision || counterPassed) {
-   const previous=so.WfRef;so.WfRef=await allocateWorkflowRef(confirmationTx,so.SoPrefix);
-   await confirmationQuery('UPDATE wf.SalesOrder SET WfRef=@ref,UpdatedAt=GETUTCDATE() WHERE Id=@id',{ref:{type:sql.NVarChar(30),value:so.WfRef},id:{type:sql.Int,value:so.Id}});
-   await audit(confirmationTx,so.Id,user.sub,'WFREF_REASSIGNED','DRAFT','DRAFT',previous+' -> '+so.WfRef,ip);
+ if (so.ReservedSOID) {
+   const reservedRow = (await confirmationQuery(`
+     SELECT TOP 1 SOID, RTRIM(DocuNo) AS DocuNo, ISNULL(DocuStatus, 'N') AS DocuStatus
+     FROM dbo.SOHD WITH (UPDLOCK, HOLDLOCK)
+     WHERE SOID = @rsoid AND DocuType = 103
+   `, { rsoid: { type: sql.Int, value: Number(so.ReservedSOID) } })).recordset?.[0];
+   if (!reservedRow || reservedRow.DocuStatus === 'C') {
+     fail('เอกสาร 103 ที่จองไว้ใน WinSpeed ถูกยกเลิกหรือไม่พบ กรุณาตรวจสอบก่อนยืนยัน', 409);
+   }
+ } else {
+   const collision=(await confirmationQuery('SELECT TOP 1 SOID FROM dbo.SOHD WHERE DocuType=103 AND DocuNo=@ref',{ref:{type:sql.NVarChar(30),value:so.WfRef}})).recordset[0];
+   // R12 K-F1: WINSpeed may have issued this number since the draft was saved (its counter passed it)
+   const counterPassed=await bookCounterPassed(confirmationQuery,so.SoPrefix,so.WfRef);
+   if(collision || counterPassed) {
+     const previous=so.WfRef;so.WfRef=await allocateWorkflowRef(confirmationTx,so.SoPrefix);
+     await confirmationQuery('UPDATE wf.SalesOrder SET WfRef=@ref,UpdatedAt=GETUTCDATE() WHERE Id=@id',{ref:{type:sql.NVarChar(30),value:so.WfRef},id:{type:sql.Int,value:so.Id}});
+     await audit(confirmationTx,so.Id,user.sub,'WFREF_REASSIGNED','DRAFT','DRAFT',previous+' -> '+so.WfRef,ip);
+   }
  }
  const pickupResult=await calculateConfirmationPickupDue({explicitDate:explicitPickup || (so.PickupDueType==='EXPLICIT' ? normalizeDateString(so.PickupDueDate,{isWallClock:true}) : null),confirmedAt:new Date()});
  if(pickupResult.policy.strictMode && diffBangkokCalendarDays(pickupResult.pickupDueDate,getBangkokDateString())<0)fail('ไม่อนุญาตวันรับสินค้าในอดีต (Strict Mode)');
@@ -145,6 +156,64 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
       
       newSoid = spRes.output.NewSoid;
       if (!newSoid) throw new Error('ย้ายข้อมูลไปยัง Winspeed ไม่สำเร็จ (ไม่ได้ SOID กลับมา)');
+
+      // Auto-issue AI (119) approval atomically inside confirmation when WinSpeed doc allocator is present
+      let issuedAiNo = null;
+      const aiProcCheck = (await confirmationQuery(
+        `SELECT CASE WHEN OBJECT_ID('wf.usp_AllocateNativeDocumentNo', 'P') IS NOT NULL THEN 1 ELSE 0 END AS HasProc`
+      )).recordset?.[0];
+      if (Number(aiProcCheck?.HasProc || 0) === 1) {
+        const aiRes = (await confirmationQuery(`
+          DECLARE @aiNo varchar(30), @appvFlag char(1), @soEmp int, @soDocNo varchar(30), @emp int, @date datetime, @auditAi int;
+          SELECT TOP 1
+            @appvFlag = ISNULL(AppvFlag, 'W'),
+            @aiNo = NULLIF(RTRIM(ISNULL(AppvDocuNo, '')), ''),
+            @soEmp = EmpID,
+            @soDocNo = RTRIM(DocuNo)
+          FROM dbo.SOHD WITH (UPDLOCK, HOLDLOCK)
+          WHERE SOID = @soid AND DocuType = 103 AND ISNULL(DocuStatus, 'N') = 'N';
+
+          IF @soDocNo IS NOT NULL AND (@appvFlag <> 'Y' OR @aiNo IS NULL)
+          BEGIN
+            SELECT TOP 1 @emp = e.EmpID
+            FROM wf.AppUser u WITH (NOLOCK)
+            JOIN dbo.EMEmp e WITH (NOLOCK) ON CONVERT(varchar(30), e.EmpID) = u.EmpId
+            WHERE u.Id = @uid AND u.IsActive = 1;
+            SET @emp = COALESCE(@emp, @soEmp);
+            SET @date = CONVERT(datetime, CONVERT(varchar(10), DATEADD(hour, 7, GETUTCDATE()), 120), 120);
+
+            EXEC wf.usp_AllocateNativeDocumentNo '119', 'AI', @date, @aiNo OUTPUT;
+
+            UPDATE dbo.SOHD
+            SET AppvFlag = 'Y',
+                AppvDocuNo = @aiNo,
+                Appvid = @emp,
+                AppvDate = @date
+            WHERE SOID = @soid AND DocuType = 103 AND ISNULL(DocuStatus, 'N') = 'N';
+
+            IF OBJECT_ID('wf.usp_AllocateWinspeedId', 'P') IS NOT NULL
+            BEGIN
+              EXEC wf.usp_AllocateWinspeedId @TableName = 'SMAudit', @NewId = @auditAi OUTPUT;
+              INSERT dbo.SMAudit(
+                audit_id, audit_system, audit_screen, audit_datetime, audit_username,
+                audit_action, audit_docuno, audit_docudate, audit_columnid, brchid,
+                audit_computername, audit_query, Version
+              )
+              VALUES(
+                @auditAi, 990, 990000005, GETDATE(), LEFT(N'wf:' + @auditUser, 100),
+                'APPROVE', @soDocNo, @date, @soid, 1,
+                HOST_NAME(), N'CONFIRM_AUTO_AI', 'WF CONFIRM AI'
+              );
+            END;
+          END;
+          SELECT @aiNo AS AiNo;
+        `, {
+          soid: { type: sql.Int, value: Number(newSoid) },
+          uid: { type: sql.Int, value: Number(req.user?.sub || req.user?.id || 0) },
+          auditUser: { type: sql.NVarChar(80), value: auditUser(req.user) },
+        })).recordset?.[0];
+        issuedAiNo = aiRes?.AiNo ? String(aiRes.AiNo).trim() : null;
+      }
       if(rebatePriceDecisions && rebatePriceDecisions.length) {
         const {finalizeBookingPriceSnapshots}=require('./rebate-booking-transaction');
         // Rebate ticket lines (price 0) have no price decision; the 103 numbers its sale lines 1..n in draft order.
@@ -361,17 +430,21 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
     // จะเสนอเลขที่ถูกใช้ไปแล้วให้พนักงานคนถัดไป
     await advanceDocuNoCounter(so.WfRef, {query: confirmationQuery, strict: true});
 
-    // ขั้นนี้สร้างแถวใหม่ใน dbo.SOHD ผ่าน sp_ConfirmSalesOrder — เอกสารที่โผล่ใน
+    // ขั้นนี้สร้างหรือปลด Hold แถวใน dbo.SOHD ผ่าน sp_ConfirmSalesOrder — เอกสารที่โผล่ใน
     // WINSpeed โดยไม่มีรอยว่าใครสร้าง คือสิ่งที่ผู้ตรวจถามหาเป็นอันดับแรก
-    await writeAudit({ screen: SCREEN.SO_CONFIRM, action: 'I', docuNo: so.WfRef,
+    const aiNoteSuffix = issuedAiNo ? ` · ออก AI ${issuedAiNo}` : '';
+    await writeAudit({ screen: SCREEN.SO_CONFIRM, action: so.ReservedSOID ? 'U' : 'I', docuNo: so.WfRef,
       docuDate: so.DeliveryDate || new Date(), refId: newSoid, username: auditUser(req.user),
-      note: `ยืนยันใบสั่งขายจากแอป (ลูกค้า ${so.CustId})` }, {query: confirmationQuery, strict: true});
+      note: so.ReservedSOID
+        ? `ยืนยันใบสั่งขายจากแอปและปลด Hold (OnHold=N · ลูกค้า ${so.CustId})${aiNoteSuffix}`
+        : `ยืนยันใบสั่งขายจากแอป (ลูกค้า ${so.CustId})${aiNoteSuffix}` }, {query: confirmationQuery, strict: true});
 
     // FR-029 outbox: reliable integration event (idempotent ต่อ SO)
     await enqueue('SO_CONFIRMED', newSoid, { soId: newSoid, custId: so.CustId, by: req.user.sub }, `SO_CONFIRMED:${newSoid}`, {query: confirmationQuery, strict: true});
     return ({
       id: newSoid,
       status: 'CONFIRMED',
+      aiNo: issuedAiNo,
       pickupDueDate: pickupResult.pickupDueDate,
       pickupDueType: pickupResult.pickupDueType,
       confirmedAt: pickupResult.confirmedAt,

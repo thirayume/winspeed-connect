@@ -215,10 +215,10 @@ export function DashboardPage() {
         {/* KPI cards */}
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2 sm:gap-4">
           <KpiCard icon={<Package size={20} />} label="ทั้งหมด" value={statsState === 'ready' ? stats.total.toLocaleString() : '—'} color="#0C447C" />
-          <KpiCard icon={<Clock size={20} />} label="รอจัดส่ง/รับสินค้า"
-            value={statsState === 'ready' ? ((stats.byStatus.CONFIRMED || 0) + (stats.byStatus.PICKING || 0) + (stats.byStatus.LOADED || 0)).toLocaleString() : '—'} color="#F59E0B" />
-          <KpiCard icon={<Truck size={20} />} label="ส่งออกจากตาชั่ง" value={statsState === 'ready' ? (stats.byStatus.SHIPPED || 0).toLocaleString() : '—'} color="#059669" />
-          <KpiCard icon={<Database size={20} />} label="ออกใบสั่งขาย (104) แล้ว" value={statsState === 'ready' ? (stats.byStatus.IMPORTED || 0).toLocaleString() : '—'} color="#10B981" />
+          <KpiCard icon={<Clock size={20} />} label="103 รอ AI"
+            value={statsState === 'ready' ? (stats.byStatus.PENDING_APPROVAL || 0).toLocaleString() : '—'} color="#F59E0B" />
+          <KpiCard icon={<Truck size={20} />} label="รอจัดส่ง/รับสินค้า" value={statsState === 'ready' ? ((stats.byStatus.CONFIRMED || 0) + (stats.byStatus.PICKING || 0) + (stats.byStatus.LOADED || 0)).toLocaleString() : '—'} color="#059669" />
+          <KpiCard icon={<Database size={20} />} label="ชั่งออก/104 · รอ 116/107" value={statsState === 'ready' ? ((stats.byStatus.SHIPPED || 0) + (stats.byStatus.IMPORTED || 0)).toLocaleString() : '—'} color="#10B981" />
           <KpiCard icon={<AlertTriangle size={20} />} label="บิลค้างเกิน 30 วัน" value={agingState === 'ready' ? warnAging.length.toLocaleString() : '—'} color="#EF4444" />
           {canSeeRebate && (
             <KpiCard icon={<TrendingUp size={20} />} label="รีเบท (฿)"

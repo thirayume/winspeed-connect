@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { ShieldCheck, RefreshCw, Plus, Trash2, Power } from 'lucide-react';
 import { fetchPolicies, createPolicy, updatePolicy, deletePolicy, type ApprovalPolicy } from '../../services/api';
 import { appAlert, appConfirm } from '../ui/AppAlert';
+import { formatThaiDate } from '../../utils/date';
 
 const CASES = ['UNLOCK', 'REBATE_CLAIM', 'PRICE_CHANGE', 'CREDIT_OVERRIDE', 'GIVEAWAY_OVERRUN', 'MULTI_CUST_TRIP'];
 const ROLES = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'ACCOUNTING', 'APPROVER', 'MANAGER', 'ADMIN'];
@@ -81,7 +82,7 @@ export function ApprovalPolicyPage() {
                   <td className="px-4 py-3 font-semibold text-gray-800 whitespace-nowrap">{CASE_LABEL[p.CaseType] || p.CaseType}</td>
                   <td className="px-4 py-3 text-gray-600 whitespace-nowrap">{fmt(p.MinAmount)} – {fmt(p.MaxAmount)}</td>
                   <td className="px-4 py-3 whitespace-nowrap"><span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-100 text-blue-700">{p.RequiredRole}</span></td>
-                  <td className="px-4 py-3 text-xs text-gray-500 whitespace-nowrap">{p.EffectiveFrom}{p.EffectiveTo ? ` – ${p.EffectiveTo}` : ''}</td>
+                  <td className="px-4 py-3 text-xs text-gray-500 whitespace-nowrap">{p.EffectiveFrom ? formatThaiDate(p.EffectiveFrom) : '-'}{p.EffectiveTo ? ` – ${formatThaiDate(p.EffectiveTo)}` : ''}</td>
                   <td className="px-4 py-3 text-gray-500 text-xs whitespace-nowrap">{p.Note}</td>
                   <td className="px-4 py-3 text-center whitespace-nowrap">{p.IsActive ? <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-green-100 text-green-700">ใช้งาน</span> : <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 text-gray-500">ปิด</span>}</td>
                   <td className="px-4 py-3 whitespace-nowrap"><div className="flex justify-end gap-1">

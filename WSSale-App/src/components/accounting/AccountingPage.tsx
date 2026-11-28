@@ -9,7 +9,7 @@ import {
 import { useSocketEvent } from '../../hooks/useSocket';
 import { appAlert, appPrompt } from '../ui/AppAlert';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
-import { bangkokDate } from '../../utils/date';
+import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { AccountingBillDetailModal } from './AccountingBillDetailModal';
 import { AccountingPrintModal } from './AccountingPrintModal';
 import type { RebateClaim, ShippedRow } from '../../types';
@@ -495,7 +495,7 @@ export function AccountingPage() {
                                 >
                                   {b.WfRef}
                                 </button>
-                                <span className="text-[10px] text-gray-400 block">{b.DocuDate}</span>
+                                <span className="text-[10px] text-gray-400 block">{formatThaiDate(b.DocuDate)}</span>
                               </td>
                               <td className="py-2.5 px-4 max-w-[180px] truncate" title={b.CustName}>
                                 <span className="font-semibold text-gray-800">{b.CustName}</span>
@@ -588,7 +588,7 @@ export function AccountingPage() {
                           {b.WfRef}
                         </button>
                       </td>
-                      <td className="py-2.5 px-4 text-gray-600 whitespace-nowrap">{b.DocuDate}</td>
+                      <td className="py-2.5 px-4 text-gray-600 whitespace-nowrap">{formatThaiDate(b.DocuDate)}</td>
                       <td className="py-2.5 px-4 font-mono text-[#0C447C] font-semibold">{b.TripCode || '-'}</td>
                       <td className="py-2.5 px-4 whitespace-nowrap">{b.TruckPlate || b.TripPlate || '-'}</td>
                       <td className="py-2.5 px-4 max-w-[180px] truncate" title={b.CustName}>

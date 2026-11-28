@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
-import { LayoutGrid, RefreshCw, Truck, FileText, ArrowRight, ArrowLeft, Clock, Printer, ScanLine, AlertTriangle, ShieldCheck, Unlock, X, Search, Trash2, Edit } from 'lucide-react';
-import { fetchPaperBoard, confirmSO, moveToPicking, confirmLoading, syncImported, fetchLostPapers, verifySO, createUnlockRequest, listUnlockRequests, cancelSO, deleteSO } from '../../services/api';
+import { LayoutGrid, RefreshCw, Truck, FileText, ArrowRight, ArrowLeft, Clock, Printer, ScanLine, AlertTriangle, ShieldCheck, Unlock, X, Search, Trash2, Edit, ListOrdered, CheckCircle2 } from 'lucide-react';
+import { fetchPaperBoard, fetchTrip, fetchSalesOrder, confirmSO, confirmTrip, createTrip, moveToPicking, confirmLoading, syncImported, fetchLostPapers, verifySO, listUnlockRequests, cancelSO, deleteSO } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
 import { DocumentDate } from '../common/DocumentDate';
@@ -12,7 +12,8 @@ import { formatThaiDate } from '../../utils/date';
 import type { PaperBoard, PaperCard, SOStatus } from '../../types';
 import { PaperDocModal } from './PaperDocModal';
 import { ScanModal } from './ScanModal';
-import { RequestActionModal, type RequestActionType } from './RequestActionModal';
+import { EditRequestModal } from '../sales/EditRequestModal';
+import { TripSummaryModal } from '../sales/TripSummaryModal';
 import { SOCancelDeleteModal } from '../common/SOCancelDeleteModal';
 import { useSocketEvent } from '../../hooks/useSocket';
 import { QuickShipModal } from '../sales/QuickShipModal';
@@ -23,45 +24,70 @@ import { NativeInvoiceButton } from './NativeInvoiceButton';
 import { NativeCreditRequests } from './NativeCreditRequests';
 import { NativeDocPrintLauncher } from '../reports/NativeDocPrint';
 import { DocStageChip } from '../sales/DocStageChip';
+import { isDirectEditable103 } from '../../utils/doc103';
+import { ThaiDatePicker } from '../ui/ThaiDatePicker';
+import { bangkokDate } from '../../utils/date';
 
 import { UnlockReviewModal } from './UnlockReviewModal';
 import { SO_STATUS_META, SO_STATUS_ORDER } from '../../constants/soStatus';
 const CAN_REQ_UNLOCK = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'ADMIN'];
 const CAN_APPROVE_UNLOCK = ['APPROVER', 'ADMIN', 'MANAGER'];
+const CAN_PAPER_OPS = ['COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'];
 
 const STATUS_NEXT: Record<string, { label: string; roles: string[] } | undefined> = {
-  DRAFT:     { label: 'ยืนยันเป็นรอจัดส่ง', roles: ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'] },
-  // picking may start before WinSpeed approves; shipping waits for the approval
-  PENDING_APPROVAL: { label: 'เริ่มรอรับสินค้า', roles: ['WAREHOUSE', 'ADMIN'] },
-  CONFIRMED: { label: 'เริ่มรอรับสินค้า', roles: ['WAREHOUSE', 'ADMIN'] },
+  DRAFT:     { label: 'ยืนยัน / ออกใบจอง (103)', roles: ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'] },
+  PENDING_APPROVAL: { label: 'อนุมัติ AI ก่อน', roles: ['WAREHOUSE', 'ADMIN'] },
+  CONFIRMED: { label: 'เริ่มรับสินค้า / ออก 104', roles: ['WAREHOUSE', 'ADMIN'] },
   PICKING:   { label: 'โหลดสินค้า', roles: ['WAREHOUSE', 'ADMIN'] },
   LOADED:    { label: 'ส่งออกจากตาชั่ง', roles: ['WAREHOUSE', 'ADMIN', 'MANAGER', 'C_LEVEL'] },
 };
 
+function PreSlingNetIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="8" cy="2.3" r="1.2" />
+      <path d="M7.2 3.3 3.2 6.5M8.8 3.3l4 3.2" />
+      <path d="M2.6 6.5h10.8l-1.3 6.9a1 1 0 0 1-1 .8H4.9a1 1 0 0 1-1-.8L2.6 6.5Z" />
+      <path d="M5 6.5 10.6 14M11 6.5 5.4 14M3.4 10.2h9.2" />
+    </svg>
+  );
+}
+
 export function PaperTrailPage() {
   const role = useAuthStore(s => s.user?.role);
   const canAct = useCan();
+  const canUsePaperOps = !!role && CAN_PAPER_OPS.includes(role);
   const [data, setData]       = useState<PaperBoard | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId]   = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<'board' | 'cancelled'>('board');
+  const [viewMode, setViewMode] = useState<'board' | 'pickup-queue' | 'cancelled'>(() => role === 'WAREHOUSE' ? 'pickup-queue' : 'board');
+  const [pickupFrom, setPickupFrom] = useState('');
+  const [pickupTo, setPickupTo] = useState('');
+  const [includeDraftsInQueue, setIncludeDraftsInQueue] = useState(false);
   const [printSoIds, setPrintSoIds] = useState<(string | number)[] | null>(null);
   const [showScan, setShowScan]   = useState(false);
   const [lostCount, setLostCount] = useState(0);
   const [showUnlockReview, setShowUnlockReview] = useState(false);
   const [pendingUnlocks, setPendingUnlocks] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
+  const [plateFilter, setPlateFilter] = useState<'all' | 'assigned' | 'unassigned'>('all');
+  const [pickupDateFilter, setPickupDateFilter] = useState<'all' | 'scheduled' | 'unscheduled'>('all');
   const canApproveUnlock = !!role && CAN_APPROVE_UNLOCK.includes(role);
   
   // New States for Edit and Cancel requests
-  const [requestModalConfig, setRequestModalConfig] = useState<{ isOpen: boolean, type: RequestActionType, card: PaperCard | null }>({ isOpen: false, type: 'EDIT', card: null });
+  const [requestModalConfig, setRequestModalConfig] = useState<{ isOpen: boolean; type: 'EDIT' | 'CANCEL'; card: PaperCard | null }>({ isOpen: false, type: 'EDIT', card: null });
   const [shipModalConfig, setShipModalConfig] = useState<{ isOpen: boolean; soIds: (string | number)[] }>({ isOpen: false, soIds: [] });
   const [cancelModalConfig, setCancelModalConfig] = useState<{ isOpen: boolean; card: PaperCard | null; mode: 'CANCEL' | 'DELETE' }>({ isOpen: false, card: null, mode: 'CANCEL' });
+  const [viewingTrip, setViewingTrip] = useState<any>(null);
+  const [openingTripKey, setOpeningTripKey] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [board, lost] = await Promise.all([fetchPaperBoard(), fetchLostPapers().catch(() => [])]);
+      const [board, lost] = await Promise.all([
+        fetchPaperBoard(),
+        canUsePaperOps ? fetchLostPapers().catch(() => []) : Promise.resolve([]),
+      ]);
       setData(board);
       setLostCount(Array.isArray(lost) ? lost.length : 0);
       if (canApproveUnlock) {
@@ -69,7 +95,7 @@ export function PaperTrailPage() {
       }
     } catch (e) { console.error(e); }
     setLoading(false);
-  }, [canApproveUnlock]);
+  }, [canApproveUnlock, canUsePaperOps]);
   useEffect(() => { load(); }, [load]);
   useSocketEvent('so_updated', load);
 
@@ -83,19 +109,6 @@ export function PaperTrailPage() {
   function doCancel(card: PaperCard) {
     const mode = card.status === 'DRAFT' ? 'DELETE' : 'CANCEL';
     setCancelModalConfig({ isOpen: true, card, mode });
-  }
-
-  async function handleRequestSubmit(reason: string, type: RequestActionType) {
-    const card = requestModalConfig.card;
-    if (!card) return;
-    try {
-      await createUnlockRequest(card.id, reason, type);
-      void appAlert('ส่งคำขอแล้ว รออนุมัติจากหัวหน้างาน', 'success');
-      setRequestModalConfig({ isOpen: false, type: 'EDIT', card: null });
-      await load();
-    } catch (e) {
-      void appAlert((e as Error).message, 'error');
-    }
   }
 
   async function advance(card: PaperCard) {
@@ -114,7 +127,7 @@ export function PaperTrailPage() {
         }
         await confirmSO(card.id);
       }
-      else if (card.status === 'CONFIRMED' || card.status === 'PENDING_APPROVAL') await moveToPicking(card.id);
+      else if (card.status === 'CONFIRMED') await moveToPicking(card.id);
       else if (card.status === 'PICKING') await confirmLoading(Number(card.id), []);
       else if (card.status === 'LOADED') {
         setShipModalConfig({ isOpen: true, soIds: [card.id] });
@@ -130,118 +143,793 @@ export function PaperTrailPage() {
     finally { setBusyId(null); }
   }
 
-  const stages = useMemo(() => {
-    const s = (data?.stages?.length ? data.stages : SO_STATUS_ORDER).filter(stage => stage !== 'CANCELLED');
-    if (data?.board) {
-      return ['CONTROL_TICKET', ...s];
+  async function advanceGroupToPicking(groupKey: string, pickableCards: PaperCard[]) {
+    const eligible = pickableCards.filter(c => c.truckPlate !== 'ตั๋วคุม');
+    if (eligible.length === 0) return;
+    setBusyId(groupKey);
+    const errors: string[] = [];
+    try {
+      for (const card of eligible) {
+        try {
+          await moveToPicking(card.id);
+        } catch (err) {
+          errors.push(`${card.wfRef || card.id}: ${(err as Error).message || 'เกิดข้อผิดพลาด'}`);
+        }
+      }
+      await load();
+      if (errors.length > 0) {
+        void appAlert(`เริ่มรอรับสินค้าไม่สำเร็จบางรายการ:\n${errors.join('\n')}`, 'error');
+      }
+    } finally {
+      setBusyId(null);
     }
-    return s;
+  }
+
+  async function advanceGroupToLoaded(groupKey: string, loadableCards: PaperCard[]) {
+    const eligible = loadableCards.filter(c => !isControlTicketPurchase(c));
+    if (eligible.length === 0) return;
+    if (!(await appConfirm(`ยืนยันโหลดสินค้าเสร็จสิ้น (${eligible.length} บิล) ใช่หรือไม่?`))) return;
+    setBusyId(groupKey);
+    const errors: string[] = [];
+    try {
+      for (const card of eligible) {
+        try {
+          await confirmLoading(Number(card.id), []);
+        } catch (err) {
+          errors.push(`${card.wfRef || card.id}: ${(err as Error).message || 'เกิดข้อผิดพลาด'}`);
+        }
+      }
+      await load();
+      if (errors.length > 0) {
+        void appAlert(`บันทึกโหลดสินค้าไม่สำเร็จบางรายการ:\n${errors.join('\n')}`, 'error');
+      }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function confirmGroupTrip(
+    groupKey: string,
+    group: { truck: string; cards: PaperCard[] },
+    draftCards: PaperCard[],
+  ) {
+    if (busyId || draftCards.length === 0) return;
+    const tripId = group.cards.map(c => Number(c.tripId || 0)).find(n => n > 0) || 0;
+    setBusyId(groupKey);
+    try {
+      let effectiveTripId = tripId;
+      let serverPlate = isRealTruckPlate(group.truck) ? group.truck.trim() : '';
+      let tripPickupDueDate: string | null = null;
+      let expectedRevision = 1;
+
+      if (effectiveTripId > 0) {
+        const tripRes = await fetchTrip(effectiveTripId);
+        expectedRevision = tripRes.documentRevision || 1;
+        if (isRealTruckPlate(tripRes.transRegistration)) {
+          serverPlate = String(tripRes.transRegistration).trim();
+        }
+        if (tripRes.pickupDueDate) {
+          tripPickupDueDate = String(tripRes.pickupDueDate).slice(0, 10);
+        }
+      }
+
+      const isControlTicketOnly = draftCards.every(c => isControlTicketPurchase(c) || Boolean(c.noTruckRequired));
+      if (!isControlTicketOnly && !isRealTruckPlate(serverPlate)) {
+        await appAlert('การยืนยันเที่ยวรถจำเป็นต้องระบุทะเบียนรถ กรุณาคลิกที่การ์ดเพื่อระบุทะเบียนรถก่อนยืนยัน', 'warning');
+        return;
+      }
+
+      let allowMissingPickupDate = false;
+      if (!isControlTicketOnly && !tripPickupDueDate) {
+        const ok = await appConfirm(
+          '⚠️ ยังไม่ได้กำหนดวันนัดรับสินค้าของเที่ยวรถ\n\nหากยืนยันโดยไม่กำหนดวันนัดรับสินค้า ระบบจะบันทึกเป็น "เหตุการณ์ผิดกฎ" เพื่อตรวจสอบย้อนหลัง\n\nต้องการยืนยันเที่ยวรถโดยไม่กำหนดวันนัดรับสินค้าใช่หรือไม่?',
+        );
+        if (!ok) return;
+        allowMissingPickupDate = true;
+      } else {
+        const ok = await appConfirm(`ยืนยันออร์เดอร์ทั้งหมด ${draftCards.length} บิลในเที่ยวนี้ใช่หรือไม่?`);
+        if (!ok) return;
+      }
+
+      if (effectiveTripId <= 0) {
+        const newTrip = await createTrip({
+          transRegistration: isControlTicketOnly ? 'ตั๋วคุม' : serverPlate,
+          deliveryDate: tripPickupDueDate || undefined,
+          orderIds: draftCards.map(c => c.id),
+        });
+        effectiveTripId = newTrip.tripId;
+      }
+
+      const idempotencyKey = `papertrail-trip-confirm-${effectiveTripId}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const res = await confirmTrip(effectiveTripId, {
+        confirmedOrderIds: draftCards.map(c => c.id),
+        transRegistration: isControlTicketOnly ? 'ตั๋วคุม' : serverPlate,
+        pickupDueDate: tripPickupDueDate,
+        allowMissingPickupDate: allowMissingPickupDate || undefined,
+        expectedRevision,
+        idempotencyKey,
+      });
+
+      if (res.warning) {
+        await appAlert(`${res.message || 'ยืนยันเที่ยวรถสำเร็จ'}\n\nข้อควรระวัง: ${res.warning}`, 'warning');
+      } else {
+        await appAlert(res.message || 'ยืนยันเที่ยวรถสำเร็จ', 'success');
+      }
+      await load();
+    } catch (e: unknown) {
+      void appAlert('ยืนยันล้มเหลว: ' + ((e as Error).message || 'เกิดข้อผิดพลาด'), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function openSaleTrip(
+    groupKey: string,
+    group: { dateDisplay: string; cust: string; custCount: number; truck: string; cards: PaperCard[] },
+  ) {
+    if (openingTripKey) return;
+    setOpeningTripKey(groupKey);
+    try {
+      const tripId = group.cards.map(c => Number(c.tripId || 0)).find(n => n > 0) || undefined;
+      const isTicketOrder = (o: SalesOrder) =>
+        Boolean((o as any).isControlTicket || String(o.truckPlate || '').trim() === 'ตั๋วคุม' || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
+      const isRealPlate = (p?: string | null) => {
+        const s = String(p || '').trim();
+        return Boolean(s && !['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม', 'ไม่ต้องระบุรถ'].includes(s));
+      };
+
+      let tripCode: string | undefined;
+      let dateDisplay = group.dateDisplay;
+      let resolvedTruck = group.truck;
+      let loadedOrders: SalesOrder[] = [];
+
+      if (tripId) {
+        const tripRes = await fetchTrip(tripId);
+        tripCode = tripRes.tripCode;
+        if (tripRes.pickupDueDate) dateDisplay = formatThaiDate(tripRes.pickupDueDate);
+        const idsToLoad = (tripRes.orders || []).length > 0
+          ? (tripRes.orders || []).map(o => o.id)
+          : group.cards.map(c => c.id);
+        loadedOrders = (await Promise.all(idsToLoad.map(id => fetchSalesOrder(id)))).filter(Boolean) as SalesOrder[];
+        if (isRealPlate(tripRes.transRegistration)) {
+          resolvedTruck = String(tripRes.transRegistration).trim();
+        } else {
+          const fallbackPlate = loadedOrders.find(o => !isTicketOrder(o) && isRealPlate(o.truckPlate))?.truckPlate;
+          if (fallbackPlate) resolvedTruck = String(fallbackPlate).trim();
+        }
+      } else {
+        loadedOrders = (await Promise.all(group.cards.map(c => fetchSalesOrder(c.id)))).filter(Boolean) as SalesOrder[];
+      }
+
+      if (loadedOrders.length === 0) {
+        throw new Error('ไม่พบข้อมูลบิลในเที่ยวรถนี้');
+      }
+
+      const totalAmt = loadedOrders.reduce(
+        (sum, o) => sum + (o.lines || []).reduce((ls, l) => ls + Number(l.qtyTon || 0) * Number(l.pricePerTon || 0), 0),
+        0,
+      );
+      const totalTon = loadedOrders.reduce(
+        (sum, o) => sum + (isTicketOrder(o) ? 0 : (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0)),
+        0,
+      );
+
+      setViewingTrip({
+        tripId,
+        tripCode,
+        dateDisplay,
+        cust: group.cust,
+        custCount: group.custCount,
+        truck: resolvedTruck,
+        orders: loadedOrders,
+        totalAmt,
+        totalTon,
+      });
+    } catch (e: unknown) {
+      void appAlert((e as Error).message || 'เปิดข้อมูล Sale Trip ไม่สำเร็จ', 'error');
+    } finally {
+      setOpeningTripKey(null);
+    }
+  }
+
+  const isControlTicketPurchase = (c: PaperCard) =>
+    Boolean(c.soPrefix === 'AI' || c.truckPlate === 'ตั๋วคุม');
+
+  const isRealTruckPlate = (p?: string | null) => {
+    const s = String(p || '').trim();
+    return Boolean(s && !['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม', 'ไม่ต้องระบุรถ'].includes(s));
+  };
+
+  const tripIdsWithPhysicalCargo = useMemo(() => {
+    const set = new Set<number>();
+    for (const stageCards of Object.values(data?.board || {})) {
+      for (const c of stageCards) {
+        const tid = Number(c.tripId || 0);
+        if (tid > 0 && !isControlTicketPurchase(c)) set.add(tid);
+      }
+    }
+    return set;
   }, [data]);
 
+  const tripRealPlateById = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const stageCards of Object.values(data?.board || {})) {
+      for (const c of stageCards) {
+        const tid = Number(c.tripId || 0);
+        if (tid > 0 && !isControlTicketPurchase(c) && isRealTruckPlate(c.truckPlate) && !map.has(tid)) {
+          map.set(tid, String(c.truckPlate).trim());
+        }
+      }
+    }
+    return map;
+  }, [data]);
+
+  const stages = useMemo(() => {
+    return (data?.stages?.length ? data.stages : SO_STATUS_ORDER).filter(
+      stage => stage !== 'CANCELLED' && stage !== 'PENDING_APPROVAL',
+    );
+  }, [data]);
+
+  const isCardUnassignedPlate = useCallback((c: PaperCard) => {
+    if (isControlTicketPurchase(c)) return false;
+    const cardTid = Number(c.tripId || 0);
+    if (isRealTruckPlate(c.truckPlate)) return false;
+    if (cardTid > 0 && tripRealPlateById.has(cardTid)) return false;
+    return true;
+  }, [tripRealPlateById]);
+
+  const isCardUnscheduledPickup = useCallback((c: PaperCard) => {
+    return !c.tripPickupDueDate || !String(c.tripPickupDueDate).trim();
+  }, []);
+
+  const { plateCounts, pickupDateCounts } = useMemo(() => {
+    const flatCards = stages.flatMap(stage => (data?.board?.[stage] || []).filter(c =>
+      !isControlTicketPurchase(c) ||
+      (Number(c.tripId || 0) > 0 && tripIdsWithPhysicalCargo.has(Number(c.tripId)))
+    ));
+    let assigned = 0;
+    let unassigned = 0;
+    let scheduled = 0;
+    let unscheduled = 0;
+    for (const c of flatCards) {
+      if (isCardUnassignedPlate(c)) unassigned += 1;
+      else assigned += 1;
+      if (isCardUnscheduledPickup(c)) unscheduled += 1;
+      else scheduled += 1;
+    }
+    return {
+      plateCounts: { all: flatCards.length, assigned, unassigned },
+      pickupDateCounts: { all: flatCards.length, scheduled, unscheduled },
+    };
+  }, [data, stages, tripIdsWithPhysicalCargo, isCardUnassignedPlate, isCardUnscheduledPickup]);
+
+  const matchesPlateFilter = useCallback((c: PaperCard) => {
+    if (plateFilter === 'all') return true;
+    const unassigned = isCardUnassignedPlate(c);
+    return plateFilter === 'unassigned' ? unassigned : !unassigned;
+  }, [plateFilter, isCardUnassignedPlate]);
+
+  const matchesPickupDateFilter = useCallback((c: PaperCard) => {
+    if (pickupDateFilter === 'all') return true;
+    const unscheduled = isCardUnscheduledPickup(c);
+    return pickupDateFilter === 'unscheduled' ? unscheduled : !unscheduled;
+  }, [pickupDateFilter, isCardUnscheduledPickup]);
+
+  const pickupQueueRows = useMemo(() => {
+    const allowedStatuses = includeDraftsInQueue
+      ? ['DRAFT', 'PENDING_APPROVAL', 'CONFIRMED', 'PICKING', 'LOADED']
+      : ['PENDING_APPROVAL', 'CONFIRMED', 'PICKING', 'LOADED'];
+    const allCards = Object.values(data?.board || {})
+      .flat()
+      .filter(c => allowedStatuses.includes(c.status) && !isControlTicketPurchase(c));
+    const q = searchQuery.trim().toLowerCase();
+    const completenessRank = (c: PaperCard) =>
+      (isCardUnscheduledPickup(c) ? 2 : 0) + (isCardUnassignedPlate(c) ? 1 : 0);
+    return allCards
+      .filter(c => {
+        if (!matchesPlateFilter(c)) return false;
+        if (!matchesPickupDateFilter(c)) return false;
+        if (q) {
+          const hit =
+            (c.wfRef && c.wfRef.toLowerCase().includes(q)) ||
+            (c.importedDocuNo && c.importedDocuNo.toLowerCase().includes(q)) ||
+            (c.custName && c.custName.toLowerCase().includes(q)) ||
+            (c.custCode && c.custCode.toLowerCase().includes(q)) ||
+            (c.truckPlate && c.truckPlate.toLowerCase().includes(q)) ||
+            (c.tripCode && c.tripCode.toLowerCase().includes(q)) ||
+            (c.controlTicketNo && c.controlTicketNo.toLowerCase().includes(q));
+          if (!hit) return false;
+        }
+        if (pickupFrom || pickupTo) {
+          const due = c.tripPickupDueDate ? String(c.tripPickupDueDate).slice(0, 10) : '';
+          if (!due) return false;
+          if (pickupFrom && due < pickupFrom) return false;
+          if (pickupTo && due > pickupTo) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const ra = completenessRank(a);
+        const rb = completenessRank(b);
+        if (ra !== rb) return ra - rb;
+        const da = a.tripPickupDueDate ? String(a.tripPickupDueDate).slice(0, 10) : '9999-12-31';
+        const db = b.tripPickupDueDate ? String(b.tripPickupDueDate).slice(0, 10) : '9999-12-31';
+        if (da !== db) return da.localeCompare(db);
+        const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+        const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+        return ta - tb;
+      });
+  }, [data, includeDraftsInQueue, matchesPlateFilter, matchesPickupDateFilter, isCardUnscheduledPickup, isCardUnassignedPlate, searchQuery, pickupFrom, pickupTo]);
+
+  const setQuickPickupRange = (daysAhead: number | null) => {
+    if (daysAhead === null) {
+      setPickupFrom('');
+      setPickupTo('');
+      return;
+    }
+    if (pickupDateFilter === 'unscheduled') setPickupDateFilter('all');
+    const today = bangkokDate();
+    const d = new Date(`${today}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + daysAhead);
+    setPickupFrom(today);
+    setPickupTo(d.toISOString().slice(0, 10));
+  };
+
   if (viewMode === 'cancelled') {
-    return <CancelledOrdersView onBack={() => setViewMode('board')} />;
+    return <CancelledOrdersView onBack={() => setViewMode(role === 'WAREHOUSE' ? 'pickup-queue' : 'board')} />;
   }
 
   return (
     <div className="h-full flex flex-col w-full overflow-hidden max-w-full" style={{ background: '#F1EFE8' }}>
-      <div className="px-4 py-3 sm:px-6 sm:py-5 border-b border-gray-200 bg-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0 print:hidden">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-black flex items-center gap-2" style={{ color: '#0C447C' }}>
-            <LayoutGrid className="w-5 h-5 sm:w-6 sm:h-6" /> Paper Trail
-          </h1>
-          <p className="hidden sm:block text-sm text-gray-500 mt-0.5">ติดตามสถานะใบสั่งขาย</p>
-        </div>
-        
-        <div className="flex-1 w-full sm:w-auto sm:max-w-sm mt-2 sm:mt-0 sm:ml-4 order-3 sm:order-2">
-          <div className="relative">
-            <Search className="absolute left-3 top-2.5 sm:top-2 text-gray-400 w-4 h-4 sm:w-5 sm:h-5" />
-            <input 
-              type="text" 
-              placeholder="ค้นหาเลขบิล ลูกค้า, ทะเบียนรถ..." 
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              className="w-full pl-10 pr-4 py-2 sm:py-1.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]/50 transition-all"
-            />
-            {searchQuery && (
-              <button onClick={() => setSearchQuery('')} className="absolute right-3 top-2.5 sm:top-2.5 text-gray-400 hover:text-gray-600">
-                <X size={14} />
+      <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-gray-200 bg-white shadow-sm flex flex-col gap-2.5 shrink-0 print:hidden">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <div>
+              <h1 className="text-xl sm:text-2xl font-black flex items-center gap-2" style={{ color: '#0C447C' }}>
+                <LayoutGrid className="w-5 h-5 sm:w-6 sm:h-6" /> Paper Trail
+              </h1>
+              <p className="hidden sm:block text-sm text-gray-500 mt-0.5">ติดตามสถานะใบสั่งขาย & คิววันนัดรับคลัง</p>
+            </div>
+            <div className="inline-flex rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => setViewMode('board')}
+                className={`px-3 py-1.5 rounded-lg transition-colors ${viewMode === 'board' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+              >
+                กระดานสถานะ (Kanban)
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('pickup-queue')}
+                className={`px-3 py-1.5 rounded-lg transition-colors ${viewMode === 'pickup-queue' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+              >
+                คิววันนัดรับ (เก่า → ใหม่)
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 w-full sm:w-auto sm:max-w-sm">
+            <div className="relative">
+              <Search className="absolute left-3 top-2.5 sm:top-2 text-gray-400 w-4 h-4 sm:w-5 sm:h-5" />
+              <input
+                type="text"
+                placeholder="ค้นหาเลขบิล, ลูกค้า, รหัสลูกค้า, ทะเบียนรถ, ทริป..."
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                className="w-full pl-10 pr-8 py-2 sm:py-1.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]/50 transition-all"
+              />
+              {searchQuery && (
+                <button onClick={() => setSearchQuery('')} className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600">
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-hide w-full sm:w-auto">
+            <NativeCreditRequests onApproved={load} />
+            <NativeDocPrintLauncher />
+            {lostCount > 0 && (
+              <span className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-red-50 text-red-700 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1.5 border border-red-200">
+                <AlertTriangle size={14} className="sm:w-4 sm:h-4" /> ใบค้าง/หาย {lostCount}
+              </span>
+            )}
+            {canApproveUnlock && (
+              <button onClick={() => setShowUnlockReview(true)} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-amber-500 text-white rounded-lg text-xs sm:text-sm font-semibold hover:opacity-90 transition-colors flex items-center gap-1.5">
+                <Unlock size={14} className="sm:w-4 sm:h-4" /> คำขอปลดล็อก{pendingUnlocks > 0 ? ` (${pendingUnlocks})` : ''}
               </button>
             )}
+            {canUsePaperOps && (
+              <button onClick={() => setShowScan(true)} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-[#0C447C] text-white rounded-lg text-xs sm:text-sm font-semibold hover:opacity-90 transition-colors flex items-center gap-1.5">
+                <ScanLine size={14} className="sm:w-4 sm:h-4" /> สแกนเอกสาร
+              </button>
+            )}
+            <button onClick={() => setViewMode('cancelled')} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-gray-100 text-gray-700 rounded-lg text-xs sm:text-sm font-semibold hover:bg-gray-200 transition-colors flex items-center gap-1.5 border border-gray-200">
+              <Clock size={14} className="sm:w-4 sm:h-4" /> ประวัติยกเลิก
+            </button>
+            <button onClick={load} className="shrink-0 h-8 w-8 sm:h-10 sm:w-10 flex items-center justify-center rounded-lg sm:rounded-xl border border-gray-200 bg-white">
+              <RefreshCw size={14} className={`sm:w-4 sm:h-4 ${loading ? 'animate-spin text-gray-400' : 'text-gray-500'}`} />
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-hide w-full sm:w-auto mt-2 sm:mt-0 order-2 sm:order-3">
-          <NativeCreditRequests onApproved={load} />
-          <NativeDocPrintLauncher />
-          {lostCount > 0 && (
-            <span className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-red-50 text-red-700 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1.5 border border-red-200">
-              <AlertTriangle size={14} className="sm:w-4 sm:h-4" /> ใบค้าง/หาย {lostCount}
-            </span>
-          )}
-          {canApproveUnlock && (
-            <button onClick={() => setShowUnlockReview(true)} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-amber-500 text-white rounded-lg text-xs sm:text-sm font-semibold hover:opacity-90 transition-colors flex items-center gap-1.5">
-              <Unlock size={14} className="sm:w-4 sm:h-4" /> คำขอปลดล็อก{pendingUnlocks > 0 ? ` (${pendingUnlocks})` : ''}
+        {/* Pickup date-range filter bar */}
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100 text-xs">
+          <span className="font-semibold text-gray-600 flex items-center gap-1">
+            <Clock size={13} className="text-[#0C447C]" /> กรองวันนัดรับ (Trip):
+          </span>
+          <div className="w-36">
+            <ThaiDatePicker
+              value={pickupFrom}
+              onChange={v => {
+                setPickupFrom(v);
+                if (v && pickupDateFilter === 'unscheduled') setPickupDateFilter('all');
+              }}
+              ariaLabel="จากวันนัดรับ"
+              placeholder="จากวันที่"
+              className="w-full rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-[#0C447C]"
+            />
+          </div>
+          <span className="text-gray-400">ถึง</span>
+          <div className="w-36">
+            <ThaiDatePicker
+              value={pickupTo}
+              onChange={v => {
+                setPickupTo(v);
+                if (v && pickupDateFilter === 'unscheduled') setPickupDateFilter('all');
+              }}
+              ariaLabel="ถึงวันนัดรับ"
+              placeholder="ถึงวันที่"
+              className="w-full rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-[#0C447C]"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setQuickPickupRange(0)}
+            className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 font-medium text-gray-700 hover:bg-blue-50 hover:text-[#0C447C]"
+          >
+            วันนี้
+          </button>
+          <button
+            type="button"
+            onClick={() => setQuickPickupRange(7)}
+            className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 font-medium text-gray-700 hover:bg-blue-50 hover:text-[#0C447C]"
+          >
+            7 วันข้างหน้า
+          </button>
+          {(pickupFrom || pickupTo) && (
+            <button
+              type="button"
+              onClick={() => setQuickPickupRange(null)}
+              className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 font-medium text-red-600 hover:bg-red-100"
+            >
+              ล้างวันที่
             </button>
           )}
-          <button onClick={() => setShowScan(true)} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-[#0C447C] text-white rounded-lg text-xs sm:text-sm font-semibold hover:opacity-90 transition-colors flex items-center gap-1.5">
-            <ScanLine size={14} className="sm:w-4 sm:h-4" /> สแกนเอกสาร
-          </button>
-          <button onClick={() => setViewMode('cancelled')} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-gray-100 text-gray-700 rounded-lg text-xs sm:text-sm font-semibold hover:bg-gray-200 transition-colors flex items-center gap-1.5 border border-gray-200">
-            <Clock size={14} className="sm:w-4 sm:h-4" /> ประวัติยกเลิก
-          </button>
-          <button onClick={load} className="shrink-0 h-8 w-8 sm:h-10 sm:w-10 flex items-center justify-center rounded-lg sm:rounded-xl border border-gray-200 bg-white">
-            <RefreshCw size={14} className={`sm:w-4 sm:h-4 ${loading ? 'animate-spin text-gray-400' : 'text-gray-500'}`} />
-          </button>
+          <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
+            <button
+              type="button"
+              onClick={() => setPickupDateFilter('all')}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${pickupDateFilter === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+            >
+              นัดรับทั้งหมด ({pickupDateCounts.all})
+            </button>
+            <button
+              type="button"
+              onClick={() => setPickupDateFilter('scheduled')}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${pickupDateFilter === 'scheduled' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+            >
+              กำหนดวันนัดรับแล้ว ({pickupDateCounts.scheduled})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPickupDateFilter('unscheduled');
+                setPickupFrom('');
+                setPickupTo('');
+              }}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${
+                pickupDateFilter === 'unscheduled'
+                  ? 'bg-amber-600 text-white shadow-xs'
+                  : pickupDateCounts.unscheduled > 0
+                    ? 'text-amber-800 hover:bg-amber-50'
+                    : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              ยังไม่กำหนดวันนัดรับ ({pickupDateCounts.unscheduled})
+            </button>
+          </div>
+          <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
+            <button
+              type="button"
+              onClick={() => setPlateFilter('all')}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${plateFilter === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+            >
+              รถทั้งหมด ({plateCounts.all})
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlateFilter('assigned')}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${plateFilter === 'assigned' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+            >
+              ระบุทะเบียนแล้ว ({plateCounts.assigned})
+            </button>
+            <button
+              type="button"
+              onClick={() => setPlateFilter('unassigned')}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${
+                plateFilter === 'unassigned'
+                  ? 'bg-amber-600 text-white shadow-xs'
+                  : plateCounts.unassigned > 0
+                    ? 'text-amber-800 hover:bg-amber-50'
+                    : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              ไม่ระบุทะเบียนรถ ({plateCounts.unassigned})
+            </button>
+          </div>
+          {viewMode === 'pickup-queue' && (
+            <label className="ml-auto inline-flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeDraftsInQueue}
+                onChange={e => setIncludeDraftsInQueue(e.target.checked)}
+                className="w-3.5 h-3.5 rounded text-[#0C447C]"
+              />
+              รวมบิลร่าง
+            </label>
+          )}
         </div>
       </div>
 
+      {viewMode === 'pickup-queue' ? (
+        <div className="flex-1 overflow-y-auto p-4 print:hidden">
+          <div className="bg-white rounded-2xl border border-gray-200 shadow-sm overflow-hidden">
+            <div className="px-4 py-3 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2 bg-gray-50/70">
+              <div className="flex items-center gap-2">
+                <span className="font-bold text-sm text-[#0C447C]">ออเดอร์ยืนยันแล้ว — เรียงวันนัดรับจากเก่าไปใหม่</span>
+                <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-blue-100 text-[#0C447C]">{pickupQueueRows.length} รายการ</span>
+              </div>
+              <span className="text-xs text-gray-500">
+                รวม {pickupQueueRows.reduce((s, c) => s + Number(c.qtyTon || 0), 0).toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-gray-50 border-b border-gray-200 text-gray-600">
+                  <tr>
+                    <th className="px-3 py-2.5 text-left font-bold whitespace-nowrap">วันนัดรับ (Trip)</th>
+                    <th className="px-3 py-2.5 text-left font-bold whitespace-nowrap">เลขที่เอกสาร / ทริป</th>
+                    <th className="px-3 py-2.5 text-left font-bold whitespace-nowrap">ทะเบียนรถ</th>
+                    <th className="px-3 py-2.5 text-left font-bold whitespace-nowrap">ลูกค้า</th>
+                    <th className="px-3 py-2.5 text-right font-bold whitespace-nowrap">ตัน</th>
+                    <th className="px-3 py-2.5 text-center font-bold whitespace-nowrap">สถานะ</th>
+                    <th className="px-3 py-2.5 text-right font-bold whitespace-nowrap">จัดการ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {pickupQueueRows.map(card => {
+                    const dueIso = card.tripPickupDueDate ? String(card.tripPickupDueDate).slice(0, 10) : '';
+                    const todayIso = bangkokDate();
+                    const dueClass = !dueIso
+                      ? 'bg-gray-100 text-gray-500 border-gray-200'
+                      : dueIso < todayIso
+                        ? 'bg-red-50 text-red-700 border-red-200 font-bold'
+                        : dueIso === todayIso
+                          ? 'bg-amber-50 text-amber-800 border-amber-200 font-bold'
+                          : 'bg-blue-50 text-[#0C447C] border-blue-200 font-semibold';
+                    const sm = SO_STATUS_META[card.status as SOStatus] || { label: card.status, color: '#6B7280', bg: '#F3F4F6' };
+                    const next = STATUS_NEXT[card.status];
+                    const canAdvance = next && (card.status === 'DRAFT' ? canAct('so.confirm') : Boolean(role && next.roles.includes(role)));
+                    const direct103 = isDirectEditable103(card);
+                    return (
+                      <tr key={String(card.id)} className="hover:bg-gray-50/70">
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${dueClass}`}>
+                            <Clock size={11} />
+                            {dueIso ? formatThaiDate(card.tripPickupDueDate) : 'ยังไม่กำหนด'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          <div className="font-mono font-bold text-gray-800">{card.wfRef}</div>
+                          <div className="flex items-center gap-1.5 mt-0.5 text-[10px] text-gray-500">
+                            {card.tripCode && <span className="font-mono text-[#0C447C]">{card.tripCode}</span>}
+                            <DocStageChip stage={card.docStage} />
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap font-mono text-gray-700">
+                          {card.truckPlate || 'ยังไม่ระบุรถ'}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="font-semibold text-gray-800">
+                            {card.custCode ? `[${card.custCode}] ` : ''}{card.custName}
+                          </div>
+                          {card.salesName && <div className="text-[10px] text-gray-400">ผู้ขาย: {card.salesName}</div>}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-bold tabular-nums text-gray-800 whitespace-nowrap">
+                          {Number(card.qtyTon || 0).toFixed(2)}
+                        </td>
+                        <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full" style={{ color: sm.color, background: sm.bg }}>
+                            {sm.label}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          <div className="flex flex-wrap items-center justify-end gap-1">
+                            {direct103 && canAct('so.edit') && (
+                              <button
+                                disabled={busyId === String(card.id)}
+                                onClick={() => useAppStore.getState().navigate('sales', { soId: card.id as number, action: 'edit' })}
+                                className="h-7 px-2 rounded-md text-[#0C447C] bg-blue-50 hover:bg-blue-100 border border-blue-200 flex items-center gap-1 text-[10px] font-bold disabled:opacity-50"
+                              >
+                                <Edit size={11} /> แก้ไข
+                              </button>
+                            )}
+                            {direct103 && canAct('so.cancel') && (
+                              <button
+                                disabled={busyId === String(card.id)}
+                                onClick={() => doCancel(card)}
+                                className="h-7 px-2 rounded-md text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 flex items-center gap-1 text-[10px] font-bold disabled:opacity-50"
+                              >
+                                <Trash2 size={11} /> ยกเลิก
+                              </button>
+                            )}
+                            <button
+                              onClick={() => setPrintSoIds([card.id])}
+                              className="h-7 px-2 rounded-md text-[10px] font-semibold border border-gray-200 text-gray-600 hover:bg-gray-50 flex items-center gap-1"
+                            >
+                              <Printer size={11} /> พิมพ์
+                            </button>
+                            {(card.status === 'PENDING_APPROVAL' || (card.status === 'CONFIRMED' && card.docStage?.code === 'BOOKING_WAITING_APPROVAL')) && <NativeAiApprovalButton soid={card.id} onApproved={load} />}
+                            {card.status === 'CONFIRMED' && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && <NativeDeliveryButton soid={card.id} onCreated={load} />}
+                            {card.status === 'CONFIRMED' && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && <NativeManualRedemptionButton soid={card.id} onCreated={load} />}
+                            {card.status === 'CONFIRMED' && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && <NativeInvoiceButton soid={card.id} onCreated={load} />}
+                            {canAdvance && card.status !== 'PENDING_APPROVAL' && !(card.truckPlate === 'ตั๋วคุม' && card.status !== 'DRAFT') && !(card.status === 'DRAFT' && card.tripId) && (
+                              <button
+                                disabled={busyId === String(card.id)}
+                                onClick={() => advance(card)}
+                                className="h-7 px-2 rounded-md text-white text-[10px] font-semibold disabled:opacity-50 flex items-center gap-1 shadow-sm"
+                                style={{ background: sm.color }}
+                              >
+                                {next!.label} <ArrowRight size={11} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {pickupQueueRows.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-12 text-center text-gray-400 font-medium">
+                        ไม่พบออเดอร์ที่ตรงกับเงื่อนไขวันนัดรับ / คำค้นหา
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : (
       <div className="flex-1 overflow-x-auto overflow-y-hidden p-4 min-w-0 print:hidden">
         <div className="flex gap-4 h-full w-max min-w-full pb-2">
           {stages.map(stage => {
-            const isControlTicket = (c: PaperCard) => 
-              (c.soPrefix === 'AI' || c.truckPlate === 'ตั๋วคุม' || Boolean(c.noTruckRequired)) && 
-              ['DRAFT', 'PENDING_APPROVAL', 'CONFIRMED', 'IMPORTED'].includes(c.status);
+            const stageCards = data?.board[stage] || [];
 
-            const allCards = stage === 'CONTROL_TICKET'
-              ? Object.values(data?.board || {}).flat().filter(isControlTicket)
-              : (data?.board[stage] || []).filter(c => !isControlTicket(c));
+            const allCards = stageCards.filter(c =>
+              !isControlTicketPurchase(c) ||
+              (Number(c.tripId || 0) > 0 && tripIdsWithPhysicalCargo.has(Number(c.tripId)))
+            );
 
             const cards = allCards.filter(c => {
+              if (!matchesPlateFilter(c)) return false;
+              if (!matchesPickupDateFilter(c)) return false;
+              if (pickupFrom || pickupTo) {
+                const due = c.tripPickupDueDate ? String(c.tripPickupDueDate).slice(0, 10) : '';
+                if (!due) return false;
+                if (pickupFrom && due < pickupFrom) return false;
+                if (pickupTo && due > pickupTo) return false;
+              }
               if (!searchQuery) return true;
               const q = searchQuery.toLowerCase();
+              const tripPlate = Number(c.tripId || 0) > 0 ? (tripRealPlateById.get(Number(c.tripId)) || '') : '';
               return (
                 (c.wfRef && c.wfRef.toLowerCase().includes(q)) ||
+                (c.importedDocuNo && c.importedDocuNo.toLowerCase().includes(q)) ||
                 (c.custName && c.custName.toLowerCase().includes(q)) ||
+                (c.custCode && c.custCode.toLowerCase().includes(q)) ||
                 (c.truckPlate && c.truckPlate.toLowerCase().includes(q)) ||
+                (tripPlate && tripPlate.toLowerCase().includes(q)) ||
+                (c.tripCode && c.tripCode.toLowerCase().includes(q)) ||
                 (c.controlTicketNo && c.controlTicketNo.toLowerCase().includes(q))
               );
             });
-            const m = stage === 'CONTROL_TICKET' 
-              ? { label: 'ตั๋วคุม (ล่วงหน้า)', color: '#6D28D9', bg: '#F5F3FF' }
-              : SO_STATUS_META[stage as SOStatus] || { label: stage, color: '#6B7280', bg: '#F3F4F6' };
+            const m = SO_STATUS_META[stage as SOStatus] || { label: stage, color: '#6B7280', bg: '#F3F4F6' };
 
-            // Group cards by DeliveryDate + TruckPlate (Sale Trip)
-            const map = new Map<string, { dateDisplay: string; cust: string; custCount: number; truck: string; cards: PaperCard[]; totalTon: number }>();
+            // Group cards by TripId (or Trip Pickup Date + TruckPlate) — pickup date strictly comes from tripPickupDueDate
+            const map = new Map<string, {
+              groupKey: string;
+              dateDisplay: string;
+              pickupIso: string;
+              hasPickupDate: boolean;
+              hasPreSling: boolean;
+              hasLoadInOrder: boolean;
+              cust: string;
+              custCount: number;
+              truck: string;
+              cards: PaperCard[];
+              totalTon: number;
+              latestCreatedAt: number;
+            }>();
             for (const card of cards) {
-              const dateRaw = card.deliveryDate ? card.deliveryDate.split('T')[0] : '9999-12-31';
-              const dateDisplay = card.deliveryDate ? formatThaiDate(card.deliveryDate) : 'ไม่ระบุวันรับ';
-              const truck = card.truckPlate || 'ไม่ระบุทะเบียนรถ';
-              // For CONTROL_TICKET, group individually by ID so independent tickets don't merge, unless they share the exact same ID
-              const key = stage === 'CONTROL_TICKET' ? `CT::${card.id}` : `${dateRaw}::${truck}`;
-              
-              if (!map.has(key)) map.set(key, { dateDisplay, cust: '', custCount: 0, truck, cards: [], totalTon: 0 });
+              const pickupIso = card.tripPickupDueDate ? String(card.tripPickupDueDate).slice(0, 10) : '';
+              const hasPickupDate = Boolean(pickupIso);
+              const dateDisplay = hasPickupDate ? `นัดรับ ${formatThaiDate(card.tripPickupDueDate!)}` : 'ยังไม่กำหนดวันนัดรับ';
+              const cardTid = Number(card.tripId || 0);
+              const truck = isRealTruckPlate(card.truckPlate)
+                ? String(card.truckPlate).trim()
+                : (cardTid > 0 && tripRealPlateById.has(cardTid)
+                  ? tripRealPlateById.get(cardTid)!
+                  : (card.truckPlate || 'ไม่ระบุทะเบียนรถ'));
+              const key = cardTid > 0
+                ? `trip::${cardTid}`
+                : `${pickupIso || '9999-12-31'}::${truck}`;
+
+              if (!map.has(key)) {
+                map.set(key, {
+                  groupKey: key,
+                  dateDisplay,
+                  pickupIso,
+                  hasPickupDate,
+                  hasPreSling: false,
+                  hasLoadInOrder: false,
+                  cust: '',
+                  custCount: 0,
+                  truck,
+                  cards: [],
+                  totalTon: 0,
+                  latestCreatedAt: 0,
+                });
+              }
               const g = map.get(key)!;
+              if (!isRealTruckPlate(g.truck) && isRealTruckPlate(truck)) {
+                g.truck = truck;
+              }
+              if (!g.hasPickupDate && hasPickupDate) {
+                g.hasPickupDate = true;
+                g.pickupIso = pickupIso;
+                g.dateDisplay = dateDisplay;
+              }
+              const cardTs = card.createdAt ? new Date(card.createdAt).getTime() : 0;
+              if (cardTs > g.latestCreatedAt) g.latestCreatedAt = cardTs;
+              if (card.pSling) g.hasPreSling = true;
+              if (card.loadInOrder) g.hasLoadInOrder = true;
               g.cards.push(card);
-              g.totalTon += Number(card.qtyTon || 0);
+              if (!isControlTicketPurchase(card)) {
+                g.totalTon += Number(card.qtyTon || 0);
+              }
             }
 
             for (const g of map.values()) {
+              g.cards.sort((a, b) => Number(isControlTicketPurchase(a)) - Number(isControlTicketPurchase(b)));
               const names = Array.from(new Set(g.cards.map(c => c.custName || 'ไม่ระบุลูกค้า')));
               g.custCount = names.length;
-              g.cust = names.length === 1 ? names[0] : `${names.length} จุดหมาย`;
+              g.cust = names.join(' · ');
             }
 
-            const groups = Array.from(map.values());
+            const completenessRank = (g: { hasPickupDate: boolean; truck: string }) =>
+              (!g.hasPickupDate ? 2 : 0) + (!isRealTruckPlate(g.truck) ? 1 : 0);
+
+            const groups = Array.from(map.values()).sort((a, b) => {
+              const ra = completenessRank(a);
+              const rb = completenessRank(b);
+              if (ra !== rb) return ra - rb;
+              if (a.hasPickupDate && b.hasPickupDate && a.pickupIso !== b.pickupIso) {
+                return a.pickupIso.localeCompare(b.pickupIso);
+              }
+              return b.latestCreatedAt - a.latestCreatedAt;
+            });
 
             return (
               <div key={stage} className="w-[300px] shrink-0 flex flex-col rounded-xl sm:rounded-2xl border border-gray-200 bg-white/60 overflow-hidden">
@@ -250,70 +938,162 @@ export function PaperTrailPage() {
                   <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-white/70" style={{ color: m.color }}>{cards.length}</span>
                 </div>
                 <div className="flex-1 overflow-y-auto p-2 space-y-3">
-                  {groups.map((g, idx) => (
-                    <div key={idx} className="rounded-xl border border-gray-200 shadow-sm overflow-hidden" style={{ background: '#F9F9FB' }}>
-                      <div className="px-3 py-2 border-b border-gray-100 bg-white flex items-center justify-between">
+                  {groups.map((g, idx) => {
+                    const draftConfirmableCards = g.cards.filter(card =>
+                      card.status === 'DRAFT' &&
+                      Boolean(role && STATUS_NEXT.DRAFT?.roles.includes(role))
+                    );
+                    const pickableCards = g.cards.filter(card =>
+                      card.status === 'CONFIRMED' &&
+                      !isControlTicketPurchase(card) &&
+                      Boolean(role && ['WAREHOUSE', 'ADMIN', 'C_LEVEL'].includes(role))
+                    );
+                    const loadableCards = g.cards.filter(card =>
+                      card.status === 'PICKING' &&
+                      !isControlTicketPurchase(card) &&
+                      Boolean(role && ['WAREHOUSE', 'ADMIN', 'C_LEVEL'].includes(role))
+                    );
+                    const shippableCards = g.cards.filter(card =>
+                      card.status === 'LOADED' &&
+                      !isControlTicketPurchase(card) &&
+                      Boolean(role && ['WAREHOUSE', 'WEIGHBRIDGE', 'MANAGER', 'C_LEVEL', 'ADMIN'].includes(role))
+                    );
+                    const groupBusyKey = `GROUP::${stage}::${g.groupKey}`;
+                    const isGroupBusy =
+                      busyId === groupBusyKey ||
+                      draftConfirmableCards.some(c => busyId === String(c.id)) ||
+                      pickableCards.some(c => busyId === String(c.id)) ||
+                      loadableCards.some(c => busyId === String(c.id)) ||
+                      shippableCards.some(c => busyId === String(c.id));
+
+                    return (
+                    <div
+                      key={idx}
+                      onClick={() => { void openSaleTrip(groupBusyKey, g); }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void openSaleTrip(groupBusyKey, g);
+                        }
+                      }}
+                      title="คลิกเพื่อเปิดดู / จัดการ Sale Trip"
+                      className="rounded-xl border border-gray-200 shadow-sm overflow-hidden cursor-pointer hover:border-[#0C447C] hover:shadow-md transition-all"
+                      style={{ background: '#F9F9FB' }}
+                    >
+                      <div className="px-3 py-2 border-b border-gray-100 bg-white flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <div className="text-[11px] font-bold text-[#0C447C] flex items-center gap-1 bg-[#F0F4F8] px-2 py-0.5 rounded-md">
+                          <div className={`text-[11px] font-bold flex items-center gap-1 px-2 py-0.5 rounded-md ${
+                            g.hasPickupDate
+                              ? 'text-[#0C447C] bg-[#F0F4F8]'
+                              : 'text-amber-700 bg-amber-50 border border-amber-200/70'
+                          }`}>
                             <Clock size={10} /> {g.dateDisplay}
                           </div>
                           <div className="text-[11px] font-bold text-gray-700 bg-[#F1F3F5] px-2 py-0.5 rounded-md">
                             รวม {g.totalTon.toFixed(2)} ตัน
                           </div>
                         </div>
-                        {g.cards.length > 1 && (
-                          <button onClick={() => setPrintSoIds(g.cards.map(c => c.id))}
-                            className="text-[10px] flex items-center gap-1 text-gray-600 hover:text-[#0C447C] bg-gray-50 hover:bg-blue-50 px-2 py-1 rounded border border-gray-200 transition-colors">
-                            <Printer size={10} /> พิมพ์ ({g.cards.length})
-                          </button>
+                        {openingTripKey === groupBusyKey && (
+                          <span className="text-[10px] font-semibold text-[#0C447C]">กำลังเปิด...</span>
                         )}
                       </div>
                       <div className="px-3 py-2 bg-white flex items-start gap-2">
                         <div className="bg-[#1F2937] text-white p-1.5 rounded-lg shrink-0 flex items-center justify-center shadow-sm">
                           <Truck size={14} />
                         </div>
-                        <div className="min-w-0">
-                          <div className="font-bold text-sm text-gray-900 truncate" title={g.truck}>{g.truck}</div>
-                          <div className={`text-[10px] truncate ${g.custCount > 1 ? 'text-blue-700 font-semibold' : 'text-gray-500'}`} title={g.cards.map(c => c.custName).join(' · ')}>
-                            {g.cust}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <div className="font-bold text-sm text-gray-900 truncate" title={g.truck}>{g.truck}</div>
+                            {g.cards.some(c => !isControlTicketPurchase(c) && c.truckPlateSource === 'WGHD') &&
+                              !g.cards.some(c => !isControlTicketPurchase(c) && c.truckPlateSource && c.truckPlateSource !== 'WGHD') && (
+                              <span className="shrink-0 text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                รถจริงจากตาชั่ง
+                              </span>
+                            )}
                           </div>
+                          {g.custCount === 1 && (
+                            <div className="text-[10px] text-gray-500 truncate" title={g.cust}>
+                              {g.cust}
+                            </div>
+                          )}
+                          {(g.hasPreSling || g.hasLoadInOrder) && (
+                            <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                              {g.hasPreSling && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  <PreSlingNetIcon /> Pre-Sling
+                                </span>
+                              )}
+                              {g.hasLoadInOrder && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                  <ListOrdered size={11} /> ขึ้นของตามลำดับ
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
                       <div className="p-1.5 space-y-1.5">
                         {g.cards.map(card => {
-                          const next = STATUS_NEXT[card.status];
-                          const canAdvance = next && (card.status === 'DRAFT' ? canAct('so.confirm') : Boolean(role && next.roles.includes(role)));
                           const overdue = card.daysOpen > 45 ? 'text-red-600' : card.daysOpen > 30 ? 'text-amber-600' : 'text-gray-400';
+                          const isTicket = isControlTicketPurchase(card);
                           return (
-                            <div key={card.id} data-testid={`paper-card-${card.id}`} className="rounded-lg bg-white p-2.5 shadow-sm relative overflow-hidden group border border-gray-100">
-                              <div className="absolute top-0 left-0 w-1 h-full" style={{ background: m.color }} />
+                            <div
+                              key={card.id}
+                              data-testid={`paper-card-${card.id}`}
+                              className={`rounded-lg p-2.5 shadow-sm relative overflow-hidden group border ${
+                                isTicket ? 'bg-purple-50/30 border-purple-200' : 'bg-white border-gray-100'
+                              }`}
+                            >
+                              <div className="absolute top-0 left-0 w-1 h-full" style={{ background: isTicket ? '#9333EA' : m.color }} />
                               <div className="flex items-center justify-between mb-1 pl-1">
-                                <span className="font-mono text-[11px] font-bold text-gray-800">{card.wfRef}</span>
-                                {(() => {
-                                  const cardMeta = stage === 'CONTROL_TICKET' && SO_STATUS_META[card.status as SOStatus]
-                                    ? SO_STATUS_META[card.status as SOStatus]
-                                    : m;
-                                  return (
-                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded" style={{ color: cardMeta.color, background: cardMeta.bg }}>
-                                      {cardMeta.label}
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-mono text-[11px] font-bold text-gray-800">{card.wfRef}</span>
+                                  {isTicket && (
+                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 border border-purple-200">
+                                      ตั๋วคุม
                                     </span>
-                                  );
-                                })()}
+                                  )}
+                                </div>
                               </div>
                               <DocStageChip stage={card.docStage} className="mb-1 ml-1" />
-                              <div className="flex flex-wrap gap-1 text-[9px] text-gray-500 mb-2 pl-1">
-                                {card.drawnQtyTon && card.drawnQtyTon > 0 ? (
+                              {card.wghdStatus != null && (
+                                <div className="mb-1 ml-1 flex flex-wrap items-center gap-1">
+                                  <span className={`inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                                    card.wghdStatus === 3
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : card.wghdStatus === 2
+                                        ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                                  }`}>
+                                    ตาชั่ง: {card.wghdStatus === 2 ? 'ชั่งเข้าแล้ว · กำลังโหลด' : (card.wghdStatusText || 'กำลังชั่ง')}
+                                    {card.wghdMoveBill ? ` · เที่ยว ${card.wghdMoveBill}` : ''}
+                                  </span>
+                                </div>
+                              )}
+                              <div className="flex flex-wrap gap-1 text-[9px] text-gray-500 pl-1">
+                                {isTicket ? (
+                                  <span className="bg-purple-50 text-purple-700 font-semibold px-1 rounded border border-purple-100">
+                                    {Number(card.qtyTon || 0).toFixed(2)} ตัน (ไม่นับน้ำหนักรถ)
+                                  </span>
+                                ) : card.drawnQtyTon && card.drawnQtyTon > 0 ? (
                                   <span className="bg-blue-50 text-[#0C447C] font-bold px-1 rounded border border-blue-100">
                                     {Number(card.qtyTon || 0).toFixed(2)} / {Number(card.totalQtyTon || 0).toFixed(2)} ตัน
                                   </span>
                                 ) : (
                                   <span className="bg-gray-100 px-1 rounded">{Number(card.qtyTon || 0).toFixed(2)} ตัน</span>
                                 )}
+                                {card.tripPickupDueDate && (
+                                  <span className="bg-blue-50 text-[#0C447C] font-semibold px-1 rounded border border-blue-100">
+                                    นัดรับ {formatThaiDate(card.tripPickupDueDate)}
+                                  </span>
+                                )}
                                 {card.controlTicketNo && <span className="flex items-center gap-0.5 bg-gray-100 px-1 rounded"><FileText size={9} />{card.controlTicketNo}</span>}
                                 {card.importedDocuNo && <span className="text-emerald-600 font-medium">{card.importedDocuNo}</span>}
-                                <DocumentDate date={card.docuDate} draftDate={card.createdAt} isDraft={card.docuType === 0}/>
+                                <DocumentDate date={card.docuDate} draftDate={card.createdAt} isDraft={card.status === 'DRAFT' || card.docuType === 0}/>
                                 <span className={`flex items-center gap-0.5 ${overdue}`}><Clock size={9} />{card.daysOpen}ว</span>
-                                {card.status !== 'DRAFT' && (card.soPrefix === 'AI' || card.truckPlate === 'ตั๋วคุม' || card.controlTicketNo) && (() => {
+                                {card.status !== 'DRAFT' && card.controlTicketNo && (() => {
                                   const daysLeft = 180 - (card.daysOpen || 0);
                                   if (daysLeft <= 0) {
                                     return <span className="bg-red-50 text-red-700 font-bold px-1 rounded border border-red-200">⚠️ ตั๋วหมดอายุ</span>;
@@ -325,92 +1105,105 @@ export function PaperTrailPage() {
                                 })()}
                               </div>
 
-                              {(card.couponNo || card.soPrefix === 'AI') && (
-                                <div className="text-[10px] bg-indigo-50 text-indigo-900 px-1.5 py-0.5 rounded border border-indigo-100 mb-2 ml-1 font-medium">
-                                  ตัดตั๋ว: <span className="font-bold font-mono">{card.couponNo || '-'}</span> · ผู้รับ: <span>{card.beneficiaryCustName || card.custName}</span> · เจ้าของตั๋ว: <span className="font-mono">{card.ownerCustCode || '-'}</span>
+                              {card.couponNo && (
+                                <div className="text-[10px] bg-indigo-50 text-indigo-900 px-1.5 py-0.5 rounded border border-indigo-100 mt-1.5 ml-1 font-medium">
+                                  ตัดตั๋ว: <span className="font-bold font-mono">{card.couponNo}</span> · ผู้รับ: <span>{card.beneficiaryCustName || card.custName}</span> · เจ้าของตั๋ว: <span className="font-mono">{card.ownerCustCode || '-'}</span>
                                 </div>
                               )}
 
                               {(!card.lineCnt || card.lineCnt === 0) ? (
-                                <div className="text-[9px] bg-red-50 text-red-600 px-1.5 py-0.5 rounded-md font-bold flex items-center gap-1 mb-2 border border-red-100 ml-1">
+                                <div className="text-[9px] bg-red-50 text-red-600 px-1.5 py-0.5 rounded-md font-bold flex items-center gap-1 mt-1.5 border border-red-100 ml-1">
                                   <AlertTriangle size={10} className="shrink-0" /> เอกสารเปล่า ควรยกเลิก
                                 </div>
                               ) : null}
-
-                              {card.status === 'DRAFT' && card.verifiedAt && (
-                                <div className="text-[9px] text-green-600 flex items-center gap-0.5 mb-1 ml-1"><ShieldCheck size={10} /> ตรวจแล้ว</div>
-                              )}
-
-                              <div className="flex flex-wrap items-center gap-1 mt-2 pl-1">
-                                {card.status === 'DRAFT' && canAct('so.edit') && (
-                                  <>
-                                    <button disabled={busyId === String(card.id)} onClick={() => useAppStore.getState().navigate('sales', { soId: card.id as number, action: 'edit' })} title="แก้ไขเอกสาร"
-                                      className="flex-1 h-7 px-1.5 rounded-md text-[#0C447C] hover:text-white bg-blue-50 hover:bg-[#0C447C] border border-blue-200 flex items-center justify-center gap-1 shrink-0 disabled:opacity-50 text-[10px] font-bold whitespace-nowrap transition-colors">
-                                      <Edit size={11} /> แก้ไข
-                                    </button>
-                                  </>
-                                )}
-                                {card.status === 'DRAFT' && canAct('so.cancel') && (
-                                  <>
-                                    <button disabled={busyId === String(card.id)} onClick={() => doCancel(card)} title="ลบเอกสารร่าง"
-                                      className="flex-1 h-7 px-1.5 rounded-md text-red-500 hover:text-white bg-red-50 hover:bg-red-500 border border-red-200 flex items-center justify-center gap-1 shrink-0 disabled:opacity-50 text-[10px] font-bold whitespace-nowrap transition-colors">
-                                      <Trash2 size={11} /> ยกเลิก
-                                    </button>
-                                  </>
-                                )}
-                                
-                                {['PENDING_APPROVAL', 'CONFIRMED', 'PICKING'].includes(card.status) && role && CAN_REQ_UNLOCK.includes(role) && (
-                                  <>
-                                    <button onClick={() => setRequestModalConfig({ isOpen: true, type: 'EDIT', card })} title="ขอแก้ไขเอกสาร"
-                                      className="flex-1 h-7 px-1.5 rounded-md text-amber-700 hover:text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 flex items-center justify-center gap-1 shrink-0 text-[10px] font-bold whitespace-nowrap transition-colors">
-                                      <Edit size={11} /> ขอแก้ไข
-                                    </button>
-                                    <button onClick={() => setRequestModalConfig({ isOpen: true, type: 'CANCEL', card })} title="ขอยกเลิกเอกสาร"
-                                      className="flex-1 h-7 px-1.5 rounded-md text-red-600 hover:text-red-800 bg-red-50 hover:bg-red-100 border border-red-300 flex items-center justify-center gap-1 shrink-0 text-[10px] font-bold whitespace-nowrap transition-colors">
-                                      <Trash2 size={11} /> ขอยกเลิก
-                                    </button>
-                                  </>
-                                )}
-
-                                <button onClick={() => setPrintSoIds([card.id])}
-                                  className="flex-1 h-7 px-1.5 rounded-md text-[10px] font-semibold border border-gray-200 text-gray-600 hover:bg-gray-50 flex items-center justify-center gap-1 whitespace-nowrap">
-                                  <Printer size={11} /> พิมพ์
-                                </button>
-                                {card.status === 'DRAFT' && !card.verifiedAt && canAct('so.verify') && (
-                                  <button disabled={busyId === String(card.id)} onClick={() => doVerify(card)}
-                                    className="flex-1 h-7 px-1.5 rounded-md text-white text-[10px] font-semibold disabled:opacity-50 flex items-center justify-center gap-1 bg-emerald-600 shadow-sm whitespace-nowrap">
-                                    <ShieldCheck size={11} /> ตรวจ
-                                  </button>
-                                )}
-                                {card.status === 'PENDING_APPROVAL' && <NativeAiApprovalButton soid={card.id} onApproved={load} />}
-                                {card.status === 'CONFIRMED' && <NativeDeliveryButton soid={card.id} onCreated={load} />}
-                                {card.status === 'CONFIRMED' && <NativeManualRedemptionButton soid={card.id} onCreated={load} />}
-                                {card.status === 'CONFIRMED' && <NativeInvoiceButton soid={card.id} onCreated={load} />}
-                                {canAdvance && !(card.truckPlate === 'ตั๋วคุม' && card.status !== 'DRAFT') && (
-                                  card.status === 'DRAFT' && card.tripId ? (
-                                    <span
-                                      className="flex-1 h-7 px-1.5 rounded-md text-[10px] text-amber-700 bg-amber-50 border border-amber-200 font-bold flex items-center justify-center gap-0.5 whitespace-nowrap"
-                                      title={`บิลนี้อยู่ในเที่ยวรถ #${card.tripId} กรุณายืนยันผ่านเที่ยวขนส่ง`}>
-                                      เที่ยวรถ #{card.tripId}
-                                    </span>
-                                  ) : (
-                                    <button
-                                      data-testid={`btn-advance-so-${card.id}`}
-                                      disabled={busyId === String(card.id)}
-                                      onClick={() => advance(card)}
-                                      className="flex-1 h-7 px-1.5 rounded-md text-white text-[10px] font-semibold disabled:opacity-50 flex items-center justify-center gap-1 shadow-sm whitespace-nowrap"
-                                      style={{ background: m.color }}>
-                                      {next!.label} <ArrowRight size={11} />
-                                    </button>
-                                  )
-                                )}
-                              </div>
                             </div>
                           );
                         })}
                       </div>
+                      {draftConfirmableCards.length > 0 && (
+                        <div className="px-2 pb-2 pt-0.5">
+                          <button
+                            type="button"
+                            data-testid={`btn-confirm-trip-${g.groupKey}`}
+                            disabled={isGroupBusy}
+                            onClick={e => {
+                              e.stopPropagation();
+                              void confirmGroupTrip(groupBusyKey, g, draftConfirmableCards);
+                            }}
+                            className="w-full h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50 flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+                          >
+                            <CheckCircle2 size={14} />
+                            {isGroupBusy
+                              ? 'กำลังยืนยัน...'
+                              : draftConfirmableCards.length > 1
+                                ? `ยืนยัน (${draftConfirmableCards.length} บิล) ทั้งเที่ยว`
+                                : 'ยืนยัน'}
+                          </button>
+                        </div>
+                      )}
+                      {pickableCards.length > 0 && (
+                        <div className="px-2 pb-2 pt-0.5">
+                          <button
+                            type="button"
+                            data-testid={pickableCards.length === 1 ? `btn-advance-so-${pickableCards[0].id}` : `btn-advance-truck-${g.groupKey}`}
+                            disabled={isGroupBusy}
+                            onClick={e => {
+                              e.stopPropagation();
+                              void advanceGroupToPicking(groupBusyKey, pickableCards);
+                            }}
+                            className="w-full h-8 px-3 rounded-lg text-white text-xs font-bold disabled:opacity-50 flex items-center justify-center gap-1.5 shadow-sm transition-opacity hover:opacity-95"
+                            style={{ background: m.color }}
+                          >
+                            {pickableCards.length > 1
+                              ? `เริ่มรับสินค้า / ออก 104 (${pickableCards.length} บิล)`
+                              : 'เริ่มรับสินค้า / ออก 104'}
+                            <ArrowRight size={13} />
+                          </button>
+                        </div>
+                      )}
+                      {loadableCards.length > 0 && (
+                        <div className="px-2 pb-2 pt-0.5">
+                          <button
+                            type="button"
+                            data-testid={loadableCards.length === 1 ? `btn-load-so-${loadableCards[0].id}` : `btn-load-truck-${g.groupKey}`}
+                            disabled={isGroupBusy}
+                            onClick={e => {
+                              e.stopPropagation();
+                              void advanceGroupToLoaded(groupBusyKey, loadableCards);
+                            }}
+                            className="w-full h-8 px-3 rounded-lg text-white text-xs font-bold disabled:opacity-50 flex items-center justify-center gap-1.5 shadow-sm transition-opacity hover:opacity-95"
+                            style={{ background: m.color }}
+                          >
+                            {loadableCards.length > 1
+                              ? `โหลดสินค้าทั้งคัน (${loadableCards.length} บิล)`
+                              : 'โหลดสินค้า'}
+                            <ArrowRight size={13} />
+                          </button>
+                        </div>
+                      )}
+                      {shippableCards.length > 0 && (
+                        <div className="px-2 pb-2 pt-0.5">
+                          <button
+                            type="button"
+                            data-testid={shippableCards.length === 1 ? `btn-ship-so-${shippableCards[0].id}` : `btn-ship-truck-${g.groupKey}`}
+                            disabled={isGroupBusy}
+                            onClick={e => {
+                              e.stopPropagation();
+                              setShipModalConfig({ isOpen: true, soIds: shippableCards.map(c => c.id) });
+                            }}
+                            className="w-full h-8 px-3 rounded-lg text-white text-xs font-bold disabled:opacity-50 flex items-center justify-center gap-1.5 shadow-sm transition-opacity hover:opacity-95"
+                            style={{ background: m.color }}
+                          >
+                            {shippableCards.length > 1
+                              ? `ส่งออกจากตาชั่ง (${shippableCards.length} บิล)`
+                              : 'ส่งออกจากตาชั่ง'}
+                            <Truck size={13} />
+                          </button>
+                        </div>
+                      )}
                     </div>
-                  ))}
+                  );
+                  })}
                   {groups.length === 0 && <div className="text-center text-gray-300 text-xs py-6">—</div>}
                 </div>
               </div>
@@ -418,15 +1211,21 @@ export function PaperTrailPage() {
           })}
         </div>
       </div>
+      )}
 
       {printSoIds !== null && <PaperDocModal soIds={printSoIds} onClose={() => { setPrintSoIds(null); load(); }} />}
       {showScan && <ScanModal onClose={() => setShowScan(false)} onDone={load} />}
-      <RequestActionModal
+      <EditRequestModal
         isOpen={requestModalConfig.isOpen}
-        actionType={requestModalConfig.type}
+        soid={requestModalConfig.card?.id ?? null}
         wfRef={requestModalConfig.card?.wfRef || ''}
+        deliveryNo={requestModalConfig.card?.deliveryNo}
+        initialType={requestModalConfig.type}
         onClose={() => setRequestModalConfig({ isOpen: false, type: 'EDIT', card: null })}
-        onSubmit={handleRequestSubmit}
+        onSubmitted={(res) => {
+          void appAlert(res.message, 'success');
+          void load();
+        }}
       />
       <QuickShipModal
         isOpen={shipModalConfig.isOpen}
@@ -454,6 +1253,16 @@ export function PaperTrailPage() {
           } finally {
             setBusyId(null);
           }
+        }}
+      />
+      <TripSummaryModal
+        isOpen={!!viewingTrip}
+        onClose={() => setViewingTrip(null)}
+        trip={viewingTrip}
+        onUpdate={() => { void load(); }}
+        onEditBill={(soId) => {
+          setViewingTrip(null);
+          useAppStore.getState().navigate('sales', { soId: Number(soId), action: 'edit' });
         }}
       />
     </div>

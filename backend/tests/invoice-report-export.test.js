@@ -19,7 +19,8 @@ test('JSON and actual Excel carry the same ISO, filters, exact identifiers and d
  const wb=XLSX.read(Buffer.from(await exported.arrayBuffer()),{type:'buffer'}),sheet=wb.Sheets[wb.SheetNames[0]],rows=XLSX.utils.sheet_to_json(sheet,{header:1,defval:null});
  assert.ok(rows.some(r=>r.some(c=>String(c).includes('FM-QA-001 Rev.00'))));assert.ok(rows.some(r=>r.some(c=>String(c).includes('custCode: 0001'))));
  const head=rows.find(r=>r.includes('รหัสลูกค้า')),detail=rows.find(r=>r.includes('J-QA'));
- assert.equal(detail[head.indexOf('รหัสลูกค้า')],'0001');assert.equal(detail[head.indexOf('ยอดสุทธิไม่รวม VAT')],90);assert.equal(detail[head.indexOf('ส่วนลดท้ายใบจัดสรร')],10);
+ assert.equal(detail[head.indexOf('รหัสลูกค้า')],'0001');assert.equal(detail[head.indexOf('ยอดสุทธิ')],90);assert.equal(detail[head.indexOf('ส่วนลดท้ายใบจัดสรร')],10);
+ assert.equal(head.some(h=>String(h||'').includes('VAT')),false);
  assert.ok(db.calls.some(c=>c.text.includes('WITH headers')&&c.inputs.custCode==='0001'&&c.inputs.book==='J'));
 });
 test('non-admin cannot change publication or ISO even if their role manages report templates',async()=>{

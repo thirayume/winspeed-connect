@@ -1,14 +1,14 @@
 import { useCan } from '../../utils/capabilities';
 import { DocumentDate } from '../common/DocumentDate';
 import { useState, useEffect, useRef } from 'react';
-import { X, Truck, Package, Clock, FileText, CheckCircle2, ShieldAlert, Printer, Edit, AlertTriangle, Plus, Send, Users, Check, Undo2 } from 'lucide-react';
+import { X, Truck, Package, Clock, FileText, CheckCircle2, ShieldAlert, Printer, Edit, AlertTriangle, Plus, Send, Users, Check, Undo2, ArrowUp, ArrowDown, GripVertical } from 'lucide-react';
 import type { SalesOrder, EMGood, TruckType } from '../../types';
 import { useErpStore } from '../../store/erp-store';
 import { useTripStore } from '../../store/trip-store';
 import { useAppStore } from '../../store/app-store';
 import {
-  cancelSO, confirmSO, moveToPicking, createUnlockRequest, createQuotationFromSoTrip,
-  confirmTrip, submitTripPlan, createTrip, updateTrip, fetchTrip, fetchTruckPlates, fetchTruckTypes, updateLoadPlan, acknowledgeLoadPlan,
+  cancelSO, confirmSO, moveToPicking, confirmLoading, createQuotationFromSoTrip,
+  confirmTrip, submitTripPlan, createTrip, updateTrip, fetchTrip, fetchTruckPlates, fetchTruckTypes, upsertTruckPlateProfile, updateLoadPlan, acknowledgeLoadPlan,
   fetchLoadingPlan, fetchSystemSettings, fetchGoods,
   requestTripMultiCustApproval, cancelTripMultiCustApproval, approveTripApproval, rejectTripApproval,
   type MultiCustTripApprovalSummary,
@@ -17,7 +17,7 @@ import { isMaePuiGood, parseMaePuiMaxValidDays } from '../../utils/quotation-pol
 import { useAuthStore } from '../../store/auth-store';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { appAlert, appConfirm } from '../ui/AppAlert';
-import { RequestActionModal, type RequestActionType } from '../papertrail/RequestActionModal';
+import { EditRequestModal } from './EditRequestModal';
 import { SOCancelDeleteModal } from '../common/SOCancelDeleteModal';
 import { TripSetupModal, type TripSetupData } from './TripSetupModal';
 import { PaperDocModal } from '../papertrail/PaperDocModal';
@@ -28,6 +28,7 @@ import { QuickShipModal } from './QuickShipModal';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
 import { giveawayPieces } from '../../utils/giveaway';
+import { isDirectEditable103 } from '../../utils/doc103';
 import { LoadSequencer, type SequencedLine } from './LoadSequencer';
 
 export function TripSummaryModal({
@@ -52,7 +53,7 @@ export function TripSummaryModal({
   const isWarehouseOrElevated = currentUser && ['WAREHOUSE', 'ADMIN', 'MANAGER', 'C_LEVEL'].includes(currentUser.role);
 
   const [busy, setBusy] = useState(false);
-  const [requestModalConfig, setRequestModalConfig] = useState<{ isOpen: boolean, type: RequestActionType }>({ isOpen: false, type: 'EDIT' });
+  const [requestModalConfig, setRequestModalConfig] = useState<{ isOpen: boolean; type: 'EDIT' | 'CANCEL' }>({ isOpen: false, type: 'EDIT' });
   const [quoteDays, setQuoteDays] = useState<number>(15);
   const [maePuiMaxDays, setMaePuiMaxDays] = useState<number>(3);
   const [minCustThreshold, setMinCustThreshold] = useState<number>(2);
@@ -77,6 +78,9 @@ export function TripSummaryModal({
   const [truckTypesList, setTruckTypesList] = useState<TruckType[]>([]);
   const [warehouseTruckTypeId, setWarehouseTruckTypeId] = useState<string>('');
   const [serverCustCodeByOrderId, setServerCustCodeByOrderId] = useState<Record<string, string>>({});
+  const [isLoadInOrderMode, setIsLoadInOrderMode] = useState<boolean>(false);
+  const [loadSequenceDirty, setLoadSequenceDirty] = useState<boolean>(false);
+  const [draggedPlanIdx, setDraggedPlanIdx] = useState<number | null>(null);
   const idempotencyKeyRef = useRef<string>('');
 
   const loadTripPlan = (tripId: number) => {
@@ -92,7 +96,13 @@ export function TripSummaryModal({
           setWarehouseTruckTypeId(String(planRes.capacityInfo.truckTypeId));
         }
       }
-      if (planRes.plan) setLoadPlanLines(planRes.plan);
+      if (planRes.plan) {
+        setLoadPlanLines(planRes.plan);
+        setLoadSequenceDirty(false);
+        if (planRes.plan.some((r: any) => r.loadSequence != null && Number(r.loadSequence) > 0)) {
+          setIsLoadInOrderMode(true);
+        }
+      }
     }).catch(err => {
       console.warn('fetchLoadingPlan failed', err);
     });
@@ -105,7 +115,11 @@ export function TripSummaryModal({
     setServerCustCodeByOrderId({});
     setShowMultiCustForm(false);
     setMultiCustApproveMode(null);
+    setLoadSequenceDirty(false);
     if (trip?.orders) {
+      const storeLoadInOrder = Boolean(useTripStore.getState().activeTrip?.loadInOrder);
+      const orderHasSeq = trip.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence != null && Number(l.loadSequence) > 0));
+      setIsLoadInOrderMode(storeLoadInOrder || orderHasSeq);
       fetchSystemSettings()
         .then(res => {
           if (disposed) return;
@@ -126,8 +140,7 @@ export function TripSummaryModal({
         .map(o => o.id!);
       setSelectedSoIds(new Set(draftIds));
 
-      const rawDeliveryDate = trip.orders.find(o => o.deliveryDate)?.deliveryDate;
-      const initialDue = (trip as any)?.pickupDueDate?.split('T')[0] || (rawDeliveryDate ? rawDeliveryDate.split('T')[0] : '');
+      const initialDue = (trip as any)?.pickupDueDate ? String((trip as any).pickupDueDate).split('T')[0] : '';
       setTripPickupDueDate(initialDue);
 
       const tripId = (trip as any)?.tripId || (trip.orders[0] as any)?.tripId;
@@ -141,7 +154,7 @@ export function TripSummaryModal({
           setTripPreSling(!!res.preSlingRequired);
           setServerPlate(res.transRegistration || '');
           setTripRevision(Number(res.documentRevision));
-          if (res.pickupDueDate) setTripPickupDueDate(res.pickupDueDate.split('T')[0]);
+          setTripPickupDueDate(res.pickupDueDate ? res.pickupDueDate.split('T')[0] : '');
           setMultiCustApproval(res.multiCustApproval || null);
           const nextCodeMap: Record<string, string> = {};
           for (const ord of (res.orders || [])) {
@@ -214,6 +227,11 @@ export function TripSummaryModal({
   const [loadingTrucks, setLoadingTrucks] = useState(false);
   const [newTruckPlateInput, setNewTruckPlateInput] = useState('');
   const [savingTruck, setSavingTruck] = useState(false);
+  const [savingTruckType, setSavingTruckType] = useState(false);
+  const [savingPickupDate, setSavingPickupDate] = useState(false);
+
+  const isControlTicketOrder = (o: SalesOrder) =>
+    Boolean((o as any).isControlTicket || String(o.truckPlate || '').trim() === 'ตั๋วคุม' || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
 
   // Guard Hooks Rule (#310): keep all derived hook inputs and useEffect strictly above early return
   const hasMaePuiInTrip = Boolean(trip?.orders?.some(o =>
@@ -232,10 +250,21 @@ export function TripSummaryModal({
 
   if (!isOpen || !trip) return null;
 
-  // Consolidate items across all bills in this trip
+  const physicalOrders = trip.orders.filter(o => !isControlTicketOrder(o));
+  const controlTicketOrders = trip.orders.filter(isControlTicketOrder);
+  const physicalCargoTon = physicalOrders.reduce(
+    (s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0),
+    0,
+  );
+  const controlTicketTon = controlTicketOrders.reduce(
+    (s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0),
+    0,
+  );
+
+  // Consolidate physical cargo items across non-control-ticket bills in this trip
   const consolidatedItems = new Map<string, { goodName: string; goodCode: string; qtyTon: number; qtyBag: number; isGiveaway: boolean }>();
   
-  for (const order of trip.orders) {
+  for (const order of physicalOrders) {
     for (const line of (order.lines || [])) {
       const key = `${line.goodId}-${line.isGiveaway ? 'FREE' : 'NORMAL'}`;
       if (!consolidatedItems.has(key)) {
@@ -257,6 +286,170 @@ export function TripSummaryModal({
     if (a.isGiveaway !== b.isGiveaway) return a.isGiveaway ? 1 : -1;
     return b.qtyTon - a.qtyTon;
   });
+
+  // Build unified compact load plan lines (excluding control-ticket forward-booking purchases)
+  const fallbackPlanLines = (() => {
+    const out: any[] = [];
+    for (const order of physicalOrders) {
+      const kind = order.status === 'DRAFT' ? 'DRAFT' : 'CONFIRMED';
+      const docuNo = order.wfRef || (order as any).docuNo || (order as any).importedDocuNo || `#${order.id}`;
+      (order.lines || []).forEach((line, idx) => {
+        const isGw = !!line.isGiveaway;
+        const pieceQty = isGw ? giveawayPieces(line) : 0;
+        const ton = isGw ? 0 : Number(line.qtyTon || 0);
+        const bag = isGw ? pieceQty : (Number(line.qtyBag || 0) || Math.round(ton * 20));
+        const mQty = isGw ? 0 : Number(line.masterQty ?? ton);
+        const cQty = isGw ? 0 : Number(line.childQty ?? 0);
+        out.push({
+          step: out.length + 1,
+          memberKind: kind,
+          memberId: String(order.id),
+          listNo: line.lineNum != null ? Number(line.lineNum) : (idx + 1),
+          docuNo,
+          custId: order.custId,
+          custName: order.custName,
+          goodId: line.goodId,
+          goodCode: line.goodCode || '',
+          goodName: line.goodName || '',
+          qtyTon: ton,
+          qtyBag: bag,
+          qtyPiece: pieceQty,
+          isGiveaway: isGw,
+          loadSequence: line.loadSequence != null ? Number(line.loadSequence) : null,
+          masterQty: mQty,
+          childQty: cQty,
+          preSling: !!(order as any).pSling,
+          split: !isGw ? { masterQty: mQty, childQty: cQty } : null,
+        });
+      });
+    }
+    return out;
+  })();
+
+  const displayPlanLines: any[] = (loadPlanLines.length > 0 ? loadPlanLines : fallbackPlanLines).map((row, idx) => {
+    const ton = row.isGiveaway ? 0 : Number(row.qtyTon || 0);
+    const bag = row.isGiveaway
+      ? (Number(row.qtyPiece || row.qtyBag || 0))
+      : (Number(row.qtyBag || 0) || Math.round(ton * 20));
+    const mQty = row.split?.masterQty != null ? Number(row.split.masterQty) : (row.masterQty != null ? Number(row.masterQty) : ton);
+    const cQty = row.split?.childQty != null ? Number(row.split.childQty) : (row.childQty != null ? Number(row.childQty) : 0);
+    return {
+      ...row,
+      step: idx + 1,
+      qtyTon: ton,
+      qtyBag: bag,
+      split: row.isGiveaway ? null : { masterQty: mQty, childQty: cQty },
+    };
+  });
+
+  const movePlanLine = (fromIdx: number, toIdx: number) => {
+    if (toIdx < 0 || toIdx >= displayPlanLines.length || fromIdx === toIdx) return;
+    const next = [...displayPlanLines];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    const resequenced = next.map((item, i) => ({
+      ...item,
+      step: i + 1,
+      loadSequence: i + 1,
+    }));
+    setLoadPlanLines(resequenced);
+    setLoadSequenceDirty(true);
+  };
+
+  const handleSaveInlineLoadSequence = async (silent = false): Promise<boolean> => {
+    if (displayPlanLines.length === 0) return true;
+    setBusy(true);
+    try {
+      const effectiveTripId = await ensureTripIdAndReload();
+      if (!effectiveTripId) throw new Error('ไม่พบรหัส Trip สำหรับบันทึกลำดับขึ้นของ');
+      const selectedTypeId = warehouseTruckTypeId || capacityInfo?.truckTypeId || undefined;
+      const savedPlan = await updateLoadPlan(effectiveTripId, {
+        expectedPlanRevision: loadPlanRevision,
+        truckTypeId: selectedTypeId,
+        lines: displayPlanLines.map((r, i) => ({
+          memberKind: (r.memberKind || 'DRAFT') as 'DRAFT' | 'CONFIRMED',
+          memberId: String(r.memberId),
+          lineNum: Number(r.listNo || i + 1),
+          loadSequence: i + 1,
+          masterQty: r.split?.masterQty != null ? Number(r.split.masterQty) : Number(r.masterQty ?? r.qtyTon ?? 0),
+          childQty: r.split?.childQty != null ? Number(r.split.childQty) : Number(r.childQty ?? 0),
+        })),
+        reason: 'จัดลำดับขึ้นของโดยพนักงานขาย',
+      });
+      setLoadPlanRevision(savedPlan.loadPlanRevision);
+      setLoadPlanStatus(savedPlan.loadPlanStatus);
+      setLoadSequenceDirty(false);
+      loadTripPlan(Number(effectiveTripId));
+      if (onUpdate) onUpdate();
+      if (!silent) {
+        await appAlert('บันทึกลำดับการโหลดสินค้าขึ้นรถเรียบร้อยแล้ว', 'success');
+      }
+      return true;
+    } catch (err: any) {
+      await appAlert('บันทึกลำดับไม่สำเร็จ: ' + (err?.message || 'เกิดข้อผิดพลาด'), 'error');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInlineTruckTypeChange = async (nextTypeId: string) => {
+    setWarehouseTruckTypeId(nextTypeId);
+    const effectiveTripId = (trip as any)?.tripId || (trip.orders[0] as any)?.tripId;
+    if (!effectiveTripId || Number(effectiveTripId) <= 0 || (!allEditable103 && !isWarehouseOrElevated)) return;
+    setSavingTruckType(true);
+    try {
+      const cleanPlate = (!serverPlate || ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(serverPlate.trim()))
+        ? ''
+        : serverPlate.trim();
+      const loadInOrder = isLoadInOrderMode || trip.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0));
+      const payload = {
+        transRegistration: cleanPlate || null,
+        pickupDueDate: tripPickupDueDate || null,
+        truckTypeId: nextTypeId || null,
+        pSling: tripPreSling,
+        loadInOrder,
+        remark: tripRemark,
+        expectedRevision: tripRevision,
+      };
+      let res: { documentRevision?: number };
+      try {
+        res = await updateTrip(Number(effectiveTripId), payload);
+      } catch (firstErr: any) {
+        const msg = String(firstErr?.message || '');
+        if (firstErr?.status === 409 || msg.includes('revision') || msg.includes('โหลดข้อมูลใหม่')) {
+          const fresh = await fetchTrip(Number(effectiveTripId));
+          const freshRev = Number(fresh.documentRevision || 1);
+          setTripRevision(freshRev);
+          res = await updateTrip(Number(effectiveTripId), {
+            ...payload,
+            expectedRevision: freshRev,
+          });
+        } else {
+          throw firstErr;
+        }
+      }
+      if (res.documentRevision) setTripRevision(res.documentRevision);
+      if (cleanPlate && nextTypeId) {
+        upsertTruckPlateProfile(cleanPlate, nextTypeId).catch(() => {});
+      }
+      loadTripPlan(Number(effectiveTripId));
+      if (onUpdate) onUpdate();
+    } catch (err: any) {
+      await appAlert('บันทึกชนิดรถไม่สำเร็จ: ' + (err?.message || 'เกิดข้อผิดพลาด'), 'error');
+    } finally {
+      setSavingTruckType(false);
+    }
+  };
+
+  const handleRequestClose = async () => {
+    if (busy || savingTruck || savingTruckType || savingPickupDate) return;
+    if (loadSequenceDirty && displayPlanLines.length > 0) {
+      const ok = await handleSaveInlineLoadSequence(true);
+      if (!ok) return;
+    }
+    onClose();
+  };
   const linkedQuoteOrder = trip.orders.find(o => o.quotationLockReason || (o.linkedQuoteId && ['DRAFT', 'SENT', 'EXPIRED'].includes(String(o.linkedQuoteStatus || ''))));
   const isQuoteLocked = !!linkedQuoteOrder;
   const openLinkedQuotation = () => {
@@ -277,19 +470,6 @@ export function TripSummaryModal({
     catch (e: unknown) { await appAlert((e as Error).message || 'เกิดข้อผิดพลาด', 'error'); }
     finally { setBusy(false); }
   }
-
-  const handleBulkAction = async (actionFn: (id: string | number) => Promise<any>, confirmMsg: string) => {
-    if (!await appConfirm(confirmMsg)) return;
-    setBusy(true);
-    try {
-      await Promise.all(trip.orders.filter(o => o.id && String(o.id) !== 'undefined').map(so => actionFn(so.id!)));
-      if (onUpdate) onUpdate();
-    } catch (e: any) {
-      await appAlert('ทำรายการล้มเหลว: ' + e.message, 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const allDraftOrders = trip.orders.filter(o => o.status === 'DRAFT');
   const activeOrdersForCheck = allDraftOrders.length === trip.orders.length
@@ -434,6 +614,7 @@ export function TripSummaryModal({
 
     // F-06 UI: Control ticket trips confirm as a trip unit, no truck plate or pickup due date required
     const isControlTicketTrip = serverPlate === 'ตั๋วคุม' || selectedOrders.every(o => o.truckPlate === 'ตั๋วคุม' || (o as any).noTruckRequired);
+    let allowMissingPickupDate = false;
 
     if (!isControlTicketTrip) {
       const isNoPlate = !serverPlate || serverPlate === 'ไม่ระบุทะเบียนรถ' || serverPlate === 'ยังไม่ระบุรถ';
@@ -442,10 +623,12 @@ export function TripSummaryModal({
         return;
       }
 
-      // P1 Finding 4: วันนัดรับรถห้ามเดาและต้องระบุชัดเจน (แยกจากวันรับของแต่ละ SO)
       if (!tripPickupDueDate) {
-        appAlert('การยืนยันเที่ยวรถจำเป็นต้องระบุวันนัดรับสินค้า (Pickup Due Date) ให้ชัดเจน', 'warning');
-        return;
+        const confirmWithoutDate = await appConfirm(
+          '⚠️ ยังไม่ได้กำหนดวันนัดรับสินค้าของเที่ยวรถ\n\nหากยืนยันโดยไม่กำหนดวันนัดรับสินค้า ระบบจะบันทึกเป็น "เหตุการณ์ผิดกฎ" เพื่อตรวจสอบย้อนหลัง\n\nต้องการยืนยันเที่ยวรถโดยไม่กำหนดวันนัดรับสินค้าใช่หรือไม่?'
+        );
+        if (!confirmWithoutDate) return;
+        allowMissingPickupDate = true;
       }
     }
 
@@ -454,7 +637,7 @@ export function TripSummaryModal({
       try {
         const newTrip = await createTrip({
           transRegistration: serverPlate,
-          deliveryDate: tripPickupDueDate,
+          deliveryDate: tripPickupDueDate || undefined,
           orderIds: trip.orders.map(o => o.id!).filter(Boolean)
         });
         effectiveTripId = newTrip.tripId;
@@ -470,18 +653,36 @@ export function TripSummaryModal({
       ? `ยืนยัน ${selectedOrders.length} บิลที่เลือก?\nบิลที่ไม่ได้เลือกอีก ${draftOrders.length - selectedOrders.length} บิล จะถูกย้ายไปเที่ยวตกค้าง (-R) โดยอัตโนมัติ`
       : `ยืนยันออร์เดอร์ทั้งหมด ${selectedOrders.length} บิลในเที่ยวนี้ใช่หรือไม่?`;
 
-    // SO-07: Require explicit sequence confirmation if loadInOrder is true
-    const isLoadInOrder = selectedOrders.some(o => (o.lines || []).some(l => l.loadSequence && Number(l.loadSequence) > 0));
-    if (isLoadInOrder) {
-      setIsSequencerOpen(true);
-      return; // handleProceedConfirmTrip will be called from LoadSequencer
+    if (!allowMissingPickupDate) {
+      if (!await appConfirm(confirmMsg)) return;
     }
 
-    if (!await appConfirm(confirmMsg)) return;
-    await proceedConfirmTrip(effectiveTripId, selectedOrders);
+    // SO-07: If loadInOrder is active, send the current inline sequence from the load plan card
+    const inlineSequenced: SequencedLine[] | undefined = isLoadInOrderMode
+      ? displayPlanLines
+          .filter(r => r.memberKind !== 'DRAFT' || selectedOrders.some(so => String(so.id) === String(r.memberId)))
+          .map((r, i) => ({
+            memberKind: (r.memberKind || 'DRAFT') as 'DRAFT' | 'CONFIRMED',
+            memberId: String(r.memberId),
+            lineNum: Number(r.listNo || i + 1),
+            goodId: String(r.goodId || ''),
+            goodName: r.goodName || '',
+            goodCode: r.goodCode || '',
+            qtyTon: Number(r.qtyTon || 0),
+            masterQty: r.split?.masterQty != null ? Number(r.split.masterQty) : Number(r.masterQty ?? r.qtyTon ?? 0),
+            childQty: r.split?.childQty != null ? Number(r.split.childQty) : Number(r.childQty ?? 0),
+            originalSequence: r.loadSequence != null ? Number(r.loadSequence) : null,
+            newSequence: i + 1,
+            isGiveaway: !!r.isGiveaway,
+            custName: r.custName || '',
+            wfRef: r.docuNo || '',
+          }))
+      : undefined;
+
+    await proceedConfirmTrip(effectiveTripId, selectedOrders, inlineSequenced, allowMissingPickupDate);
   };
 
-  const proceedConfirmTrip = async (effectiveTripId: number, selectedOrders: SalesOrder[], sequencedLines?: SequencedLine[]) => {
+  const proceedConfirmTrip = async (effectiveTripId: number, selectedOrders: SalesOrder[], sequencedLines?: SequencedLine[], allowMissingPickupDate?: boolean) => {
     setBusy(true);
     try {
       // SO-07: Send transactional load plan command (no updateSO loop!)
@@ -500,6 +701,7 @@ export function TripSummaryModal({
         });
         setLoadPlanRevision(savedPlan.loadPlanRevision);
         setLoadPlanStatus(savedPlan.loadPlanStatus);
+        setLoadSequenceDirty(false);
       }
 
       const isControlTicketTrip = serverPlate === 'ตั๋วคุม' || selectedOrders.every(o => o.truckPlate === 'ตั๋วคุม' || o.soPrefix === 'AI');
@@ -507,12 +709,13 @@ export function TripSummaryModal({
       const targetPlate = isControlTicketTrip ? 'ตั๋วคุม' : (isNoTruckTrip ? null : serverPlate);
       const targetPickup = (isControlTicketTrip || isNoTruckTrip)
         ? (tripPickupDueDate || bangkokDate())
-        : tripPickupDueDate;
+        : (tripPickupDueDate || null);
 
       const res = await confirmTrip(effectiveTripId, {
         confirmedOrderIds: selectedOrders.map(o => o.id!),
         transRegistration: targetPlate,
         pickupDueDate: targetPickup,
+        allowMissingPickupDate: allowMissingPickupDate || undefined,
         expectedRevision: tripRevision || 1,
         idempotencyKey: idempotencyKeyRef.current,
       });
@@ -552,11 +755,13 @@ export function TripSummaryModal({
     if (data.expectedRevision) setTripRevision(data.expectedRevision);
     setTripPickupDueDate(data.deliveryDate);
     setServerPlate(data.truckPlate || '');
+    if (data.truckTypeId !== undefined) setWarehouseTruckTypeId(data.truckTypeId || '');
     setTripRemark(data.remark || '');
     setTripPreSling(!!data.pSling);
     const store = useTripStore.getState();
     if (Number(store.activeTrip?.tripId) === Number(data.tripId)) store.updateTrip(data);
     setIsEditTripOpen(false);
+    if (data.tripId) loadTripPlan(Number(data.tripId));
     if (onUpdate) onUpdate();
   };
 
@@ -571,14 +776,45 @@ export function TripSummaryModal({
       .finally(() => setLoadingTrucks(false));
   };
 
-  const applyTripTruckPlate = async (plateRaw: string) => {
+  const handleTripPickupDueChange = async (nextDateRaw: string) => {
+    const cleanDate = nextDateRaw ? nextDateRaw.slice(0, 10) : '';
+    setTripPickupDueDate(cleanDate);
+    const effectiveTripId = (trip as any)?.tripId || (trip?.orders[0] as any)?.tripId;
+    if (!effectiveTripId || !allEditable103 || savingPickupDate) return;
+    setSavingPickupDate(true);
+    try {
+      const loadInOrder = isLoadInOrderMode || trip!.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0));
+      const cleanPlate = (!serverPlate || ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(serverPlate.trim())) ? null : serverPlate.trim();
+      const res = await updateTrip(Number(effectiveTripId), {
+        transRegistration: cleanPlate,
+        pickupDueDate: cleanDate || null,
+        truckTypeId: warehouseTruckTypeId || capacityInfo?.truckTypeId || null,
+        pSling: tripPreSling,
+        loadInOrder,
+        remark: tripRemark,
+        expectedRevision: tripRevision,
+      });
+      if (res.documentRevision) setTripRevision(res.documentRevision);
+      const store = useTripStore.getState();
+      if (Number(store.activeTrip?.tripId) === Number(effectiveTripId)) {
+        store.updateTrip({ deliveryDate: cleanDate });
+      }
+      if (onUpdate) onUpdate();
+    } catch (err: any) {
+      await appAlert('บันทึกวันนัดรับสินค้าไม่สำเร็จ: ' + (err?.message || 'ข้อผิดพลาด'), 'error');
+    } finally {
+      setSavingPickupDate(false);
+    }
+  };
+
+  const applyTripTruckPlate = async (plateRaw: string, nextTruckTypeId?: string) => {
     if (!trip || savingTruck) return;
     const trimmed = plateRaw.trim();
     if (!trimmed) return;
     const cleanPlate = ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(trimmed) ? '' : trimmed;
     const effectiveTripId = (trip as any)?.tripId || (trip.orders[0] as any)?.tripId;
-    const deliveryDate = tripPickupDueDate || trip.orders.find(o => o.deliveryDate)?.deliveryDate?.split('T')[0] || bangkokDate();
-    const loadInOrder = trip.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0));
+    const resolvedTypeId = nextTruckTypeId !== undefined ? nextTruckTypeId : (warehouseTruckTypeId || capacityInfo?.truckTypeId || '');
+    const loadInOrder = isLoadInOrderMode || trip.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0));
 
     setSavingTruck(true);
     try {
@@ -587,7 +823,8 @@ export function TripSummaryModal({
       if (resolvedTripId) {
         const res = await updateTrip(resolvedTripId, {
           transRegistration: cleanPlate || null,
-          deliveryDate,
+          truckTypeId: resolvedTypeId || null,
+          pickupDueDate: tripPickupDueDate || null,
           pSling: tripPreSling,
           loadInOrder,
           remark: tripRemark,
@@ -598,7 +835,8 @@ export function TripSummaryModal({
         const orderIds = trip.orders.map(o => o.id!).filter(Boolean);
         const created = await createTrip({
           transRegistration: cleanPlate || null,
-          deliveryDate,
+          truckTypeId: resolvedTypeId || null,
+          deliveryDate: tripPickupDueDate || undefined,
           truckCapacityTon: 30,
           pSling: tripPreSling,
           remark: tripRemark,
@@ -611,13 +849,13 @@ export function TripSummaryModal({
 
       setTripRevision(nextRevision);
       setServerPlate(cleanPlate);
-      setTripPickupDueDate(deliveryDate);
+      if (resolvedTypeId) setWarehouseTruckTypeId(String(resolvedTypeId));
       const store = useTripStore.getState();
       if (resolvedTripId && (!store.activeTrip?.tripId || Number(store.activeTrip.tripId) === resolvedTripId)) {
         store.updateTrip({
           tripId: resolvedTripId,
           truckPlate: cleanPlate || undefined,
-          deliveryDate,
+          truckTypeId: resolvedTypeId || undefined,
         });
       }
       if (resolvedTripId) loadTripPlan(resolvedTripId);
@@ -631,23 +869,44 @@ export function TripSummaryModal({
     }
   };
 
+  const distinctTripCustCount = Array.from(
+    new Set(
+      trip.orders
+        .map(o => getCustomerGroupKey({
+          custId: o.custId,
+          custCode: o.custCode || serverCustCodeByOrderId[String(o.id ?? '')],
+          custName: o.custName,
+        }))
+        .filter(Boolean)
+    )
+  ).length;
+
   const allDraft = trip.orders.every(o => o.status === 'DRAFT');
+  const allEditable103 = trip.orders.length > 0 && trip.orders.every(o => isDirectEditable103(o));
   const effectiveQuoteDays = hasMaePuiInTrip ? Math.min(quoteDays, maePuiMaxDays) : quoteDays;
   // a bill unlocked for an edit reads DRAFT while the rest of its confirmed trip stays as it was
   const hasRelockableBill = !allDraft && trip.orders.some(o => o.status === 'DRAFT');
-  const allConfirmed = trip.orders.every(o => o.status === 'CONFIRMED');
-  const allPicking = trip.orders.length > 0 && trip.orders.every(o => ['PICKING', 'LOADED'].includes(o.status));
+  const pickingCandidates = trip.orders.filter(
+    o => o.id && !isControlTicketOrder(o) && ['CONFIRMED', 'PENDING_APPROVAL'].includes(o.status),
+  );
+  const loadingCandidates = trip.orders.filter(
+    o => o.id && !isControlTicketOrder(o) && o.status === 'PICKING',
+  );
+  const shipCandidates = trip.orders.filter(
+    o => o.id && !isControlTicketOrder(o) && o.status === 'LOADED',
+  );
+  const fallbackShipCandidates = shipCandidates.length > 0 ? shipCandidates : loadingCandidates;
   const canSubmitPlan = (!loadPlanStatus || loadPlanStatus === 'DRAFT') &&
     trip.orders.length > 0 &&
     trip.orders.every(o => ['CONFIRMED', 'PICKING', 'LOADED'].includes(o.status));
   const hasAnyUnlockRequest = trip.orders.some(o => unlockRequests.some(r => r.SoId === o.id));
   
-  // Checking if there are any non-draft bills that are NOT shipped/imported
-  const hasActionableBills = trip.orders.some(o => ['CONFIRMED', 'PICKING'].includes(o.status));
+  // Unlock requests are only needed after leaving 103 (picking / 104+)
+  const hasActionableBills = trip.orders.some(o => !isDirectEditable103(o) && ['CONFIRMED', 'PICKING'].includes(o.status));
 
   return (
     <>
-      <div className="fixed inset-0 bg-black/50 z-50 flex items-end sm:items-center justify-center sm:p-4 animate-in fade-in duration-200" onClick={onClose} data-testid="trip-summary-modal">
+      <div className="fixed inset-0 bg-black/50 z-50 flex items-end sm:items-center justify-center sm:p-4 animate-in fade-in duration-200" onClick={handleRequestClose} data-testid="trip-summary-modal">
         <div className="bg-[#F1EFE8] w-full h-[90vh] sm:w-[96vw] sm:h-[96vh] sm:rounded-2xl flex flex-col overflow-hidden shadow-2xl animate-in slide-in-from-bottom-4 sm:slide-in-from-bottom-0 sm:zoom-in-95" onClick={e => e.stopPropagation()}>
           
           <div className="flex items-center justify-between px-4 py-3 sm:px-6 sm:py-4 border-b border-blue-800 bg-[#0C447C] text-white shrink-0">
@@ -657,10 +916,10 @@ export function TripSummaryModal({
                 เที่ยวรถ {trip.tripCode ? `[${trip.tripCode}]` : ''} · {serverPlate || 'ยังไม่ระบุรถ'}
               </h2>
               <p className="text-xs sm:text-sm text-blue-200 mt-0.5 sm:mt-1">
-                ลูกค้า {Array.from(new Set(trip.orders.map(o => String(o.custId || '')).filter(Boolean))).length} ราย · รวมบิล {trip.orders.length} ใบ (สินค้ารวม {trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : l.qtyTon), 0), 0).toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน)
+                ลูกค้า {distinctTripCustCount} ราย · รวมบิล {trip.orders.length} ใบ (น้ำหนักบรรทุกจริง {physicalCargoTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน{controlTicketTon > 0 ? ` · ซื้อตั๋วคุมล่วงหน้า ${controlTicketTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน (ไม่นับน้ำหนักรถ)` : ''})
               </p>
             </div>
-            <button onClick={onClose} data-testid="btn-close-trip-summary" className="text-white/80 hover:text-white rounded-full p-2 hover:bg-white/10 transition-colors">
+            <button onClick={handleRequestClose} disabled={busy || savingTruckType} data-testid="btn-close-trip-summary" className="text-white/80 hover:text-white rounded-full p-2 hover:bg-white/10 transition-colors disabled:opacity-50">
               <X size={20} className="sm:w-6 sm:h-6" />
             </button>
           </div>
@@ -677,15 +936,15 @@ export function TripSummaryModal({
                     <div>
                       <div className="font-bold text-lg text-gray-900">{serverPlate || 'ยังไม่ระบุรถ'}</div>
                       <div className="text-xs text-gray-500 font-medium mt-0.5">
-                        ลูกค้า {Array.from(new Set(trip.orders.map(o => String(o.custId || '')).filter(Boolean))).length} ราย · บิล {trip.orders.length} ใบ
+                        ลูกค้า {distinctTripCustCount} ราย · บิล {trip.orders.length} ใบ
                       </div>
                     </div>
                   </div>
                   {/* Edit Trip Metadata */}
                   <button
-                    disabled={busy || isQuoteLocked || !tripLoaded}
+                    disabled={busy || isQuoteLocked || !tripLoaded || !allEditable103}
                     onClick={() => setIsEditTripOpen(true)}
-                    title={isQuoteLocked ? 'ต้องยืนยันหรือยกเลิกใบเสนอราคาก่อน' : undefined}
+                    title={isQuoteLocked ? 'ต้องยืนยันหรือยกเลิกใบเสนอราคาก่อน' : !allEditable103 ? 'แก้ไขได้เฉพาะเที่ยวรถที่ยังเป็นเอกสาร 103' : undefined}
                     className="px-3 py-1.5 rounded-lg border border-gray-200 text-gray-600 bg-white hover:bg-gray-50 text-xs font-bold transition-colors flex items-center gap-1.5 shadow-sm disabled:opacity-50 disabled:hover:bg-white"
                   >
                     <Edit size={12} /> แก้ไขข้อมูลเที่ยวรถ
@@ -698,18 +957,28 @@ export function TripSummaryModal({
                   </div>
                 </div>
 
-                {allDraft && (
+                {allEditable103 && (
                   <div className="flex flex-col gap-1.5 bg-blue-50/70 p-3 rounded-xl border border-blue-100 mt-2">
                     <label className="text-xs font-bold text-[#0C447C] flex items-center justify-between">
                       <span className="flex items-center gap-1.5">
                         <Clock size={13} className="text-[#0C447C]" /> วันนัดรับสินค้าของเที่ยว (Trip Pickup)
                       </span>
-                      <span className="text-[10px] text-blue-600 font-normal">แยกจากกำหนดรับของในบิล</span>
+                      {tripPickupDueDate && (
+                        <button
+                          type="button"
+                          disabled={busy || savingPickupDate || !tripLoaded}
+                          onClick={() => handleTripPickupDueChange('')}
+                          className="text-[11px] font-semibold text-gray-500 hover:text-red-600 underline disabled:opacity-40"
+                        >
+                          ล้าง
+                        </button>
+                      )}
                     </label>
                     <ThaiDatePicker
                       value={tripPickupDueDate}
-                      onChange={setTripPickupDueDate}
-                      disabled={busy}
+                      onChange={handleTripPickupDueChange}
+                      min={bangkokDate()}
+                      disabled={busy || savingPickupDate}
                       className="w-full text-xs font-bold border border-blue-200 rounded-lg px-2.5 py-1.5 focus:ring-2 focus:ring-[#0C447C] bg-white text-gray-800"
                     />
                   </div>
@@ -722,9 +991,15 @@ export function TripSummaryModal({
                     <span className="text-[#0C447C]">฿{trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.qtyTon * l.pricePerTon), 0), 0).toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
                   </div>
                   <div className="text-[11px] text-gray-500 flex justify-between">
-                    <span>น้ำหนักสินค้ารวม:</span>
-                    <span className="font-semibold text-gray-700">{trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : l.qtyTon), 0), 0).toFixed(2)} ตัน</span>
+                    <span>น้ำหนักบรรทุกจริง (ไม่รวมตั๋วคุมล่วงหน้า):</span>
+                    <span className="font-semibold text-gray-700">{physicalCargoTon.toFixed(2)} ตัน</span>
                   </div>
+                  {controlTicketTon > 0 && (
+                    <div className="text-[11px] text-purple-700 flex justify-between">
+                      <span>ซื้อตั๋วคุมล่วงหน้า (ไม่นับน้ำหนักรถ):</span>
+                      <span className="font-semibold">{controlTicketTon.toFixed(2)} ตัน</span>
+                    </div>
+                  )}
                   {trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? l.qtyTon : 0), 0), 0) > 0 && (
                     <div className="text-[11px] text-pink-600 flex justify-between">
                       <span>น้ำหนักของแถม:</span>
@@ -739,8 +1014,8 @@ export function TripSummaryModal({
                         <span>฿{trip.orders.filter(o => o.id != null && selectedSoIds.has(o.id)).reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.qtyTon * l.pricePerTon), 0), 0).toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
                       </div>
                       <div className="text-[11px] text-emerald-600 flex justify-between">
-                        <span>น้ำหนักสินค้าที่เลือก:</span>
-                        <span className="font-semibold">{trip.orders.filter(o => o.id != null && selectedSoIds.has(o.id)).reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : l.qtyTon), 0), 0).toFixed(2)} ตัน</span>
+                        <span>น้ำหนักบรรทุกจริงที่เลือก:</span>
+                        <span className="font-semibold">{trip.orders.filter(o => o.id != null && selectedSoIds.has(o.id) && !isControlTicketOrder(o)).reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0), 0).toFixed(2)} ตัน</span>
                       </div>
                     </div>
                   )}
@@ -775,7 +1050,7 @@ export function TripSummaryModal({
                         const latestApp = selectionMatchesServer ? multiCustApproval?.latestApproval : null;
                         const canDecideMultiCust =
                           ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'].includes(String(currentUser?.role || '')) &&
-                          (['ADMIN', 'C_LEVEL'].includes(String(currentUser?.role || '')) || Number(latestApp?.requestedBy) !== Number(currentUser?.id));
+                          (['MANAGER', 'ADMIN', 'C_LEVEL'].includes(String(currentUser?.role || '')) || Number(latestApp?.requestedBy) !== Number(currentUser?.id));
                         const isRequester = !!latestApp && Number(latestApp.requestedBy) === Number(currentUser?.id);
                         const boxStyle =
                           effectiveMultiCustStatus === 'APPROVED'
@@ -995,26 +1270,58 @@ export function TripSummaryModal({
                         </div>
                       )}
                       {/* picking is the warehouse's job: the server allows WAREHOUSE / ADMIN / C_LEVEL (sales and counter saw the button and got 403) */}
-                      {allConfirmed && ['WAREHOUSE', 'ADMIN', 'C_LEVEL'].includes(String(currentUser?.role || '')) && (
+                      {pickingCandidates.length > 0 && ['WAREHOUSE', 'ADMIN', 'C_LEVEL'].includes(String(currentUser?.role || '')) && (
                         <button
                           disabled={busy}
-                          onClick={() => handleBulkAction(moveToPicking, `เริ่มรับสินค้า (Picking) ทั้งทริปใช่หรือไม่?`)}
+                          onClick={async () => {
+                            if (!await appConfirm(`เริ่มรับสินค้า / ออก 104 ทั้ง ${pickingCandidates.length} บิลในทริปใช่หรือไม่?`)) return;
+                            setBusy(true);
+                            try {
+                              await Promise.all(pickingCandidates.map(o => moveToPicking(o.id!)));
+                              if (onUpdate) onUpdate();
+                            } catch (e: any) {
+                              await appAlert('ทำรายการล้มเหลว: ' + (e?.message || 'เกิดข้อผิดพลาด'), 'error');
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
                           className="w-full py-2.5 sm:py-3 rounded-xl text-white text-sm sm:text-base font-bold shadow-sm disabled:opacity-50 flex items-center justify-center gap-2 transition-colors"
                           style={{ background: '#F59E0B' }}
                         >
-                          <Package size={18} /> เริ่มรับสินค้า (Picking) ทั้งทริป
+                          <Package size={18} /> เริ่มรับสินค้า / ออก 104 ({pickingCandidates.length} บิล)
+                        </button>
+                      )}
+                      {loadingCandidates.length > 0 && ['WAREHOUSE', 'ADMIN', 'C_LEVEL'].includes(String(currentUser?.role || '')) && (
+                        <button
+                          disabled={busy}
+                          onClick={async () => {
+                            if (!await appConfirm(`ยืนยันโหลดสินค้าทั้ง ${loadingCandidates.length} บิลในทริปใช่หรือไม่?`)) return;
+                            setBusy(true);
+                            try {
+                              await Promise.all(loadingCandidates.map(o => confirmLoading(Number(o.id!), [])));
+                              if (onUpdate) onUpdate();
+                            } catch (e: any) {
+                              await appAlert('ทำรายการล้มเหลว: ' + (e?.message || 'เกิดข้อผิดพลาด'), 'error');
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          className="w-full py-2.5 sm:py-3 rounded-xl text-white text-sm sm:text-base font-bold shadow-sm disabled:opacity-50 flex items-center justify-center gap-2 transition-colors"
+                          style={{ background: '#7C3AED' }}
+                        >
+                          <Package size={18} /> โหลดสินค้าทั้งทริป ({loadingCandidates.length} บิล)
                         </button>
                       )}
                       {/* shipping: the server allows WAREHOUSE / WEIGHBRIDGE / MANAGER / ADMIN / C_LEVEL (sales saw the button) */}
-                      {allPicking && ['WAREHOUSE', 'WEIGHBRIDGE', 'MANAGER', 'ADMIN', 'C_LEVEL'].includes(String(currentUser?.role || '')) && (
+                      {fallbackShipCandidates.length > 0 && ['WAREHOUSE', 'WEIGHBRIDGE', 'MANAGER', 'ADMIN', 'C_LEVEL'].includes(String(currentUser?.role || '')) && (
                         <button
                           data-testid="btn-trip-ship"
                           disabled={busy}
-                          onClick={() => setShipModalConfig({ isOpen: true, soIds: trip.orders.filter(o => o.id && String(o.id) !== 'undefined').map(o => o.id!) })}
+                          onClick={() => setShipModalConfig({ isOpen: true, soIds: fallbackShipCandidates.map(o => o.id!) })}
                           className="w-full py-2.5 sm:py-3 rounded-xl text-white text-sm sm:text-base font-bold shadow-sm disabled:opacity-50 flex items-center justify-center gap-2 transition-colors"
                           style={{ background: '#059669' }}
                         >
-                          <Truck size={18} /> ส่งออก + สร้างไฟล์ WINSpeed
+                          <Truck size={18} /> {shipCandidates.length > 0 ? 'ส่งออกจากตาชั่ง + สร้างไฟล์ WINSpeed' : 'ส่งออก + สร้างไฟล์ WINSpeed'}
                         </button>
                       )}
                     </div>
@@ -1071,20 +1378,51 @@ export function TripSummaryModal({
           </div>
 
           {/* Right Content Pane */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-[#F1EFE8] space-y-6">
+          <div className="flex-1 overflow-y-auto p-3 sm:p-5 bg-[#F1EFE8] space-y-4">
             
-            {/* Load Plan & Warehouse Acknowledgement Section (SO-07) */}
-            <section className="bg-white p-4 sm:p-5 rounded-2xl border border-gray-200 shadow-sm space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
-                <div className="flex items-center gap-2">
-                  <Truck size={20} className="text-[#0C447C]" />
-                  <h3 className="font-bold text-gray-800 text-base sm:text-lg">
+            {/* Unified Compact Load Plan, Item Summary & Warehouse Acknowledgement Section (SO-07) */}
+            <section className="bg-white p-3 sm:p-4 rounded-2xl border border-gray-200 shadow-sm space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Truck size={18} className="text-[#0C447C] shrink-0" />
+                  <h3 className="font-bold text-gray-800 text-sm sm:text-base">
                     แผนการจัดของขึ้นรถ & การรับทราบของฝ่ายคลัง
                   </h3>
+                  <label
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-bold px-2 py-0.5 rounded-lg border cursor-pointer transition-colors ${
+                      isLoadInOrderMode
+                        ? 'bg-blue-50 text-[#0C447C] border-blue-200'
+                        : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                    }`}
+                    title="เปิดเพื่อจัดลำดับโหลดสินค้าขึ้นรถตามรายการของแต่ละบิลในทริปนี้"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isLoadInOrderMode}
+                      disabled={busy || isQuoteLocked}
+                      onChange={e => {
+                        setIsLoadInOrderMode(e.target.checked);
+                        if (e.target.checked) setLoadSequenceDirty(true);
+                      }}
+                      className="w-3.5 h-3.5 rounded text-[#0C447C] focus:ring-[#0C447C]"
+                    />
+                    <span>ขึ้นของตามลำดับ</span>
+                  </label>
+                  {isLoadInOrderMode && loadSequenceDirty && (
+                    <button
+                      type="button"
+                      data-testid="btn-save-inline-load-sequence"
+                      disabled={busy || savingTruckType}
+                      onClick={() => { void handleSaveInlineLoadSequence(false); }}
+                      className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-[#0C447C] text-white hover:bg-blue-900 flex items-center gap-1 shadow-xs disabled:opacity-50"
+                    >
+                      <Check size={12} /> บันทึกลำดับขึ้นของ
+                    </button>
+                  )}
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs text-gray-500 font-mono">Revision {loadPlanRevision}</span>
-                  <span className={`text-xs px-2.5 py-1 rounded-full font-bold border ${
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[11px] text-gray-500 font-mono">Revision {loadPlanRevision}</span>
+                  <span className={`text-[11px] px-2 py-0.5 rounded-full font-bold border ${
                     loadPlanStatus === 'WAREHOUSE_ACK'
                       ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
                       : loadPlanStatus === 'SALE_CONFIRMED'
@@ -1123,9 +1461,9 @@ export function TripSummaryModal({
                           setBusy(false);
                         }
                       }}
-                      className="px-2.5 py-1 rounded-lg text-xs font-bold bg-[#0C447C] text-white hover:bg-[#082E54] flex items-center gap-1 shadow-sm"
+                      className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-[#0C447C] text-white hover:bg-[#082E54] flex items-center gap-1 shadow-xs"
                     >
-                      <Send size={13} /> ส่งแผนโหลดให้คลัง
+                      <Send size={12} /> ส่งแผนโหลดให้คลัง
                     </button>
                   )}
                 </div>
@@ -1133,19 +1471,19 @@ export function TripSummaryModal({
 
               {/* Re-acknowledgement alert banner */}
               {loadPlanStatus === 'SALE_CONFIRMED' && (
-                <div data-testid="load-plan-reack-alert" className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-2.5 text-amber-900 text-xs">
-                  <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                <div data-testid="load-plan-reack-alert" className="px-3 py-2 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-2 text-amber-900 text-xs">
+                  <AlertTriangle size={15} className="text-amber-600 shrink-0 mt-0.5" />
                   <div>
                     <span className="font-bold">แผนจัดของถูกแก้ไขโดยฝ่ายขาย — ต้องให้ฝ่ายคลังรับทราบใหม่ (Revision {loadPlanRevision})</span>
-                    <p className="text-amber-700 mt-0.5">ฝ่ายคลังต้องตรวจสอบลำดับการขึ้นของและการแบ่งสัดส่วนแม่-ลูกก่อนเริ่มรับสินค้า</p>
+                    <p className="text-amber-700 text-[11px]">ฝ่ายคลังต้องตรวจสอบลำดับการขึ้นของและการแบ่งสัดส่วนแม่-ลูกก่อนเริ่มรับสินค้า</p>
                   </div>
                 </div>
               )}
 
-              {/* Capacity info banner & Warehouse Truck Type Confirmation */}
+              {/* Compact Capacity info banner & Warehouse Truck Type Confirmation */}
               {capacityInfo && (
-                <div className="flex flex-col gap-2 p-2.5 bg-blue-50/60 rounded-xl border border-blue-100 text-xs text-[#0C447C]">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-blue-50/60 rounded-xl border border-blue-100 text-xs text-[#0C447C]">
+                  <div className="flex flex-wrap items-center gap-2">
                     <div>
                       <span className="font-bold">พิกัดรถ: </span>
                       <span>{capacityInfo.truckTypeName || 'ยังไม่ระบุชนิดรถ'}</span>
@@ -1162,53 +1500,152 @@ export function TripSummaryModal({
                     </span>
                   </div>
 
-                  {capacityInfo.status !== 'VERIFIED' && isWarehouseOrElevated && (
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-blue-100">
-                      <div className="flex items-center gap-1.5 text-amber-800 font-semibold">
-                        <AlertTriangle size={14} className="shrink-0 text-amber-600" />
-                        <span>ฝ่ายขายยังไม่ได้ระบุชนิดรถ — กรุณาเลือกและยืนยันชนิดรถโดยงานคลังสินค้า:</span>
+                  {capacityInfo.status !== 'VERIFIED' && (allEditable103 || isWarehouseOrElevated) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex items-center gap-1 text-amber-800 font-semibold text-[11px]">
+                        <AlertTriangle size={13} className="shrink-0 text-amber-600" />
+                        <span>ยังไม่ได้ยืนยันชนิดรถ — เลือกชนิดรถตามพิกัดกฎหมาย (บันทึกอัตโนมัติ):</span>
                       </div>
                       <select
                         data-testid="warehouse-confirm-truck-type"
+                        disabled={busy || savingTruckType}
                         value={warehouseTruckTypeId}
-                        onChange={e => setWarehouseTruckTypeId(e.target.value)}
-                        className="border border-amber-300 rounded-lg px-2.5 py-1 text-xs font-bold bg-white text-gray-800 focus:border-[#0C447C] outline-none"
+                        onChange={e => { void handleInlineTruckTypeChange(e.target.value); }}
+                        className="border border-amber-300 rounded-lg px-2 py-1 text-xs font-bold bg-white text-gray-800 focus:border-[#0C447C] outline-none disabled:opacity-60"
                       >
-                        <option value="">-- เลือกชนิดรถเพื่อยืนยัน --</option>
+                        <option value="">-- เลือกชนิดรถ --</option>
                         {truckTypesList.map(t => (
                           <option key={t.Id} value={String(t.Id)}>
                             {t.Name} (แม่ {t.MaxWeightMain || 0}t{t.MaxWeightTrailer ? ` + ลูก ${t.MaxWeightTrailer}t` : ''})
                           </option>
                         ))}
                       </select>
+                      {savingTruckType && (
+                        <span className="text-[10px] font-semibold text-[#0C447C]">กำลังบันทึก...</span>
+                      )}
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Load plan table */}
-              {loadPlanLines.length > 0 && (
+              {/* Unified Compact Table of Load Plan & Item Summary */}
+              {displayPlanLines.length > 0 && (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs border border-gray-100 rounded-xl overflow-hidden">
                     <thead className="bg-gray-50 text-gray-600 font-bold border-b border-gray-200">
                       <tr>
-                        <th className="p-2 text-center w-12">ลำดับ</th>
-                        <th className="p-2">เอกสาร</th>
-                        <th className="p-2">สินค้า</th>
-                        <th className="p-2 text-right">ตัวแม่ (ตัน)</th>
-                        <th className="p-2 text-right">ตัวลูก (ตัน)</th>
-                        <th className="p-2 text-right">รวม (ตัน)</th>
+                        <th className="py-1.5 px-2 text-center w-20">ลำดับ</th>
+                        <th className="py-1.5 px-2">เอกสาร</th>
+                        <th className="py-1.5 px-2">สินค้า / รหัสสินค้า</th>
+                        <th className="py-1.5 px-2 text-right">ตัวแม่ (ตัน)</th>
+                        <th className="py-1.5 px-2 text-right">ตัวลูก (ตัน)</th>
+                        <th className="py-1.5 px-2 text-right">รวม (ตัน)</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
-                      {loadPlanLines.map((row, idx) => (
-                        <tr key={idx} className="hover:bg-gray-50/50">
-                          <td className="p-2 text-center font-mono font-bold text-gray-700">{row.step || row.loadSequence || idx + 1}</td>
-                          <td className="p-2 font-mono text-[#0C447C] font-semibold">{row.docuNo || `#${row.memberId}`}</td>
-                          <td className="p-2 text-gray-800 font-medium">{row.goodName}</td>
-                          <td className="p-2 text-right font-mono text-gray-700">{row.split?.masterQty != null ? Number(row.split.masterQty).toFixed(2) : '-'}</td>
-                          <td className="p-2 text-right font-mono text-gray-700">{row.split?.childQty != null ? Number(row.split.childQty).toFixed(2) : '-'}</td>
-                          <td className="p-2 text-right font-mono font-bold text-[#0C447C]">{row.isGiveaway ? `${row.qtyPiece} ชิ้น` : Number(row.qtyTon || 0).toFixed(2)}</td>
+                      {displayPlanLines.map((row, idx) => (
+                        <tr
+                          key={`${row.memberKind || 'ROW'}-${row.memberId}-${row.listNo || idx}`}
+                          draggable={isLoadInOrderMode && !busy && !isQuoteLocked}
+                          onDragStart={e => {
+                            if (!isLoadInOrderMode) return;
+                            setDraggedPlanIdx(idx);
+                            e.dataTransfer.effectAllowed = 'move';
+                          }}
+                          onDragOver={e => {
+                            if (isLoadInOrderMode) e.preventDefault();
+                          }}
+                          onDrop={e => {
+                            if (!isLoadInOrderMode) return;
+                            e.preventDefault();
+                            if (draggedPlanIdx !== null && draggedPlanIdx !== idx) {
+                              movePlanLine(draggedPlanIdx, idx);
+                            }
+                            setDraggedPlanIdx(null);
+                          }}
+                          className={`hover:bg-gray-50/70 transition-colors ${
+                            draggedPlanIdx === idx ? 'bg-blue-50/60 opacity-60' : row.isGiveaway ? 'bg-amber-50/30' : ''
+                          }`}
+                        >
+                          <td className="py-1.5 px-2 text-center font-mono font-bold text-gray-700">
+                            <div className="inline-flex items-center justify-center gap-1">
+                              {isLoadInOrderMode && (
+                                <GripVertical size={13} className="text-gray-400 cursor-grab active:cursor-grabbing shrink-0" />
+                              )}
+                              <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[11px] ${
+                                isLoadInOrderMode ? 'bg-blue-100 text-[#0C447C]' : 'text-gray-700'
+                              }`}>
+                                {idx + 1}
+                              </span>
+                              {isLoadInOrderMode && displayPlanLines.length > 1 && (
+                                <span className="inline-flex flex-col -my-1">
+                                  <button
+                                    type="button"
+                                    disabled={busy || idx === 0}
+                                    onClick={() => movePlanLine(idx, idx - 1)}
+                                    title="เลื่อนขึ้น"
+                                    className="text-gray-400 hover:text-[#0C447C] disabled:opacity-25 p-0.2"
+                                  >
+                                    <ArrowUp size={11} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy || idx === displayPlanLines.length - 1}
+                                    onClick={() => movePlanLine(idx, idx + 1)}
+                                    title="เลื่อนลง"
+                                    className="text-gray-400 hover:text-[#0C447C] disabled:opacity-25 p-0.2"
+                                  >
+                                    <ArrowDown size={11} />
+                                  </button>
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2 font-mono text-[#0C447C] font-semibold whitespace-nowrap">
+                            <span>{row.docuNo || `#${row.memberId}`}</span>
+                            {row.preSling && (
+                              <span className="ml-1 text-[9px] font-sans bg-emerald-50 text-emerald-700 border border-emerald-200 px-1 py-0.2 rounded font-bold">
+                                Pre-Sling
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-2 text-gray-800">
+                            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                              <span className="font-semibold text-gray-900">{row.goodName}</span>
+                              {row.goodCode && (
+                                <span className="text-[10px] font-mono text-gray-400">{row.goodCode}</span>
+                              )}
+                              {row.isGiveaway && (
+                                <span className="text-[9px] text-amber-700 font-bold bg-amber-100 px-1.5 py-0.2 rounded">
+                                  ของแถม
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap">
+                            {row.split?.masterQty != null ? Number(row.split.masterQty).toFixed(2) : '-'}
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap">
+                            {row.split?.childQty != null ? Number(row.split.childQty).toFixed(2) : '-'}
+                          </td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                            {row.isGiveaway ? (
+                              <span className="font-mono font-bold text-amber-700">
+                                {Number(row.qtyPiece || row.qtyBag || 0).toLocaleString()} ชิ้น
+                              </span>
+                            ) : (
+                              <div className="inline-flex items-baseline gap-1.5">
+                                <span className="font-mono font-bold text-[#0C447C]">
+                                  {Number(row.qtyTon || 0).toFixed(2)}
+                                </span>
+                                {row.qtyBag > 0 && (
+                                  <span className="text-[10px] text-gray-500 font-medium">
+                                    ({Number(row.qtyBag).toLocaleString()} กระสอบ)
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -1216,11 +1653,35 @@ export function TripSummaryModal({
                 </div>
               )}
 
-              {/* Action buttons for Warehouse */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="text-xs text-gray-500">
+              {/* Compact Summary & Warehouse Action Footer */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-gray-600">
+                  <span className="font-semibold text-gray-700">
+                    รวมต้องโหลด: <strong className="text-[#0C447C]">{sortedItems.filter(i => !i.isGiveaway).reduce((s, i) => s + i.qtyTon, 0).toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน</strong>
+                    {' '}({sortedItems.filter(i => !i.isGiveaway).reduce((s, i) => s + i.qtyBag, 0).toLocaleString()} กระสอบ)
+                  </span>
+                  {controlTicketTon > 0 && (
+                    <span className="text-[11px] px-2 py-0.5 rounded-md bg-purple-50 border border-purple-200 text-purple-800 font-semibold">
+                      ไม่รวมตั๋วคุมล่วงหน้า {controlTicketTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน
+                    </span>
+                  )}
+                  {sortedItems.length < displayPlanLines.length && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {sortedItems.map((item, i) => (
+                        <span
+                          key={i}
+                          className={`text-[10px] px-2 py-0.5 rounded-md border font-medium ${
+                            item.isGiveaway ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-gray-50 border-gray-200 text-gray-700'
+                          }`}
+                        >
+                          {item.goodName}: <strong>{item.qtyTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} {item.isGiveaway ? 'ชิ้น' : 'ตัน'}</strong>
+                          {!item.isGiveaway && item.qtyBag > 0 ? ` (${item.qtyBag.toLocaleString()} กระสอบ)` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {warehouseAckAt && (
-                    <span>คลังรับทราบล่าสุดเมื่อ: {formatThaiDate(warehouseAckAt, true)}</span>
+                    <span className="text-gray-500">คลังรับทราบล่าสุดเมื่อ: {formatThaiDate(warehouseAckAt, true)}</span>
                   )}
                 </div>
                 {isWarehouseOrElevated && loadPlanStatus === 'SALE_CONFIRMED' && (
@@ -1229,41 +1690,14 @@ export function TripSummaryModal({
                     data-testid="btn-warehouse-ack-loadplan"
                     disabled={busy}
                     onClick={handleWarehouseAck}
-                    className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 shadow-sm transition-colors disabled:opacity-50"
+                    className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-sm transition-colors disabled:opacity-50"
                   >
-                    <CheckCircle2 size={16} />
+                    <CheckCircle2 size={15} />
                     คลังรับทราบแผนจัดของ (Revision {loadPlanRevision})
                   </button>
                 )}
               </div>
             </section>
-
-            {/* Consolidated Summary */}
-            <section className="bg-white p-4 sm:p-5 rounded-2xl border border-gray-200 shadow-sm">
-              <h3 className="font-bold text-gray-800 mb-3 sm:mb-4 flex items-center gap-2 text-base sm:text-lg">
-                <Package size={20} className="text-[#0C447C]" /> สรุปสินค้าที่ต้องโหลดขึ้นรถ
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                {sortedItems.map((item, i) => (
-                  <div key={i} className={`p-2.5 sm:p-3 rounded-xl border flex items-center justify-between ${item.isGiveaway ? 'border-amber-200 bg-amber-50' : 'border-gray-200 bg-gray-50 hover:bg-white transition-colors'}`}>
-                    <div className="min-w-0 pr-2">
-                      <div className="font-bold text-sm text-gray-900 truncate" title={item.goodName}>{item.goodName}</div>
-                      {item.isGiveaway ? (
-                        <div className="text-[10px] text-amber-700 font-bold bg-amber-100 inline-block px-1.5 py-0.5 rounded mt-0.5">ของแถม</div>
-                      ) : (
-                        <div className="text-[10px] text-gray-500">{item.goodCode}</div>
-                      )}
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="font-bold text-[#0C447C] text-lg sm:text-xl leading-none">{item.qtyTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })}<span className="text-[11px] sm:text-xs text-gray-500 font-normal ml-1">{item.isGiveaway ? 'ชิ้น' : 'ตัน'}</span></div>
-                      {!item.isGiveaway && item.qtyBag > 0 && <div className="text-[10px] text-gray-500 mt-0.5 font-medium">{item.qtyBag.toLocaleString()} กระสอบ</div>}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            <div className="h-px bg-gray-200 w-full" />
 
             {/* Individual Bills */}
             <section>
@@ -1315,7 +1749,7 @@ export function TripSummaryModal({
                                 <button
                                   type="button"
                                   data-testid={`btn-bill-truck-picker-${order.id}`}
-                                  disabled={busy || savingTruck || isQuoteLocked || !tripLoaded || !allDraft}
+                                  disabled={busy || savingTruck || isQuoteLocked || !tripLoaded || !allEditable103}
                                   onClick={(e) => {
                                     e.preventDefault();
                                     e.stopPropagation();
@@ -1325,8 +1759,8 @@ export function TripSummaryModal({
                                   title={
                                     isQuoteLocked
                                       ? 'ต้องยืนยันหรือยกเลิกใบเสนอราคาก่อน'
-                                      : !allDraft
-                                        ? 'เปลี่ยนรถได้เฉพาะเที่ยวรถสถานะร่าง'
+                                      : !allEditable103
+                                        ? 'เปลี่ยนรถได้เฉพาะเอกสาร 103 ที่ยังไม่ออกใบสั่งขาย (104)'
                                         : 'เลือกรถที่ลูกค้ารายนี้เคยใช้ขนส่ง (หรือระบุคันใหม่)'
                                   }
                                 >
@@ -1356,17 +1790,12 @@ export function TripSummaryModal({
 
                         <div className="space-y-1 mb-2 text-xs">
                           <div className="text-gray-600 font-medium truncate" title={order.custName}>
-                            ลูกค้า: <span className="font-semibold text-gray-800">{order.custId ? `[${order.custId}] ` : ''}{order.custName || '-'}</span>
+                            ลูกค้า: <span className="font-semibold text-gray-800">{(order.custCode || serverCustCodeByOrderId[String(order.id ?? '')] || order.custId) ? `[${order.custCode || serverCustCodeByOrderId[String(order.id ?? '')] || order.custId}] ` : ''}{order.custName || '-'}</span>
                           </div>
                           <div className="flex flex-wrap items-center gap-x-4 text-[11px] text-gray-500">
                             <div>
                               เครดิต: <span className="font-semibold text-gray-700">{(order as any).creditDays != null ? `${(order as any).creditDays} วัน` : '-'}</span>
                             </div>
-                            {order.deliveryDate && (
-                              <div>
-                                กำหนดรับ: <span className="font-semibold text-gray-700">{formatThaiDate(order.deliveryDate)}</span>
-                              </div>
-                            )}
                           </div>
                         </div>
                         
@@ -1395,8 +1824,8 @@ export function TripSummaryModal({
                           )}
                         </div>
 
-                        {/* Actions */}
-                        {order.status === 'DRAFT' && !isQuoteLocked && (
+                        {/* Actions: Direct edit & cancel for any DocuType 103 bill (DRAFT, PENDING_APPROVAL, CONFIRMED before 104) */}
+                        {isDirectEditable103(order) && !isQuoteLocked && (
                           <div className="flex gap-2 mt-auto pt-2 border-t border-gray-100">
                             <button
                               disabled={busy || !can('so.cancel')}
@@ -1454,21 +1883,25 @@ export function TripSummaryModal({
         }}
       />
 
-      <RequestActionModal
-        isOpen={requestModalConfig.isOpen}
-        actionType={requestModalConfig.type}
-        wfRef={trip.orders.map(o => o.wfRef).join(', ')}
-        onClose={() => setRequestModalConfig({ isOpen: false, type: 'EDIT' })}
-        onSubmit={(reason, type) => {
-          doAction(async () => {
-            // Apply request to ALL actionable bills in the trip
-            const actionableOrders = trip.orders.filter(o => ['CONFIRMED', 'PICKING'].includes(o.status));
-            await Promise.all(actionableOrders.map(o => createUnlockRequest(o.id!, reason, type)));
-            await appAlert(`ส่งคำขอ${type === 'EDIT' ? 'แก้ไข' : 'ยกเลิก'}ทั้งทริปแล้ว รออนุมัติจากหัวหน้างาน`, 'success');
-            setRequestModalConfig({ isOpen: false, type: 'EDIT' });
-          });
-        }}
-      />
+      {(() => {
+        const actionableOrders = trip.orders.filter(o => !isDirectEditable103(o) && ['CONFIRMED', 'PICKING', 'LOADED', 'IMPORTED'].includes(o.status) && o.id);
+        const firstOrder = actionableOrders[0] || null;
+        return (
+          <EditRequestModal
+            isOpen={requestModalConfig.isOpen && Boolean(firstOrder)}
+            soid={firstOrder?.id ?? null}
+            extraSoids={actionableOrders.slice(1).map(o => o.id!)}
+            wfRef={trip.orders.map(o => o.wfRef).join(', ')}
+            deliveryNo={firstOrder?.deliveryNo}
+            initialType={requestModalConfig.type}
+            onClose={() => setRequestModalConfig({ isOpen: false, type: 'EDIT' })}
+            onSubmitted={async (res) => {
+              await appAlert(res.message, 'success');
+              onUpdate?.();
+            }}
+          />
+        );
+      })()}
 
       <TripSetupModal
         isOpen={isEditTripOpen}
@@ -1478,10 +1911,13 @@ export function TripSummaryModal({
           orderIds: (trip.tripId || trip.orders[0]?.tripId) ? undefined : trip.orders.map(o => o.id!).filter(Boolean),
           expectedRevision: tripRevision,
           truckPlate: serverPlate,
+          truckTypeId: warehouseTruckTypeId || capacityInfo?.truckTypeId || '',
           deliveryDate: tripPickupDueDate,
+          pickupDueDate: tripPickupDueDate || null,
           pSling: tripPreSling,
           loadInOrder: trip.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0)),
-          remark: tripRemark
+          remark: tripRemark,
+          customerIds: Array.from(new Set(trip.orders.map(o => String(o.custId || '')).filter(Boolean))),
         }}
         onConfirm={handleEditTripMetadata}
       />
@@ -1527,7 +1963,9 @@ export function TripSummaryModal({
         }}
       />
 
-      {truckPickerOrder && (
+      {truckPickerOrder && (() => {
+        const pickerCustCode = truckPickerOrder.custCode || serverCustCodeByOrderId[String(truckPickerOrder.id ?? '')] || truckPickerOrder.custId;
+        return (
         <div
           className="fixed inset-0 bg-black/50 z-[60] flex items-center justify-center p-4 backdrop-blur-xs"
           onClick={() => { if (!savingTruck) setTruckPickerOrder(null); }}
@@ -1540,7 +1978,7 @@ export function TripSummaryModal({
               <div className="flex items-center gap-2">
                 <Truck className="w-5 h-5 text-[#0C447C]" />
                 <h3 className="font-bold text-[#0C447C] text-sm">
-                  เลือกรถขนส่งสำหรับลูกค้า [{truckPickerOrder.custId}]
+                  เลือกรถขนส่งสำหรับลูกค้า [{pickerCustCode}]
                 </h3>
               </div>
               <button
@@ -1563,6 +2001,30 @@ export function TripSummaryModal({
                 </div>
               )}
 
+              <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5 font-medium">
+                <AlertTriangle size={13} className="shrink-0 text-amber-600" />
+                <span>การเปลี่ยนรถจะมีผลกับบิลทุกใบในเที่ยวรถนี้ทันที</span>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-700 mb-1">
+                  ชนิดรถขนส่ง (ระบุถ้าทราบ)
+                </label>
+                <select
+                  value={warehouseTruckTypeId}
+                  disabled={savingTruck}
+                  onChange={e => setWarehouseTruckTypeId(e.target.value)}
+                  className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-semibold bg-white focus:border-[#0C447C] outline-none"
+                >
+                  <option value="">-- ยังไม่ระบุชนิดรถ (รอคลังยืนยัน) --</option>
+                  {truckTypesList.map(t => (
+                    <option key={t.Id} value={String(t.Id)}>
+                      {t.Name} (แม่ {t.MaxWeightMain || 0} ตัน{t.MaxWeightTrailer ? ` + ลูก ${t.MaxWeightTrailer} ตัน` : ''})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div>
                 <label className="block text-xs font-bold text-gray-700 mb-1">
                   ระบุทะเบียนรถคันใหม่
@@ -1576,7 +2038,7 @@ export function TripSummaryModal({
                     onChange={e => setNewTruckPlateInput(e.target.value)}
                     onKeyDown={e => {
                       if (e.key === 'Enter' && newTruckPlateInput.trim()) {
-                        applyTripTruckPlate(newTruckPlateInput.trim());
+                        applyTripTruckPlate(newTruckPlateInput.trim(), warehouseTruckTypeId);
                       }
                     }}
                     className="flex-1 border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-bold focus:border-[#0C447C] outline-none"
@@ -1584,7 +2046,7 @@ export function TripSummaryModal({
                   <button
                     type="button"
                     disabled={savingTruck || !newTruckPlateInput.trim()}
-                    onClick={() => applyTripTruckPlate(newTruckPlateInput.trim())}
+                    onClick={() => applyTripTruckPlate(newTruckPlateInput.trim(), warehouseTruckTypeId)}
                     className="px-3 py-1.5 bg-[#0C447C] text-white text-xs font-bold rounded-lg hover:bg-blue-900 disabled:opacity-40 cursor-pointer"
                   >
                     {savingTruck ? 'กำลังบันทึก...' : 'ใช้คันนี้'}
@@ -1611,7 +2073,7 @@ export function TripSummaryModal({
                           key={plate}
                           type="button"
                           disabled={savingTruck}
-                          onClick={() => applyTripTruckPlate(plate)}
+                          onClick={() => applyTripTruckPlate(plate, warehouseTruckTypeId)}
                           className={`w-full text-left px-3 py-2 rounded-xl border flex items-center justify-between transition-colors group cursor-pointer disabled:opacity-40 ${
                             isCurrent
                               ? 'border-[#0C447C] bg-blue-50'
@@ -1650,7 +2112,8 @@ export function TripSummaryModal({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </>
   );
 }

@@ -1,16 +1,27 @@
 import { useState } from 'react';
-import { Truck, Package, Unlock, ListOrdered, Scale, User, FileText, CalendarDays, Camera, FileImage, X } from 'lucide-react';
+import { Truck, Package, Unlock, ListOrdered, Scale, User, FileText, CalendarDays, Camera, FileImage, X, PauseOctagon, Bell } from 'lucide-react';
 import { moveToPicking, confirmLoading, shipSO, unlockSO,
-         fetchWeighCandidatesForSO, type WeighCandidate } from '../../services/api';
+         fetchWeighCandidatesForSO, type WeighCandidate, type EditRequestRow } from '../../services/api';
 import type { SalesOrder } from '../../types';
 import { AlertDialog } from '../ui/AlertDialog';
 import { VisualTruckLoader } from './VisualTruckLoader';
 import { SO_STATUS_META } from '../../constants/soStatus';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
-import { appPrompt } from '../ui/AppAlert';
+import { appAlert, appPrompt } from '../ui/AppAlert';
 import { giveawayPieces } from '../../utils/giveaway';
+import { formatThaiDate } from '../../utils/date';
 
-export const PickingQueue = ({ orders, onUpdate, mode }: { orders: SalesOrder[]; onUpdate: () => void, mode: 'LOADING' | 'SCALE' }) => {
+export const PickingQueue = ({
+  orders,
+  onUpdate,
+  mode,
+  editRequestsBySoid = {},
+}: {
+  orders: SalesOrder[];
+  onUpdate: () => void;
+  mode: 'LOADING' | 'SCALE';
+  editRequestsBySoid?: Record<string, EditRequestRow[]>;
+}) => {
   const [busy, setBusy] = useState<number | null>(null);
   
   // Modal states
@@ -126,15 +137,19 @@ export const PickingQueue = ({ orders, onUpdate, mode }: { orders: SalesOrder[];
         const totalTon = productLines.reduce((s, l) => s + (Number(l.qtyTon) || 0), 0);
         const isBusy = busy === orderId;
         const statusMeta = SO_STATUS_META[order.status];
-        const dateText = (order.deliveryDate || order.requestedAt || order.createdAt || '').slice(0, 10);
+        const dateText = formatThaiDate(order.deliveryDate || order.requestedAt || order.createdAt);
         const plateText = order.noTruckRequired ? 'ไม่ต้องระบุรถ' : (order.truckPlate || 'ไม่ระบุรถ');
         const visibleLines = productLines.slice(0, 4);
         const moreLines = Math.max(productLines.length - visibleLines.length, 0);
-        const cardTone = order.status === 'PICKING'
-          ? 'border-emerald-200 bg-emerald-50/40'
-          : order.status === 'LOADED'
-            ? 'border-blue-200 bg-blue-50/40'
-            : 'border-amber-200 bg-white';
+        const activeReqs = editRequestsBySoid[String(order.id)] || [];
+        const hasHoldReq = activeReqs.some(r => Boolean(r.holdTruck));
+        const cardTone = hasHoldReq
+          ? 'border-red-400 bg-red-50/40 ring-2 ring-red-200'
+          : order.status === 'PICKING'
+            ? 'border-emerald-200 bg-emerald-50/40'
+            : order.status === 'LOADED'
+              ? 'border-blue-200 bg-blue-50/40'
+              : 'border-amber-200 bg-white';
 
         return (
           <div key={order.id || order.wfRef} data-testid={`store-order-${order.id}`} className={`rounded-xl border p-3 sm:p-4 shadow-sm flex flex-col gap-3 ${cardTone}`}>
@@ -144,6 +159,16 @@ export const PickingQueue = ({ orders, onUpdate, mode }: { orders: SalesOrder[];
                   <span className={`text-[10px] px-2 py-0.5 rounded-full border font-bold ${statusMeta?.badgeClass || 'bg-gray-50 text-gray-600 border-gray-100'}`}>
                     {statusMeta?.label || order.status}
                   </span>
+                  {order.deliveryNo && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full border border-emerald-300 bg-emerald-50 text-emerald-800 font-mono font-bold">
+                      104: {order.deliveryNo}
+                    </span>
+                  )}
+                  {order.aiNo && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full border border-blue-200 bg-blue-50 text-[#0C447C] font-mono font-bold">
+                      {order.aiNo}
+                    </span>
+                  )}
                   {dateText && (
                     <span className="inline-flex items-center gap-1 text-[11px] text-gray-500">
                       <CalendarDays size={12} /> {dateText}
@@ -192,6 +217,36 @@ export const PickingQueue = ({ orders, onUpdate, mode }: { orders: SalesOrder[];
             </div>
 
             <div className="rounded-lg border border-gray-100 bg-white p-2.5 flex-1">
+              {activeReqs.length > 0 && (
+                <div className="mb-2.5 space-y-1.5">
+                  {activeReqs.map(reqRow => (
+                    <div
+                      key={String(reqRow.id)}
+                      className={`rounded-lg border p-2 text-xs ${
+                        reqRow.holdTruck
+                          ? 'border-red-300 bg-red-50 text-red-900'
+                          : 'border-amber-200 bg-amber-50 text-amber-900'
+                      }`}
+                    >
+                      <div className="font-bold flex items-center gap-1.5">
+                        {reqRow.holdTruck ? (
+                          <PauseOctagon size={13} className="text-red-600 shrink-0" />
+                        ) : (
+                          <Bell size={13} className="text-amber-600 shrink-0" />
+                        )}
+                        <span>
+                          {reqRow.holdTruck ? 'HOLD การโหลดสินค้า' : 'แจ้งเตือน (ไม่ต้อง Hold รถ)'} ·{' '}
+                          {reqRow.requestType === 'CANCEL' ? 'ขอยกเลิก' : 'ขอแก้ไข'}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[11px]">
+                        เหตุผล: {reqRow.reasonText || reqRow.reasonCode}
+                        {reqRow.reasonDetail ? ` — ${reqRow.reasonDetail}` : ''}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="mb-2 flex items-center justify-between">
                 <div className="inline-flex items-center gap-1.5 text-xs font-bold text-gray-700">
                   <Package size={14} /> รายการสินค้า
@@ -229,7 +284,17 @@ export const PickingQueue = ({ orders, onUpdate, mode }: { orders: SalesOrder[];
               {mode === 'LOADING' && order.status === 'CONFIRMED' && (
                 <button
                   disabled={isBusy}
-                  onClick={() => doAction(orderId, () => moveToPicking(orderId))}
+                  onClick={() =>
+                    doAction(orderId, async () => {
+                      const res = await moveToPicking(orderId);
+                      if (res.deliveryNo) {
+                        await appAlert(
+                          `เริ่มรับสินค้าเรียบร้อย — ออก AI: ${res.aiNo || '-'} และใบสั่งขาย (104): ${res.deliveryNo} สำหรับ TruckScale แล้ว`,
+                          'success'
+                        );
+                      }
+                    })
+                  }
                   className="flex-1 py-2 rounded-lg text-white text-xs font-semibold disabled:opacity-50"
                   style={{ background: '#F59E0B' }}
                 >
@@ -240,12 +305,13 @@ export const PickingQueue = ({ orders, onUpdate, mode }: { orders: SalesOrder[];
               {mode === 'LOADING' && order.status === 'PICKING' && (
                 <>
                   <button
-                    disabled={isBusy}
+                    disabled={isBusy || hasHoldReq}
                     onClick={() => setSequenceOrder(order)}
+                    title={hasHoldReq ? 'หยุดโหลดสินค้าชั่วคราวตามคำขอ HOLD จากฝ่ายขาย' : undefined}
                     className="flex-1 py-2 rounded-lg text-white text-xs font-semibold disabled:opacity-50 flex items-center justify-center gap-1"
-                    style={{ background: '#059669' }}
+                    style={{ background: hasHoldReq ? '#DC2626' : '#059669' }}
                   >
-                    <ListOrdered size={13} /> จัดลำดับ & ยืนยันโหลด
+                    <ListOrdered size={13} /> {hasHoldReq ? 'หยุดโหลดชั่วคราว (HOLD)' : 'จัดลำดับ & ยืนยันโหลด'}
                   </button>
                   <button
                     disabled={isBusy}
@@ -500,7 +566,7 @@ export const PickingQueue = ({ orders, onUpdate, mode }: { orders: SalesOrder[];
                     ) : tsCandidates.map(c => (
                       <button key={c.Id} onClick={() => pickTs(c)} className="w-full text-left px-3 py-2 hover:bg-blue-50/50 text-xs flex items-center justify-between">
                         <span>
-                          <b className="font-mono">{c.MoveBill || `#${c.Id}`}</b> · {c.DateOut || '-'}
+                          <b className="font-mono">{c.MoveBill || `#${c.Id}`}</b> · {c.DateOut ? formatThaiDate(c.DateOut, true) : '-'}
                           <span className="ml-1 text-gray-400">{c.StatusText}</span>
                         </span>
                         <span className="text-[#0C447C] font-bold">{Number(c.WeightNet ?? 0).toLocaleString()} กก.</span>

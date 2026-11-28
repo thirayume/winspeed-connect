@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { X, Search, Ticket, AlertCircle, CheckCircle, RefreshCw, Shield, ArrowRight, UserCheck, Clock, Ban } from 'lucide-react';
 import { apiFetch } from '../../services/api';
+import { formatThaiDate } from '../../utils/date';
 
 export interface CouponItem {
   couponId: number;
@@ -317,7 +318,7 @@ export const CouponPickerModal: React.FC<CouponPickerModalProps> = ({
                       {expiryDate && (
                         <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 mt-1.5">
                           <span>วันหมดอายุ:</span>
-                          <span className="font-semibold text-slate-700">{expiryDate}</span>
+                          <span className="font-semibold text-slate-700">{formatThaiDate(expiryDate)}</span>
                           <span className="text-[11px] text-slate-400">({expirySourceLabel})</span>
                           {expired ? (
                             <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold bg-red-100 text-red-800 border border-red-200">
@@ -390,19 +391,19 @@ export const CouponPickerModal: React.FC<CouponPickerModalProps> = ({
               </div>
 
               <div className="flex items-center gap-3 w-full sm:w-auto">
-                <div className="relative flex-1 sm:w-44">
+                <div className="flex items-center flex-1 sm:w-52 rounded-lg border border-slate-300 bg-white focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-200 overflow-hidden">
                   <input
                     type="number"
                     step="0.01"
                     min="0.01"
                     max={selectedCoupon.availableQty}
-                    placeholder={`ระบุตัน (สูงสุด ${selectedCoupon.availableQty})`}
+                    placeholder={`สูงสุด ${selectedCoupon.availableQty}`}
                     value={reserveAmount}
                     onChange={(e) => setReserveAmount(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white py-2 px-3 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-200 font-medium text-right"
+                    className="w-full min-w-0 bg-transparent py-2 pl-3 pr-2 text-sm font-medium text-right focus:outline-none"
                     data-testid="input-reserve-amount"
                   />
-                  <span className="absolute right-8 top-2 text-xs text-slate-400">ตัน</span>
+                  <span className="shrink-0 bg-slate-50 border-l border-slate-200 px-2.5 py-2 text-xs font-semibold text-slate-500 select-none">ตัน</span>
                 </div>
 
                 <button

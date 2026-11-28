@@ -32,6 +32,8 @@ const INCIDENT_TYPES = Object.freeze({
   BOOKING_CHANGED_IN_WINSPEED: { label: 'ใบสั่งจองจาก Sale-App ถูกแก้สินค้า ราคา หรือจำนวนใน WinSpeed', severity: 'HIGH' },
   // Owner, 22 Nov 2026: a Rebate ticket line is the ticket's goods at price 0; its 103 and 104 must stay that way.
   REBATE_TICKET_DOCUMENT_MISMATCH: { label: 'บรรทัดตั๋ว Rebate ไม่ตรงกับเอกสาร WinSpeed (ยังไม่ตัดตั๋วเป็นที่สุด)', severity: 'HIGH' },
+  // Owner, 27 Nov 2026: confirming a trip/bill without specifying a pickup date is warned and recorded as a rule incident.
+  CONFIRM_WITHOUT_PICKUP_DATE: { label: 'ยืนยันบิล/เที่ยวรถโดยไม่กำหนดวันนัดรับสินค้า', severity: 'WARN' },
 });
 
 const INSERT_INCIDENT_SQL = `

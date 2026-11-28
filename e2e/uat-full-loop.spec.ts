@@ -88,7 +88,7 @@ test.describe.serial('UAT Full Loop E2E', () => {
     await page.getByPlaceholder('ค้นหา SO, ลูกค้า, ทะเบียนรถ...').fill(sharedWfRef);
     const adminCard = page.getByTestId(`paper-card-${sharedSoId}`);
     await expect(adminCard).toContainText('ตรวจแล้ว', { timeout: 15_000 });
-    await adminCard.getByRole('button', { name: 'ยืนยันเป็นรอจัดส่ง', exact: true }).click();
+    await adminCard.getByRole('button', { name: 'ยืนยัน / ออกใบจอง (103)', exact: true }).click();
 
     const confirmed = await waitForOrderStatus(page, sharedWfRef, 'CONFIRMED');
     sharedSoId = confirmed.id;

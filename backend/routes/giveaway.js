@@ -524,7 +524,7 @@ router.get('/items', async (req, res) => {
                ELSE 'OTHER'
              END AS ItemType,
              g.GoodCode,
-             g.StockQty,
+             COALESCE(st.RealStockQty, g.StockQty, 0) AS StockQty,
              g.RemaQty,
              ISNULL(gx.BagPerTon, 20) AS BagPerTon,
              ISNULL(gx.WeightKgPerBag, 50.0) AS WeightKgPerBag,
@@ -533,6 +533,13 @@ router.get('/items', async (req, res) => {
              ISNULL(g.Inactive, 'A') AS Inactive
       FROM dbo.EMGood g WITH (NOLOCK)
       LEFT JOIN wf.GoodExtra gx WITH (NOLOCK) ON gx.GoodId = g.GoodID
+      LEFT JOIN (
+        SELECT d.GoodID,
+               CAST(SUM(CAST(d.StockFlag AS INT) * ISNULL(d.GoodStockQty, 0)) AS DECIMAL(18,2)) AS RealStockQty
+        FROM dbo.ICStockDetail d WITH (NOLOCK)
+        WHERE d.GoodID IN (SELECT GoodID FROM dbo.EMGood WITH (NOLOCK) WHERE GoodGroupID = 1005)
+        GROUP BY d.GoodID
+      ) st ON st.GoodID = g.GoodID
       LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = COALESCE(g.SaleGoodUnitID, g.MainGoodUnitID)
       WHERE g.GoodGroupID = 1005
         ${inactiveFilter}

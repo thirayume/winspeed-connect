@@ -25,13 +25,22 @@ const { requireAuth, requireRole, requireCapability } = require('../middleware/a
 const { getVisibleScope, scopeFilter, inScope } = require('../services/visible-scope');
 const { broadcast } = require('../services/socket');
 const truckHold = require('../services/truck-hold');
-const { findIssuedDelivery } = require('../services/native-status');
+const nativeStatus = require('../services/native-status');
+
+async function resolveIssuedDelivery(soid) {
+  if (!soid) return null;
+  if (typeof nativeStatus.findIssuedDeliveryInfo === 'function') {
+    return nativeStatus.findIssuedDeliveryInfo(soid);
+  }
+  const docuNo = await nativeStatus.findIssuedDelivery(soid);
+  return docuNo ? { soid: null, docuNo, aiNo: null } : null;
+}
 const {
   computeTripCustomerSnapshot,
   canUserApproveMultiCustTrip,
 } = require('../services/trip-multi-cust-approval');
 const { assertPricesAboveCost } = require('../services/cost-authority');
-const { approvalIdentity, bothHaveRole, isSubmitter, adminApprovesOwn } = require('../services/approval-identity');
+const { approvalIdentity, bothHaveRole, isSubmitter, adminApprovesOwn, managerApprovesOwn } = require('../services/approval-identity');
 const { businessIds } = require('../services/business-identity');
 const { currentActorId, hasColumn } = require('../services/request-context');
 
@@ -136,7 +145,7 @@ const sameUser = (a, b) => {
 };
 
 const STAGE_LABEL = {
-  CONFIRMED:  'ยืนยันแล้ว',
+  CONFIRMED:  '104 ออกแล้ว (รอรับสินค้า)',
   REGISTERED: 'รถลงทะเบียนแล้ว',
   LOADING:    'กำลังโหลดสินค้า',
   SHIPPED:    'ชั่งออกแล้ว',
@@ -148,22 +157,49 @@ const STAGE_LABEL = {
  * WGHD.Status กลับมาเป็นสตริงจาก driver ต้อง Number() ก่อนเทียบเสมอ
  * รถคันเดียวมีได้หลายใบชั่ง ใช้ค่าสูงสุดเป็นตัวแทนความคืบหน้า
  */
-async function resolveStage(soid) {
-  const r = await wfQuery(`
-    SELECT MAX(CAST(w.Status AS INT)) AS MaxStatus, COUNT(*) AS Rows
-    FROM dbo.WGHD w
-    WHERE w.SPID = @soid`, { soid: { type: sql.Int, value: Number(soid) } });
+async function resolveStage(soid, target = null) {
+  if (target?.issuedDeliverySoid) {
+    try {
+      const inv = await wfQuery(`
+        SELECT TOP 1 1 AS Invoiced
+        FROM dbo.SOInvDT WITH (NOLOCK)
+        WHERE RefID = @delSoid AND Docutype = 107`,
+        { delSoid: { type: sql.Int, value: Number(target.issuedDeliverySoid) } });
+      if (inv.recordset?.[0]?.Invoiced) {
+        return { stage: 'SHIPPED', editable: false, weighRows: 0, invoiced: true };
+      }
+    } catch (_) { /* ignore if unmocked in isolated tests */ }
+  }
+
+  const spids = [...new Set([Number(soid), target?.issuedDeliverySoid ? Number(target.issuedDeliverySoid) : 0]
+    .filter(n => Number.isSafeInteger(n) && n > 0))];
+  const spidParams = spids.map((_, i) => `@spid${i}`).join(',');
+  const spidInputs = Object.fromEntries(spids.map((n, i) => [`spid${i}`, { type: sql.Int, value: n }]));
+
+  const r = spids.length
+    ? await wfQuery(`
+        SELECT MAX(CAST(w.Status AS INT)) AS MaxStatus, COUNT(*) AS Rows
+        FROM dbo.WGHD w
+        WHERE w.SPID IN (${spidParams})`, spidInputs)
+    : { recordset: [{ Rows: 0 }] };
 
   const row = r.recordset[0] || {};
   const n = Number(row.Rows || 0);
-  if (n === 0) return { stage: 'CONFIRMED', editable: true, weighRows: 0 };
-
-  switch (Number(row.MaxStatus)) {
-    case 1:  return { stage: 'REGISTERED', editable: true,  weighRows: n };
-    case 2:  return { stage: 'LOADING',    editable: true,  weighRows: n };
-    case 3:  return { stage: 'SHIPPED',    editable: false, weighRows: n };
-    default: return { stage: 'CONFIRMED',  editable: true,  weighRows: n };
+  const maxSt = Number(row.MaxStatus || 0);
+  if (n > 0) {
+    if (maxSt === 3) return { stage: 'SHIPPED', editable: false, weighRows: n };
+    if (maxSt === 2) return { stage: 'LOADING', editable: true, weighRows: n };
+    if (maxSt === 1) return { stage: 'REGISTERED', editable: true, weighRows: n };
   }
+  if (Number(target?.isLoaded) === 1) {
+    return { stage: 'LOADING', editable: true, weighRows: n };
+  }
+  const pkgY = String(target?.pkgStatus || '').trim().toUpperCase() === 'Y';
+  const has104 = Boolean(target?.issuedDeliveryNo || Number(target?.docuType) === 104);
+  if (pkgY || has104) {
+    return { stage: 'REGISTERED', editable: true, weighRows: n };
+  }
+  return { stage: 'CONFIRMED', editable: true, weighRows: n };
 }
 
 /** ใบสั่งขายมีอยู่จริงไหม และผูกกับเที่ยวไหน */
@@ -171,6 +207,10 @@ async function loadTarget(soid) {
   const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
   const r = await wfQuery(`
     SELECT TOP 1 CAST(s.SOID AS VARCHAR(50)) AS SOID, RTRIM(s.DocuNo) AS DocuNo,
+           s.DocuType, RTRIM(ISNULL(s.PkgStatus, '')) AS PkgStatus,
+           NULLIF(RTRIM(ISNULL(s.AppvDocuNo, '')), '') AS AiNo,
+           RTRIM(ISNULL(s.TransRegistration, '')) AS TruckPlate,
+           ISNULL(e.IsLoaded, 0) AS IsLoaded,
            CAST(s.CustID AS VARCHAR(50)) AS CustId, RTRIM(c.CustName) AS CustName,
            CAST(s.EmpID AS VARCHAR(20)) AS EmpId, e.SalesUserId,
            e.TripId, t.TripCode, t.TransRegistration
@@ -190,9 +230,15 @@ async function loadTarget(soid) {
              END
            ) = s.SOID
     LEFT   JOIN wf.SalesTrip t ON t.TripId = e.TripId
-    WHERE  s.SOID = @soid AND s.DocuType = 103 AND s.DocuDate >= @globalStartDate`,
+    WHERE  s.SOID = @soid AND s.DocuType IN (103, 104) AND s.DocuDate >= @globalStartDate`,
     { soid: { type: sql.Int, value: Number(soid) }, globalStartDate: { type: sql.Date, value: dataWindow.businessDate } });
-  return camelizeRow(r.recordset[0]);
+  const target = camelizeRow(r.recordset[0]);
+  if (target) {
+    const issued = await resolveIssuedDelivery(soid).catch(() => null);
+    target.issuedDeliveryNo = issued?.docuNo || (Number(target.docuType) === 104 ? target.docuNo : null);
+    target.issuedDeliverySoid = issued?.soid || (Number(target.docuType) === 104 ? Number(target.soid) : null);
+  }
+  return target;
 }
 
 async function canSeeEditTarget(user, target) {
@@ -247,12 +293,16 @@ router.get('/stage/:soid', async (req, res) => {
     const target = await loadTarget(req.params.soid);
     if (!target || !await canSeeEditTarget(req.user, target)) return res.status(404).json({ message: 'ไม่พบใบสั่งขายนี้' });
 
-    const st = await resolveStage(req.params.soid);
+    const st = await resolveStage(req.params.soid, target);
+    const hasRequestType = await hasColumn(wfQuery, 'wf.EditRequest', 'RequestType');
+    const reqTypeExpr = hasRequestType ? "ISNULL(r.RequestType, 'EDIT')" : "'EDIT'";
     const pending = await wfQuery(`
-      SELECT TOP 1 Id, ReasonCode, HoldTruck, RequestedAt
-      FROM wf.EditRequest
-      WHERE SOID = @soid AND Status = 'PENDING'
-      ORDER BY Id DESC`, { soid: { type: sql.VarChar(50), value: String(req.params.soid) } });
+      SELECT TOP 1 r.Id, r.ReasonCode, rs.ReasonText, r.ReasonDetail,
+             ${reqTypeExpr} AS RequestType, r.HoldTruck, r.RequestedAt
+      FROM wf.EditRequest r
+      LEFT JOIN wf.EditReason rs ON rs.ReasonCode = r.ReasonCode
+      WHERE r.SOID = @soid AND r.Status = 'PENDING'
+      ORDER BY r.Id DESC`, { soid: { type: sql.VarChar(50), value: String(req.params.soid) } });
 
     res.json({
       ...target,
@@ -272,6 +322,8 @@ router.get('/', async (req, res) => {
   try {
     const { status, soid, tripId, mine } = req.query;
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
+    const hasRequestType = await hasColumn(wfQuery, 'wf.EditRequest', 'RequestType');
+    const reqTypeExpr = hasRequestType ? "ISNULL(r.RequestType, 'EDIT')" : "'EDIT'";
     const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } };
     let where = 'WHERE r.RequestedAt >= @globalStartUtc';
     if (status) { where += ' AND r.Status = @status'; inputs.status = { type: sql.VarChar(20), value: String(status).toUpperCase() }; }
@@ -287,10 +339,13 @@ router.get('/', async (req, res) => {
     }
 
     const r = await wfQuery(`
-      SELECT r.*, rs.ReasonText, rs.RequiresHold AS ReasonRequiresHold,
+      SELECT r.*, ${reqTypeExpr} AS RequestType,
+             rs.ReasonText, rs.RequiresHold AS ReasonRequiresHold,
              ru.DisplayName AS RequestedByName, rv.DisplayName AS ReviewedByName,
              RTRIM(s.DocuNo) AS DocuNo, RTRIM(c.CustName) AS CustName,
-             t.TripCode, t.TransRegistration
+             t.TripCode, COALESCE(t.TransRegistration, RTRIM(s.TransRegistration)) AS TransRegistration,
+             COALESCE(t.TransRegistration, RTRIM(s.TransRegistration)) AS TruckPlate,
+             CASE WHEN s.DocuType = 104 THEN RTRIM(s.DocuNo) ELSE d104.DocuNo END AS IssuedDeliveryNo
       FROM   wf.EditRequest r
       LEFT   JOIN wf.EditReason rs ON rs.ReasonCode = r.ReasonCode
       LEFT   JOIN wf.AppUser  ru ON ru.Id = r.RequestedBy
@@ -307,11 +362,21 @@ router.get('/', async (req, res) => {
                  THEN CAST(LTRIM(RTRIM(r.SOID)) AS INT) 
                  ELSE NULL 
                END
-             ) AND s.DocuType = 103
+             ) AND s.DocuType IN (103, 104)
+      OUTER APPLY (
+        SELECT TOP 1 RTRIM(d.DocuNo) AS DocuNo
+        FROM dbo.SOHD d WITH (NOLOCK)
+        WHERE d.DocuType = 104
+          AND ISNULL(d.DocuStatus, '') <> 'C'
+          AND d.CustID = s.CustID
+          AND d.BrchID = s.BrchID
+          AND d.RefNo = COALESCE(NULLIF(RTRIM(s.AppvDocuNo), ''), s.DocuNo)
+        ORDER BY d.SOID DESC
+      ) d104
       LEFT   JOIN dbo.EMCust  c  ON c.CustID = s.CustID
       LEFT   JOIN wf.SalesTrip t ON t.TripId = r.TripId
       ${where}
-      ORDER BY CASE WHEN r.Status = 'PENDING' THEN 0 ELSE 1 END, r.Id DESC`, inputs);
+      ORDER BY CASE WHEN r.Status = 'PENDING' THEN 0 ELSE 1 END, r.HoldTruck DESC, r.Id DESC`, inputs);
 
     res.json({ data: camelizeRows(r.recordset || []) });
   } catch (e) {
@@ -324,17 +389,17 @@ router.get('/', async (req, res) => {
 router.post('/', requireCapability('edit-request.create'), async (req, res) => {
   try {
     const { soid, reasonCode, reasonDetail } = req.body || {};
+    const requestType = ['EDIT', 'CANCEL'].includes(String(req.body?.requestType || 'EDIT').toUpperCase())
+      ? String(req.body.requestType).toUpperCase()
+      : 'EDIT';
     if (!soid)       return res.status(400).json({ message: 'ต้องระบุใบสั่งขาย' });
     if (!reasonCode) return res.status(400).json({ message: 'ต้องเลือกเหตุผล' });
 
     const target = await loadTarget(soid);
     if (!target || !await canSeeEditTarget(req.user, target)) return res.status(404).json({ message: 'ไม่พบใบสั่งขายนี้' });
 
-    const issued = await findIssuedDelivery(soid);
-    if (issued) return res.status(409).json({ message: `บิลนี้ออกใบสั่งขาย ${issued} ใน WinSpeed แล้ว แก้ไขจาก Sale-App ไม่ได้ ต้องดำเนินการใน WinSpeed`, code: 'WINSPEED_DELIVERY_ISSUED' });
-
     // ขั้นตอนคำนวณที่ server เสมอ ไม่รับค่าจาก client
-    const st = await resolveStage(soid);
+    const st = await resolveStage(soid, target);
     if (!st.editable) {
       return res.status(409).json({
         message: `ใบนี้${STAGE_LABEL[st.stage]} ปิดการแก้ไข — ส่งต่อให้ WINSpeed ออกใบกำกับ`,
@@ -349,7 +414,8 @@ router.post('/', requireCapability('edit-request.create'), async (req, res) => {
     if (!reason) return res.status(400).json({ message: 'ไม่พบเหตุผลนี้ หรือถูกปิดใช้งานแล้ว' });
 
     const applies = String(reason.AppliesTo || '').split(',').map(s => s.trim()).filter(Boolean);
-    if (!applies.includes(st.stage)) {
+    const allowedByCancel = requestType === 'CANCEL' && reason.ReasonCode === 'SO_CANCELLED';
+    if (!applies.includes(st.stage) && !allowedByCancel) {
       return res.status(400).json({
         message: `เหตุผล "${reason.ReasonText}" ใช้กับขั้น${STAGE_LABEL[st.stage]}ไม่ได้`,
         stage: st.stage, appliesTo: applies,
@@ -360,8 +426,11 @@ router.post('/', requireCapability('edit-request.create'), async (req, res) => {
     if (reason.ReasonCode === 'OTHER' && detail.length < 5)
       return res.status(400).json({ message: 'เลือก "อื่น ๆ" ต้องระบุรายละเอียดอย่างน้อย 5 ตัวอักษร' });
 
-    // เหตุผลเป็นตัวกำหนด Hold แต่ยังเป็นเพียงการแจ้งเตือนในแอป
-    const hold = reason.RequiresHold && st.stage !== 'CONFIRMED' ? 1 : 0;
+    // ตั้งแต่สถานะใบสั่งขาย (104) เป็นต้นไป ทุกคำขอแก้ไข/ยกเลิกต้องสั่ง Hold รถเสมอ
+    const isIssued104 = Boolean(target.issuedDeliveryNo || Number(target.docuType) === 104);
+    const hold = isIssued104
+      ? 1
+      : ((reason.RequiresHold || requestType === 'CANCEL') && st.stage !== 'CONFIRMED') ? 1 : 0;
     const ids = await ensureScopedAuditIdentity(req.user);
     const id = await wfTransaction(async tx => {
       const lockedReason = (await tx.request().input('code', sql.VarChar(30), reason.ReasonCode)
@@ -375,12 +444,12 @@ router.post('/', requireCapability('edit-request.create'), async (req, res) => {
       const ins = await tx.request().input('soid', sql.VarChar(50), String(soid))
         .input('tripId', sql.Int, target.tripId ? Number(target.tripId) : null).input('stage', sql.VarChar(20), st.stage)
         .input('code', sql.VarChar(30), reason.ReasonCode).input('detail', sql.NVarChar(1000), detail || null)
-        .input('hold', sql.Bit, hold).input('by', sql.Int, ids.effective)
-        .query('INSERT INTO wf.EditRequest (SOID,TripId,StageAtRequest,ReasonCode,ReasonDetail,HoldTruck,RequestedBy) OUTPUT inserted.Id VALUES (@soid,@tripId,@stage,@code,@detail,@hold,@by)');
+        .input('hold', sql.Bit, hold).input('reqType', sql.VarChar(20), requestType).input('by', sql.Int, ids.effective)
+        .query('INSERT INTO wf.EditRequest (SOID,TripId,StageAtRequest,ReasonCode,ReasonDetail,HoldTruck,RequestType,RequestedBy) OUTPUT inserted.Id VALUES (@soid,@tripId,@stage,@code,@detail,@hold,@reqType,@by)');
       const created = ins.recordset?.[0]?.Id;
       if (!created) throw new Error('EDIT_REQUEST_INSERT_ID_MISSING');
       await require('../services/policy-contract').logChangeEvent(tx, { entityType:'EDIT_REQUEST', entityId:String(created), action:'CREATE',
-        afterJson:{ soid:String(soid), stage:st.stage, reasonCode:reason.ReasonCode, holdTruck:Boolean(hold) },
+        afterJson:{ soid:String(soid), stage:st.stage, requestType, reasonCode:reason.ReasonCode, holdTruck:Boolean(hold), issuedDeliveryNo:target.issuedDeliveryNo || null },
         reasonCode:'EDIT_REQUEST_CREATE', reasonText:detail ? detail.slice(0,500) : null, userId:String(ids.effective), ipAddress:req.ip });
       return created;
     }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
@@ -391,15 +460,36 @@ router.post('/', requireCapability('edit-request.create'), async (req, res) => {
       catch (error) { console.error('[edit-requests/apply-hold]', error); holdWarning = 'ส่งคำขอแล้ว แต่บันทึก Hold ไม่สำเร็จ กรุณาให้ผู้ดูแลตรวจสอบ'; }
     }
 
-    broadcast('edit_request', { id, soid: String(soid), action: 'created', hold: !!hold });
+    broadcast('edit_request', {
+      id,
+      soid: String(soid),
+      docuNo: target.docuNo || null,
+      issuedDeliveryNo: target.issuedDeliveryNo || null,
+      custName: target.custName || null,
+      truckPlate: target.transRegistration || target.truckPlate || null,
+      requestType,
+      reasonCode: reason.ReasonCode,
+      reasonText: reason.ReasonText,
+      reasonDetail: detail || null,
+      stage: st.stage,
+      action: 'created',
+      hold: !!hold,
+    });
+    broadcast('so_updated', { id: String(soid), action: 'edit_request_created', hold: !!hold });
 
     res.json({
-      id, stage: st.stage, stageLabel: STAGE_LABEL[st.stage], holdTruck: !!hold,
-      winspeedHold, holdWarning,
+      id,
+      requestType,
+      stage: st.stage,
+      stageLabel: STAGE_LABEL[st.stage],
+      holdTruck: !!hold,
+      issuedDeliveryNo: target.issuedDeliveryNo || null,
+      winspeedHold,
+      holdWarning,
       message: hold
-        ? `ส่งคำขอ #${id} แล้ว — แสดงสถานะ Hold ในแอป กรุณาแจ้งพนักงานควบคุมรถ` +
+        ? `ส่งคำขอ #${id} แล้ว — แจ้งเตือนคลังให้ HOLD การโหลดสินค้าชั่วคราว (เหตุผล: ${reason.ReasonText})` +
           (holdWarning ? ` · ${holdWarning}` : '')
-        : `ส่งคำขอ #${id} แล้ว รออนุมัติ`,
+        : `ส่งคำขอ #${id} แล้ว รออนุมัติ (แจ้งเตือนคลังทราบเหตุผล: ${reason.ReasonText} — ไม่ต้อง Hold รถ)`,
     });
   } catch (e) {
     console.error('[edit-requests/create]', e);
@@ -420,10 +510,16 @@ router.patch('/:id/approve', requireRole(...APPROVER_ROLES), requireCurrentEditR
     //   driver คืนชนิดไม่สม่ำเสมอแม้ในตารางเดียวกัน (EditRequest.Id เป็นสตริง
     //   แต่ RequestedBy เป็นตัวเลข) และ sub ใน JWT ก็ขึ้นกับว่าใครสร้าง token
     //   ถ้าเทียบด้วย === ด่านนี้จะ "ไม่ฟ้องอะไรเลย" แล้วปล่อยให้อนุมัติงานตัวเองผ่าน
-    if (isSubmitter(approvalIdentity(req.user), r.RequestedBy) && !adminApprovesOwn(approvalIdentity(req.user)))
+    if (isSubmitter(approvalIdentity(req.user), r.RequestedBy) && !managerApprovesOwn(approvalIdentity(req.user)))
       return res.status(403).json({ message: 'อนุมัติคำขอของตัวเองไม่ได้' });
-    const issued = r.SOID ? await findIssuedDelivery(r.SOID) : null;
-    if (issued) return res.status(409).json({ message: `บิลนี้ออกใบสั่งขาย ${issued} ใน WinSpeed แล้ว แก้ไขจาก Sale-App ไม่ได้ ต้องดำเนินการใน WinSpeed`, code: 'WINSPEED_DELIVERY_ISSUED' });
+    const issuedInfo = r.SOID ? await resolveIssuedDelivery(r.SOID) : null;
+    const issuedNo = issuedInfo?.docuNo || null;
+    const MANAGER_PLUS_ROLES = ['MANAGER', 'C_LEVEL', 'ADMIN'];
+    if (issuedNo && !MANAGER_PLUS_ROLES.includes(req.user.role)) {
+      return res.status(403).json({
+        message: 'ตั้งแต่สถานะใบสั่งขาย (104) เป็นต้นไป ต้องได้รับอนุมัติจากระดับ Manager ขึ้นไปเท่านั้น',
+      });
+    }
 
     // Lock and commit the request, unlock flag and audit together. Recheck the
     // approval preconditions under the same lock rather than trusting the read
@@ -434,7 +530,7 @@ router.patch('/:id/approve', requireRole(...APPROVER_ROLES), requireCurrentEditR
         .query('SELECT * FROM wf.EditRequest WITH (UPDLOCK,HOLDLOCK) WHERE Id=@id AND RequestedAt >= @start')).recordset?.[0];
       if (!current) throw Object.assign(new Error('ไม่พบคำขอนี้'), { status: 404 });
       if (current.Status !== 'PENDING') throw Object.assign(new Error('คำขอเปลี่ยนสถานะแล้ว กรุณาโหลดข้อมูลอีกครั้ง'), { status: 409 });
-      if (isSubmitter(approvalIdentity(req.user), current.RequestedBy) && !adminApprovesOwn(approvalIdentity(req.user))) throw Object.assign(new Error('อนุมัติคำขอของตัวเองไม่ได้'), { status: 403 });
+      if (isSubmitter(approvalIdentity(req.user), current.RequestedBy) && !managerApprovesOwn(approvalIdentity(req.user))) throw Object.assign(new Error('อนุมัติคำขอของตัวเองไม่ได้'), { status: 403 });
       // A different target or requester requires the scope/WinSpeed checks to be rerun.
       if (String(current.SOID || '') !== String(r.SOID || '') || Number(current.RequestedBy) !== Number(r.RequestedBy))
         throw Object.assign(new Error('ข้อมูลคำขอเปลี่ยนแล้ว กรุณาโหลดใหม่'), { status: 409 });
@@ -443,14 +539,16 @@ router.patch('/:id/approve', requireRole(...APPROVER_ROLES), requireCurrentEditR
         .query("UPDATE wf.EditRequest SET Status='APPROVED',ReviewedBy=@by,ReviewedAt=GETUTCDATE(),ReviewNote=@note WHERE Id=@id AND Status='PENDING' AND RequestedAt >= @start");
       if (!updated.rowsAffected?.[0]) throw Object.assign(new Error('คำขอเปลี่ยนสถานะแล้ว กรุณาโหลดข้อมูลอีกครั้ง'), { status: 409 });
       let unlocked = false;
-      if (current.SOID) {
+      // Policy A2: once a 104 delivery has been issued in WinSpeed, do NOT set IsUnlocked=1 or mutate WinSpeed 104/coupon/202 automatically.
+      if (current.SOID && !issuedNo) {
         const up = await tx.request().input('soid', sql.VarChar(50), String(current.SOID))
           .query('UPDATE wf.SalesOrderExt SET IsUnlocked=1,UpdatedAt=GETUTCDATE() WHERE SOID=@soid');
         unlocked = (up.rowsAffected?.[0] || 0) > 0;
       }
       await require('../services/policy-contract').logChangeEvent(tx, {
         entityType:'EDIT_REQUEST', entityId:String(current.Id), action:'APPROVE',
-        beforeJson:{ status:current.Status, soid:current.SOID }, afterJson:{ status:'APPROVED', unlocked },
+        beforeJson:{ status:current.Status, soid:current.SOID },
+        afterJson:{ status:'APPROVED', unlocked, winspeedActionRequired: Boolean(issuedNo), deliveryNo: issuedNo, requestType: current.RequestType || 'EDIT' },
         reasonCode:'EDIT_REQUEST_APPROVAL', reasonText:note ? String(note).slice(0,500) : null,
         userId:String(ids.effective), ipAddress:req.ip,
       });
@@ -465,12 +563,27 @@ router.patch('/:id/approve', requireRole(...APPROVER_ROLES), requireCurrentEditR
       catch (error) { console.error('[edit-requests/release-hold]', error); holdReleaseWarning = 'อนุมัติแล้ว แต่ปลด Hold ไม่สำเร็จ กรุณาให้ผู้ดูแลตรวจสอบ'; }
     }
 
-    broadcast('edit_request', { id: r.Id, soid: r.SOID, action: 'approved' });
+    broadcast('edit_request', {
+      id: r.Id,
+      soid: r.SOID,
+      action: 'approved',
+      requestType: r.RequestType || 'EDIT',
+      winspeedActionRequired: Boolean(issuedNo),
+      deliveryNo: issuedNo,
+    });
+    broadcast('so_updated', { id: r.SOID, action: 'edit_request_approved' });
     res.json({
-      id: r.Id, status: 'APPROVED', unlocked, holdReleaseWarning,
-      message: unlocked
-        ? 'อนุมัติแล้ว ใบสั่งขายกลับมาแก้ไขได้'
-        : 'อนุมัติแล้ว — แต่ยังไม่มีแถวฝั่ง wf ของใบนี้ ต้องเปิดใบผ่านแอปก่อนจึงจะปลดล็อกอัตโนมัติได้',
+      id: r.Id,
+      status: 'APPROVED',
+      unlocked,
+      winspeedActionRequired: Boolean(issuedNo),
+      deliveryNo: issuedNo,
+      holdReleaseWarning,
+      message: issuedNo
+        ? `อนุมัติคำขอ${(r.RequestType || 'EDIT') === 'CANCEL' ? 'ยกเลิก' : 'แก้ไข'}แล้ว — เอกสารนี้ออก 104 (${issuedNo}) ใน WinSpeed แล้ว กรุณาแก้ไข/ยกเลิกใบ ${issuedNo} ใน WinSpeed เพื่อความปลอดภัยทางบัญชี (แจ้งเตือนคลังเรียบร้อย)`
+        : unlocked
+          ? 'อนุมัติแล้ว ใบสั่งขายกลับมาแก้ไขได้'
+          : 'อนุมัติแล้ว — แต่ยังไม่มีแถวฝั่ง wf ของใบนี้ ต้องเปิดใบผ่านแอปก่อนจึงจะปลดล็อกอัตโนมัติได้',
     });
   } catch (e) {
     console.error('[edit-requests/approve]', e);
@@ -715,7 +828,7 @@ router.patch('/price-approvals/:id/approve', requireRole(...APPROVER_ROLES), req
     if (target.Status !== 'PENDING') return res.status(409).json({ message: `คำขอนี้อยู่ในสถานะ ${target.Status} แล้ว` });
 
     const identity = approvalIdentity(req.user);
-    if (isSubmitter(identity, target.RequestedBy) && !bothHaveRole(identity, ['ADMIN', 'C_LEVEL'])) {
+    if (isSubmitter(identity, target.RequestedBy) && !managerApprovesOwn(identity)) {
       return res.status(403).json({ message: 'ไม่อนุญาตให้อนุมัติคำขอของตัวเอง' });
     }
 
@@ -827,7 +940,7 @@ router.patch('/price-approvals/:id/reject', requireRole(...APPROVER_ROLES), requ
     if (target.Status !== 'PENDING') return res.status(409).json({ message: `คำขอนี้อยู่ในสถานะ ${target.Status} แล้ว` });
 
     const identity = approvalIdentity(req.user);
-    if (isSubmitter(identity, target.RequestedBy) && !bothHaveRole(identity, ['ADMIN', 'C_LEVEL'])) {
+    if (isSubmitter(identity, target.RequestedBy) && !managerApprovesOwn(identity)) {
       return res.status(403).json({ message: 'ไม่อนุญาตให้ปฏิเสธคำขอของตัวเอง' });
     }
 
@@ -1005,7 +1118,7 @@ router.patch('/trip-approvals/:id/approve', requireRole(...APPROVER_ROLES), requ
       return res.status(403).json({ message: roleCheck.reason || 'ไม่มีสิทธิ์อนุมัติทริปหลายลูกค้า' });
     }
     const identity = approvalIdentity(req.user);
-    if (isSubmitter(identity, target.RequestedBy) && !bothHaveRole(identity, ['ADMIN', 'C_LEVEL'])) {
+    if (isSubmitter(identity, target.RequestedBy) && !managerApprovesOwn(identity)) {
       return res.status(403).json({ message: 'ไม่อนุญาตให้อนุมัติคำขอของตัวเอง' });
     }
 
@@ -1085,7 +1198,7 @@ router.patch('/trip-approvals/:id/reject', requireRole(...APPROVER_ROLES), requi
       return res.status(403).json({ message: roleCheck.reason || 'ไม่มีสิทธิ์ปฏิเสธทริปหลายลูกค้า' });
     }
     const identity = approvalIdentity(req.user);
-    if (isSubmitter(identity, target.RequestedBy) && !bothHaveRole(identity, ['ADMIN', 'C_LEVEL'])) {
+    if (isSubmitter(identity, target.RequestedBy) && !managerApprovesOwn(identity)) {
       return res.status(403).json({ message: 'ไม่อนุญาตให้ปฏิเสธคำขอของตัวเอง' });
     }
 

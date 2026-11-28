@@ -257,7 +257,9 @@
     "tests/master-customer-mutation-atomic.test.js",
     "tests/trip-approval-cancel-atomic.test.js",
     "tests/native-116-direct-stage.test.js",
-    "tests/native-116-recovery.test.js"
+    "tests/native-116-recovery.test.js",
+    "tests/draft-reserve-native-103.test.js",
+    "tests/trip-pickup-truck-custcode.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",

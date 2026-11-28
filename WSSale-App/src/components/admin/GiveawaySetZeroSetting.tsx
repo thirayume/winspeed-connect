@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react';
 import { req } from '../../services/api';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
+import { formatThaiDate } from '../../utils/date';
 
 type ZeroRow = { Id: number; ZeroAt: string; Note: string | null; ActorName: string | null };
 type TargetRow = { database: string; ready: boolean; budgetLines: number; withdrawnCounted: number; latestZeroAt: string | null };
 const newRequestId = () => (globalThis.crypto && 'randomUUID' in globalThis.crypto ? globalThis.crypto.randomUUID() : '');
 
-const thaiDateTime = (iso: string) =>
-  new Date(iso).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok', dateStyle: 'medium', timeStyle: 'short' });
+const thaiDateTime = (iso: string) => formatThaiDate(iso, true);
 
 /** Owner, 20 Nov 2026: Set Zero for giveaways (Sale-App only, repeatable). Budgets stay; usage counts again. */
 export function GiveawaySetZeroSetting() {

@@ -137,6 +137,25 @@ function toBit(value) {
 // Keep workflow references compatible with WINSpeed DocuNo while avoiding
 // collisions with both existing native documents and concurrent app drafts.
 const {allocateWorkflowRef,confirmDraft,lockConfirmationResource}=require('../services/draft-confirmation');
+const {syncDraftNative103,cancelDraftNative103}=require('../services/draft-native-103');
+
+const _has292Cache = new Set();
+async function checkMigration292(queryFn = wfQuery) {
+  const db = require('../db');
+  const key = JSON.stringify([db.getTarget?.() || '', db.getDbName?.() || '']);
+  if (_has292Cache.has(key)) return true;
+  try {
+    const res = await queryFn(`
+      SELECT 1 FROM sys.columns
+      WHERE object_id = OBJECT_ID('wf.SalesOrder') AND name = 'ReservedSOID'
+    `);
+    const present = Boolean(res.recordset?.length > 0);
+    if (present) _has292Cache.add(key);
+    return present;
+  } catch {
+    return false;
+  }
+}
 
 const giveawayApprovalColumns = new Map();
 async function hasGiveawayApprovalColumns() {
@@ -654,12 +673,12 @@ router.get('/stats', async (req, res) => {
     // board status, legacy cut-off).
     const inputs = { ...(await legacyCutoffInput()), globalStartDate: { type: sql.Date, value: dataWindow.businessDate },
       globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } };
-    let wfWhere = "WHERE so.Status <> 'DELETED' AND so.CreatedAt >= @globalStartUtc";
+    let wfWhere = "WHERE so.Status <> 'DELETED' AND so.Status <> 'CANCELLED' AND so.CreatedAt >= @globalStartUtc";
     let nativeWhere = '';
     if (!scope.all) {
       const f = scopeFilter(scope, { userCol: 'so.SalesUserId', prefix: 'sc' });
       const e = scopeFilter(scope, { userCol: 'ext.SalesUserId', empCol: 'hd.EmpID', prefix: 'se' });
-      wfWhere = `WHERE so.Status <> 'DELETED' AND so.CreatedAt >= @globalStartUtc AND ${f.sql}`;
+      wfWhere = `WHERE so.Status <> 'DELETED' AND so.Status <> 'CANCELLED' AND so.CreatedAt >= @globalStartUtc AND ${f.sql}`;
       nativeWhere = `AND ${e.sql}`;
       Object.assign(inputs, f.inputs, e.inputs);
     }
@@ -670,6 +689,8 @@ router.get('/stats', async (req, res) => {
       nativeWhere += ` AND ${e.sql}`;
       Object.assign(inputs, f.inputs, e.inputs);
     }
+    const has292 = await checkMigration292();
+    const reservedFilterSql = has292 ? ' AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)' : '';
     const r = await wfQuery(`
       SELECT Status, COUNT(*) AS Cnt
       FROM (
@@ -678,7 +699,7 @@ router.get('/stats', async (req, res) => {
         SELECT ${nativeStatusSql('hd', 'ext')} AS Status
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
-        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 ${nativeWhere}
+        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql} ${nativeWhere}
       ) x
       GROUP BY Status
       -- 18 Nov 2026: plan for the actual dates and scope; a cached plan timed out at 30 s, this one runs in 0.3 s
@@ -694,21 +715,22 @@ router.get('/stats', async (req, res) => {
 
 
 // ── GET /api/so ───────────────────────────────────────────────
+const UNASSIGNED_PLATE_SQL = "LTRIM(RTRIM(ISNULL(q.TruckPlate, N''))) IN (N'', N'ยังไม่ระบุรถ', N'ไม่ระบุทะเบียนรถ', N'ไม่ต้องระบุรถ')";
+
 router.get('/', async (req, res) => {
   try {
     const documentOrder=require('../services/document-list-order').documentOrder(req.query);
-    const { status, custId, search, dateFrom, dateTo, page = 1, limit = 50 } = req.query;
-    const conditions = [];
+    const { status, custId, search, dateFrom, dateTo, plateFilter, includePlateCounts, page = 1, limit = 50 } = req.query;
+    const baseConditions = [];
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
     const inputs = { globalStartDate: { type: sql.Date, value: dataWindow.businessDate },
       globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } };
-    // A booking waiting for AI approval stays CONFIRMED here because the warehouse queue and the trip actions work from
-    // that status (trucks do load before approval); AwaitingAi is what tells it apart on screen and in this filter.
-    if (status === 'PENDING_APPROVAL') { conditions.push(`q.Status = 'CONFIRMED' AND q.AwaitingAi = 1`); }
-    else if (status)  { conditions.push(`q.Status = @status`);  inputs.status  = { type: sql.NVarChar(20), value: status }; }
-    if (custId)  { conditions.push(`q.CustId = @custId`);  inputs.custId  = { type: sql.NVarChar(20), value: custId }; }
+    // Keep 103 waiting for AI separate from 103+AI.  A 104 must not be issued until
+    // the native approval exists, so neither the list nor its filter may merge them.
+    if (status)  { baseConditions.push(`q.Status = @status`);  inputs.status  = { type: sql.NVarChar(20), value: status }; }
+    if (custId)  { baseConditions.push(`q.CustId = @custId`);  inputs.custId  = { type: sql.NVarChar(20), value: custId }; }
     if (search)  { 
-      conditions.push(`(q.WfRef LIKE '%' + @search + '%' OR q.CustName LIKE '%' + @search + '%' OR q.TruckPlate LIKE '%' + @search + '%' OR q.ImportedDocuNo LIKE '%' + @search + '%')`);
+      baseConditions.push(`(q.WfRef LIKE '%' + @search + '%' OR q.CustName LIKE '%' + @search + '%' OR q.TruckPlate LIKE '%' + @search + '%' OR q.ImportedDocuNo LIKE '%' + @search + '%')`);
       inputs.search = { type: sql.NVarChar(100), value: search }; 
     }
     if (dateFrom || dateTo) {
@@ -718,7 +740,7 @@ router.get('/', async (req, res) => {
         if (dateFrom) return `(CAST(${field} AS DATE) >= @dateFrom)`;
         return `(CAST(${field} AS DATE) <= @dateTo)`;
       });
-      conditions.push(`(${perField.join(' OR ')})`);
+      baseConditions.push(`(${perField.join(' OR ')})`);
       if (dateFrom) inputs.dateFrom = { type: sql.Date, value: new Date(String(dateFrom)) };
       if (dateTo) inputs.dateTo = { type: sql.Date, value: new Date(String(dateTo)) };
     }
@@ -726,7 +748,7 @@ router.get('/', async (req, res) => {
     const scope = await getVisibleScope(req.user);
     if (!scope.all) {
       const f = scopeFilter(scope, { userCol: 'q.SalesUserId', empCol: 'q.OwnerEmpId', prefix: 'sc' });
-      conditions.push(f.sql);
+      baseConditions.push(f.sql);
       Object.assign(inputs, f.inputs);
     }
     const actor = actorPerspective(req.user);
@@ -734,20 +756,27 @@ router.get('/', async (req, res) => {
       const actorScope = await getVisibleScope(actor);
       if (!actorScope.all) {
         const f = scopeFilter(actorScope, { userCol: 'q.SalesUserId', empCol: 'q.OwnerEmpId', prefix: 'actorSc' });
-        conditions.push(f.sql);
+        baseConditions.push(f.sql);
         Object.assign(inputs, f.inputs);
       }
     }
-    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const plateCondition = plateFilter === 'assigned'
+      ? `NOT (${UNASSIGNED_PLATE_SQL})`
+      : plateFilter === 'unassigned'
+        ? `(${UNASSIGNED_PLATE_SQL})`
+        : '';
+    const baseWhere = baseConditions.length ? `WHERE ${baseConditions.join(' AND ')}` : '';
+    const allConditions = plateCondition ? [...baseConditions, plateCondition] : baseConditions;
+    const where = allConditions.length ? `WHERE ${allConditions.join(' AND ')}` : '';
+    const wantPlateCounts = String(includePlateCounts || '') === '1';
     Object.assign(inputs, await legacyCutoffInput());
     const pageNumber = Math.max(1, Number.parseInt(String(page), 10) || 1);
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(String(limit), 10) || 50));
     const offset = (pageNumber - 1) * pageSize;
+    const has292 = await checkMigration292();
+    const reservedFilterSql = has292 ? ' AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)' : '';
 
-    // The first non-empty page carries its filtered count. Keep this count-only
-    // fallback for a page beyond the end, rather than scanning every list twice.
-    const loadEmptyPageTotal = async () => {
-      const countResult = await wfQuery(`
+    const lightOrdersCteSql = `
       WITH Orders AS (
         SELECT
           CAST(so.Id AS VARCHAR(50)) AS Id,
@@ -765,7 +794,7 @@ router.get('/', async (req, res) => {
           CAST(NULL AS VARCHAR(20)) AS OwnerEmpId,
           CAST(0 AS BIT) AS AwaitingAi,CAST(NULL AS datetime2) AS DocuDate,CAST(0 AS int) AS DocuType
         FROM wf.SalesOrder so WITH (NOLOCK)
-        WHERE so.Status <> 'DELETED' AND so.CreatedAt >= @globalStartUtc
+        WHERE so.Status <> 'DELETED' AND so.Status <> 'CANCELLED' AND so.CreatedAt >= @globalStartUtc
 
         UNION ALL
 
@@ -775,15 +804,7 @@ router.get('/', async (req, res) => {
           hd.CustID AS CustId,
           hd.CustName,
           hd.TransRegistration AS TruckPlate,
-          CASE
-            WHEN hd.DocuStatus = 'C' THEN 'CANCELLED'
-            WHEN ext.WeighOutWeight IS NOT NULL OR hd.clearflag = 'Y' THEN 'SHIPPED'
-            WHEN hd.DocuType = 104 THEN 'IMPORTED'
-            WHEN ext.IsLoaded = 1 THEN 'LOADED'
-            WHEN hd.PkgStatus = 'Y' THEN 'PICKING'
-            WHEN ext.IsUnlocked = 1 THEN 'DRAFT'
-            ELSE 'CONFIRMED'
-          END AS Status,
+          ${nativeStatusSql('hd', 'ext')} AS Status,
           hd.DocuNo AS ImportedDocuNo,
           CAST(hd.DocuDate AS DATETIME2) AS CreatedAt,
           ext.DeliveryDate,
@@ -795,8 +816,14 @@ router.get('/', async (req, res) => {
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
           ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
-        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0
-      )
+        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql}
+      )`;
+
+    // The first non-empty page carries its filtered count. Keep this count-only
+    // fallback for a page beyond the end, rather than scanning every list twice.
+    const loadEmptyPageTotal = async () => {
+      const countResult = await wfQuery(`
+      ${lightOrdersCteSql}
       SELECT COUNT_BIG(*) AS TotalCount
       FROM Orders q
       ${where}
@@ -805,6 +832,23 @@ router.get('/', async (req, res) => {
     `, inputs);
 
       return Number(countResult.recordset?.[0]?.TotalCount || 0);
+    };
+
+    const loadPlateCountsOnly = async () => {
+      const plateCountResult = await wfQuery(`
+      ${lightOrdersCteSql}
+      SELECT
+        ISNULL(SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 0 ELSE 1 END), 0) AS AssignedTotal,
+        ISNULL(SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 1 ELSE 0 END), 0) AS UnassignedTotal
+      FROM Orders q
+      ${baseWhere}
+      OPTION (RECOMPILE)
+    `, inputs);
+      const row = plateCountResult.recordset?.[0];
+      return {
+        assigned: Number(row?.AssignedTotal || 0),
+        unassigned: Number(row?.UnassignedTotal || 0),
+      };
     };
 
     const r = await wfQuery(`
@@ -857,7 +901,7 @@ router.get('/', async (req, res) => {
             AND q.Status IN ('DRAFT', 'SENT', 'EXPIRED')
           ORDER BY q.Id DESC
         ) pq
-        WHERE so.Status <> 'DELETED' AND so.CreatedAt >= @globalStartUtc
+        WHERE so.Status <> 'DELETED' AND so.Status <> 'CANCELLED' AND so.CreatedAt >= @globalStartUtc
 
         UNION ALL
 
@@ -875,15 +919,7 @@ router.get('/', async (req, res) => {
           ISNULL(ext.NoTruckRequired, 0) AS NoTruckRequired,
           ISNULL(ext.PSling, 0) AS PSling,
           hd.Remark,
-          CASE
-            WHEN hd.DocuStatus = 'C' THEN 'CANCELLED'
-            WHEN ext.WeighOutWeight IS NOT NULL OR hd.clearflag = 'Y' THEN 'SHIPPED'
-            WHEN hd.DocuType = 104 THEN 'IMPORTED'
-            WHEN ext.IsLoaded = 1 THEN 'LOADED'
-            WHEN hd.PkgStatus = 'Y' THEN 'PICKING'
-            WHEN ext.IsUnlocked = 1 THEN 'DRAFT'
-            ELSE 'CONFIRMED'
-          END AS Status,
+          ${nativeStatusSql('hd', 'ext')} AS Status,
           ext.SalesUserId,
           ext.ImportFilePath,
           hd.DocuNo AS ImportedDocuNo,
@@ -929,14 +965,21 @@ router.get('/', async (req, res) => {
             AND q.Status IN ('DRAFT', 'SENT', 'EXPIRED')
           ORDER BY q.Id DESC
         ) pq
-        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0
+        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql}
       ),
+      ${wantPlateCounts ? `BaseOrders AS (
+        SELECT q.*,
+          SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 0 ELSE 1 END) OVER() AS AssignedTotal,
+          SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 1 ELSE 0 END) OVER() AS UnassignedTotal
+        FROM Orders q
+        ${baseWhere}
+      ),` : ''}
       FilteredOrders AS (
         SELECT q.*, u.DisplayName AS SalesName, COUNT_BIG(*) OVER() AS FilteredTotal,
                ROW_NUMBER() OVER (ORDER BY ${documentOrder}) AS RowNum
-        FROM Orders q
+        FROM ${wantPlateCounts ? 'BaseOrders' : 'Orders'} q
         LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = q.SalesUserId
-        ${where}
+        ${wantPlateCounts ? (plateCondition ? `WHERE ${plateCondition}` : '') : where}
       )
       SELECT fo.*, RTRIM(emc.CustCode) AS CustCode
       FROM FilteredOrders fo
@@ -954,8 +997,23 @@ router.get('/', async (req, res) => {
       -- 18 Nov 2026: plan for the actual dates and scope; a cached plan timed out at 30 s, this one runs in 0.3 s
       OPTION (RECOMPILE)
     `, inputs);
-    const { rows, total } = await require('../services/paged-orders').readPageTotal(
-      r.recordset || [], offset, loadEmptyPageTotal);
+    const rawRecords = r.recordset || [];
+    let plateCounts = null;
+    if (wantPlateCounts) {
+      if (rawRecords.length > 0) {
+        plateCounts = {
+          assigned: Number(rawRecords[0].AssignedTotal || 0),
+          unassigned: Number(rawRecords[0].UnassignedTotal || 0),
+        };
+      } else {
+        plateCounts = await loadPlateCountsOnly();
+      }
+    }
+    const { rows: pagedRows, total } = await require('../services/paged-orders').readPageTotal(
+      rawRecords, offset, loadEmptyPageTotal);
+    const rows = wantPlateCounts
+      ? pagedRows.map(({ AssignedTotal, UnassignedTotal, ...rest }) => rest)
+      : pagedRows;
 
     // attach lines for each order on this page
     const orders = camelizeRows(rows);
@@ -963,7 +1021,7 @@ router.get('/', async (req, res) => {
       const ids = rows.map(x => x.Id).filter(id => id != null && id !== 'undefined');
       if (ids.length === 0) {
         for (const o of orders) o.lines = [];
-        res.json({ data: orders.map(o => redactSoForRole(req, o)), total, page: pageNumber, limit: pageSize });
+        res.json({ data: orders.map(o => redactSoForRole(req, o)), total, page: pageNumber, limit: pageSize, ...(plateCounts ? { plateCounts } : {}) });
         return;
       }
       const idParams = ids.map((_, i) => `@id${i}`).join(',');
@@ -1073,7 +1131,22 @@ router.get('/', async (req, res) => {
     } catch (stageError) {
       console.warn('[so-list] document stage unavailable:', stageError.code || '', stageError.message);
     }
-    res.json({ data: orders.map(o => redactSoForRole(req, o)), total, page: pageNumber, limit: pageSize });
+    const {
+      enrichNativeOrdersWithBookingPlateAndWghd,
+      reconcileStatusWithWghd,
+    } = require('../services/native-plate-and-wghd');
+    try {
+      await enrichNativeOrdersWithBookingPlateAndWghd(orders, {
+        query: wfQuery, sql, dataWindow, allowWghdPlateFallback: false,
+      });
+    } catch (wghdError) {
+      console.warn('[so-list] wghd/plate enrichment unavailable:', wghdError.code || '', wghdError.message);
+    }
+    for (const o of orders) {
+      o.status = reconcileStatusWithWghd(o.status, o.docStage, o.wghd);
+    }
+    await require('../services/native-status').attachIssuedDeliveryMeta(orders, wfQuery);
+    res.json({ data: orders.map(o => redactSoForRole(req, o)), total, page: pageNumber, limit: pageSize, ...(plateCounts ? { plateCounts } : {}) });
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
@@ -1457,11 +1530,15 @@ router.get('/:id', async (req, res) => {
     } catch (stageError) {
       console.warn('[so-detail] document stage unavailable:', stageError.code || '', stageError.message);
     }
+    await require('../services/native-status').attachIssuedDeliveryMeta(stageCarrier, wfQuery);
 
     res.json(redactSoForRole(req, {
       ...camelizeRow(so),
       docuDate:party.NativeDocuDate||null,docuType:party.NativeDocuType||0,
       docStage: stageCarrier[0].docStage || null,
+      aiNo: stageCarrier[0].aiNo ?? null,
+      deliveryNo: stageCarrier[0].deliveryNo ?? null,
+      deliverySoid: stageCarrier[0].deliverySoid ?? null,
       custCode: so.CustCode || party.CustCode || null,
       salesName: party.SalesName || null,
       custAddress,
@@ -1683,6 +1760,92 @@ async function assertQuoteConvertible(tx, req, convertFromQuoteId, custId) {
 }
 router.assertQuoteConvertibleForTest = assertQuoteConvertible;
 
+/**
+ * Synchronizes a trip's truck plate / truck type across its draft header and sibling
+ * non-control-ticket draft bills (including their reserved WinSpeed 103 documents).
+ */
+async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeId, excludeSoId, user }) {
+  const tid = Number(tripId);
+  if (!Number.isInteger(tid) || tid <= 0) return;
+  const cleanPlate = truckPlate && !['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(String(truckPlate).trim())
+    ? String(truckPlate).trim() || null
+    : null;
+  const cleanTypeId = truckTypeId ? String(truckTypeId).trim() : null;
+  if (!cleanPlate && !cleanTypeId) return;
+
+  const tripRow = (await tx.request().input('tid', sql.Int, tid).query(`
+    SELECT TripId, Status, TransRegistration, TruckTypeId, TruckCapacityTon
+    FROM wf.SalesTrip WITH (UPDLOCK, HOLDLOCK)
+    WHERE TripId = @tid
+  `)).recordset?.[0];
+  if (!tripRow || tripRow.Status !== 'DRAFT') return;
+
+  const nextPlate = cleanPlate || tripRow.TransRegistration || null;
+  let nextTypeId = tripRow.TruckTypeId || null;
+  let nextCap = tripRow.TruckCapacityTon || null;
+  if (cleanTypeId && cleanTypeId !== String(tripRow.TruckTypeId || '')) {
+    const tRow = (await tx.request().input('typeId', sql.NVarChar(50), cleanTypeId).query(`
+      SELECT Id, MaxWeightMain, MaxWeightTrailer FROM wf.TruckType WHERE Id = @typeId AND IsActive = 1
+    `)).recordset?.[0];
+    if (tRow) {
+      nextTypeId = tRow.Id;
+      nextCap = Number(tRow.MaxWeightMain || 0) + Number(tRow.MaxWeightTrailer || 0);
+    }
+  }
+
+  const tripChanged = String(nextPlate || '') !== String(tripRow.TransRegistration || '')
+    || String(nextTypeId || '') !== String(tripRow.TruckTypeId || '');
+  if (tripChanged) {
+    await tx.request()
+      .input('tid', sql.Int, tid)
+      .input('plate', sql.NVarChar(50), nextPlate)
+      .input('typeId', sql.NVarChar(50), nextTypeId)
+      .input('cap', sql.Decimal(18, 2), nextCap)
+      .query(`
+        UPDATE wf.SalesTrip
+        SET TransRegistration = @plate,
+            TruckTypeId = @typeId,
+            TruckCapacityTon = @cap,
+            WarehouseAckAt = NULL,
+            WarehouseAckBy = NULL,
+            DocumentRevision = DocumentRevision + 1
+        WHERE TripId = @tid
+      `);
+  }
+
+  if (!nextPlate) return;
+  const has292 = await checkMigration292(txQueryFn(tx));
+  const siblings = (await tx.request()
+    .input('tid', sql.Int, tid)
+    .input('excl', sql.Int, Number(excludeSoId) || 0)
+    .input('plate', sql.NVarChar(30), nextPlate)
+    .query(`
+      SELECT Id, WfRef, DeliveryDate, CustId${has292 ? ', ReservedSOID' : ''}
+      FROM wf.SalesOrder WITH (UPDLOCK, HOLDLOCK)
+      WHERE TripId = @tid AND Id <> @excl AND Status = 'DRAFT'
+        AND ISNULL(NoTruckRequired, 0) = 0 AND SoPrefix <> 'AI'
+        AND ISNULL(TruckPlate, N'') <> N'ตั๋วคุม'
+        AND ISNULL(TruckPlate, N'') <> @plate
+    `)).recordset || [];
+
+  for (const sib of siblings) {
+    await tx.request()
+      .input('id', sql.Int, sib.Id)
+      .input('plate', sql.NVarChar(30), nextPlate)
+      .query(`UPDATE wf.SalesOrder SET TruckPlate = @plate, UpdatedAt = GETUTCDATE() WHERE Id = @id`);
+    if (has292 && sib.ReservedSOID) {
+      await syncDraftNative103(tx, {
+        soId: sib.Id,
+        wfRef: sib.WfRef,
+        deliveryDate: sib.DeliveryDate,
+        custId: sib.CustId,
+        user,
+        isCreate: false,
+      });
+    }
+  }
+}
+
 router.post('/', requireCapability('so.create'), async (req, res) => {
   try {
     const orders = Array.isArray(req.body) ? req.body : [req.body];
@@ -1811,10 +1974,18 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
           await tx.rollback();
           return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
         }
-        const effectiveTruckPlate = isControlTicket
+        let effectiveTruckPlate = isControlTicket
           ? 'ตั๋วคุม'
           : (truckPlate && !['ยังไม่ระบุรถ','ตั๋วคุม','ไม่ระบุทะเบียนรถ'].includes(String(truckPlate).trim()) ? String(truckPlate).trim() || null : null);
         const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
+        if (!isControlTicket && !effectiveNoTruckRequired && !effectiveTruckPlate && order.tripId) {
+          const tripPlateRow = (await tx.request().input('tid', sql.Int, Number(order.tripId)).query(`
+            SELECT TransRegistration FROM wf.SalesTrip WHERE TripId = @tid AND Status = 'DRAFT'
+          `)).recordset?.[0];
+          if (tripPlateRow?.TransRegistration) {
+            effectiveTruckPlate = String(tripPlateRow.TransRegistration).trim() || null;
+          }
+        }
 
         soReq.input('truckPlate',       sql.NVarChar(30),  effectiveTruckPlate);
         soReq.input('controlTicketNo',  sql.NVarChar(20),  controlTicketNo ? String(controlTicketNo) : null);
@@ -2075,6 +2246,26 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
             }
           }
         }
+
+        // New company policy (migration 292): reserve WinSpeed 103 (OnHold='Y') and advance counter at draft creation.
+        await syncDraftNative103(tx, {
+          soId,
+          wfRef,
+          deliveryDate,
+          custId,
+          user: req.user,
+          isCreate: true,
+        });
+
+        if (!createdTrip && order.tripId && !isControlTicket && !effectiveNoTruckRequired && (effectiveTruckPlate || order.truckTypeId)) {
+          await syncTripTruckToSiblingDrafts(tx, {
+            tripId: order.tripId,
+            truckPlate: effectiveTruckPlate,
+            truckTypeId: order.truckTypeId,
+            excludeSoId: soId,
+            user: req.user,
+          });
+        }
       }
 
       const touchedTripIds = new Set(orders.map(o => Number(o.tripId)).filter(n => Number.isInteger(n) && n > 0));
@@ -2210,11 +2401,11 @@ function materialChange(beforeLines, lines) {
 }
 router.materialChange = materialChange;
 
-// ── PUT /api/so/:id — Update existing DRAFT SO ──
+// ── PUT /api/so/:id — Update existing DRAFT or DocuType 103 SO ──
 router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, res) => {
   try {
     validateBookingNotes(req.body);
-    const so = await getSoOrThrow(req.params.id, 'DRAFT');
+    const so = await getSoOrThrow(req.params.id, ['DRAFT', 'PENDING_APPROVAL', 'CONFIRMED']);
     const order = req.body;
     
     if (!order.custId) return res.status(400).json({ message: 'ต้องระบุข้อมูลลูกค้า (custId)' });
@@ -2237,6 +2428,35 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
 
     // Check if it's an SOHD order by checking if it came from WINSpeed
     const isSohdOrder = !!so.ImportedDocuNo;
+
+    if (so.Status !== 'DRAFT') {
+      if (!isSohdOrder) {
+        return res.status(400).json({ message: 'สถานะเอกสารไม่รองรับการแก้ไขโดยตรง' });
+      }
+      const hdRow = (await wfQuery(
+        `SELECT TOP 1 DocuType, DocuStatus FROM dbo.SOHD WITH (NOLOCK) WHERE SOID = @soid`,
+        { soid: { type: sql.Int, value: Number(so.Id) } }
+      )).recordset?.[0];
+      if (!hdRow || Number(hdRow.DocuType) !== 103 || String(hdRow.DocuStatus || 'N').trim() === 'C') {
+        return res.status(409).json({
+          code: 'NOT_EDITABLE_103',
+          message: 'แก้ไขโดยตรงได้เฉพาะเอกสารใบสั่งจอง (103) ที่ยังใช้งานอยู่เท่านั้น',
+        });
+      }
+      await assertNoIssuedDelivery(so);
+      const scaleRow = (await wfQuery(`
+        SELECT TOP 1 w.Id, RTRIM(w.Status) AS Status
+        FROM dbo.WGHD w WITH (NOLOCK)
+        WHERE w.WGType = 'SO' AND RTRIM(w.Status) IN ('1', '2', '3')
+          AND (w.SPID = @soId OR EXISTS (SELECT 1 FROM dbo.WGDT d WITH (NOLOCK) WHERE d.WGHDId = w.Id AND d.SPID = @soId))
+      `, { soId: { type: sql.Int, value: Number(so.Id) } })).recordset?.[0];
+      if (scaleRow) {
+        return res.status(409).json({
+          code: 'WINSPEED_WEIGHING_STARTED',
+          message: 'บิลนี้เข้าชั่งน้ำหนักแล้ว แก้ไขโดยตรงไม่ได้',
+        });
+      }
+    }
 
       if (isSohdOrder) {
       if (order.lines.some(l => l.rebatePricingMode != null && l.rebatePricingMode !== '')) {
@@ -2274,10 +2494,19 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           await tx.rollback();
           return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
         }
-        const effectiveTruckPlate = isControlTicket
+        let effectiveTruckPlate = isControlTicket
           ? 'ตั๋วคุม'
           : (truckPlate && !['ยังไม่ระบุรถ','ตั๋วคุม','ไม่ระบุทะเบียนรถ'].includes(String(truckPlate).trim()) ? String(truckPlate).trim() || null : null);
         const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
+        const targetTripId = order.tripId ? Number(order.tripId) : (so.TripId ? Number(so.TripId) : null);
+        if (!isControlTicket && !effectiveNoTruckRequired && !effectiveTruckPlate && targetTripId) {
+          const tripPlateRow = (await tx.request().input('tid', sql.Int, targetTripId).query(`
+            SELECT TransRegistration FROM wf.SalesTrip WHERE TripId = @tid AND Status IN ('DRAFT', 'CONFIRMED')
+          `)).recordset?.[0];
+          if (tripPlateRow?.TransRegistration) {
+            effectiveTruckPlate = String(tripPlateRow.TransRegistration).trim() || null;
+          }
+        }
 
         soReq.input('truckPlate', sql.NVarChar(30), effectiveTruckPlate);
         soReq.input('controlTicketNo', sql.NVarChar(20), controlTicketNo ? String(controlTicketNo) : null);
@@ -2322,6 +2551,44 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               UpdatedAt=GETUTCDATE()
           WHERE SOID=@id;
         `);
+
+        if (targetTripId && Number.isInteger(targetTripId) && targetTripId > 0 && !isControlTicket && !effectiveNoTruckRequired && effectiveTruckPlate) {
+          const tripRow = (await tx.request().input('tid', sql.Int, targetTripId).query(`
+            SELECT TripId, Status, TransRegistration FROM wf.SalesTrip WITH (UPDLOCK, HOLDLOCK) WHERE TripId = @tid
+          `)).recordset?.[0];
+          if (tripRow && ['DRAFT', 'CONFIRMED'].includes(tripRow.Status)) {
+            if (String(tripRow.TransRegistration || '') !== String(effectiveTruckPlate)) {
+              await tx.request()
+                .input('tid', sql.Int, targetTripId)
+                .input('plate', sql.NVarChar(50), effectiveTruckPlate)
+                .query(`UPDATE wf.SalesTrip SET TransRegistration = @plate, WarehouseAckAt = NULL, WarehouseAckBy = NULL, DocumentRevision = DocumentRevision + 1 WHERE TripId = @tid`);
+            }
+            const sibExts = (await tx.request()
+              .input('tid', sql.Int, targetTripId)
+              .input('excl', sql.VarChar(50), String(so.Id))
+              .input('plate', sql.NVarChar(30), effectiveTruckPlate)
+              .query(`
+                SELECT e.SOID
+                FROM wf.SalesOrderExt e WITH (UPDLOCK, HOLDLOCK)
+                JOIN dbo.SOHD h WITH (NOLOCK) ON CONVERT(VARCHAR(50), h.SOID) = e.SOID
+                WHERE e.TripId = @tid AND e.SOID <> @excl
+                  AND h.DocuType = 103 AND ISNULL(h.DocuStatus, 'N') <> 'C'
+                  AND ISNULL(e.IsDeleted, 0) = 0 AND ISNULL(e.NoTruckRequired, 0) = 0
+                  AND ISNULL(e.SoPrefix, '') <> 'AI'
+                  AND ISNULL(h.TransRegistration, N'') <> N'ตั๋วคุม'
+                  AND ISNULL(h.TransRegistration, N'') <> @plate
+              `)).recordset || [];
+            for (const sib of sibExts) {
+              await tx.request()
+                .input('sibId', sql.VarChar(50), String(sib.SOID))
+                .input('plate', sql.NVarChar(30), effectiveTruckPlate)
+                .query(`
+                  UPDATE dbo.SOHD SET TransRegistration = @plate WHERE SOID = @sibId AND DocuType = 103;
+                  UPDATE wf.SalesOrderExt SET UpdatedAt = GETUTCDATE() WHERE SOID = @sibId;
+                `);
+            }
+          }
+        }
 
         await tx.request().input('id', sql.VarChar(50), so.Id).query(`DELETE FROM dbo.SODTRemark WHERE SOID=@id; DELETE FROM dbo.SODT WHERE SOID=@id; DELETE FROM wf.SalesOrderLineExt WHERE SOID=@id;`);
 
@@ -2405,10 +2672,10 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           approvalReset = Number(row?.Affected) > 0 ? (row.VoidedDocuNo || '-') : null;
         }
       });
-      await audit(null, so.Id, req.user.sub, 'UPDATED', 'DRAFT', 'DRAFT', null, req.ip);
+      await audit(null, so.Id, req.user.sub, 'UPDATED', so.Status, so.Status, null, req.ip);
       if (approvalReset) {
-        await audit(null, so.Id, req.user.sub, 'WINSPEED_APPROVAL_RESET', 'DRAFT', 'DRAFT',
-          `แก้สินค้า/จำนวน/ราคาหลังปลดล็อก — ยกเลิกใบอนุมัติเดิม ${approvalReset} ต้องอนุมัติใน WinSpeed ใหม่`, req.ip);
+        await audit(null, so.Id, req.user.sub, 'WINSPEED_APPROVAL_RESET', so.Status, so.Status,
+          `แก้สินค้า/จำนวน/ราคา — ยกเลิกใบอนุมัติเดิม ${approvalReset} ต้องอนุมัติใน WinSpeed ใหม่`, req.ip);
       }
       broadcast('so_updated', { id: so.Id, action: 'updated' });
       return res.json({ id: so.Id, wfRef: so.WfRef, needsApproval: false, winspeedReapprovalRequired: Boolean(approvalReset), voidedApproval: approvalReset || null });
@@ -2446,11 +2713,29 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         }
       }
 
+      const has141 = await checkMigration141();
+      const has292 = await checkMigration292(txQueryFn(tx));
+      const existingRow = (await tx.request().input('id', sql.Int, so.Id).query(`
+        SELECT SoPrefix, DocumentRevision, PricingFingerprint, RequiresPriceApproval, PriceApprovalStatus,
+               TripId, RebateDiscountAmt${has141 ? ', AppliedRebateClaimId, ClaimDiscountAmt' : ''}${has292 ? ', ReservedSOID' : ''}
+        FROM wf.SalesOrder WITH (UPDLOCK, HOLDLOCK)
+        WHERE Id = @id
+      `)).recordset[0];
+      if (!existingRow) throw Object.assign(new Error('Draft no longer exists'), { status: 409 });
+
+      const hasReservedNative103 = Boolean(has292 && existingRow.ReservedSOID);
+      if (hasReservedNative103 && String(soPrefix) !== String(existingRow.SoPrefix)) {
+        throw Object.assign(
+          new Error(`ไม่สามารถเปลี่ยนประเภทบิล (I/K) ได้ เนื่องจากจองเลขที่เอกสาร 103 (${so.WfRef}) ใน WinSpeed แล้ว — หากต้องการเปลี่ยนเล่มกรุณายกเลิกบิลนี้และสร้างบิลใหม่`),
+          { status: 400 }
+        );
+      }
+
       const yy = (new Date().getFullYear() + 543 - 2500).toString().slice(-2);
       // Extract the sequence number from the existing WfRef (e.g. 'WF69I-00001' or 'I69-00001' -> '00001')
       const seqMatch = so.WfRef ? so.WfRef.match(/-(\d+)$/) : null;
       const seq = seqMatch ? seqMatch[1] : '00001';
-      const newWfRef = `${soPrefix}${yy}-${seq}`;
+      const newWfRef = hasReservedNative103 ? String(so.WfRef) : `${soPrefix}${yy}-${seq}`;
 
       const soReq = tx.request();
       soReq.input('id',                sql.Int,           so.Id);
@@ -2463,15 +2748,6 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         ? 'ตั๋วคุม'
         : (truckPlate && !['ยังไม่ระบุรถ','ตั๋วคุม','ไม่ระบุทะเบียนรถ'].includes(String(truckPlate).trim()) ? String(truckPlate).trim() || null : null);
       const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
-
-      const has141 = await checkMigration141();
-      const existingRow = (await tx.request().input('id', sql.Int, so.Id).query(`
-        SELECT DocumentRevision, PricingFingerprint, RequiresPriceApproval, PriceApprovalStatus,
-               TripId, RebateDiscountAmt${has141 ? ', AppliedRebateClaimId, ClaimDiscountAmt' : ''}
-        FROM wf.SalesOrder WITH (UPDLOCK, HOLDLOCK)
-        WHERE Id = @id
-      `)).recordset[0];
-      if (!existingRow) throw Object.assign(new Error('Draft no longer exists'), { status: 409 });
 
       // R11 U-7/U-8: แก้จำนวนของแถมต้องตรวจโควต้าใหม่ (ไม่นับบรรทัดเดิมของบิลนี้)
       const editQuota = await checkGiveawayQuota({ queryFn: txQueryFn(tx), salesUserId: so.SalesUserId, lines, excludeSoId: so.Id });
@@ -2695,6 +2971,25 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         }
       }
 
+      await syncDraftNative103(tx, {
+        soId: so.Id,
+        wfRef: newWfRef,
+        deliveryDate,
+        custId,
+        user: req.user,
+        isCreate: false,
+      });
+
+      if (effectiveTripId && Number(effectiveTripId) > 0 && !isControlTicket && !effectiveNoTruckRequired && (effectiveTruckPlate || order.truckTypeId)) {
+        await syncTripTruckToSiblingDrafts(tx, {
+          tripId: effectiveTripId,
+          truckPlate: effectiveTruckPlate,
+          truckTypeId: order.truckTypeId,
+          excludeSoId: so.Id,
+          user: req.user,
+        });
+      }
+
       // Only a changed pricing fingerprint invalidates price approval.
       if (pricingChanged) await tx.request()
         .input('soId', sql.Int, so.Id)
@@ -2911,7 +3206,13 @@ router.patch('/:id/confirm', requireCapability('so.confirm'), requireSoInScope, 
 // ── PATCH /api/so/:id/picking ────────────────────────────────
 router.patch('/:id/picking', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async (req, res) => {
   try {
-    const so = await getSoOrThrow(req.params.id, ['CONFIRMED', 'PENDING_APPROVAL']);
+    const so = await getSoOrThrow(req.params.id);
+    if (!['CONFIRMED', 'PENDING_APPROVAL'].includes(so.Status)) {
+      return res.status(409).json({
+        code: 'PICKING_BOOKING_UNAVAILABLE',
+        message: `เริ่มรับสินค้าได้เฉพาะใบสั่งจอง (103) ที่รอรับสินค้า (สถานะปัจจุบัน: ${so.Status})`,
+      });
+    }
 
     // Strict Mode: Block picking if past due date
     const { resolvePickupPolicy, diffBangkokCalendarDays, getBangkokDateString } = require('../services/so-pickup-policy');
@@ -2923,15 +3224,35 @@ router.patch('/:id/picking', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async
         return res.status(400).json({ message: 'ไม่สามารถจัดสินค้าได้: เอกสารเลยกำหนดรับสินค้าตามนโยบายแบบเข้มงวด (Strict Mode)' });
       }
     }
-    await ensureSalesOrderExt(so.Id);
-    await wfQuery(`UPDATE dbo.SOHD SET PkgStatus='Y' WHERE SOID=@id`, { id: { type: sql.VarChar(50), value: so.Id } });
-    await wfQuery(`UPDATE wf.SalesOrderExt SET UpdatedAt=GETUTCDATE() WHERE SOID=@id`, { id: { type: sql.VarChar(50), value: so.Id } });
-    await audit(null, so.Id, req.user.sub, 'PICKING', 'CONFIRMED', 'PICKING', null, req.ip);
-    // ขั้นนี้เขียน dbo.SOHD.PkgStatus จึงต้องมีรอยฝั่ง WINSpeed ด้วย
-    await writeAudit({ screen: SCREEN.SO_PICKING, action: 'U', docuNo: so.WfRef,
-      docuDate: so.CreatedAt, refId: so.Id, username: auditUser(req.user),
-      note: 'PkgStatus=Y (จัดสินค้าจากแอป)' });
-    res.json({ id: so.Id, status: 'PICKING' });
+    const { startPickingAndIssue104, pickingErrorToHttp } = require('../services/warehouse-picking-104');
+    try {
+      const issued = await startPickingAndIssue104({
+        soid: so.Id,
+        wfRef: so.WfRef,
+        createdAt: so.CreatedAt,
+        user: req.user,
+        ip: req.ip,
+      });
+      broadcast('so_updated', {
+        id: so.Id,
+        action: 'picking_issued_104',
+        aiNo: issued.aiNo,
+        deliveryNo: issued.deliveryNo,
+        deliverySoid: issued.deliverySoid,
+      });
+      return res.json({
+        id: so.Id,
+        status: 'PICKING',
+        aiNo: issued.aiNo,
+        deliveryNo: issued.deliveryNo,
+        deliverySoid: issued.deliverySoid,
+        financeSoInvId: issued.financeSoInvId,
+        alreadyIssued: Boolean(issued.alreadyIssued),
+      });
+    } catch (pickingErr) {
+      const httpErr = pickingErrorToHttp(pickingErr);
+      return res.status(httpErr.status).json({ code: httpErr.code, message: httpErr.message });
+    }
   } catch (e) { res.status(e.status || 500).json({ message: e.message }); }
 });
 
@@ -3021,8 +3342,113 @@ router.patch('/:id/load', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async (r
     
     const note = overloadReason ? `อนุญาตโหลดเกินขีดจำกัด: ${overloadReason}` : null;
     await audit(null, so.Id, req.user.sub, 'LOADED', 'PICKING', 'LOADED', note, req.ip);
+    broadcast('so_updated', { id: so.Id, action: 'loaded' });
     res.json({ id: so.Id, status: 'LOADED' });
   } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
+});
+
+const WGHD_PLACEHOLDER_PLATES = new Set(['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม', 'ไม่ต้องระบุรถ']);
+const BLANK_OR_PLACEHOLDER_PLATE_SQL = `(NULLIF(LTRIM(RTRIM(ISNULL(TransRegistration, ''))), '') IS NULL OR LTRIM(RTRIM(TransRegistration)) IN (N'ยังไม่ระบุรถ', N'ไม่ระบุทะเบียนรถ', N'ไม่ต้องระบุรถ'))`;
+
+// ── POST /api/so/:id/confirm-wghd-plate — ยืนยันทะเบียนรถจริงจาก WGHD สำหรับบิลที่ไม่ระบุทะเบียน ─────
+router.post('/:id/confirm-wghd-plate', requireRole('SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'MANAGER', 'C_LEVEL', 'ADMIN'), requireSoInScope, async (req, res) => {
+  try {
+    const plate = String(req.body?.actualPlate || '').trim();
+    if (!plate || plate.length > 50 || WGHD_PLACEHOLDER_PLATES.has(plate)) {
+      return res.status(400).json({ message: 'กรุณาระบุทะเบียนรถจริงให้ถูกต้อง (ไม่เกิน 50 ตัวอักษร)' });
+    }
+    const so = await getSoOrThrow(req.params.id);
+    if (so.Status === 'CANCELLED') {
+      return res.status(409).json({ message: 'ไม่สามารถยืนยันทะเบียนรถให้เอกสารที่ยกเลิกแล้ว' });
+    }
+
+    const soidNum = Number(so.Id);
+    if (so.ImportedDocuNo && Number.isSafeInteger(soidNum) && soidNum > 0) {
+      const hdRow = (await wfQuery(
+        `SELECT TOP 1 SOID, DocuType, RTRIM(DocuNo) AS DocuNo, RTRIM(ISNULL(AppvDocuNo, '')) AS AiNo,
+                RTRIM(ISNULL(RefNo, '')) AS RefNo, CustID, BrchID
+         FROM dbo.SOHD WITH (NOLOCK)
+         WHERE SOID = @soid`,
+        { soid: { type: sql.Int, value: soidNum } }
+      )).recordset?.[0];
+      if (!hdRow) return res.status(404).json({ message: 'ไม่พบเอกสารใน WinSpeed' });
+
+      await wfQuery(
+        `UPDATE dbo.SOHD SET TransRegistration = @plate WHERE SOID = @soid AND ${BLANK_OR_PLACEHOLDER_PLATE_SQL}`,
+        { plate: { type: sql.NVarChar(50), value: plate }, soid: { type: sql.Int, value: soidNum } }
+      );
+
+      if (Number(hdRow.DocuType) === 103) {
+        const refKey = hdRow.AiNo || hdRow.DocuNo;
+        if (refKey) {
+          await wfQuery(
+            `UPDATE dbo.SOHD SET TransRegistration = @plate
+             WHERE DocuType = 104 AND RefNo = @refKey AND CustID = @custId AND BrchID = @brchId
+               AND ISNULL(DocuStatus, '') <> 'C' AND ${BLANK_OR_PLACEHOLDER_PLATE_SQL}`,
+            {
+              plate: { type: sql.NVarChar(50), value: plate },
+              refKey: { type: sql.NVarChar(50), value: refKey },
+              custId: { type: sql.Int, value: Number(hdRow.CustID) },
+              brchId: { type: sql.Int, value: Number(hdRow.BrchID) },
+            }
+          );
+        }
+      } else if (Number(hdRow.DocuType) === 104 && hdRow.RefNo) {
+        await wfQuery(
+          `UPDATE dbo.SOHD SET TransRegistration = @plate
+           WHERE DocuType = 103 AND COALESCE(NULLIF(RTRIM(AppvDocuNo), ''), RTRIM(DocuNo)) = @refNo
+             AND CustID = @custId AND BrchID = @brchId
+             AND ISNULL(DocuStatus, '') <> 'C' AND ${BLANK_OR_PLACEHOLDER_PLATE_SQL}`,
+          {
+            plate: { type: sql.NVarChar(50), value: plate },
+            refNo: { type: sql.NVarChar(50), value: hdRow.RefNo },
+            custId: { type: sql.Int, value: Number(hdRow.CustID) },
+            brchId: { type: sql.Int, value: Number(hdRow.BrchID) },
+          }
+        );
+      }
+
+      if (await checkMigration292()) {
+        await wfQuery(
+          `UPDATE wf.SalesOrder SET TruckPlate = @plate
+           WHERE ReservedSOID = @soid
+             AND (NULLIF(LTRIM(RTRIM(ISNULL(TruckPlate, ''))), '') IS NULL OR LTRIM(RTRIM(TruckPlate)) IN (N'ยังไม่ระบุรถ', N'ไม่ระบุทะเบียนรถ', N'ไม่ต้องระบุรถ'))`,
+          { plate: { type: sql.NVarChar(50), value: plate }, soid: { type: sql.Int, value: soidNum } }
+        );
+      }
+
+      const extRow = (await wfQuery(
+        `SELECT TOP 1 TripId FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @soidStr`,
+        { soidStr: { type: sql.VarChar(50), value: String(so.Id) } }
+      )).recordset?.[0];
+      if (extRow?.TripId) {
+        await wfQuery(
+          `UPDATE wf.SalesTrip SET TransRegistration = @plate WHERE TripId = @tripId AND ${BLANK_OR_PLACEHOLDER_PLATE_SQL}`,
+          { plate: { type: sql.NVarChar(50), value: plate }, tripId: { type: sql.Int, value: Number(extRow.TripId) } }
+        );
+      }
+    } else if (Number.isSafeInteger(soidNum) && soidNum > 0) {
+      await wfQuery(
+        `UPDATE wf.SalesOrder SET TruckPlate = @plate
+         WHERE Id = @soid
+           AND (NULLIF(LTRIM(RTRIM(ISNULL(TruckPlate, ''))), '') IS NULL OR LTRIM(RTRIM(TruckPlate)) IN (N'ยังไม่ระบุรถ', N'ไม่ระบุทะเบียนรถ', N'ไม่ต้องระบุรถ'))`,
+        { plate: { type: sql.NVarChar(50), value: plate }, soid: { type: sql.Int, value: soidNum } }
+      );
+      if (so.TripId) {
+        await wfQuery(
+          `UPDATE wf.SalesTrip SET TransRegistration = @plate WHERE TripId = @tripId AND ${BLANK_OR_PLACEHOLDER_PLATE_SQL}`,
+          { plate: { type: sql.NVarChar(50), value: plate }, tripId: { type: sql.Int, value: Number(so.TripId) } }
+        );
+      }
+    }
+
+    await audit(null, so.Id, req.user.sub, 'CONFIRM_WGHD_PLATE', so.Status, so.Status, `ยืนยันทะเบียนรถจริงจากตาชั่ง (WGHD): ${plate}`, req.ip);
+    broadcast('so_updated', { id: so.Id, action: 'confirm_wghd_plate', truckPlate: plate });
+    res.json({ ok: true, id: so.Id, truckPlate: plate });
+  } catch (e) {
+    console.error('[so/confirm-wghd-plate]', e);
+    res.status(e.status || 500).json({ message: e.message });
+  }
 });
 
 // ฟังก์ชันกู้คืนงานตกค้างหลังชั่งออก (Durable Post-Commit Recovery)
@@ -3230,7 +3656,7 @@ async function commitShipment({ so, tripId, gross, tare, net, scaleNo, movebill,
 // The scale has weighed out this bill's truck and the record checks out: close the bill without anyone pressing a button.
 async function autoShipFromScale(soId, event) {
   const so = await getSoOrThrow(soId);
-  if (!['CONFIRMED', 'PENDING_APPROVAL', 'PICKING', 'LOADED'].includes(so.Status)) return { shipped: false, status: so.Status };
+  if (!['CONFIRMED', 'PICKING', 'LOADED'].includes(so.Status)) return { shipped: false, status: so.Status };
   const extInfo = await ensureSalesOrderExt(so.Id);
   if (!so.SalesUserId && extInfo.salesUserId) so.SalesUserId = extInfo.salesUserId;
   const tripId = extInfo?.tripId || so.TripId || null;
@@ -3276,7 +3702,7 @@ router.patch('/:id/ship', requireRole('WAREHOUSE', 'WEIGHBRIDGE', 'MANAGER', 'AD
       message:e.code==='AI_DOWNSTREAM_NOT_READY' ? 'ใบนี้อนุมัติ AI ผ่านรอบ UAT แล้ว แต่ขั้น 104/116 ยังไม่พร้อมให้ส่งสินค้า' : 'ไม่สามารถตรวจสอบความพร้อมก่อนส่งสินค้าได้'});}
     // a truck the scale has weighed out has left, whatever step the bill reached in the app
     const scaleEvent = await findScaleEvent(so.Id);
-    const closableByScale = Boolean(scaleEvent) && ['CONFIRMED', 'PENDING_APPROVAL', 'PICKING'].includes(so.Status);
+    const closableByScale = Boolean(scaleEvent) && ['CONFIRMED', 'PICKING'].includes(so.Status);
     if (!['LOADED','SHIPPED'].includes(so.Status) && !closableByScale) {
       throw Object.assign(new Error(`SO ต้องอยู่ใน LOADED หรือ SHIPPED (ปัจจุบัน: ${so.Status})`),{status:400});
     }
@@ -3695,24 +4121,42 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
     }
 
     // 3. Execute inside single atomic transaction
+    const bulkAffectedTripIds = new Set();
     await require('../services/so-rebate-transaction').withSoRebateTransaction(async (tx) => {
+      bulkAffectedTripIds.clear();
       for (const { so, op } of loadedSos) {
+        let tid = so.TripId ? Number(so.TripId) : null;
+        if (!tid) {
+          const tRow = !so.ImportedDocuNo
+            ? (await tx.request().input('id', sql.Int, Number(so.Id)).query(`SELECT TripId FROM wf.SalesOrder WHERE Id = @id`)).recordset?.[0]
+            : (await tx.request().input('soid', sql.VarChar(50), String(so.Id)).query(`SELECT TripId FROM wf.SalesOrderExt WHERE SOID = @soid`)).recordset?.[0];
+          if (tRow?.TripId) tid = Number(tRow.TripId);
+        }
+        if (tid && Number.isInteger(tid) && tid > 0) {
+          bulkAffectedTripIds.add(tid);
+        }
+
         await require('../services/so-rebate-transaction').releaseTicketsForCancelledBooking(tx,so,{reason:`${op==='DELETE'?'ลบ':'ยกเลิก'}ใบสั่งจองใน Sale-App`,userId:req.user?.sub||null});
         await require('../services/coupon-authorization-hold').assertCarrierHasNoActiveAuthorization(tx,so.Id,so.WfRef);
         if (op === 'DELETE') {
           const isWebDraft = !so.ImportedDocuNo;
           if (isWebDraft) {
+            const cancelRes = await cancelDraftNative103(tx, {
+              soId: so.Id,
+              wfRef: so.WfRef,
+              deliveryDate: so.DeliveryDate,
+              user: req.user,
+            });
+            if (cancelRes.reservedSoid) {
+              await markNativeOrderDeletedExt(tx, { Id: cancelRes.reservedSoid, WfRef: so.WfRef, SoPrefix: so.SoPrefix });
+            }
             // a deleted draft closes its open price approvals; otherwise managers keep approving a bill
             // that no longer exists (UAT batch 4, SO-14)
             await tx.request().input('id', sql.Int, so.Id)
               .query(`UPDATE wf.PriceApproval SET Status = 'SUPERSEDED', UpdatedAt = SYSUTCDATETIME() WHERE SoId = @id AND Status = 'PENDING'`);
-            const reqLine = tx.request();
-            reqLine.input('id', sql.Int, so.Id);
-            await reqLine.query(`DELETE FROM wf.SalesOrderLine WHERE SoId=@id`);
-
             const reqSo = tx.request();
             reqSo.input('id', sql.Int, so.Id);
-            await reqSo.query(`DELETE FROM wf.SalesOrder WHERE Id=@id`);
+            await reqSo.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
           } else {
             const reqSohd = tx.request();
             reqSohd.input('id', sql.VarChar(50), String(so.Id));
@@ -3759,9 +4203,20 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
         } else {
           // CANCEL — an unlocked native bill reads DRAFT too, but has a WinSpeed document to cancel
           if (so.Status === 'DRAFT' && !so.ImportedDocuNo) {
+            const cancelRes = await cancelDraftNative103(tx, {
+              soId: so.Id,
+              wfRef: so.WfRef,
+              deliveryDate: so.DeliveryDate,
+              user: req.user,
+            });
+            if (cancelRes?.reservedSoid) {
+              await markNativeOrderDeletedExt(tx, { Id: cancelRes.reservedSoid, WfRef: so.WfRef, SoPrefix: so.SoPrefix });
+            }
+            await tx.request().input('id', sql.Int, so.Id)
+              .query(`UPDATE wf.PriceApproval SET Status = 'SUPERSEDED', UpdatedAt = SYSUTCDATETIME() WHERE SoId = @id AND Status = 'PENDING'`);
             const reqDraft = tx.request();
             reqDraft.input('id', sql.Int, so.Id);
-            await reqDraft.query(`UPDATE wf.SalesOrder SET Status='CANCELLED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
+            await reqDraft.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
           } else {
             const reqReb = tx.request();
             reqReb.input('soId', sql.VarChar(50), String(so.Id));
@@ -3773,9 +4228,7 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
             await reqSohd.query(`UPDATE dbo.SOHD SET DocuStatus='C' WHERE SOID=@id`);
             await tx.request().input('SOID', sql.Int, Number(so.Id)).execute('wf.usp_MarkCancelledBookingNotApproved'); // migration 148
 
-            const reqExt = tx.request();
-            reqExt.input('id', sql.VarChar(50), String(so.Id));
-            await reqExt.query(`UPDATE wf.SalesOrderExt SET UpdatedAt=GETUTCDATE() WHERE SOID=@id`);
+            await markNativeOrderDeletedExt(tx, so);
           }
 
           const reqGw = tx.request();
@@ -3808,7 +4261,7 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
             entityId: String(so.Id),
             action: 'CANCEL',
             beforeJson: { id: so.Id, wfRef: so.WfRef, status: so.Status },
-            afterJson: { status: 'CANCELLED' },
+            afterJson: { status: 'CANCELLED', deleted: true },
             reasonCode: validatedReasonCode,
             reasonText: validatedReasonText,
             userId: String(req.user?.sub || req.user?.username || 'SYSTEM'),
@@ -3818,14 +4271,18 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
       }
 
       // Update status of any affected trips if all their orders are deleted or cancelled
-      const affectedTripIds = new Set(loadedSos.map(({ so }) => so.TripId).filter(Boolean));
-      for (const tid of affectedTripIds) {
+      for (const tid of bulkAffectedTripIds) {
         // Under the trip membership lock: a bill being added to this trip right now either
         // finished before this count or waits and is then refused.
         await require('../services/trip-membership-lock').deleteTripIfEmpty(tx, tid);
         await supersedeStaleTripApprovalsOnMembershipChange(tx, tid);
       }
     });
+
+    broadcast('so_updated', { action: 'bulk_cancel_delete' });
+    if (bulkAffectedTripIds.size > 0) {
+      broadcast('trip_updated', { action: 'deleted' });
+    }
 
     res.json({
       success: true,
@@ -3902,9 +4359,20 @@ async function cancelBillInTx(tx, so, { reasonCode, reasonText, user, ip }) {
     if (tRow?.TripId) tripIdToSync = Number(tRow.TripId);
   }
   if (isDraft) {
+    const cancelRes = await cancelDraftNative103(tx, {
+      soId: so.Id,
+      wfRef: so.WfRef,
+      deliveryDate: so.DeliveryDate,
+      user,
+    });
+    if (cancelRes?.reservedSoid) {
+      await markNativeOrderDeletedExt(tx, { Id: cancelRes.reservedSoid, WfRef: so.WfRef, SoPrefix: so.SoPrefix });
+    }
+    await tx.request().input('id', sql.Int, so.Id)
+      .query(`UPDATE wf.PriceApproval SET Status = 'SUPERSEDED', UpdatedAt = SYSUTCDATETIME() WHERE SoId = @id AND Status = 'PENDING'`);
     const reqDraft = tx.request();
     reqDraft.input('id', sql.Int, so.Id);
-    await reqDraft.query(`UPDATE wf.SalesOrder SET Status='CANCELLED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
+    await reqDraft.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
   } else {
     const reqReb = tx.request();
     reqReb.input('soId', sql.VarChar(50), String(so.Id));
@@ -3918,9 +4386,7 @@ async function cancelBillInTx(tx, so, { reasonCode, reasonText, user, ip }) {
     // a booking still waiting for approval is marked not approved (migration 148, UAT full loop)
     await tx.request().input('SOID', sql.Int, Number(so.Id)).execute('wf.usp_MarkCancelledBookingNotApproved');
 
-    const reqExt = tx.request();
-    reqExt.input('id', sql.VarChar(50), String(so.Id));
-    await reqExt.query(`UPDATE wf.SalesOrderExt SET UpdatedAt=GETUTCDATE() WHERE SOID=@id`);
+    await markNativeOrderDeletedExt(tx, so);
   }
 
   await releaseRebateOnCancel(tx, so, isDraft);
@@ -3955,7 +4421,7 @@ async function cancelBillInTx(tx, so, { reasonCode, reasonText, user, ip }) {
     entityId: String(so.Id),
     action: 'CANCEL',
     beforeJson: { id: so.Id, wfRef: so.WfRef, status: so.Status },
-    afterJson: { status: 'CANCELLED' },
+    afterJson: { status: 'CANCELLED', deleted: true },
     reasonCode,
     reasonText: cancelReason,
     userId: String(user?.sub || user?.username || 'SYSTEM'),
@@ -3963,8 +4429,10 @@ async function cancelBillInTx(tx, so, { reasonCode, reasonText, user, ip }) {
   });
 
   if (tripIdToSync && Number.isInteger(tripIdToSync) && tripIdToSync > 0) {
+    await require('../services/trip-membership-lock').deleteTripIfEmpty(tx, tripIdToSync);
     await supersedeStaleTripApprovalsOnMembershipChange(tx, tripIdToSync);
   }
+  return tripIdToSync;
 }
 
 router.patch('/:id/cancel', requireCapability('so.cancel'), requireSoInScope, async (req, res) => {
@@ -3973,6 +4441,20 @@ router.patch('/:id/cancel', requireCapability('so.cancel'), requireSoInScope, as
     if (['SHIPPED', 'IMPORTED', 'CANCELLED'].includes(so.Status))
       return res.status(400).json({ message: 'ยกเลิกไม่ได้ในสถานะนี้' });
     await assertNoIssuedDelivery(so);
+    if (so.ImportedDocuNo && /^\d+$/.test(String(so.Id))) {
+      const scaleRow = (await wfQuery(`
+        SELECT TOP 1 w.Id, RTRIM(w.Status) AS Status
+        FROM dbo.WGHD w WITH (NOLOCK)
+        WHERE w.WGType = 'SO' AND RTRIM(w.Status) IN ('1', '2', '3')
+          AND (w.SPID = @soId OR EXISTS (SELECT 1 FROM dbo.WGDT d WITH (NOLOCK) WHERE d.WGHDId = w.Id AND d.SPID = @soId))
+      `, { soId: { type: sql.Int, value: Number(so.Id) } })).recordset?.[0];
+      if (scaleRow) {
+        return res.status(409).json({
+          code: 'WINSPEED_WEIGHING_STARTED',
+          message: 'บิลนี้เข้าชั่งน้ำหนักแล้ว ยกเลิกโดยตรงไม่ได้',
+        });
+      }
+    }
 
     const pendingQuote = await getPendingQuoteForSo(so.Id);
     if (pendingQuote) {
@@ -3993,11 +4475,15 @@ router.patch('/:id/cancel', requireCapability('so.cancel'), requireSoInScope, as
     const cancelReasonCode = reasonCheck.reasonCode;
     const cancelReason = reasonCheck.reasonText;
 
-    await require('../services/so-rebate-transaction').withSoRebateTransaction(tx => cancelBillInTx(tx, so, {
+    const cancelledTripId = await require('../services/so-rebate-transaction').withSoRebateTransaction(tx => cancelBillInTx(tx, so, {
       reasonCode: cancelReasonCode, reasonText: cancelReason, user: req.user, ip: req.ip,
     }));
 
-    res.json({ id: so.Id, status: 'CANCELLED' });
+    broadcast('so_updated', { id: so.Id, action: 'cancelled' });
+    if (cancelledTripId) {
+      broadcast('trip_updated', { tripId: cancelledTripId, action: 'cancelled' });
+    }
+    res.json({ id: so.Id, status: 'CANCELLED', deleted: true });
   } catch (e) { res.status(e.status || 500).json({ message: e.message }); }
 });
 
@@ -4020,7 +4506,7 @@ router.delete('/:id', requireCapability('so.cancel'), requireSoInScope, async (r
     const delReasonCode = reasonDelCheck.reasonCode;
     const delReason = reasonDelCheck.reasonText;
 
-    await require('../services/so-rebate-transaction').withSoRebateTransaction(async (tx) => {
+    const affectedTripId = await require('../services/so-rebate-transaction').withSoRebateTransaction(async (tx) => {
       await require('../services/so-rebate-transaction').releaseTicketsForCancelledBooking(tx,so,{reason:'ลบใบสั่งจองใน Sale-App',userId:req.user?.sub||null});
       await require('../services/coupon-authorization-hold').assertCarrierHasNoActiveAuthorization(tx,so.Id,so.WfRef);
       const isWebDraft = !so.ImportedDocuNo;
@@ -4030,16 +4516,21 @@ router.delete('/:id', requireCapability('so.cancel'), requireSoInScope, async (r
           const tRow = (await tx.request().input('id', sql.Int, Number(so.Id)).query(`SELECT TripId FROM wf.SalesOrder WHERE Id = @id`)).recordset?.[0];
           if (tRow?.TripId) deletedTripId = Number(tRow.TripId);
         }
+        const cancelRes = await cancelDraftNative103(tx, {
+          soId: so.Id,
+          wfRef: so.WfRef,
+          deliveryDate: so.DeliveryDate,
+          user: req.user,
+        });
+        if (cancelRes.reservedSoid) {
+          await markNativeOrderDeletedExt(tx, { Id: cancelRes.reservedSoid, WfRef: so.WfRef, SoPrefix: so.SoPrefix });
+        }
         // a deleted draft closes its open price approvals (UAT batch 4, SO-14)
         await tx.request().input('id', sql.Int, so.Id)
           .query(`UPDATE wf.PriceApproval SET Status = 'SUPERSEDED', UpdatedAt = SYSUTCDATETIME() WHERE SoId = @id AND Status = 'PENDING'`);
-        const reqLine = tx.request();
-        reqLine.input('id', sql.Int, so.Id);
-        await reqLine.query(`DELETE FROM wf.SalesOrderLine WHERE SoId=@id`);
-
         const reqSo = tx.request();
         reqSo.input('id', sql.Int, so.Id);
-        await reqSo.query(`DELETE FROM wf.SalesOrder WHERE Id=@id`);
+        await reqSo.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
       } else {
         if (!deletedTripId) {
           const tRow = (await tx.request().input('soid', sql.VarChar(50), String(so.Id)).query(`SELECT TripId FROM wf.SalesOrderExt WHERE SOID = @soid`)).recordset?.[0];
@@ -4053,6 +4544,7 @@ router.delete('/:id', requireCapability('so.cancel'), requireSoInScope, async (r
       }
 
       if (deletedTripId && Number.isInteger(deletedTripId) && deletedTripId > 0) {
+        await require('../services/trip-membership-lock').deleteTripIfEmpty(tx, deletedTripId);
         await supersedeStaleTripApprovalsOnMembershipChange(tx, deletedTripId);
       }
 
@@ -4103,9 +4595,13 @@ router.delete('/:id', requireCapability('so.cancel'), requireSoInScope, async (r
         userId: String(req.user?.sub || req.user?.username || 'SYSTEM'),
         ipAddress: req.ip,
       });
+      return deletedTripId;
     });
 
     broadcast('so_updated', { id: so.Id, action: 'deleted' });
+    if (affectedTripId && Number.isInteger(affectedTripId) && affectedTripId > 0) {
+      broadcast('trip_updated', { tripId: affectedTripId, action: 'deleted' });
+    }
     res.json({ id: so.Id, deleted: true });
   } catch (e) { res.status(e.status || 500).json({ message: e.message }); }
 });

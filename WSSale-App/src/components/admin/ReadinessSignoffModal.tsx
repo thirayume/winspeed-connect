@@ -42,9 +42,9 @@ function toForm(record: Revision | null) {
   };
 }
 
-const bangkokTime = new Intl.DateTimeFormat('th-TH', {
-  dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Bangkok',
-});
+const bangkokTime = {
+  format: (d: Date | string) => formatThaiDate(d, true),
+};
 
 export function ReadinessSignoffModal({ onClose, embedded = false }: { onClose: () => void; embedded?: boolean }) {
   const [topics, setTopics] = useState<Topic[]>([]);

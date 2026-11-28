@@ -94,6 +94,49 @@ router.get('/branches',async(req,res)=>{
   res.json({data:rows,defaultBranch:rows.some(p=>p.PositionCode===own)?own:null});
  }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
 });
+const { resolvePositionWithFallback } = require('../services/org-position-resolver');
+
+router.get('/org-directory',async(req,res)=>{
+ try{
+  if(!access.mayUseBudget(req.user)&&!hasPermission(req.user,'settings.manage'))return res.status(403).json({message:'ไม่มีสิทธิ์ดูข้อมูลผังองค์กรงบประมาณ'});
+  const [posRes,userRes]=await Promise.all([
+   wfQuery(`SELECT PositionCode, PositionName, ReportsTo, Tier, OrgUnit, DefaultRole FROM wf.OrgPosition WITH (NOLOCK) WHERE IsActive = 1 AND Tier IN (1, 2, 3) ORDER BY Tier ASC, PositionName ASC, PositionCode ASC`),
+   wfQuery(`SELECT u.Id, u.Username, u.DisplayName, u.Role, u.PositionCode, p.PositionName, p.Tier, p.OrgUnit FROM wf.AppUser u WITH (NOLOCK) JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = u.PositionCode WHERE u.IsActive = 1 AND p.IsActive = 1 AND p.Tier IN (1, 2, 3) ORDER BY p.Tier ASC, p.PositionName ASC, u.DisplayName ASC, u.Id ASC`),
+  ]);
+  const positions=posRes.recordset||[];
+  const managers=userRes.recordset||[];
+  const {getSettingValue}=require('../services/policy-contract');
+  const [reqPos,reqFallbackPos,appPos,appFallbackPos,ackPos,ackFallbackPos]=await Promise.all([
+   getSettingValue('BUDGET_SIGNER_REQUESTER_POSITION').catch(()=>'AMD-MKT'),
+   getSettingValue('BUDGET_SIGNER_REQUESTER_FALLBACK_POSITION').catch(()=>''),
+   getSettingValue('BUDGET_SIGNER_APPROVER_POSITION').catch(()=>'EXEC-SALE'),
+   getSettingValue('BUDGET_SIGNER_APPROVER_FALLBACK_POSITION').catch(()=>''),
+   getSettingValue('BUDGET_SIGNER_ACKNOWLEDGER_POSITION').catch(()=>'EXEC'),
+   getSettingValue('BUDGET_SIGNER_ACKNOWLEDGER_FALLBACK_POSITION').catch(()=>'EXEC-FIN-HR'),
+  ]);
+  const resolvedSigners={
+   requester:resolvePositionWithFallback(reqPos||'AMD-MKT',reqFallbackPos||'',positions,managers),
+   approver:resolvePositionWithFallback(appPos||'EXEC-SALE',appFallbackPos||'',positions,managers),
+   acknowledger:resolvePositionWithFallback(ackPos||'EXEC',ackFallbackPos||'EXEC-FIN-HR',positions,managers),
+  };
+  res.json({
+   managers,
+   positions:positions.map(p=>({
+    ...p,
+    holders:managers.filter(u=>u.PositionCode===p.PositionCode).map(u=>({id:u.Id,username:u.Username,displayName:u.DisplayName})),
+   })),
+   signerPositions:{
+    requester:String(reqPos||'AMD-MKT'),
+    requesterFallback:String(reqFallbackPos||''),
+    approver:String(appPos||'EXEC-SALE'),
+    approverFallback:String(appFallbackPos||''),
+    acknowledger:String(ackPos||'EXEC'),
+    acknowledgerFallback:String(ackFallbackPos||'EXEC-FIN-HR'),
+   },
+   resolvedSigners,
+  });
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
 router.get('/staff',async(req,res)=>{
  try{
   const {actorPerspective}=require('../services/business-identity'),{getVisibleScope,scopeFilter}=require('../services/visible-scope');
@@ -128,6 +171,55 @@ router.get('/approvers',async(req,res)=>{
    AND (wf.fn_UserHasPermission(Id,'budget.plan.review')=1 OR wf.fn_UserHasPermission(Id,'budget.plan.approve')=1) ORDER BY DisplayName,Id`,{branch:{type:sql.VarChar(30),value:branch},reviewer:{type:sql.Int,value:reviewer}});
   res.json({data:result.recordset||[]});
  }catch(e){res.status(e.status||500).json({message:e.message});}
+});
+router.get('/plans/previous-year',async(req,res)=>{
+ try{
+  if(!access.mayUseBudget(req.user))return res.status(403).json({message:'ไม่มีสิทธิ์ดูแผนงบประมาณ'});
+  const targetCe=budget.year(req.query.year||require('../services/so-pickup-policy').getBangkokDateString().slice(0,4));
+  const prevCe=targetCe-1;
+  const start=(await require('../services/global-data-window-store').readGlobalDataWindow()).businessDate;
+  const emptyPayload={found:false,periodYear:prevCe+543,planId:null,status:null,sections:{},inspectorCoordAmount:null,allocations:[]};
+  if(prevCe<Number(start.slice(0,4)))return res.json(emptyPayload);
+  const branch=String(req.query.branchPositionCode||'').trim();
+  if(branch&&!/^[A-Za-z0-9_-]{1,30}$/.test(branch))return res.status(400).json({message:'รหัสสายงานไม่ถูกต้อง'});
+  const scopeFilter=require('../services/budget-record-scope').predicate(req.user.budgetRecordScopes);
+  const ids=require('../services/business-identity').businessIds(req.user);
+  const all=access.canReadAllBudget(req.user);
+  const rows=(await wfQuery(`
+    SELECT p.*
+    FROM wf.BudgetPlan p
+    WHERE p.DeletedAt IS NULL
+      AND p.Status <> 'CLOSED'
+      AND CASE WHEN p.PeriodYear BETWEEN 2400 AND 3000 THEN p.PeriodYear-543 ELSE p.PeriodYear END = @prevCe
+      AND (@branch = '' OR p.BranchPositionCode = @branch)
+      AND (p.BranchPositionCode IS NOT NULL OR @all=1 OR p.PreparedBy=@uid OR p.PreparedActorId=@uid OR p.AssignedReviewerId=@uid OR p.AssignedApproverId=@uid)
+      AND ${scopeFilter.sql}
+    ORDER BY CASE WHEN p.Status = 'APPROVED' THEN 0 ELSE 1 END, p.PlanId DESC
+  `,{
+    ...scopeFilter.inputs,
+    prevCe:{type:sql.Int,value:prevCe},
+    branch:{type:sql.VarChar(30),value:branch},
+    all:{type:sql.Bit,value:all},
+    uid:{type:sql.Int,value:ids.effective},
+  })).recordset||[];
+  const hit=rows.find(p=>budget.canRead(req.user,p));
+  if(!hit)return res.json(emptyPayload);
+  const doc=require('../services/promotion-budget-document').parse(hit.DocumentJson);
+  const sections={};
+  for(const s of (doc?.annualBudget?.sections||[])){
+    if(s?.key)sections[s.key]=Number(s.amount||0);
+  }
+  const allocs=(await wfQuery('SELECT Region,Amount FROM wf.PromotionBudgetAllocation WHERE PlanId=@id ORDER BY Region',{id:{type:sql.Int,value:hit.PlanId}})).recordset||[];
+  res.json({
+    found:true,
+    periodYear:prevCe+543,
+    planId:hit.PlanId,
+    status:hit.Status,
+    sections,
+    inspectorCoordAmount:sections.inspector_coord??null,
+    allocations:allocs.map(a=>({region:a.Region,amount:Number(a.Amount||0)})),
+  });
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
 });
 router.get('/plans/:id',async(req,res)=>{
  try{
@@ -164,6 +256,32 @@ async function sendReport(req,res,key,id){try{const result=await report(req,key,
  }res.json(result);}catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}}
 router.get('/plans/:id/report',(req,res)=>sendReport(req,res,'budget-plan-approval',Number(req.params.id)));
 router.get('/plans/:id/export',(req,res)=>sendReport(req,res,'budget-plan-approval',Number(req.params.id)));
+router.put('/plans/:id/promo-breakdown',async(req,res)=>{
+ try{
+  const result=await budget.savePromoBreakdown(require('../db'),req.user,Number(req.params.id),req.body||{},req.ip);
+  res.json(result);
+ }catch(e){
+  if((e.status||500)>=500)console.error('[promo-breakdown/save]',e.code||e.name);
+  res.status(e.status||500).json({message:e.message,code:e.code});
+ }
+});
+router.get('/plans/:id/promo-breakdown/export',async(req,res)=>{
+ try{
+  const id=Number(req.params.id);
+  const p=await budget.load(wfQuery,id,false,false);
+  if(!budget.canRead(req.user,p))return res.status(403).json({message:'ไม่มีสิทธิ์ในแผนนี้'});
+  const start=(await require('../services/global-data-window-store').readGlobalDataWindow()).businessDate;
+  if(budget.year(p.PeriodYear)<Number(start.slice(0,4)))return res.status(404).json({message:'แผนอยู่ก่อนวันเริ่มข้อมูล'});
+  const XLSX=require('xlsx');
+  const wb=require('../services/promo-breakdown-workbook').workbook(p);
+  const yearBe=Number(p.PeriodYear)<2400?Number(p.PeriodYear)+543:Number(p.PeriodYear);
+  res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition',`attachment; filename="promo-breakdown-${yearBe}.xlsx"`);
+  res.send(XLSX.write(wb,{type:'buffer',bookType:'xlsx'}));
+ }catch(e){
+  res.status(e.status||500).json({message:e.message,code:e.code});
+ }
+});
 router.get('/reports/annual',(req,res)=>sendReport(req,res,'budget-annual-estimate',null));
 router.get('/reports/annual/export',(req,res)=>sendReport(req,res,'budget-annual-estimate',null));
 router.get('/reports/projects',(req,res)=>sendReport(req,res,'budget-project-register',null));
@@ -176,4 +294,76 @@ for(const [method,path,action]of[['delete','/plans/:id','delete'],['post','/plan
   }catch(e){if((e.status||500)>=500)console.error('[promotion-budget]',e.code||e.name);res.status(e.status||500).json({message:e.message,code:e.code});}
  });
 }
+const promoTemplates=require('../services/budget-promo-templates');
+router.get('/promo-templates',async(req,res)=>{
+ try{
+  if(!access.mayUseBudget(req.user))return res.status(403).json({message:'ไม่มีสิทธิ์ดูเทมเพลทงบส่งเสริมการขาย'});
+  res.json(await promoTemplates.listTemplates(wfQuery,req.query?.type?String(req.query.type):''));
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
+router.post('/promo-templates',async(req,res)=>{
+ try{
+  res.status(201).json(await promoTemplates.createTemplate(require('../db'),req.user,req.body||{},req.ip));
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
+router.put('/promo-templates/:templateId',async(req,res)=>{
+ try{
+  res.json(await promoTemplates.updateTemplate(require('../db'),req.user,req.params.templateId,req.body||{},req.ip));
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
+router.delete('/promo-templates/:templateId',async(req,res)=>{
+ try{
+  res.json(await promoTemplates.deleteTemplate(require('../db'),req.user,req.params.templateId,req.ip));
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
+const disbursements=require('../services/budget-disbursements');
+router.get('/plans/:id/disbursements',async(req,res)=>{
+ try{
+  if(!access.mayUseBudget(req.user))return res.status(403).json({message:'ไม่มีสิทธิ์ดูรายการตัดคุมงบ'});
+  const filters={
+   month:req.query?.month,
+   scopeType:req.query?.scopeType,
+   region:req.query?.region,
+   pv:req.query?.pv,
+  };
+  res.json(await disbursements.listDisbursements(wfQuery,req.user,Number(req.params.id),filters));
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
+router.post('/plans/:id/disbursements',async(req,res)=>{
+ try{
+  res.status(201).json(await disbursements.createDisbursement(require('../db'),req.user,Number(req.params.id),req.body||{},req.ip));
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
+router.put('/plans/:id/disbursements/:disbursementId',async(req,res)=>{
+ try{
+  res.json(await disbursements.updateDisbursement(require('../db'),req.user,Number(req.params.id),req.params.disbursementId,req.body||{},req.ip));
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
+router.delete('/plans/:id/disbursements/:disbursementId',async(req,res)=>{
+ try{
+  res.json(await disbursements.voidDisbursement(require('../db'),req.user,Number(req.params.id),req.params.disbursementId,req.body||{},req.ip));
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
+router.get('/plans/:id/disbursements/export',async(req,res)=>{
+ try{
+  if(!access.mayUseBudget(req.user))return res.status(403).json({message:'ไม่มีสิทธิ์ส่งออกรายงานตัดคุมงบ'});
+  const id=Number(req.params.id);
+  const listRes=await disbursements.listDisbursements(wfQuery,req.user,id,{
+   month:req.query?.month,
+   scopeType:req.query?.scopeType,
+   region:req.query?.region,
+   pv:req.query?.pv,
+  });
+  const plan=await budget.load(wfQuery,id,false,false);
+  const XLSX=require('xlsx');
+  const wb=require('../services/budget-disbursement-workbook').workbook(plan,listRes.data||[],{
+   mode:req.query?.mode?String(req.query.mode):'',
+   region:req.query?.exportRegion?String(req.query.exportRegion):(req.query?.region?String(req.query.region):''),
+  });
+  const yearBe=Number(plan.PeriodYear)<2400?Number(plan.PeriodYear)+543:Number(plan.PeriodYear);
+  res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition',`attachment; filename="budget-disbursement-${yearBe}.xlsx"`);
+  res.send(XLSX.write(wb,{type:'buffer',bookType:'xlsx'}));
+ }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
+});
 module.exports = router;

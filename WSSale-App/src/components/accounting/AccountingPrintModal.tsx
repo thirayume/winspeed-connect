@@ -1,4 +1,5 @@
 import { X, Printer } from 'lucide-react';
+import { formatThaiDate } from '../../utils/date';
 import type { ShippedRow } from '../../types';
 
 interface Props {
@@ -52,7 +53,7 @@ export function AccountingPrintModal({ startDate, endDate, rows, onClose }: Prop
               รายงานสรุปการจ่ายสินค้าและการออกเอกสารบัญชี (Accounting & Dispatch Summary)
             </h2>
             <p className="text-xs text-gray-600 mt-1">
-              ช่วงวันที่เอกสาร: <span className="font-semibold">{startDate}</span> ถึง <span className="font-semibold">{endDate}</span> · วันที่พิมพ์: {new Date().toLocaleString('th-TH')}
+              ช่วงวันที่เอกสาร: <span className="font-semibold">{formatThaiDate(startDate)}</span> ถึง <span className="font-semibold">{formatThaiDate(endDate)}</span> · วันที่พิมพ์: {formatThaiDate(new Date(), true)}
             </p>
           </div>
 
@@ -100,7 +101,7 @@ export function AccountingPrintModal({ startDate, endDate, rows, onClose }: Prop
                 {rows.map((r, i) => (
                   <tr key={r.Id || i} className="hover:bg-gray-50 print:hover:bg-white">
                     <td className="py-1 px-1.5 border border-gray-300 text-center text-gray-500">{i + 1}</td>
-                    <td className="py-1 px-1.5 border border-gray-300 whitespace-nowrap">{r.DocuDate}</td>
+                    <td className="py-1 px-1.5 border border-gray-300 whitespace-nowrap">{formatThaiDate(r.DocuDate)}</td>
                     <td className="py-1 px-1.5 border border-gray-300 font-mono font-semibold text-[#0C447C] whitespace-nowrap">{r.TripCode || '-'}</td>
                     <td className="py-1 px-1.5 border border-gray-300 whitespace-nowrap">{r.TruckPlate || r.TripPlate || '-'}</td>
                     <td className="py-1 px-1.5 border border-gray-300 max-w-[140px] truncate" title={r.CustName}>{r.CustName}</td>

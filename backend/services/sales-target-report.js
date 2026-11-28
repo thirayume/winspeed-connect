@@ -2,7 +2,7 @@
 const db=require('../db'),sales=require('./invoice-register-report');
 const columns=[{key:'EmpCode',label:'รหัสฝ่ายขาย',type:'identifier'},{key:'SalesName',label:'พนักงานขาย',type:'text'},
  {key:'ActualTon',label:'ยอดขายสุทธิ (ตัน)',type:'quantity',precision:4,aggregation:'sum'},
- {key:'ActualAmt',label:'ยอดขายสุทธิไม่รวม VAT',type:'money',precision:2,aggregation:'sum'},
+ {key:'ActualAmt',label:'ยอดขายสุทธิ',type:'money',precision:2,aggregation:'sum'},
  {key:'TargetAmt',label:'เป้ายอดขาย WinSpeed (บาท)',type:'money',precision:2},
  {key:'AchievedPct',label:'บรรลุเป้า (%)',type:'percent',precision:2},
  {key:'TargetState',label:'สถานะเป้าหมาย',type:'text'}];

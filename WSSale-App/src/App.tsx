@@ -1,12 +1,16 @@
 import { ticketMenuAccess } from './utils/ticketNavigation';
-import { useState, useEffect, lazy, Suspense } from 'react';
+import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { confirmLeaveEditors } from './utils/unsaved-changes';
-import { AlertTriangle, Boxes, ShoppingCart, Warehouse, ChevronLeft, ChevronRight, Bell, LogOut, Users, LayoutDashboard, Coins, FileCheck, Gift, FileText, LayoutGrid, Database, Clock, ClipboardList, ClipboardCheck, Stamp, BarChart3, ShieldCheck, Activity, ScrollText, Menu, ChevronDown, Settings, Network, Wallet, Truck, Unlock, Ticket } from 'lucide-react';
+import { AlertTriangle, Boxes, ShoppingCart, Warehouse, ChevronLeft, ChevronRight, Bell, LogOut, Users, LayoutDashboard, Coins, FileCheck, Gift, FileText, LayoutGrid, Database, Clock, ClipboardList, Stamp, BarChart3, ShieldCheck, Activity, ScrollText, Menu, ChevronDown, Settings, Wallet, Truck, Unlock } from 'lucide-react';
 
 import { useErpStore } from './store/erp-store';
 import { useAuthStore } from './store/auth-store';
 import { useCompanyStore } from './store/company-store';
-import { getMe, listAccessAsCandidates, listUnlockRequests, listPendingGiveaways, startAccessAs, stopAccessAs } from './services/api';
+import {
+  getMe, listAccessAsCandidates, listUnlockRequests, listPendingGiveaways,
+  fetchEditRequests, fetchPriceApprovals, fetchTripApprovals,
+  startAccessAs, stopAccessAs,
+} from './services/api';
 import type { AdminUser, UserRole } from './types';
 import LoginPage from './pages/LoginPage';
 import ForcePasswordChange from './components/auth/ForcePasswordChange';
@@ -22,11 +26,9 @@ import { appAlert } from './components/ui/AppAlert';
 import { useSocketEvent } from './hooks/useSocket';
 import packageJson from '../package.json';
 
-export type PortalKey = 'budget-plan' | 'app-settings' | 'roles' | 'incidents' | 'dashboard' | 'sales' | 'trip-board' | 'voucher' | 'edit-requests' | 'quotation' | 'store' | 'stock' | 'papertrail' | 'rebate' | 'rebate-plan' | 'control-ticket' | 'accounting' | 'recon' | 'giveaway' | 'aging' | 'reports' | 'policy' | 'ops' | 'admin' | 'org' | 'approvers' | 'master' | 'profile' | 'beneficiaries';
+export type PortalKey = 'budget-plan' | 'app-settings' | 'roles' | 'incidents' | 'dashboard' | 'sales' | 'trip-board' | 'voucher' | 'edit-requests' | 'quotation' | 'store' | 'stock' | 'papertrail' | 'rebate' | 'rebate-plan' | 'control-ticket' | 'accounting' | 'recon' | 'giveaway' | 'aging' | 'reports' | 'scale-reports' | 'policy' | 'ops' | 'admin' | 'org' | 'approvers' | 'master' | 'profile' | 'beneficiaries';
 
 const SalesPortal = lazy(() => import('./components/sales/SalesPortal').then(m => ({ default: m.SalesPortal })));
-const SaleTripBoardPage = lazy(() => import('./components/sales/SaleTripBoardPage').then(m => ({ default: m.SaleTripBoardPage })));
-const EditRequestsPage = lazy(() => import('./components/sales/EditRequestsPage').then(m => ({ default: m.EditRequestsPage })));
 const StorePortal = lazy(() => import('./components/store/StorePortal').then(m => ({ default: m.StorePortal })));
 const DashboardPage = lazy(() => import('./components/dashboard/DashboardPage').then(m => ({ default: m.DashboardPage })));
 const RebatePage = lazy(() => import('./components/rebate/RebatePage').then(m => ({ default: m.RebatePage })));
@@ -35,7 +37,6 @@ const RebatePage = lazy(() => import('./components/rebate/RebatePage').then(m =>
 // ไฟล์ทั้งหมดยังอยู่ครบ · เปิดกลับได้ด้วยการเอาคอมเมนต์ออกทั้งบรรทัดนี้และในเมนู/render
 const ControlTicketPage = lazy(() => import('./components/master/ControlTicketPage').then(m => ({ default: m.ControlTicketPage })));
 const ReportsPage = lazy(() => import('./components/reports/ReportsPage').then(m => ({ default: m.ReportsPage })));
-const WeighingReportsPage = lazy(() => import('./components/reports/WeighingReportsPage').then(m => ({ default: m.WeighingReportsPage })));
 // const IncentiveReport = lazy(() => import('./components/reports/IncentiveReport').then(m => ({ default: m.IncentiveReport })));
 const BudgetPlanPage = lazy(() => import('./components/reports/BudgetPlanPage').then(m => ({ default: m.BudgetPlanPage })));
 const AccountingPage = lazy(() => import('./components/accounting/AccountingPage').then(m => ({ default: m.AccountingPage })));
@@ -60,7 +61,7 @@ const OperationalStockPage = lazy(() => import('./components/governance/Operatio
 
 const STOCK_ROLES: UserRole[] = ['C_LEVEL', 'ADMIN', 'MANAGER', 'WAREHOUSE'];
 
-// ── Grouped Navigation ──────────────────────────────────────
+// ── Grouped Navigation (aligned to role capabilities) ──────────────────────────────────────
 const NAV_GROUPS: NavGroup[] = [
   {
     groupLabel: 'ภาพรวม',
@@ -68,66 +69,60 @@ const NAV_GROUPS: NavGroup[] = [
     color: 'text-blue-600',
     items: [
       { key: 'dashboard',  label: 'Dashboard',  sub: 'ภาพรวมระบบ · แจ้งเตือน', icon: LayoutDashboard },
+      { key: 'papertrail', label: 'Paper Trail', sub: 'Kanban · คิววันนัดรับ',   icon: LayoutGrid },
     ],
   },
   {
-    groupLabel: 'ขายและอนุมัติ',
+    groupLabel: 'งานขาย & โปรโมชัน',
     icon: ShoppingCart,
     color: 'text-indigo-600',
     items: [
       { key: 'sales',      label: 'ขาย',         sub: 'POS · สั่งขายปุ๋ย',     icon: ShoppingCart, roles: ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'] },
-      { key: 'edit-requests', label: 'คำขอแก้ไขและอนุมัติ', sub: 'แก้ไข · ราคา · ทริปหลายลูกค้า', icon: ClipboardCheck, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'APPROVER', 'SALES', 'COUNTER_SALES'] },
       { key: 'quotation',  label: 'เสนอราคา',    sub: 'ใบเสนอราคา (102) → บิล',      icon: FileText, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'SALES', 'COUNTER_SALES'] },
+      { key: 'control-ticket', label: 'ชุดตั๋วคุม', sub: 'พร้อมใช้ · เตือนอายุ · ตามสังกัด', icon: Stamp, roles: ['C_LEVEL', 'ADMIN', 'ACCOUNTING', 'WAREHOUSE', 'SALES'] },
+      { key: 'rebate',     label: 'รีเบท (App)', sub: 'Rebate Pool FIFO · แปลงตั๋ว · คำขอเคลม', icon: Coins, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'APPROVER', 'SALES', 'COUNTER_SALES'] },
+      { key: 'giveaway',   label: 'ของแถม',      sub: 'งบของแถมรายภาค · เบิก', icon: Gift, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'APPROVER', 'ACCOUNTING', 'SALES'] },
+      { key: 'budget-plan',label:'Budget Plan',sub:'งบส่งเสริมการขายรายปี · แตกยอด · ตัดคุมงบ',icon:ClipboardList,roles:['SALES','COUNTER_SALES','ACCOUNTING','MANAGER','C_LEVEL','ADMIN'] },
     ],
   },
   {
-    groupLabel: 'คลัง/ขนส่ง/ชั่ง',
+    groupLabel: 'คลัง / ขนส่ง / ชั่ง',
     icon: Warehouse,
     color: 'text-orange-600',
     items: [
-      { key: 'store',      label: 'คลัง',        sub: 'รับสินค้า · ตรวจจ่าย · จัดโหลด', icon: Warehouse, badge: true, roles: ['C_LEVEL', 'ADMIN', 'WAREHOUSE', 'COUNTER_SALES'] },
+      { key: 'store',      label: 'คลัง / รับสินค้า', sub: 'คิวนัดรับ · โหลดสินค้า · สถานะชั่งรถ', icon: Warehouse, badge: true, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'WAREHOUSE', 'WEIGHBRIDGE', 'COUNTER_SALES', 'SALES'] },
       { key: 'stock', label: 'สต๊อกปฏิบัติการ', sub: 'ยอดคงเหลือ · พร้อมจ่าย', icon: Boxes, roles: STOCK_ROLES },
-      { key: 'papertrail', label: 'Paper Trail', sub: 'Kanban เอกสาร 4 สี',   icon: LayoutGrid, roles: ['C_LEVEL', 'ADMIN', 'ACCOUNTING', 'WAREHOUSE', 'WEIGHBRIDGE', 'COUNTER_SALES', 'MANAGER'] },
-      { key: 'control-ticket', label: 'ชุดตั๋วคุม', sub: 'พร้อมใช้ · เตือนอายุ · ตามสังกัด', icon: Stamp, roles: ['C_LEVEL', 'ADMIN', 'ACCOUNTING', 'WAREHOUSE', 'SALES'] },
-      { key: 'scale-reports', label: 'สถานะการชั่งรถ', sub: 'ชั่งสด WGHD · เข้า-ออก', icon: Truck, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'WAREHOUSE', 'WEIGHBRIDGE'] },
       { key: 'aging',      label: 'บิลค้างส่ง',   sub: 'ติดตามจัดส่ง · อายุบิล', icon: Clock, roles: ['C_LEVEL', 'ADMIN', 'ACCOUNTING', 'WAREHOUSE', 'SALES'] },
     ],
   },
   {
-    groupLabel: 'การเงิน/บัญชี',
+    groupLabel: 'บัญชี & ตรวจสอบ',
     icon: Wallet,
     color: 'text-emerald-600',
     items: [
-      { key: 'rebate',     label: 'รีเบท (App)', sub: 'Rebate Pool FIFO · แปลงตั๋ว · คำขอเคลม', icon: Coins, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'APPROVER', 'SALES', 'COUNTER_SALES'] },
-      // ── รายงานที่ซ่อนไว้ — เจ้าของให้คงรายงานไว้ก่อน (17/11/2569) ──
-      // { key: 'incentive-report', label: 'Incentive & Retained', sub: 'สัดส่วน · สะสมบริษัท', icon: Award, roles: [...] },
-      { key: 'budget-plan',label:'Budget Plan',sub:'งบส่งเสริมการขายรายปี · ยื่นและอนุมัติ',icon:ClipboardList,roles:['SALES','COUNTER_SALES','ACCOUNTING','MANAGER','C_LEVEL','ADMIN'] },
-      { key: 'giveaway',   label: 'ของแถม',      sub: 'งบของแถมรายภาค · เบิก', icon: Gift, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'APPROVER', 'ACCOUNTING', 'SALES'] },
       { key: 'accounting', label: 'บัญชี',       sub: 'Sync WINSpeed · อนุมัติ CN', icon: FileCheck, roles: ['C_LEVEL', 'ACCOUNTING', 'ADMIN', 'MANAGER'] },
-      { key: 'incidents',  label: 'เหตุการณ์ผิดกฎ', sub: 'งานที่ไม่เป็นไปตามขั้นตอน · ผู้เกี่ยวข้อง', icon: AlertTriangle, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'WAREHOUSE'] },
       { key: 'recon',      label: 'กระทบยอด',    sub: 'ตรวจบิล ↔ ชั่ง ↔ บัญชี', icon: ShieldCheck, roles: ['C_LEVEL', 'ACCOUNTING', 'ADMIN', 'MANAGER'] },
-    ],
-  },
-  {
-    groupLabel: 'รายงาน',
-    icon: BarChart3,
-    color: 'text-purple-600',
-    items: [
+      { key: 'incidents',  label: 'เหตุการณ์ผิดกฎ', sub: 'งานที่ไม่เป็นไปตามขั้นตอน · ผู้เกี่ยวข้อง', icon: AlertTriangle, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'WAREHOUSE'] },
       { key: 'reports',    label: 'รายงาน',      sub: 'ศูนย์รายงาน · Export', icon: BarChart3, roles: ['C_LEVEL', 'ADMIN', 'ACCOUNTING', 'APPROVER', 'MANAGER'] },
     ],
   },
   {
-    groupLabel: 'ตั้งค่าระบบ',
-    icon: Settings,
-    color: 'text-slate-600',
+    groupLabel: 'ข้อมูลหลัก & ราคา',
+    icon: Database,
+    color: 'text-purple-600',
     items: [
       { key: 'master',     label: 'ข้อมูลหลัก',  sub: 'สินค้า · ลูกค้า · ต้นทุน & ราคาขาย', icon: Database, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING'] },
       { key: 'policy',     label: 'นโยบายอนุมัติ', sub: 'อำนาจอนุมัติ · วงเงิน', icon: ScrollText, roles: ['C_LEVEL', 'ADMIN', 'MANAGER'] },
-      { key: 'ops',        label: 'สถานะระบบ',   sub: 'Health · Watchdog · Alert', icon: Activity, roles: ['C_LEVEL', 'ADMIN', 'MANAGER'] },
-      { key: 'app-settings', label: 'App Settings', sub: 'นโยบายระบบ · แม่แบบรายงาน', icon: Settings, roles: ['ADMIN', 'C_LEVEL', 'MANAGER', 'ACCOUNTING'] },
+    ],
+  },
+  {
+    groupLabel: 'ผู้ดูแลระบบ & ตั้งค่า',
+    icon: Settings,
+    color: 'text-slate-600',
+    items: [
       { key: 'admin',      label: 'ผู้ใช้งานและสิทธิ์', sub: 'จัดการผู้ใช้งาน · บทบาท · ผังองค์กร · ผู้อนุมัติ', icon: Users, roles: ['ADMIN', 'C_LEVEL', 'MANAGER', 'ACCOUNTING'] },
-      // ซ่อนชั่วคราวตามคำสั่งเจ้าของระบบ: จัดการสิทธิ์ตั๋วร่วม
-      // { key: 'beneficiaries', label: 'จัดการสิทธิ์ตั๋วร่วม', sub: 'มอบ/ถอนสิทธิ์ตั๋วร่วมระหว่างลูกค้า', icon: Ticket, roles: ['ADMIN', 'MANAGER', 'C_LEVEL', 'ACCOUNTING'] },
+      { key: 'app-settings', label: 'App Settings', sub: 'นโยบายระบบ · แม่แบบรายงาน', icon: Settings, roles: ['ADMIN', 'C_LEVEL', 'MANAGER', 'ACCOUNTING'] },
+      { key: 'ops',        label: 'สถานะระบบ',   sub: 'Health · Watchdog · Alert', icon: Activity, roles: ['C_LEVEL', 'ADMIN', 'MANAGER'] },
     ],
   },
 ];
@@ -210,11 +205,11 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(true);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
     'ภาพรวม': true,
-    'ขายและอนุมัติ': true,
-    'คลัง/ขนส่ง/ชั่ง': true,
-    'การเงิน/บัญชี': true,
-    'รายงาน': true,
-    'ตั้งค่าระบบ': true,
+    'งานขาย & โปรโมชัน': true,
+    'คลัง / ขนส่ง / ชั่ง': true,
+    'บัญชี & ตรวจสอบ': true,
+    'ข้อมูลหลัก & ราคา': true,
+    'ผู้ดูแลระบบ & ตั้งค่า': true,
   });
   const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState(false);
   const [showUnlockReview, setShowUnlockReview] = useState(false);
@@ -234,13 +229,16 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
   const setPendingGiveaways = useErpStore(s => s.setPendingGiveaways);
   const pendingUnlocks = useErpStore(s => s.unlockRequests.length);
   const pendingGiveaways = useErpStore(s => s.pendingGiveaways.length);
-  const pendingApprovals = pendingUnlocks + pendingGiveaways;
+  const [pendingEditApprovals, setPendingEditApprovals] = useState(0);
+  const pendingApprovals = pendingUnlocks + pendingGiveaways + pendingEditApprovals;
   const role = user?.role;
   const actorRole = user?.actorRole || role;
-  const canReviewUnlocks = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING'].includes(role || '');
+  const canReviewUnlocks = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'].includes(role || '');
   // same roles as GET /so/giveaways/pending — ACCOUNTING reviews unlocks but not giveaways, and a
   // 403 there used to fail the unlock fetch too
   const canApproveGiveaways = ['APPROVER', 'ADMIN', 'MANAGER', 'C_LEVEL'].includes(role || '');
+  const canViewEditApprovals = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'APPROVER', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'].includes(role || '');
+  const canOpenApprovalCenter = canReviewUnlocks || canApproveGiveaways || canViewEditApprovals;
   const canUseAccessAs = Boolean(actorRole && ACCESS_AS_ROLES.includes(actorRole));
 
   useEffect(() => {
@@ -250,36 +248,45 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
     }
   }, [activePortal, expandedGroups]);
 
-  useEffect(() => {
-    if (!canReviewUnlocks) {
+  const refreshApprovalCounts = useCallback(async () => {
+    if (!canOpenApprovalCenter) {
       setUnlockRequests([]);
       setPendingGiveaways([]);
+      setPendingEditApprovals(0);
       return;
     }
-    const fetchReqs = async () => {
-      try {
-        const [unlocks, giveaways] = await Promise.all([
-          listUnlockRequests('PENDING', true),
-          canApproveGiveaways ? listPendingGiveaways(true) : Promise.resolve([])
-        ]);
-        setUnlockRequests(unlocks);
-        setPendingGiveaways(giveaways);
-      } catch (e) { console.error('Fetch approvals failed', e); }
-    };
-    fetchReqs();
-  }, [canReviewUnlocks, canApproveGiveaways, setUnlockRequests, setPendingGiveaways,orgBranch]);
-
-  useSocketEvent('so_updated', async () => {
-    if (!canReviewUnlocks) return;
     try {
-      const [unlocks, giveaways] = await Promise.all([
-        listUnlockRequests('PENDING', true),
-        canApproveGiveaways ? listPendingGiveaways(true) : Promise.resolve([])
+      const [unlocks, giveaways, editReqs, priceReqs, tripReqs] = await Promise.allSettled([
+        canReviewUnlocks ? listUnlockRequests('PENDING', true) : Promise.resolve([]),
+        canApproveGiveaways ? listPendingGiveaways(true) : Promise.resolve([]),
+        canViewEditApprovals ? fetchEditRequests({ status: 'PENDING' }) : Promise.resolve({ data: [] }),
+        canViewEditApprovals ? fetchPriceApprovals({ status: 'PENDING' }) : Promise.resolve({ data: [] }),
+        canViewEditApprovals ? fetchTripApprovals({ status: 'PENDING' }) : Promise.resolve({ data: [] }),
       ]);
-      setUnlockRequests(unlocks);
-      setPendingGiveaways(giveaways);
+      setUnlockRequests(unlocks.status === 'fulfilled' ? unlocks.value : []);
+      setPendingGiveaways(giveaways.status === 'fulfilled' ? giveaways.value : []);
+      const eCnt = editReqs.status === 'fulfilled' ? (editReqs.value.data?.length || 0) : 0;
+      const pCnt = priceReqs.status === 'fulfilled' ? (priceReqs.value.data?.length || 0) : 0;
+      const tCnt = tripReqs.status === 'fulfilled' ? (tripReqs.value.data?.length || 0) : 0;
+      setPendingEditApprovals(eCnt + pCnt + tCnt);
     } catch (e) { console.error('Fetch approvals failed', e); }
-  });
+  }, [canOpenApprovalCenter, canReviewUnlocks, canApproveGiveaways, canViewEditApprovals, setUnlockRequests, setPendingGiveaways]);
+
+  useEffect(() => {
+    void refreshApprovalCounts();
+  }, [refreshApprovalCounts, orgBranch]);
+
+  useSocketEvent('so_updated', refreshApprovalCounts);
+  useSocketEvent('edit_request', refreshApprovalCounts);
+  useSocketEvent('price_approval', refreshApprovalCounts);
+  useSocketEvent('trip_multi_cust_approval', refreshApprovalCounts);
+
+  useEffect(() => {
+    if (activePortal === 'edit-requests') {
+      setShowUnlockReview(true);
+      navigate('dashboard');
+    }
+  }, [activePortal, navigate]);
 
   useEffect(() => {
     if (!showAccessAs || !canUseAccessAs) return;
@@ -335,12 +342,21 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
   const hasPricingOrCost = capActions
     ? ['pricing.view', 'pricing.manage', 'cost.view', 'cost.manage'].some(a => capActions.includes(a))
     : ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING'].includes(role || '');
+  const hasSettingsManage = capActions ? capActions.includes('settings.manage') : role === 'ADMIN';
+  const hasReportsManage = capActions ? capActions.includes('reports.manage') : ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'].includes(role || '');
   const ticketMenus=ticketMenuAccess(capMenus,role);
   const getVisibleItems = (items: NavItem[]) =>
-    items.filter(n => n.key==='control-ticket' ? ticketMenus.control||ticketMenus.hierarchy : capMenus ? capMenus.includes(n.key) : (!n.roles || (role && n.roles.includes(role))));
+    items.filter(n => {
+      if (n.key === 'control-ticket') return ticketMenus.control || ticketMenus.hierarchy;
+      if (n.key === 'app-settings' && (user?.isImpersonating || (!hasSettingsManage && !hasReportsManage))) return false;
+      return capMenus ? capMenus.includes(n.key) : (!n.roles || (role && n.roles.includes(role)));
+    });
   const displayNavLabel = (n: NavItem) => {
     if (n.key === 'master' && !hasMasterGeneral && hasPricingOrCost) {
       return { label: 'ต้นทุน & ราคาขาย', sub: 'Pricelist · Costlist · WinSpeed' };
+    }
+    if (n.key === 'app-settings' && !hasSettingsManage && hasReportsManage) {
+      return { label: 'แม่แบบรายงาน', sub: 'หัวกระดาษ · เทมเพลตเอกสาร' };
     }
     // ADMIN still sees a menu switched off in App Settings, marked so it is not mistaken for a live one
     if (user?.capabilities?.disabledMenus?.includes(n.key)) return { label: n.label, sub: 'ปิดอยู่สำหรับผู้ใช้อื่น' };
@@ -486,8 +502,8 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
             <button className="relative rounded-lg p-2 text-muted-foreground hover:bg-accent transition-colors" onClick={() => navigate('store')} title="แจ้งเตือน">
               <Bell className="h-5 w-5" />
             </button>
-            {canReviewUnlocks && (
-              <button className="relative rounded-lg p-2 text-muted-foreground hover:bg-amber-50 hover:text-amber-700 transition-colors" onClick={() => setShowUnlockReview(true)} title="คำขออนุมัติ">
+            {canOpenApprovalCenter && (
+              <button className="relative rounded-lg p-2 text-muted-foreground hover:bg-amber-50 hover:text-amber-700 transition-colors" onClick={() => setShowUnlockReview(true)} title="ศูนย์รวมการอนุมัติ (Approval Center)">
                 <Unlock className="h-5 w-5" />
                 {pendingApprovals > 0 && (
                   <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[9px] font-bold text-white">
@@ -593,15 +609,14 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
             ) : (
               <div className="h-full w-full overflow-auto custom-scrollbar">
                 {activePortal === 'dashboard'  && <DashboardPage />}
-                {activePortal === 'trip-board' && <SaleTripBoardPage />}
-                {activePortal === 'edit-requests' && <EditRequestsPage />}
+                {activePortal === 'trip-board' && <StorePortal initialTab="SCHEDULED" />}
                 {activePortal === 'quotation'  && <QuotationPage />}
                 {activePortal === 'store'      && <StorePortal />}
                 {activePortal === 'papertrail' && <PaperTrailPage />}
                 {activePortal === 'rebate'     && <RebatePage />}
                 {(activePortal === 'control-ticket'||activePortal==='voucher') && (ticketMenus.control||ticketMenus.hierarchy) && <ControlTicketPage key={activePortal} warningsOnly={!ticketMenus.control} allowHierarchy={ticketMenus.hierarchy} initialHierarchy={activePortal==='voucher'}/>}
                 {activePortal === 'reports'    && <ReportsPage />}
-                {activePortal === 'scale-reports' && <WeighingReportsPage />}
+                {activePortal === 'scale-reports' && <StorePortal initialTab="WEIGHING" />}
                 {/* ปิดไว้ 03/09/2569 — IncentiveReport */}
                 {(activePortal === 'budget-plan'||activePortal==='rebate-plan') && (capMenus?capMenus.includes('budget-plan'):['SALES','COUNTER_SALES','ACCOUNTING','MANAGER','C_LEVEL','ADMIN'].includes(role||'')) && <BudgetPlanPage />}
                 {activePortal === 'accounting' && <AccountingPage />}
@@ -614,7 +629,7 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
                 {activePortal === 'giveaway'   && <GiveawayPage />}
                 {activePortal === 'aging'      && <AgingPage />}
                 {activePortal === 'profile'    && <ProfilePage />}
-                {activePortal === 'app-settings' && user?.capabilities?.actions.includes('settings.manage') && !user?.isImpersonating && <AppSettingsPage />}
+                {activePortal === 'app-settings' && (hasSettingsManage || hasReportsManage) && !user?.isImpersonating && <AppSettingsPage />}
                 {(activePortal === 'admin' || activePortal === 'roles' || activePortal === 'org' || activePortal === 'approvers') &&
                   (
                     user?.capabilities?.actions.includes('users.manage') ||
@@ -708,8 +723,7 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
         <UnlockReviewModal
           onClose={() => setShowUnlockReview(false)}
           onDone={() => {
-            setUnlockRequests([]);
-            setPendingGiveaways([]);
+            void refreshApprovalCounts();
           }}
         />
       )}

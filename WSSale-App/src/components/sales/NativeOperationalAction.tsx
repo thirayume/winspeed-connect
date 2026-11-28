@@ -9,6 +9,7 @@ import {CouponBridgeEdit,NativeBridgeCreate} from '../recon/CouponBridgePanel';
 import type {CustomerCreditStatus} from '../../types';
 import {useAuthStore} from '../../store/auth-store';
 import {native116ErrorMessage} from '../../utils/native116Errors';
+import {formatThaiDate} from '../../utils/date';
 
 type Stage=119|104|116|107;
 type Cut={redemptionId:number;redemptionNo:string;lineNo:number;deliveryId:number;couponNo:string;quantity:string;docDate:string};
@@ -146,7 +147,7 @@ export function NativeOperationalAction({soid,stage,onCreated}:{soid:string|numb
       </div><p className="rounded bg-amber-50 p-2">ใบขนที่ระบุเองต้องให้ผู้จัดการ ผู้บริหาร หรือ ADMIN ตรวจหลักฐานก่อน ผู้บันทึกต้องผูกพนักงาน WinSpeed</p>
      </>}
      {stage===107&&<>
-      <p>ออกแยกตามใบสั่งขายและวันที่ขน ยอดลูกหนี้อยู่ใน 202 แล้ว ส่วน VAT/GL ให้บัญชีทำต่อใน WinSpeed</p>
+      <p>ออกแยกตามใบสั่งขายและวันที่ขน ยอดลูกหนี้อยู่ใน 202 แล้ว ส่วนลงบัญชี GL ให้บัญชีทำต่อใน WinSpeed</p>
       <select aria-label="ชุดใบขนสำหรับ Post Invoice" value={invoiceGroup} onChange={e=>{setInvoiceGroup(e.target.value);setPreview(null);}} className="w-full rounded border p-2">
        <option value="">เลือกชุดใบขน</option>{groups.map(g=><option key={g} value={g}>{context.deliveries.find(d=>d.id===Number(g.split(':')[0]))?.docNo} · {g.split(':')[1]}</option>)}
       </select>
@@ -174,7 +175,7 @@ export function NativeOperationalAction({soid,stage,onCreated}:{soid:string|numb
      <label className="block">เหตุผลการทำรายการ / พิจารณา<textarea value={reason} onChange={e=>{setReason(e.target.value);setPreview(null);}} maxLength={500} className="mt-1 w-full rounded border p-2"/></label>
      {preview&&<div className="rounded bg-blue-50 p-3">
       <p className="font-bold">ตรวจข้อมูลก่อนยืนยัน · {preview.plan.lines.length} บรรทัด</p>
-      {preview.plan.lines.map((l,i)=><p key={i}>{l.couponNo||`บรรทัด ${i+1}`} · {l.quantity} ตัน{l.expired&&<strong className="ml-2 text-amber-800">หมดอายุ {l.expiryDate} — ใช้ได้และบันทึกเหตุการณ์</strong>}</p>)}
+      {preview.plan.lines.map((l,i)=><p key={i}>{l.couponNo||`บรรทัด ${i+1}`} · {l.quantity} ตัน{l.expired&&<strong className="ml-2 text-amber-800">หมดอายุ {formatThaiDate(l.expiryDate)} — ใช้ได้และบันทึกเหตุการณ์</strong>}</p>)}
       {preview.plan.net!==undefined&&<p>สินค้า {preview.plan.gross} · ส่วนลด {preview.plan.discount} · ภาษี {preview.plan.tax} · สุทธิ {preview.plan.net} บาท</p>}
       <button disabled={busy||reason.trim().length<5} onClick={commit} className="mt-2 rounded bg-blue-800 px-3 py-2 text-white">{stage===104||stage===116?'ยื่นขออนุมัติ':'ยืนยันบันทึกเอกสาร'}</button>
      </div>}

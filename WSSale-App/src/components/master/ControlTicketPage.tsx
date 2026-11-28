@@ -11,6 +11,7 @@ import type { ControlTicketDraw } from '../../types';
 import { NativeTraceFinance } from './NativeTraceFinance';
 import { VoucherPage } from '../voucher/VoucherPage';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
+import { formatThaiDate } from '../../utils/date';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
 type Line = { ListNo: number; GoodCode: string; GoodName: string; QtyTon: number; PricePerTon: number };
@@ -538,7 +539,7 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
                         {d.DocuNo}
                       </td>
                       <td className="px-4 py-2 text-center text-xs text-gray-500 whitespace-nowrap">
-                        {d.DocuDate}
+                        {d.DocuDate ? formatThaiDate(d.DocuDate) : '-'}
                       </td>
                       <td className="px-4 py-2 text-xs text-gray-600 flex items-center gap-1 whitespace-nowrap">
                         {d.TruckPlate ? (
@@ -647,7 +648,7 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
                           <div key={d.soId} className="p-2.5 bg-gray-50 rounded-xl text-xs flex items-center justify-between">
                             <div>
                               <span className="font-mono font-bold text-blue-700 mr-2">{d.docuNo}</span>
-                              <span className="text-gray-500">SOID: {d.soId} · {d.docuDate?.slice(0, 10)}</span>
+                              <span className="text-gray-500">SOID: {d.soId} · {d.docuDate ? formatThaiDate(d.docuDate) : '-'}</span>
                             </div>
                             <div className="text-gray-600 font-medium">
                               สถานะ: <span className="font-mono font-bold">{d.docuStatus}</span>
@@ -846,7 +847,7 @@ function ExpiryBadge({
       return (
         <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-red-50 text-red-700 border border-red-200">
           <AlertCircle size={12} />
-          หมดอายุแล้ว {expiryDate ? `(${expiryDate})` : ''}
+          หมดอายุแล้ว {expiryDate ? `(${formatThaiDate(expiryDate)})` : ''}
         </span>
       );
     case 'TODAY':

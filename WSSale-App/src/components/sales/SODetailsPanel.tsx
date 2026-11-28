@@ -1,16 +1,17 @@
-import { useState } from 'react';
-import { X, Lock, Unlock, Truck, Package, FileText, CalendarClock, CheckCircle2, Clock3, ShieldCheck, Calendar, Ticket } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { X, Lock, Unlock, Truck, Package, FileText, CalendarClock, CheckCircle2, Clock3, ShieldCheck, Calendar, Ticket, PauseOctagon, Bell } from 'lucide-react';
 import { cn } from '../ui/Base';
 import { displayStatus } from '../../constants/soStatus';
 import { SOStatusBadge } from './SOStatusBadge';
 import { DocStageChip } from './DocStageChip';
 import { useErpStore } from '../../store/erp-store';
-import { approveGiveawayLine, confirmSO, cancelSO, shipSO, moveToPicking, createUnlockRequest } from '../../services/api';
+import { approveGiveawayLine, confirmSO, cancelSO, shipSO, moveToPicking, fetchEditRequests, type EditRequestRow } from '../../services/api';
 import { appAlert, appPrompt } from '../ui/AppAlert';
-import { RequestActionModal, type RequestActionType } from '../papertrail/RequestActionModal';
+import { EditRequestModal } from './EditRequestModal';
 import { SOCancelDeleteModal } from '../common/SOCancelDeleteModal';
 import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
+import { isDirectEditable103 } from '../../utils/doc103';
 import { canViewRebateAmounts } from '../../utils/permissions';
 import { formatThaiDate } from '../../utils/date';
 import {DocumentDate} from '../common/DocumentDate';
@@ -43,8 +44,21 @@ export function SODetailsPanel({
   const canSeeRebate = canViewRebateAmounts(currentUser);
   const canApproveGiveaway = currentUser?.role === 'MANAGER' || currentUser?.role === 'ADMIN';
   const [busy, setBusy] = useState(false);
-  const [requestModalConfig, setRequestModalConfig] = useState<{ isOpen: boolean, type: RequestActionType }>({ isOpen: false, type: 'EDIT' });
+  const [requestModalConfig, setRequestModalConfig] = useState<{ isOpen: boolean; type: 'EDIT' | 'CANCEL' }>({ isOpen: false, type: 'EDIT' });
   const [showCancelModal, setShowCancelModal] = useState(false);
+  const [billEditRequests, setBillEditRequests] = useState<EditRequestRow[]>([]);
+
+  useEffect(() => {
+    if (!so?.id || !/^\d+$/.test(String(so.id))) {
+      setBillEditRequests([]);
+      return;
+    }
+    let cancelled = false;
+    fetchEditRequests({ soid: String(so.id) })
+      .then(res => { if (!cancelled) setBillEditRequests(res.data || []); })
+      .catch(() => { if (!cancelled) setBillEditRequests([]); });
+    return () => { cancelled = true; };
+  }, [so?.id, so?.status, so?.deliveryNo]);
 
   if (!so) {
     if (isInline) {
@@ -59,6 +73,11 @@ export function SODetailsPanel({
   }
 
   const pendingReq = unlockRequests.find(r => r.SoId === so.id);
+  const activePendingEditReq = billEditRequests.find(r => r.status === 'PENDING') || null;
+  const approved104EditReq = !activePendingEditReq && (so.deliveryNo || Number(so.docuType) === 104)
+    ? billEditRequests.find(r => r.status === 'APPROVED') || null
+    : null;
+  const isInvoiced107 = ['INVOICED', 'INVOICED_PARTLY'].includes(String(so.docStage?.code || ''));
   const winspeedInvoices = so.winspeedInvoices || [];
   const firstInvoice = winspeedInvoices[0];
   const isWinspeedPosted = !!so.isWinspeedPosted || winspeedInvoices.length > 0;
@@ -86,12 +105,22 @@ export function SODetailsPanel({
       {/* Header */}
       <div className="flex items-center justify-between border-b border-gray-100 px-6 py-4">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-base font-bold" style={{ color: '#0C447C' }}>
               <span className="text-sm px-1.5 py-0.5 rounded bg-blue-100 text-[#0C447C] mr-2">{so.soPrefix}</span>
               {so.importedDocuNo || so.wfRef || `#${so.id}`}
             </h2>
-            <SOStatusBadge status={displayStatus(so)} isUnlockRequested={!!pendingReq} />
+            <SOStatusBadge status={displayStatus(so)} isUnlockRequested={!!pendingReq || !!activePendingEditReq} />
+            {so.deliveryNo && (
+              <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-mono font-bold text-emerald-800">
+                104: {so.deliveryNo}
+              </span>
+            )}
+            {so.aiNo && (
+              <span className="inline-flex items-center rounded-full bg-blue-50 border border-blue-200 px-2 py-0.5 text-[10px] font-mono font-bold text-[#0C447C]">
+                {so.aiNo}
+              </span>
+            )}
             {isWinspeedPosted && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
                 <ShieldCheck size={11} /> WINSpeed Posted
@@ -137,7 +166,7 @@ export function SODetailsPanel({
                 <div>
                   <p className="text-xs text-gray-500">กำหนดรับสินค้า (Pickup Due)</p>
                   <p className="font-bold text-xs text-gray-800">
-                    {so.pickupDueDate?.slice(0, 10)}
+                    {formatThaiDate(so.pickupDueDate)}
                     <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-100 text-[#0C447C]">
                       {so.pickupDueType === 'EXPLICIT' ? 'กำหนดเอง' : 'ค่าเริ่มต้น 7 วัน'}
                     </span>
@@ -186,20 +215,59 @@ export function SODetailsPanel({
           </div>
         </div>
 
-        {/* Lock banner */}
-        {pendingReq && (
-          <div className="flex items-start gap-3 rounded-xl border border-red-200 bg-red-50 p-3 text-xs">
-            <Unlock className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+        {/* Lock / Edit-Request banners */}
+        {(pendingReq || activePendingEditReq) && (
+          <div className={`flex items-start gap-3 rounded-xl border p-3 text-xs ${
+            activePendingEditReq?.holdTruck ? 'border-red-300 bg-red-50' : 'border-amber-200 bg-amber-50'
+          }`}>
+            {activePendingEditReq?.holdTruck ? (
+              <PauseOctagon className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+            ) : activePendingEditReq ? (
+              <Bell className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+            ) : (
+              <Unlock className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+            )}
             <div>
-              <p className="font-bold text-red-700">รอการอนุมัติปลดล็อก</p>
-              <p className="text-red-500 mt-0.5">รอผู้มีสิทธิ์อนุมัติปลดล็อกก่อนจึงแก้ไขได้</p>
+              <p className={`font-bold ${activePendingEditReq?.holdTruck || pendingReq ? 'text-red-700' : 'text-amber-900'}`}>
+                {activePendingEditReq
+                  ? activePendingEditReq.holdTruck
+                    ? `รออนุมัติปลดล็อก (HOLD การโหลดสินค้า) #${activePendingEditReq.id}`
+                    : `รออนุมัติปลดล็อก (แจ้งเตือนคลังแล้ว ไม่ Hold รถ) #${activePendingEditReq.id}`
+                  : 'รอการอนุมัติปลดล็อก'}
+              </p>
+              {activePendingEditReq ? (
+                <p className="mt-0.5 text-gray-700">
+                  {activePendingEditReq.requestType === 'CANCEL' ? 'ขอยกเลิก' : 'ขอแก้ไข'} · เหตุผล:{' '}
+                  {activePendingEditReq.reasonText || activePendingEditReq.reasonCode}
+                  {activePendingEditReq.reasonDetail ? ` — ${activePendingEditReq.reasonDetail}` : ''}
+                </p>
+              ) : (
+                <p className="text-red-500 mt-0.5">รอผู้มีสิทธิ์อนุมัติปลดล็อกก่อนจึงแก้ไขได้</p>
+              )}
             </div>
           </div>
         )}
-        {!pendingReq && so.status !== 'DRAFT' && so.status !== 'IMPORTED' && so.status !== 'CANCELLED' && (
+        {approved104EditReq && (
+          <div className="flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs">
+            <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-emerald-800">
+                อนุมัติคำขอ{approved104EditReq.requestType === 'CANCEL' ? 'ยกเลิก' : 'แก้ไข'}แล้ว (#{approved104EditReq.id})
+              </p>
+              <p className="text-emerald-700 mt-0.5">
+                เอกสาร 104 ({so.deliveryNo || so.importedDocuNo}) ออกใน WinSpeed แล้ว กรุณาดำเนินการแก้ไข/ยกเลิกใน WinSpeed
+              </p>
+            </div>
+          </div>
+        )}
+        {!pendingReq && !activePendingEditReq && !isDirectEditable103(so) && so.status !== 'DRAFT' && so.status !== 'IMPORTED' && so.status !== 'CANCELLED' && (
           <div className="flex items-start gap-3 rounded-xl border border-gray-100 bg-gray-50 p-3 text-xs">
             <Lock className="h-4 w-4 text-gray-400 shrink-0 mt-0.5" />
-            <p className="text-gray-500">บิล locked — คลังกำลังดำเนินการ</p>
+            <p className="text-gray-500">
+              {so.deliveryNo
+                ? `ออก 104 (${so.deliveryNo}) แล้ว — คลังกำลังดำเนินการ (หากต้องการแก้ไข/ยกเลิกต้องส่งคำขออนุมัติปลดล็อกพร้อมเหตุผล)`
+                : 'บิล locked — คลังกำลังดำเนินการ'}
+            </p>
           </div>
         )}
         {isWinspeedPosted && (
@@ -323,7 +391,7 @@ export function SODetailsPanel({
                               const daysLeft = Math.ceil((new Date(expStr).getTime() - Date.now()) / (1000 * 60 * 60 * 24));
                               return (
                                 <div className="text-[9px] text-gray-600 flex items-center gap-1.5 pt-0.5 border-t border-blue-100">
-                                  <span>หมดอายุ: {expStr.slice(0, 10)}</span>
+                                  <span>หมดอายุ: {formatThaiDate(expStr)}</span>
                                   <span className={`px-1 py-0.2 rounded font-bold ${daysLeft <= 0 ? 'bg-red-100 text-red-700' : daysLeft <= 30 ? 'bg-amber-100 text-amber-800' : 'bg-gray-100 text-gray-600'}`}>
                                     {daysLeft <= 0 ? 'หมดอายุแล้ว' : `เหลือ ${daysLeft} วัน`}
                                   </span>
@@ -367,8 +435,8 @@ export function SODetailsPanel({
 
       {/* Actions */}
       <div className="border-t border-gray-100 p-4 space-y-2.5">
-        {so.status === 'PENDING_APPROVAL' && so.id && <NativeAiApprovalButton key={so.id} soid={so.id} onApproved={onUpdate} />}
-        {so.status === 'CONFIRMED' && so.id && <NativeDeliveryButton key={`104-${so.id}`} soid={so.id} onCreated={onUpdate} />}
+        {(so.status === 'PENDING_APPROVAL' || (so.status === 'CONFIRMED' && (so.awaitingAi || so.docStage?.code === 'BOOKING_WAITING_APPROVAL'))) && so.id && <NativeAiApprovalButton key={so.id} soid={so.id} onApproved={onUpdate} />}
+        {so.status === 'CONFIRMED' && !so.awaitingAi && so.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && so.id && <NativeDeliveryButton key={`104-${so.id}`} soid={so.id} onCreated={onUpdate} />}
         {so.status === 'DRAFT' && (
           <div className="flex flex-col gap-2">
             {so.tripId && Number(so.tripId) > 0 && so.truckPlate !== 'ตั๋วคุม' ? (
@@ -421,21 +489,44 @@ export function SODetailsPanel({
           </button>
         )}
         
-        {['CONFIRMED', 'PICKING'].includes(so.status) && !pendingReq && !isWinspeedPosted && (
+        {isDirectEditable103(so) && so.status !== 'DRAFT' && !pendingReq && (can('so.edit') || can('so.cancel')) && (
+          <div className="flex gap-2">
+            {onEdit && can('so.edit') && (
+              <button
+                disabled={busy}
+                onClick={onEdit}
+                className="flex-1 py-2 rounded-xl border border-blue-200 text-[#0C447C] bg-blue-50 hover:bg-blue-100 text-sm font-bold transition-colors disabled:opacity-50"
+              >
+                แก้ไขข้อมูล
+              </button>
+            )}
+            {can('so.cancel') && (
+              <button
+                disabled={busy}
+                onClick={() => setShowCancelModal(true)}
+                className="flex-1 py-2 rounded-xl border border-red-200 text-red-600 bg-red-50 hover:bg-red-100 text-sm font-bold transition-colors disabled:opacity-50"
+              >
+                ยกเลิกบิล
+              </button>
+            )}
+          </div>
+        )}
+
+        {!isDirectEditable103(so) && ['CONFIRMED', 'PICKING', 'LOADED', 'IMPORTED'].includes(so.status) && !pendingReq && !activePendingEditReq && !isWinspeedPosted && !isInvoiced107 && (
           <div className="flex gap-2">
             <button
               disabled={busy}
               onClick={() => setRequestModalConfig({ isOpen: true, type: 'EDIT' })}
               className="flex-1 py-2 rounded-xl border border-amber-300 text-amber-700 bg-amber-50 hover:bg-amber-100 text-sm font-medium transition-colors"
             >
-              ขอแก้ไข
+              ขอแก้ไข (ปลดล็อก)
             </button>
             <button
               disabled={busy}
               onClick={() => setRequestModalConfig({ isOpen: true, type: 'CANCEL' })}
               className="flex-1 py-2 rounded-xl border border-red-300 text-red-600 bg-red-50 hover:bg-red-100 text-sm font-medium transition-colors"
             >
-              ขอยกเลิก
+              ขอยกเลิก (ปลดล็อก)
             </button>
           </div>
         )}
@@ -449,11 +540,11 @@ export function SODetailsPanel({
             ส่งออก + สร้างไฟล์ WINSpeed
           </button>
         )}
-        {(so.status === 'DRAFT') && (
+        {so.status === 'DRAFT' && can('so.cancel') && (
           <button
             disabled={busy}
             onClick={() => setShowCancelModal(true)}
-            className="w-full py-2 rounded-xl border border-red-200 text-red-600 text-sm font-medium hover:bg-red-50"
+            className="w-full py-2 rounded-xl border border-red-200 text-red-600 text-sm font-medium hover:bg-red-50 disabled:opacity-50"
           >
             ยกเลิกเอกสารร่าง
           </button>
@@ -470,17 +561,16 @@ export function SODetailsPanel({
         }}
       />
 
-      <RequestActionModal
+      <EditRequestModal
         isOpen={requestModalConfig.isOpen}
-        actionType={requestModalConfig.type}
-        wfRef={so.wfRef || ''}
+        soid={so.id ?? null}
+        wfRef={so.importedDocuNo || so.wfRef || `#${so.id}`}
+        deliveryNo={so.deliveryNo}
+        initialType={requestModalConfig.type}
         onClose={() => setRequestModalConfig({ isOpen: false, type: 'EDIT' })}
-        onSubmit={(reason, type) => {
-          doAction(async () => {
-            await createUnlockRequest(so.id!, reason, type);
-            await appAlert(`ส่งคำขอ${type === 'EDIT' ? 'แก้ไข' : 'ยกเลิก'}แล้ว รออนุมัติจากหัวหน้างาน`, 'success');
-            setRequestModalConfig({ isOpen: false, type: 'EDIT' });
-          });
+        onSubmitted={async (res) => {
+          await appAlert(res.message, 'success');
+          onUpdate();
         }}
       />
     </div>

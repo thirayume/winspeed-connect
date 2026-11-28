@@ -30,13 +30,13 @@ function parseNullableAgingInput(val) {
 async function getCreditAgingPolicyBounds(readSetting = getSettingValue) {
   const [defRaw, maxRaw] = await Promise.all([
     readSetting('CREDIT_AGING_DEFAULT_DAYS').catch(() => 60),
-    readSetting('CREDIT_AGING_MAX_DAYS').catch(() => 90),
+    readSetting('CREDIT_AGING_MAX_DAYS').catch(() => 120),
   ]);
   const defNum = Number(defRaw);
   const maxNum = Number(maxRaw);
   return {
     defaultAgingDays: Number.isFinite(defNum) && defNum >= 0 ? defNum : 60,
-    maxPolicyAgingDays: Number.isFinite(maxNum) && maxNum >= 0 ? maxNum : 90,
+    maxPolicyAgingDays: Number.isFinite(maxNum) && maxNum >= 0 ? maxNum : 120,
   };
 }
 
@@ -148,7 +148,7 @@ async function checkCustomerCreditAndAging(custId, orderAmount = 0, deps = {}) {
   const parsedDefault = Number(defaultAgingSetting);
   const defaultAgingDays = Number.isFinite(parsedDefault) && parsedDefault >= 0 ? parsedDefault : 60;
   const parsedMaxPolicy = Number(maxPolicyAgingSetting);
-  const maxPolicyAgingDays = Number.isFinite(parsedMaxPolicy) && parsedMaxPolicy >= 0 ? parsedMaxPolicy : 90;
+  const maxPolicyAgingDays = Number.isFinite(parsedMaxPolicy) && parsedMaxPolicy >= 0 ? parsedMaxPolicy : 120;
 
   // Semantics: 0 = cash only (no credit), NULL/unspecified = system default Aging days
   const isUsingDefaultAging = rawAgingDays === null;

@@ -5,6 +5,7 @@ import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
 import { appAlert, appConfirm, appPrompt } from '../ui/AppAlert';
 import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableSelect';
+import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 
 const labels:Record<string,string> = { PENDING:'รออนุมัติ', APPROVED:'อนุมัติแล้ว', REJECTED:'ไม่อนุมัติ', CANCELLED:'ยกเลิก' };
 export function RebateConversionRequests({ customers, goods, onChanged }: {
@@ -71,7 +72,7 @@ export function RebateConversionRequests({ customers, goods, onChanged }: {
       <label className="text-xs">ปีราคายืน 31 ต.ค. (ค.ศ.)<input type="number" value={year} onChange={e=>setYear(e.target.value)} className="block w-full rounded border p-2" /></label>
       <label className="text-xs">จำนวนที่ขอ (ตัน)<input type="number" min="0" step="0.0001" value={tons} disabled={all} onChange={e=>setTons(e.target.value)} className="block w-full rounded border p-2 disabled:bg-gray-100" /></label>
       <label className="text-xs flex items-center gap-2"><input type="checkbox" checked={all} onChange={e=>setAll(e.target.checked)} />ขอแปลงยอดที่ใช้ได้ทั้งหมด</label>
-      <label className="text-xs">วันหมดอายุตั๋ว (เว้นว่างใช้ค่าเริ่มต้น)<input type="date" value={expiryDate} onChange={e=>setExpiryDate(e.target.value)} className="block w-full rounded border p-2" /></label>
+      <div className="text-xs">วันหมดอายุตั๋ว (เว้นว่างใช้ค่าเริ่มต้น)<ThaiDatePicker value={expiryDate} onChange={setExpiryDate} className="block w-full rounded border p-2 mt-0.5" /></div>
       <label className="text-xs sm:col-span-2">หมายเหตุ<input value={note} maxLength={500} onChange={e=>setNote(e.target.value)} className="block w-full rounded border p-2" /></label>
       <button type="button" disabled={busy||unavailable||items===null} onClick={submit} className="rounded bg-[#0C447C] p-2 text-sm text-white disabled:opacity-50">ยื่นคำขอ</button>
     </div>}

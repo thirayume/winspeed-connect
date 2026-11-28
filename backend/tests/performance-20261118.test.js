@@ -46,7 +46,7 @@ test('the dashboard counts, the bill list and the document board ask SQL Server 
   const so = fs.readFileSync(path.join(__dirname, '..', 'routes', 'so.js'), 'utf8');
   const board = fs.readFileSync(path.join(__dirname, '..', 'routes', 'papertrail.js'), 'utf8');
   assert.match(so, /GROUP BY Status\s+--[^\n]*\n\s+OPTION \(RECOMPILE\)`, inputs\);/);
-  assert.equal((so.match(/OPTION \(RECOMPILE\)/g) || []).length, 3);
+  assert.equal((so.match(/OPTION \(RECOMPILE\)/g) || []).length, 4);
   assert.equal((board.match(/OPTION \(RECOMPILE\)/g) || []).length, 1);
   assert.match(so, /force: bust, staleMs: DASHBOARD_STALE_MS/);
 });

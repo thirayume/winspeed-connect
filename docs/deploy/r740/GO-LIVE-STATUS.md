@@ -1,9 +1,31 @@
 # R740 deployment and business acceptance
 
 **27 November 2026 — native116 numbering and admission remediation.**
-This source adds migrations290–291. Use each environment's exact official
-apply/native-activation receipt to establish whether that revision is live;
-the earlier organization release below remains the last recorded rollout.
+Release777f22f is deployed on UAT and PROD. Hosted promotion CI45969897152
+and CI45971757357 passed. Official apply receipts are
+20261127-160943-uat-apply-777f22f.txt and
+20261127-162250-prod-apply-777f22f.txt. Both environments and company2 have
+ledger287, migrations through291, pending0 and drift0. Both primary native
+activation audits bind the exact777f22f revision and retain all50 reviewed
+fingerprints; native116 hooks are ready with no pending stages.
+
+Post-deploy checks match three backend source blobs and public frontend assets,
+preserve runtime flags, and pass trusted HTTPS/SQL health and actual branch-header
+preflight with negative origin/auth checks. Native triggers and coupon, redemption
+and invoice signatures match their pre-deploy baselines. Primary counters advance
+to retained history; company2 counter and native/bridge-disabled isolation remain
+unchanged. Fresh D: COPY_ONLY/CHECKSUM/VERIFY backups and hashes are retained.
+No business document was created on either live environment and no Rebate Reset
+was performed.
+
+Authenticated read-only screens pass on both environments: upper-region604 and
+east-region787 bills, all-branch8989 on PROD, and248 active tickets. Branch scope
+was restored to all permitted branches. PROD also logged existing REQUEST_CANCELLED
+messages when outstanding reads were replaced during navigation; completed branch
+results were correct. These cancellation diagnostics are distinct from the repaired
+CORS failure; do not claim that every console message is absent. A long-stdin SSH
+postflight read timed out; the same read passed through a short staged invocation,
+with the owned remote script removed. No failed attempt is counted as a pass.
 
 Migration290 advances only the reviewed active redemption counter to retained
 same-year document/audit numbers and keeps it current after completed native

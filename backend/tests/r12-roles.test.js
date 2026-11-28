@@ -65,14 +65,15 @@ test('R12-1: ADMIN can Access As WAREHOUSE and WEIGHBRIDGE; both appear in the c
 test('R12-3: one capability map — every menu and action lists only known roles; /auth/me serves the capabilities', async () => {
   const known = new Set(Object.keys(ROLE_RANK));
   for (const roles of [...Object.values(MENUS), ...Object.values(ACTIONS)]) for (const r of roles) assert.ok(known.has(r), r);
-  assert.deepEqual(capabilitiesFor('WEIGHBRIDGE').menus.sort(), ['dashboard', 'papertrail', 'scale-reports']);
+  assert.deepEqual(capabilitiesFor('WEIGHBRIDGE').menus.sort(), ['dashboard', 'papertrail', 'store']);
   // a MANAGER keeps reports only until placed on the org chart (then team-scoped)
   assert.ok(capabilitiesFor('MANAGER').menus.includes('reports'));
   assert.ok(!capabilitiesFor('MANAGER', { positionCode: 'MGR-03' }).menus.includes('reports'));
   assert.ok(!capabilitiesFor('SALES').menus.includes('reports'));
+  assert.ok(!capabilitiesFor('APPROVER').menus.includes('store'), 'APPROVER must stay off unified warehouse/trip hub');
   assert.ok(!capabilitiesFor('APPROVER').menus.includes('trip-board'), 'APPROVER no longer sees a Sale Trip menu it cannot open');
   assert.ok(capabilitiesFor('COUNTER_SALES').menus.includes('quotation'), 'COUNTER_SALES gets the quotation menu its API allows');
-  assert.ok(capabilitiesFor('COUNTER_SALES').menus.includes('edit-requests'));
+  assert.ok(!capabilitiesFor('COUNTER_SALES').menus.includes('edit-requests'), 'edit-requests moved into the Approval Center modal');
   assert.ok(!capabilitiesFor('WAREHOUSE').actions.includes('so.edit') && !capabilitiesFor('WAREHOUSE').actions.includes('so.cancel'));
   const me = await app.call('GET', '/api/auth/me', { user: { sub: 4, role: 'MANAGER' } });
   assert.equal(me.status, 200);

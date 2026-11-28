@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { fetchRebateShipmentEvidence, stageRebateShipmentEvidence, reviewRebateShipmentEvidence,
   type RebateShipmentEvidence } from '../../services/api';
+import { formatThaiDate } from '../../utils/date';
 
 export function RebateEvidenceQueue({ onChanged }: { onChanged?: () => void } = {}) {
   const [rows,setRows]=useState<RebateShipmentEvidence[]>([]);
@@ -58,7 +59,7 @@ export function RebateEvidenceQueue({ onChanged }: { onChanged?: () => void } = 
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
       {!error && !rows.length && !loading && <p className="text-sm text-gray-500">ไม่มีรายการพักที่แสดงในช่วงข้อมูลนี้</p>}
       {rows.map(row=><div key={row.Id} className="rounded border p-3 text-sm">
-        <p className="font-semibold">{row.DocuNo ? `ใบขน ${row.DocuNo} · รายการ ${row.RedemptionListNo} · ${row.DocuDate}` : `รายการพัก #${row.Id} จากเอกสารก่อนวันเริ่มข้อมูล`}</p>
+        <p className="font-semibold">{row.DocuNo ? `ใบขน ${row.DocuNo} · รายการ ${row.RedemptionListNo} · ${formatThaiDate(row.DocuDate)}` : `รายการพัก #${row.Id} จากเอกสารก่อนวันเริ่มข้อมูล`}</p>
         <p>จำนวน {row.QuantityTon ?? 'ยังไม่ยืนยัน'} ตัน · เหตุพัก {row.HoldReason}</p>
         <button type="button" onClick={()=>{setSelected(row);setWhen('');setReason('');setError('');}} className="mt-2 rounded border border-blue-300 px-2 py-1 text-blue-700">ตรวจหลักฐาน</button>
       </div>)}

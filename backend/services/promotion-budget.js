@@ -21,6 +21,10 @@ function validate(payload){
  });
  if(!Array.isArray(payload.allocations)||payload.allocations.length>100)throw bad('ระบุวงเงินรายภาค');
  const allocations=payload.allocations.map(a=>{if(!a||typeof a!=='object')throw bad('วงเงินรายภาคไม่ถูกต้อง');const region=text(a.region,100,true),amount=Number(a.amount);if(!Number.isFinite(amount)||amount<0||amount>999999999999||Math.abs(amount*100-Math.round(amount*100))>.0001)throw bad('วงเงินไม่ถูกต้อง');return {region,amount};});
+ if(document.annualBudget&&allocations.length<1)throw bad('หมวด 1 ต้องมีวงเงินแยกภาค / หน่วยงานอย่างน้อย 1 แถว');
+ if(document.promoBreakdown){
+  document.promoBreakdown=require('./promotion-budget-document').validatePromoBreakdown(document.promoBreakdown,allocations);
+ }
  if(new Set(allocations.map(a=>a.region)).size!==allocations.length)throw bad('ภาคในวงเงินรายปีซ้ำ');
  if([...lines,...allocations].reduce((s,l)=>s+Math.round(l.amount*100),0)>99999999999900)throw bad('วงเงินรวมเกินขอบเขต');
  const branchPositionCode=payload.branchPositionCode==null?null:text(payload.branchPositionCode,30,true);
@@ -28,6 +32,27 @@ function validate(payload){
  return {periodYear,channel,branchPositionCode,title:text(payload.title,200,true),note:text(payload.note,500),assignedReviewerId:positive(payload.assignedReviewerId),assignedApproverId:positive(payload.assignedApproverId),document,lines,allocations};
 }
 function actor(user){return require('./business-identity').businessIds(user);}
+async function resolveAnnualSigners(q){
+ const [posRes,userRes]=await Promise.all([
+  q(`SELECT PositionCode, PositionName, ReportsTo, Tier, OrgUnit, DefaultRole FROM wf.OrgPosition WITH (NOLOCK) WHERE IsActive = 1 AND Tier IN (1, 2, 3) ORDER BY Tier ASC, PositionName ASC, PositionCode ASC`),
+  q(`SELECT u.Id, u.Username, u.DisplayName, u.Role, u.PositionCode, p.PositionName, p.Tier, p.OrgUnit FROM wf.AppUser u WITH (NOLOCK) JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = u.PositionCode WHERE u.IsActive = 1 AND p.IsActive = 1 AND p.Tier IN (1, 2, 3) ORDER BY p.Tier ASC, p.PositionName ASC, u.DisplayName ASC, u.Id ASC`),
+ ]);
+ const positions=posRes?.recordset||[];
+ const managers=userRes?.recordset||[];
+ let getSettingValue=null;
+ try{({getSettingValue}=require('./policy-contract'));}catch{}
+ const safeSetting=async(key,fallback)=>{try{return (typeof getSettingValue==='function'?await getSettingValue(key):null)||fallback;}catch{return fallback;}};
+ const [reqPos,reqFallbackPos,appPos,appFallbackPos]=await Promise.all([
+  safeSetting('BUDGET_SIGNER_REQUESTER_POSITION','AMD-MKT'),
+  safeSetting('BUDGET_SIGNER_REQUESTER_FALLBACK_POSITION',''),
+  safeSetting('BUDGET_SIGNER_APPROVER_POSITION','EXEC-SALE'),
+  safeSetting('BUDGET_SIGNER_APPROVER_FALLBACK_POSITION',''),
+ ]);
+ const {resolvePositionWithFallback}=require('./org-position-resolver');
+ const req=resolvePositionWithFallback(reqPos,reqFallbackPos,positions,managers);
+ const app=resolvePositionWithFallback(appPos,appFallbackPos,positions,managers);
+ return {reviewerId:positive(req?.holderUserId),approverId:positive(app?.holderUserId)};
+}
 function query(tx,sql){return async(s,values={})=>{const r=tx.request();for(const [k,v]of Object.entries(values))r.input(k,v.type,v.value);return r.query(s);};}
 function params(sql,data){return Object.fromEntries(Object.entries(data).map(([k,v])=>[k,{type:typeof v==='number'?sql.Decimal(18,4):sql.NVarChar(sql.MAX),value:v}]));}
 async function load(q,id,lock=false,includeDeleted=false){
@@ -67,6 +92,7 @@ async function write(db,user,input,id,action,reason,ip){
   if(before&&Number(input.expectedVersion)!==Number(before.EditVersion))throw bad('แผนเปลี่ยนแล้ว กรุณาโหลดใหม่',409);
   const {hasPermission}=require('./secondary-budget-report-access'),perspective=require('./business-identity').actorPerspective;
   const requirePermission=key=>{if(!hasPermission(user,key)||user.isImpersonating&&!hasPermission(perspective(user),key))throw bad('ไม่มีสิทธิ์ดำเนินการขั้นนี้',403);};
+  let submitReviewer=null,submitApprover=null;
   if(action==='save'){
    requirePermission('budget.plan.create');
    body.branchPositionCode=body.branchPositionCode||before?.BranchPositionCode||null;
@@ -80,6 +106,11 @@ async function write(db,user,input,id,action,reason,ip){
    if(before&&![before.PreparedBy,before.PreparedActorId].map(Number).includes(ids.effective)&&!hasPermission(user,'settings.manage'))throw bad('แก้แผนของผู้จัดทำอื่นไม่ได้',403);
    const found=(await q('SELECT PlanId FROM wf.BudgetPlan WITH(UPDLOCK,HOLDLOCK) WHERE CASE WHEN PeriodYear>=2400 THEN PeriodYear-543 ELSE PeriodYear END=@year AND Channel=@channel AND BranchPositionCode=@branch AND (@id IS NULL OR PlanId<>@id)',{year:{type:db.sql.Int,value:year(body.periodYear)},channel:{type:db.sql.NVarChar(30),value:body.channel},branch:{type:db.sql.VarChar(30),value:body.branchPositionCode},id:{type:db.sql.Int,value:id}})).recordset;
    if(found?.length)throw bad('มีแผนของสายงาน ปี และช่องทางนี้แล้ว (รวมร่างที่ลบหรือยกเลิก)',409);
+   if(body.document?.annualBudget?.sections?.length&&(!body.assignedReviewerId||!body.assignedApproverId)){
+    const resolved=await resolveAnnualSigners(q);
+    body.assignedReviewerId=body.assignedReviewerId||resolved.reviewerId;
+    body.assignedApproverId=body.assignedApproverId||resolved.approverId;
+   }
    if(!id){
     id=(await q(`INSERT INTO wf.BudgetPlan(PeriodYear,Channel,BranchPositionCode,Title,Status,PreparedBy,PreparedActorId,Note) OUTPUT INSERTED.PlanId VALUES(@periodYear,@channel,@branchPositionCode,@title,'DRAFT',@preparedBy,@preparedActorId,@note)`,params(db.sql,{...Object.fromEntries(['periodYear','channel','branchPositionCode','title','note'].map(k=>[k,body[k]])),preparedBy:ids.effective,preparedActorId:ids.actor}))).recordset[0].PlanId;
    }
@@ -91,19 +122,35 @@ async function write(db,user,input,id,action,reason,ip){
    for(const l of body.lines)await q(`INSERT INTO wf.PromotionBudgetLine(PlanId,SortOrder,Region,Category,ItemName,Quantity,UnitPrice,Amount,Note,ProjectKey) VALUES(@id,@sortOrder,@region,@category,@itemName,@quantity,@unitPrice,@amount,@note,@projectKey)`,params(db.sql,{id,...l}));
   }else{
    if(!before)throw bad('ไม่พบแผน',404);
+   const isAnnualBudget=Boolean(before.document?.annualBudget?.sections?.length);
    if(action==='submit'){
     requirePermission('budget.plan.create');
-    if(!['DRAFT','REJECTED'].includes(before.Status)||!before.lines.length)throw bad('แผนยังไม่พร้อมยื่น',409);
+    if(!['DRAFT','REJECTED'].includes(before.Status)||(!isAnnualBudget&&!before.lines.length))throw bad('แผนยังไม่พร้อมยื่น',409);
     require('./promotion-budget-document').assertReady(before);
     if(!before.allocations.length||before.lines.some(l=>!before.allocations.some(a=>a.Region===l.Region)))throw bad('ระบุวงเงินให้ครบทุกภาคที่มีประมาณการ');
     if(![before.PreparedBy,before.PreparedActorId].map(Number).includes(ids.effective))throw bad('ให้ผู้จัดทำเป็นผู้ยื่น',403);
     const preparers=[before.PreparedBy,before.PreparedActorId].map(Number).filter(n=>n>0);
-    if(!before.AssignedReviewerId||!before.AssignedApproverId||Number(before.AssignedReviewerId)===Number(before.AssignedApproverId)||preparers.includes(Number(before.AssignedReviewerId))||preparers.includes(Number(before.AssignedApproverId)))throw bad('เลือกผู้จัดทำ ผู้ตรวจ และผู้อนุมัติคนละบัญชี');
-    for(const [uid,permission]of[[before.AssignedReviewerId,'budget.plan.review'],[before.AssignedApproverId,'budget.plan.approve']]){
+    let reviewerId=positive(before.AssignedReviewerId);
+    let approverId=positive(before.AssignedApproverId);
+    if(isAnnualBudget&&(!reviewerId||!approverId)){
+     const resolved=await resolveAnnualSigners(q);
+     reviewerId=reviewerId||resolved.reviewerId;
+     approverId=approverId||resolved.approverId;
+    }
+    if(isAnnualBudget&&(!reviewerId||!approverId))throw bad('ไม่พบผู้ดำรงตำแหน่งผู้พิจารณาอนุมัติหรือผู้อนุมัติตามผังองค์กร กรุณาตรวจสอบการตั้งค่าตำแหน่งอนุมัติใน App Settings');
+    if(!reviewerId||!approverId||Number(reviewerId)===Number(approverId)||preparers.includes(Number(reviewerId))||preparers.includes(Number(approverId)))throw bad('เลือกผู้จัดทำ ผู้ตรวจ และผู้อนุมัติคนละบัญชี');
+    for(const [uid,permission]of[[reviewerId,'budget.plan.review'],[approverId,'budget.plan.approve']]){
      const ok=(await q(`SELECT Id FROM wf.AppUser WHERE Id=@uid AND IsActive=1 AND wf.fn_UserHasPermission(Id,@permission)=1`,{uid:{type:db.sql.Int,value:uid},permission:{type:db.sql.NVarChar(100),value:permission}})).recordset;
      if(!ok?.length)throw bad('ผู้พิจารณาไม่มีสิทธิ์หรือปิดใช้งานแล้ว');
     }
-    await require('./organization-approval').requireChain(q,[before.PreparedBy],before.AssignedReviewerId,before.AssignedApproverId,before.BranchPositionCode);
+    if(isAnnualBudget){
+     const orgApproval=require('./organization-approval');
+     if(!await orgApproval.isSuperior(q,approverId,reviewerId))throw Object.assign(Error('ผู้อนุมัติต้องอยู่เหนือผู้ตรวจในสายบังคับบัญชา'),{status:403,code:'BUDGET_APPROVER_OUTSIDE_CHAIN'});
+    }else{
+     await require('./organization-approval').requireChain(q,[before.PreparedBy],reviewerId,approverId,before.BranchPositionCode);
+    }
+    submitReviewer=reviewerId;
+    submitApprover=approverId;
    }else if(action==='review'||action==='approve'){
     requirePermission(action==='review'?'budget.plan.review':'budget.plan.approve');
     if(before.Status!=='PENDING'||action==='review'&&before.ReviewedAt||action==='approve'&&!before.ReviewedAt)throw bad('สถานะแผนเปลี่ยนแล้ว',409);
@@ -111,7 +158,12 @@ async function write(db,user,input,id,action,reason,ip){
     if(ids.effective!==Number(assigned))throw bad('ไม่ใช่ผู้พิจารณาที่กำหนด',403);
     const prohibited=[before.PreparedBy,before.PreparedActorId,...(action==='approve'?[before.ReviewedBy,before.ReviewedActorId]:[])].map(Number);
     if(prohibited.includes(ids.effective)||prohibited.includes(ids.actor))throw bad('ผู้จัดทำ ผู้ตรวจ และผู้อนุมัติต้องแยกตัวตน',403);
-    await require('./organization-approval').requireChain(q,[before.PreparedBy],before.AssignedReviewerId,before.AssignedApproverId,before.BranchPositionCode);
+    if(isAnnualBudget){
+     const orgApproval=require('./organization-approval');
+     if(!await orgApproval.isSuperior(q,before.AssignedApproverId,before.AssignedReviewerId))throw Object.assign(Error('ผู้อนุมัติต้องอยู่เหนือผู้ตรวจในสายบังคับบัญชา'),{status:403,code:'BUDGET_APPROVER_OUTSIDE_CHAIN'});
+    }else{
+     await require('./organization-approval').requireChain(q,[before.PreparedBy],before.AssignedReviewerId,before.AssignedApproverId,before.BranchPositionCode);
+    }
    }else if(action==='reject'){
     const step=before.ReviewedAt?'approve':'review';requirePermission('budget.plan.'+step);
     if(before.Status!=='PENDING'||ids.effective!==Number(step==='review'?before.AssignedReviewerId:before.AssignedApproverId))throw bad('ไม่ใช่ผู้พิจารณาในขั้นนี้',403);
@@ -124,12 +176,44 @@ async function write(db,user,input,id,action,reason,ip){
    }else if(action==='cancel'){
     requirePermission('budget.plan.create');if(!['DRAFT','PENDING','REJECTED'].includes(before.Status)||ids.effective!==Number(before.PreparedBy))throw bad('ยกเลิกแผนนี้ไม่ได้',409);
    }else throw bad('ขั้นตอนไม่ถูกต้อง');
-   const sets={submit:"Status='PENDING',PreparedAt=GETUTCDATE(),ReviewedBy=NULL,ReviewedActorId=NULL,ReviewedAt=NULL,ApprovedBy=NULL,ApprovedActorId=NULL,ApprovedAt=NULL,RejectNote=NULL",review:'ReviewedBy=@uid,ReviewedActorId=@actor,ReviewedAt=GETUTCDATE()',approve:"Status='APPROVED',ApprovedBy=@uid,ApprovedActorId=@actor,ApprovedAt=GETUTCDATE()",reject:"Status='REJECTED',RejectNote=@reason",cancel:"Status='CLOSED'",delete:"DeletedAt=GETUTCDATE(),DeletedBy=@uid",restore:"DeletedAt=NULL,DeletedBy=NULL"};
-   await q(`UPDATE wf.BudgetPlan SET ${sets[action]},EditVersion=EditVersion+1,UpdatedAt=GETUTCDATE() WHERE PlanId=@id`,params(db.sql,{id,uid:ids.effective,actor:ids.actor,reason}));
+   const sets={submit:"Status='PENDING',AssignedReviewerId=@reviewer,AssignedApproverId=@approver,PreparedAt=GETUTCDATE(),ReviewedBy=NULL,ReviewedActorId=NULL,ReviewedAt=NULL,ApprovedBy=NULL,ApprovedActorId=NULL,ApprovedAt=NULL,RejectNote=NULL",review:'ReviewedBy=@uid,ReviewedActorId=@actor,ReviewedAt=GETUTCDATE()',approve:"Status='APPROVED',ApprovedBy=@uid,ApprovedActorId=@actor,ApprovedAt=GETUTCDATE()",reject:"Status='REJECTED',RejectNote=@reason",cancel:"Status='CLOSED'",delete:"DeletedAt=GETUTCDATE(),DeletedBy=@uid",restore:"DeletedAt=NULL,DeletedBy=NULL"};
+   await q(`UPDATE wf.BudgetPlan SET ${sets[action]},EditVersion=EditVersion+1,UpdatedAt=GETUTCDATE() WHERE PlanId=@id`,params(db.sql,{id,uid:ids.effective,actor:ids.actor,reason,...(action==='submit'?{reviewer:submitReviewer??null,approver:submitApprover??null}:{})}));
   }
   const after=await load(q,id,false,action==='delete');
   await require('./policy-contract').logChangeEvent(tx,{entityType:'PROMOTION_BUDGET',entityId:id,action:action.toUpperCase(),beforeJson:before,afterJson:after,reasonCode:'BUDGET_'+action.toUpperCase(),reasonText:reason,userId:ids.effective,ipAddress:ip});
   return after;
  },{isolationLevel:db.sql.ISOLATION_LEVEL.SERIALIZABLE});
 }
-module.exports={year,validate,load,query,write,canRead,bad};
+
+async function savePromoBreakdown(db,user,id,input={},ip){
+ if(!positive(id))throw bad('เลขแผนไม่ถูกต้อง');
+ const ids=actor(user);if(!ids.effective||!ids.actor)throw bad('ยืนยันผู้ทำรายการไม่ได้',401);
+ if(ids.actor!==ids.effective){const context=require('./request-context');if(context.currentActorId()!==ids.actor||!await context.hasColumn(db.wfQuery,'wf.ChangeEvent','ActorUserId'))throw bad('ไม่สามารถบันทึกตัวตนผู้ทำแทนได้',503);}
+ const reasonText=text(input.reason||'บันทึกตารางแตกยอดงบส่งเสริมการขาย',500,true);
+ if(input.expectedDatabase!=null&&String(input.expectedDatabase).toLowerCase()!==String(db.getDbName?.()||require('./active-database').primaryDatabase()||'').toLowerCase())throw Object.assign(bad('ฐานข้อมูลเปลี่ยน กรุณาโหลดแผนใหม่',409),{code:'BUDGET_DATABASE_CHANGED'});
+ const {businessDate}=await require('./global-data-window-store').readGlobalDataWindow();
+ return db.wfTransaction(async tx=>{
+  const q=query(tx,db.sql);
+  const localScopes=await Promise.all([...new Set([user,require('./business-identity').actorPerspective(user)])].map(u=>require('./visible-scope').getVisibleScope(u,q,{includePositions:true})));
+  user={...user,budgetRecordScopes:[...(user.budgetRecordScopes||[]),...localScopes]};
+  const before=await load(q,id,true,false);
+  if(year(before.PeriodYear)<Number(businessDate.slice(0,4)))throw bad('แผนอยู่ก่อนวันเริ่มข้อมูล',404);
+  if(!canRead(user,before))throw bad('ไม่มีสิทธิ์ในแผนนี้',403);
+  const {hasPermission}=require('./secondary-budget-report-access'),perspective=require('./business-identity').actorPerspective;
+  const requirePermission=key=>{if(!hasPermission(user,key)||user.isImpersonating&&!hasPermission(perspective(user),key))throw bad('ไม่มีสิทธิ์ดำเนินการขั้นนี้',403);};
+  requirePermission('budget.plan.create');
+  if(before.Status==='CLOSED'||before.DeletedAt)throw bad('แผนถูกยกเลิกหรือปิดแล้ว ไม่สามารถแก้ไขรายละเอียดได้',409);
+  if(Number(input.expectedVersion)!==Number(before.EditVersion))throw bad('แผนเปลี่ยนแล้ว กรุณาโหลดใหม่',409);
+  const docSvc=require('./promotion-budget-document');
+  const validatedPb=docSvc.validatePromoBreakdown(input.promoBreakdown,before.allocations);
+  const nextDoc={...(before.document||{version:1,projects:[]}),promoBreakdown:validatedPb};
+  const docJson=JSON.stringify(nextDoc);
+  if(Buffer.byteLength(docJson,'utf8')>500000)throw bad('รายละเอียดแผนมีขนาดใหญ่เกินกำหนด');
+  await q(`UPDATE wf.BudgetPlan SET DocumentJson=@document,EditVersion=EditVersion+1,UpdatedAt=GETUTCDATE() WHERE PlanId=@id`,params(db.sql,{id,document:docJson}));
+  const after=await load(q,id,false,false);
+  await require('./policy-contract').logChangeEvent(tx,{entityType:'PROMOTION_BUDGET',entityId:id,action:'PROMO_BREAKDOWN_SAVE',beforeJson:before,afterJson:after,reasonCode:'BUDGET_PROMO_BREAKDOWN',reasonText,userId:ids.effective,ipAddress:ip});
+  return after;
+ },{isolationLevel:db.sql.ISOLATION_LEVEL.SERIALIZABLE});
+}
+
+module.exports={year,validate,load,query,write,savePromoBreakdown,canRead,bad};

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { X, FileText, Truck, Scale, ShieldCheck, Clock, User, Package, Gift, RefreshCw, Printer } from 'lucide-react';
 import { fetchAccountingBillDetail } from '../../services/api';
+import { formatThaiDate } from '../../utils/date';
 import type { AccountingBillDetail } from '../../types';
 
 interface Props {
@@ -307,14 +308,14 @@ export function AccountingBillDetailModal({ billId, onClose }: Props) {
                       <span className="text-xl font-bold text-gray-700 tabular-nums">
                         {Number(scale.WeightIn || 0).toLocaleString()} <span className="text-xs font-normal">กก.</span>
                       </span>
-                      <span className="text-[11px] text-gray-400 block mt-1">เวลาเข้า: {scale.DateIn} {scale.TimeIn}</span>
+                      <span className="text-[11px] text-gray-400 block mt-1">เวลาเข้า: {formatThaiDate(scale.DateIn)} {scale.TimeIn}</span>
                     </div>
                     <div className="border-r border-gray-100 pr-4">
                       <span className="text-xs text-gray-400 block mb-1">น้ำหนักชั่งออก (Gross)</span>
                       <span className="text-xl font-bold text-gray-700 tabular-nums">
                         {Number(scale.WeightOut || 0).toLocaleString()} <span className="text-xs font-normal">กก.</span>
                       </span>
-                      <span className="text-[11px] text-gray-400 block mt-1">เวลาออก: {scale.DateOut} {scale.TimeOut}</span>
+                      <span className="text-[11px] text-gray-400 block mt-1">เวลาออก: {formatThaiDate(scale.DateOut)} {scale.TimeOut}</span>
                     </div>
                     <div>
                       <span className="text-xs text-gray-400 block mb-1">น้ำหนักสุทธิ (Net)</span>
@@ -395,7 +396,7 @@ export function AccountingBillDetailModal({ billId, onClose }: Props) {
                     <tbody className="divide-y divide-gray-100">
                       {audit.map((a, idx) => (
                         <tr key={a.Id || idx} className="hover:bg-gray-50/50">
-                          <td className="py-2 px-3 whitespace-nowrap text-gray-500 font-mono">{a.CreatedAt}</td>
+                          <td className="py-2 px-3 whitespace-nowrap text-gray-500 font-mono">{formatThaiDate(a.CreatedAt, true)}</td>
                           <td className="py-2 px-3 font-semibold text-[#0C447C] whitespace-nowrap">{a.Action}</td>
                           <td className="py-2 px-3 text-gray-700">{a.Detail}</td>
                           <td className="py-2 px-3 whitespace-nowrap text-gray-600 font-medium">{a.ActorName || '-'}</td>

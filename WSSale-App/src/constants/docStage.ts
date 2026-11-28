@@ -9,33 +9,33 @@ import type { DocStage, DocStageCode } from '../types';
  */
 export const DOC_STAGE_META: Record<DocStageCode, { label: string; hint: string; badgeClass: string }> = {
   DRAFT: {
-    label: 'บิลร่าง · ยังไม่มีเอกสาร WinSpeed',
+    label: '',
     hint: 'บิลอยู่ใน Sale-App เท่านั้น เมื่อยืนยันทริปจึงออกใบสั่งจอง (103) ใน WinSpeed',
     badgeClass: 'bg-gray-50 text-gray-600 border-gray-200',
   },
   BOOKING_WAITING_APPROVAL: {
-    label: 'ใบสั่งจอง (103) · รออนุมัติ',
-    hint: 'ออกใบสั่งจองใน WinSpeed แล้ว รอผู้มีอำนาจอนุมัติ เมื่ออนุมัติจะได้เลข AI',
-    badgeClass: 'bg-orange-50 text-orange-700 border-orange-200',
+    label: 'ใบสั่งจอง (103) · รออนุมัติ AI',
+    hint: 'ออกใบสั่งจอง (103) ใน WinSpeed แล้ว แต่ยังไม่มีเลข AI จึงยังไม่เริ่มขั้นออกใบสั่งขาย (104)',
+    badgeClass: 'bg-blue-50 text-blue-700 border-blue-200',
   },
   BOOKING_APPROVED: {
-    label: 'ใบสั่งจอง (103) · อนุมัติแล้ว รอใบสั่งขาย',
-    hint: 'ใบสั่งจองได้เลขอนุมัติ AI แล้ว ขั้นต่อไปคือออกใบสั่งขาย (104)',
+    label: 'ใบสั่งจอง (103) + AI · รอจัดส่ง',
+    hint: 'ใบสั่งจอง (103) ได้เลขอนุมัติ AI แล้ว รอคลังเริ่มรับสินค้าและออกใบสั่งขาย (104)',
     badgeClass: 'bg-blue-50 text-blue-700 border-blue-200',
   },
   BOOKING_ORDERED: {
-    label: 'ใบสั่งขาย (104) · ออกแล้ว',
-    hint: 'ใบสั่งจองนี้ถูกนำไปออกใบสั่งขาย (104) แล้ว',
+    label: 'ใบสั่งขาย (104) · รอรับสินค้า',
+    hint: 'ออกใบสั่งขาย (104) แล้ว เอกสาร WinSpeed ถูกล็อก; การแก้ไขหรือยกเลิกต้องยื่นคำขอและรับอนุมัติก่อน',
     badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
   },
   ORDER_ISSUED: {
-    label: 'ใบสั่งขาย (104) · ออกแล้ว ไม่มีตั๋วปุ๋ย',
-    hint: 'ออกใบสั่งขายแล้ว แต่ไม่พบตั๋วปุ๋ยของใบนี้ ให้ตรวจใน WinSpeed',
+    label: 'ใบสั่งขาย (104) · รอรับสินค้า · ไม่พบตั๋ว',
+    hint: 'ออกใบสั่งขายแล้วแต่ไม่พบตั๋วปุ๋ย ให้ตรวจใน WinSpeed; ห้ามแก้หรือยกเลิกเอกสารโดยตรง',
     badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
   },
   TICKET_ISSUED: {
-    label: 'ใบสั่งขาย (104) · ออกตั๋วปุ๋ยแล้ว ยังไม่ขน',
-    hint: 'WinSpeed ออกตั๋วปุ๋ย (C/D) และใบตั้งหนี้ (202) พร้อมใบสั่งขายแล้ว ลูกหนี้เริ่มนับจากขั้นนี้ ยังไม่มีการขนสินค้า',
+    label: 'ใบสั่งขาย (104) · รอรับสินค้า',
+    hint: 'WinSpeed ออกตั๋วปุ๋ย (C/D) และใบตั้งหนี้ (202) แล้ว รอการขนจริง/ชั่งออก; เอกสารถูกล็อก',
     badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
   },
   TICKET_CLOSED_WITHOUT_CUT: {
@@ -60,7 +60,7 @@ export const DOC_STAGE_META: Record<DocStageCode, { label: string; hint: string;
   },
   INVOICED: {
     label: 'ใบส่งของ (107) · ออกครบแล้ว · ปิดงานขาย',
-    hint: 'ขนครบและออกใบส่งของ (107) ครบตามใบขน (116) แล้ว ฝ่ายบัญชีตรวจ VAT และลงบัญชี GL ต่อใน WinSpeed',
+    hint: 'ขนครบและออกใบส่งของ (107) ครบตามใบขน (116) แล้ว ฝ่ายบัญชีลงบัญชี GL ต่อใน WinSpeed',
     badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   },
   CANCELLED: {
@@ -91,6 +91,8 @@ export const DOC_STAGE_ORDER: DocStageCode[] = [
   'DRAFT',
   'BOOKING_WAITING_APPROVAL',
   'BOOKING_APPROVED',
+  'BOOKING_ORDERED',
+  'ORDER_ISSUED',
   'TICKET_ISSUED',
   'CUT_PARTLY',
   'CUT_WAITING_INVOICE',

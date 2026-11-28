@@ -114,7 +114,6 @@ const MENU_PERMISSION = {
   admin: "users.manage",
   roles: "roles.manage",
   "app-settings": "settings.manage",
-  "trip-board": "trip.view",
   quotation: "quotation.manage",
 };
 function filteredCapabilities(user) {

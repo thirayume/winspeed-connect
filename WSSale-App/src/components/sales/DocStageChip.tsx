@@ -16,7 +16,7 @@ export function DocStageChip({
   className?: string;
 }) {
   const meta = docStageMeta(stage);
-  if (!stage || !meta) return null;
+  if (!stage || !meta || stage.code === 'DRAFT' || !meta.label) return null;
   const quantities = docStageQuantities(stage);
   return (
     <span className={`inline-flex flex-col gap-0.5 ${className}`} data-doc-stage={stage.code}>

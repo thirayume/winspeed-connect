@@ -158,6 +158,6 @@ test('the bill list reads a kept giveaway back with its pieces', () => {
 
 test('trip reads and the load plan see a kept giveaway', () => {
   const source = fs.readFileSync(path.join(__dirname, '../routes/trips.js'), 'utf8');
-  assert.equal((source.match(/le\.IsGiveaway = 1 AND le\.GiveawayGoodId IS NOT NULL/g) || []).length, 3, 'board, loading plan, load plan validation');
-  assert.equal((source.match(/CAST\(le\.GiveawayPieces AS DECIMAL\(18,0\)\)/g) || []).length, 2);
+  assert.equal((source.match(/le\.IsGiveaway = 1 AND le\.GiveawayGoodId IS NOT NULL/g) || []).length, 4, 'board trips, board standalone 103, loading plan, load plan validation');
+  assert.equal((source.match(/CAST\(le\.GiveawayPieces AS DECIMAL\(18,0\)\)/g) || []).length, 3);
 });

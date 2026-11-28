@@ -41,4 +41,8 @@ async function bothQualifyForRegion(identity, allowed, hasRegion) {
 // person shown through Access As is never approved for by their own hand.
 function adminApprovesOwn(identity) { return bothHaveRole(identity, ['ADMIN']); }
 
-module.exports={approvalIdentity,bothHaveRole,isSubmitter,bothQualifyForRegion,adminApprovesOwn};
+// Owner, 27 Nov 2026: MANAGER and above (MANAGER, C_LEVEL, ADMIN) may approve their own requests.
+// Both identities must qualify so Access As a lower role (e.g. SALES/APPROVER) stays bound by that role.
+function managerApprovesOwn(identity) { return bothHaveRole(identity, ['MANAGER', 'C_LEVEL', 'ADMIN']); }
+
+module.exports={approvalIdentity,bothHaveRole,isSubmitter,bothQualifyForRegion,adminApprovesOwn,managerApprovesOwn};

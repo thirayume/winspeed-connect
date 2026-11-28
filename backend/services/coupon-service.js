@@ -327,7 +327,10 @@ async function getCouponsForCustomer(customerId, options = {}) {
     } catch { /* non-fatal */ }
   }
 
-  // Check for coupons with active reservations that have unsettled cuts (FR-1 picker hint)
+  // Check for coupons with active reservations that have unsettled cuts (FR-1 picker hint).
+  // Only count active (non-cancelled) 116 cuts dated on/after both the earliest active reservation
+  // date (Bangkok time) and the settlement go-live / data-window floor, so historical pre-app 116s
+  // do not trigger false "unmatched cuts" warnings.
   const unmatchedCouponIds = new Set();
   if (rows.length > 0) {
     try {
@@ -337,18 +340,35 @@ async function getCouponsForCustomer(customerId, options = {}) {
         .filter(Boolean);
 
       if (activeResCids.length > 0) {
+        const settlementPolicy = await getCouponSettlementPolicy(wfQuery);
+        const cutoff = settlementPolicy.goLiveCutoffDate;
+        const floorDate = cutoff && cutoff > dataWindow.businessDate ? cutoff : dataWindow.businessDate;
         const unQ = await wfQuery(`
           SELECT DISTINCT rd.CouponID
           FROM dbo.WFRedemtionDT rd WITH (NOLOCK)
-          JOIN dbo.WFRedemtionHD rh WITH (NOLOCK) ON rh.RedemtionID=rd.RedemtionID AND rh.DocuType=116
+          JOIN dbo.WFRedemtionHD rh WITH (NOLOCK) ON rh.RedemtionID = rd.RedemtionID
+          JOIN (
+            SELECT cr.CouponId,
+                   MIN(CAST(DATEADD(hour, 7, cr.CreatedAt) AS DATE)) AS EarliestResDate
+            FROM wf.CouponReservation cr WITH (NOLOCK)
+            WHERE cr.CouponId IN (${activeResCids.join(',')})
+              AND cr.Status = 'RESERVED'
+              AND ${heldReservationExpirySql('cr', authHolds)}
+              ${has139 ? 'AND (cr.ReservedQty - ISNULL(cr.ConsumedQty, 0)) > 0' : ''}
+            GROUP BY cr.CouponId
+          ) ar ON ar.CouponId = rd.CouponID
           LEFT JOIN (
             SELECT NativeRedemptionId, CouponId, SUM(SettledQty) AS TotalSettled
             FROM ${settlementSource} WITH (NOLOCK)
             GROUP BY NativeRedemptionId, CouponId
           ) st ON st.NativeRedemptionId = rd.RedemtionID AND st.CouponId = rd.CouponID
           WHERE rd.CouponID IN (${activeResCids.join(',')})
+            AND rh.DocuType = 116
+            AND ISNULL(LTRIM(RTRIM(rh.DocuStatus)), '') IN ('N', 'Y')
+            AND CAST(rh.DocuDate AS DATE) >= ar.EarliestResDate
+            AND CAST(rh.DocuDate AS DATE) >= @unmatchedFloorDate
             AND (rd.GoodQty - ISNULL(st.TotalSettled, 0)) > 0
-        `);
+        `, { unmatchedFloorDate: { type: sql.Date, value: floorDate } });
         for (const row of unQ.recordset || []) {
           unmatchedCouponIds.add(Number(row.CouponID));
         }

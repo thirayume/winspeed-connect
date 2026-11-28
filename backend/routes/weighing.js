@@ -110,6 +110,38 @@ function wgTypeFilter(req) {
   return { clause: ' AND h.WGType = @wgtype', value: t };
 }
 
+/** สถานะ WGHD (1=รอเข้าชั่ง, 2=ชั่งเข้าแล้ว, 3=ชั่งออกแล้ว) และคำค้นหา (อ่านอย่างเดียว) */
+function weighAuditFilters(req, { includeSoColumns = false } = {}) {
+  const rawStatus = req.query.status != null ? String(req.query.status).trim() : '';
+  let statusClause = '';
+  let statusValue = null;
+  if (rawStatus) {
+    if (!['1', '2', '3'].includes(rawStatus)) {
+      throw Object.assign(new Error('status ต้องเป็น 1, 2 หรือ 3'), { status: 400 });
+    }
+    statusClause = ' AND h.Status = @wgStatus';
+    statusValue = rawStatus;
+  }
+
+  const rawSearch = req.query.search != null ? String(req.query.search).trim().slice(0, 100) : '';
+  let searchClause = '';
+  let searchValue = null;
+  if (rawSearch) {
+    searchClause = includeSoColumns
+      ? ' AND (h.CarNo LIKE @wgSearch OR h.MoveBill LIKE @wgSearch OR h.CVName LIKE @wgSearch OR h.CVCode LIKE @wgSearch OR bk.DocuNo LIKE @wgSearch OR delivery.DeliveryNoteNo LIKE @wgSearch)'
+      : ' AND (h.CarNo LIKE @wgSearch OR h.MoveBill LIKE @wgSearch OR h.CVName LIKE @wgSearch OR h.CVCode LIKE @wgSearch OR so.DocuNo LIKE @wgSearch)';
+    searchValue = `%${rawSearch}%`;
+  }
+
+  return {
+    clause: statusClause + searchClause,
+    extra: {
+      ...(statusValue ? { wgStatus: statusValue } : {}),
+      ...(searchValue ? { wgSearch: searchValue } : {}),
+    },
+  };
+}
+
 // ── สถานะสด — หัวใจของหน้าจอ ────────────────────────────────────
 /**
  * GET /api/weighing/live
@@ -232,7 +264,8 @@ router.get('/coverage', guard(async (req, res) => {
 /** รายการใบชั่งตามช่วงวัน */
 router.get('/tickets', guard(async (req, res) => {
   const { clause, value } = wgTypeFilter(req);
-  const extra = value ? { wgtype: value } : {};
+  const audit = weighAuditFilters(req, { includeSoColumns: false });
+  const extra = { ...(value ? { wgtype: value } : {}), ...audit.extra };
   send(res, await run(req, `
     SELECT TOP ${LIMIT}
            h.Id, CONVERT(varchar(16), h.DateReg, 120) AS DateReg,
@@ -248,7 +281,7 @@ router.get('/tickets', guard(async (req, res) => {
       LEFT JOIN dbo.EMDriver dr ON dr.Id = h.EMDriverId
       LEFT JOIN dbo.SOHD    so ON so.SOID = h.SPID AND h.WGType = 'SO' AND so.DocuDate >= @globalStartDate
       LEFT JOIN dbo.POHD    po ON po.POID = h.SPID AND h.WGType = 'PO' AND po.DocuDate >= @globalStartDate
-     WHERE CAST(h.DateReg AS date) BETWEEN @from AND @to${clause}
+     WHERE CAST(h.DateReg AS date) BETWEEN @from AND @to${clause}${audit.clause}
      ORDER BY h.DateReg DESC, h.Id DESC`, extra));
 }));
 
@@ -279,6 +312,130 @@ router.get('/for-so/:soid', guard(async (req, res) => {
      ORDER BY h.Id DESC`, { soid: { type: sql.Int, value: soid }, globalStartDate: { type: sql.Date, value: dataWindow.businessDate } });
   const candidates = Array.isArray(rows) ? rows : (rows.recordset || []);
   res.json({ soid, candidates, count: candidates.length });
+}));
+
+/**
+ * Read the actual weighbridge state for a page of 103/104 documents.
+ *
+ * WGHD is keyed by the booking (103) SOID, never by the printed document
+ * number.  A 104 therefore has to be resolved back to its booking first.
+ * This endpoint deliberately returns an ambiguous link instead of selecting
+ * a plausible vehicle: one booking may have more than one 104 or more than
+ * one truck movement.
+ *
+ * Read-only: the UI may show the observed vehicle and weighing state, but it
+ * must not silently rewrite TransRegistration on an issued WinSpeed document.
+ */
+router.get('/sales-links', guard(async (req, res) => {
+  const raw = String(req.query.documents || '').trim();
+  if (!raw) return res.status(400).json({ message: 'documents ต้องระบุ SOID:DocuType อย่างน้อยหนึ่งรายการ' });
+
+  const requested = [];
+  const seen = new Set();
+  for (const part of raw.split(',')) {
+    const match = /^\s*(\d+)\s*:\s*(103|104)\s*$/.exec(part);
+    if (!match) return res.status(400).json({ message: 'documents ต้องเป็น SOID:103 หรือ SOID:104' });
+    const soid = Number(match[1]);
+    const docuType = Number(match[2]);
+    const key = `${soid}:${docuType}`;
+    if (!Number.isSafeInteger(soid) || soid <= 0 || seen.has(key)) continue;
+    seen.add(key);
+    requested.push({ soid, docuType });
+  }
+  if (!requested.length || requested.length > 100) {
+    return res.status(400).json({ message: 'documents ต้องมี 1 ถึง 100 รายการ' });
+  }
+
+  const valuesSql = requested.map((_, index) =>
+    `SELECT @soid${index} AS RequestedSOID, @type${index} AS RequestedDocuType`).join('\nUNION ALL\n');
+  const inputs = {};
+  requested.forEach((item, index) => {
+    inputs[`soid${index}`] = { type: sql.Int, value: item.soid };
+    inputs[`type${index}`] = { type: sql.Int, value: item.docuType };
+  });
+  const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
+  inputs.globalStartDate = { type: sql.Date, value: dataWindow.businessDate };
+
+  const rows = await query(`
+    WITH Requested AS (${valuesSql}),
+    BookingLinks AS (
+      -- 103 is itself the source identity used by WGHD.SPID.
+      SELECT r.RequestedSOID, r.RequestedDocuType, b.SOID AS BookingSOID
+      FROM Requested r
+      JOIN dbo.SOHD b WITH (NOLOCK)
+        ON b.SOID = r.RequestedSOID AND b.DocuType = 103
+      WHERE r.RequestedDocuType = 103 AND b.DocuDate >= @globalStartDate
+
+      UNION ALL
+
+      -- A 104 resolves through its approved booking reference and party/branch.
+      -- It is intentionally not matched by document number.
+      SELECT r.RequestedSOID, r.RequestedDocuType, b.SOID AS BookingSOID
+      FROM Requested r
+      JOIN dbo.SOHD d WITH (NOLOCK)
+        ON d.SOID = r.RequestedSOID AND d.DocuType = 104
+      JOIN dbo.SOHD b WITH (NOLOCK)
+        ON b.DocuType = 103
+       AND d.RefNo = COALESCE(NULLIF(RTRIM(b.AppvDocuNo), ''), b.DocuNo)
+       AND d.CustID = b.CustID AND d.BrchID = b.BrchID
+      WHERE r.RequestedDocuType = 104
+        AND d.DocuDate >= @globalStartDate AND b.DocuDate >= @globalStartDate
+        AND ISNULL(d.DocuStatus, '') <> 'C'
+    )
+    SELECT l.RequestedSOID, l.RequestedDocuType, l.BookingSOID,
+           h.Id AS WeighId, h.Status, ${STATUS_SQL} AS StatusText,
+           RTRIM(h.CarNo) AS Plate, RTRIM(h.MoveBill) AS MoveBill,
+           CONVERT(varchar(16), h.DateReg, 120) AS DateReg,
+           CONVERT(varchar(16), h.DateIn, 120) AS DateIn,
+           CONVERT(varchar(16), h.DateOut, 120) AS DateOut,
+           h.WeightNet, h.TotalTon
+      FROM BookingLinks l
+      LEFT JOIN dbo.WGHD h WITH (NOLOCK)
+        ON h.WGType = 'SO' AND h.SPID = l.BookingSOID AND h.DateReg >= @globalStartDate
+     ORDER BY l.RequestedSOID, l.RequestedDocuType, h.Id DESC`, inputs);
+
+  const out = {};
+  for (const requestedItem of requested) {
+    const key = `${requestedItem.soid}:${requestedItem.docuType}`;
+    out[key] = {
+      linkStatus: 'UNLINKED', bookingSoid: null, weighingCount: 0,
+      waitingCount: 0, weighedInCount: 0, weighedOutCount: 0,
+      vehicleStatus: 'NO_WEIGHING', actualPlate: null, lastWeighing: null,
+    };
+  }
+  const grouped = new Map();
+  for (const row of (Array.isArray(rows) ? rows : (rows.recordset || []))) {
+    const key = `${row.RequestedSOID}:${row.RequestedDocuType}`;
+    if (!grouped.has(key)) grouped.set(key, { bookings: new Set(), rows: [] });
+    grouped.get(key).bookings.add(Number(row.BookingSOID));
+    if (row.WeighId != null) grouped.get(key).rows.push(row);
+  }
+  for (const [key, group] of grouped) {
+    const target = out[key];
+    if (!target) continue;
+    const bookingIds = [...group.bookings];
+    target.linkStatus = bookingIds.length === 1 ? 'LINKED' : 'AMBIGUOUS';
+    target.bookingSoid = bookingIds.length === 1 ? bookingIds[0] : null;
+    const weighRows = group.rows;
+    target.weighingCount = weighRows.length;
+    target.waitingCount = weighRows.filter(r => Number(r.Status) === 1).length;
+    target.weighedInCount = weighRows.filter(r => Number(r.Status) === 2).length;
+    target.weighedOutCount = weighRows.filter(r => Number(r.Status) === 3).length;
+    const plates = [...new Set(weighRows.map(r => String(r.Plate || '').trim()).filter(Boolean))];
+    target.vehicleStatus = !weighRows.length ? 'NO_WEIGHING'
+      : plates.length === 1 ? 'SINGLE_VEHICLE'
+        : plates.length > 1 ? 'MULTIPLE_VEHICLES' : 'PLATE_MISSING';
+    target.actualPlate = plates.length === 1 ? plates[0] : null;
+    const latest = weighRows[0];
+    target.lastWeighing = latest ? {
+      id: Number(latest.WeighId), status: Number(latest.Status), statusText: latest.StatusText,
+      plate: latest.Plate || null, moveBill: latest.MoveBill || null, dateReg: latest.DateReg || null,
+      dateIn: latest.DateIn || null, dateOut: latest.DateOut || null,
+      weightNet: latest.WeightNet == null ? null : Number(latest.WeightNet),
+      totalTon: latest.TotalTon == null ? null : Number(latest.TotalTon),
+    } : null;
+  }
+  res.json({ data: out });
 }));
 
 /** ใบเดียวพร้อมบรรทัดสินค้า — ใช้กับหน้าพิมพ์ */
@@ -396,9 +553,13 @@ router.get('/by-customer', guard(async (req, res) => send(res, await run(req, `
  * ใบส่งขาย (104) เชื่อมกลับด้วย SODT.RefSOID ไม่ใช่เลขที่เอกสารที่อาจซ้ำกัน
  * หลายบรรทัดใน 104 เดียวกันนับเป็นใบเดียว; หลายใบคืนจำนวนและไม่เลือก TOP 1 แทนผู้ใช้
  */
-router.get('/by-so', guard(async (req, res) => send(res, await run(req, `
+router.get('/by-so', guard(async (req, res) => {
+  const audit = weighAuditFilters(req, { includeSoColumns: true });
+  send(res, await run(req, `
   SELECT TOP ${LIMIT}
          h.Id AS WeighId, CONVERT(varchar(16), h.DateReg, 120) AS DateReg,
+         CONVERT(varchar(16), h.DateIn, 120)  AS DateIn,
+         CONVERT(varchar(16), h.DateOut, 120) AS DateOut,
          h.Status, ${STATUS_SQL} AS StatusText,
          h.MoveBill, h.CarNo AS Plate, RTRIM(h.CVName) AS CustName,
          h.WeightIn, h.WeightOut, h.WeightNet, h.TotalTon, h.TotalKasob,
@@ -417,7 +578,8 @@ router.get('/by-so', guard(async (req, res) => send(res, await run(req, `
         JOIN dbo.SOHD dn ON dn.SOID = link.SOID AND dn.DocuType = 104
        WHERE link.RefSOID = bk.SOID AND dn.DocuDate >= @globalStartDate
     ) delivery
-   WHERE h.WGType = 'SO' AND CAST(h.DateReg AS date) BETWEEN @from AND @to
-   ORDER BY h.DateReg DESC, h.Id DESC`))));
+   WHERE h.WGType = 'SO' AND CAST(h.DateReg AS date) BETWEEN @from AND @to${audit.clause}
+   ORDER BY h.DateReg DESC, h.Id DESC`, audit.extra));
+}));
 
 module.exports = router;

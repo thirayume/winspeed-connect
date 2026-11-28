@@ -5,7 +5,7 @@
 // The query must run inside the caller's transaction; user must come from the
 // trusted authentication/identity-mapping middleware, never from request JSON.
 const { hasPermission, hasRole } = require('./role-capabilities');
-const { approvalIdentity } = require('./approval-identity');
+const { approvalIdentity, managerApprovesOwn } = require('./approval-identity');
 const { businessIds, actorPerspective } = require('./business-identity');
 const { getVisibleScope, inScope } = require('./visible-scope');
 const { prepareRebateBookingDecisions } = require('./rebate-booking-decisions');
@@ -57,10 +57,9 @@ async function reviewBookingPricing(query, {user,draftId,expectedRevision,expect
   const actorScope=await scope(actor,query);
   if(!inScope(effectiveScope,{userId:row.SalesUserId}) || !inScope(actorScope,{userId:row.SalesUserId}))
     fail('REBATE_APPROVAL_DRAFT_NOT_FOUND',404);
-  // Preserve the existing price-approval policy: self-approval requires both
-  // the acting and effective identities to be ADMIN or C_LEVEL.
+  // Owner, 27 Nov 2026: MANAGER and above (MANAGER, C_LEVEL, ADMIN) may self-approve; both Access As identities must qualify.
   if([business.actor,business.effective].includes(Number(row.SalesUserId)) &&
-      !(hasRole(user,'ADMIN','C_LEVEL') && hasRole(actor,'ADMIN','C_LEVEL'))) fail('REBATE_APPROVAL_SELF_FORBIDDEN',403);
+      !managerApprovesOwn(identity)) fail('REBATE_APPROVAL_SELF_FORBIDDEN',403);
   const lines=(await query(`SELECT * FROM wf.SalesOrderLine WITH(UPDLOCK,HOLDLOCK)
     WHERE SoId=@draftId ORDER BY LineNum`,{draftId})).recordset || [];
   const decisions=await prepareRebateBookingDecisions(query,{draft:row,lines,saleDate:row.SaleDate});

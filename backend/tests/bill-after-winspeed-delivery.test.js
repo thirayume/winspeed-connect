@@ -21,12 +21,22 @@ const db = h.installDbStub(({ text, inputs }) => {
   if(text.includes('WHERE CustID=@scopeCustomerId')&&inputs.scopeCustomerCode==='900001')return [{CustID:900001,CustCode:'QA-900001'}];
   if(text.includes('WHERE c.CustID=@visibilityCustId')&&Number(inputs.visibilityCustId)===900001)return [{ok:1}];
   if (/FROM wf\.v_AllSalesOrders WHERE CAST\(Id AS INT\) = @id/.test(text)) return [current];
-  if (/FROM wf\.EditReason/.test(text)) return [{ ReasonCode: 'X', ReasonText: 'customer cancelled', AppliesTo: 'SO_CANCEL,SO_DELETE', IsActive: 1 }];
-  if (/JOIN dbo\.SOHD d WITH \(NOLOCK\) ON d\.DocuType = 104/.test(text)) return issued ? [{ DocuNo: issued }] : [];
+  if (/FROM wf\.EditReason/.test(text)) {
+    const code = inputs?.code;
+    if (code === 'OTHER') return [{ ReasonCode: 'OTHER', ReasonText: 'อื่น ๆ', AppliesTo: 'CONFIRMED,REGISTERED,LOADING', RequiresHold: 1, IsActive: 1 }];
+    return [{ ReasonCode: 'X', ReasonText: 'customer cancelled', AppliesTo: 'SO_CANCEL,SO_DELETE', RequiresHold: 0, IsActive: 1 }];
+  }
+  if (/JOIN dbo\.SOHD d WITH \(NOLOCK\) ON d\.DocuType = 104/.test(text)) return issued ? [{ SOID: 900000903, DocuNo: issued, AiNo: 'AI99-TEST01' }] : [];
   if (/SELECT \* FROM wf\.UnlockRequest WHERE Id=@id/.test(text)) return [requests[inputs.id]];
-  if (/FROM\s+dbo\.SOHD s\s/.test(text) && /s\.SOID = @soid AND s\.DocuType = 103/.test(text)) return [{ SOID: '900000901', DocuNo: 'I99-TEST01', CustId: '900001', SalesUserId: 43 }];
+  if (/FROM\s+dbo\.SOHD s\s/.test(text) && /s\.SOID = @soid AND s\.DocuType IN \(103, 104\)/.test(text)) {
+    return [{ SOID: '900000901', DocuNo: 'I99-TEST01', DocuType: 103, PkgStatus: 'Y', CustId: '900001', SalesUserId: 43 }];
+  }
+  if (/INSERT INTO wf\.EditRequest/.test(text)) return [{ Id: 77 }];
   if (/SELECT 1 AS ok FROM wf\.EditRequest WHERE Id = @id AND RequestedAt >= @globalStartUtc/.test(text)) return [{ ok: 1 }];
-  if (/SELECT \* FROM wf\.EditRequest WHERE Id = @id/.test(text)) return [{ Id: 7, SOID: '900000901', Status: 'PENDING', RequestedBy: 43 }];
+  if (/SELECT \* FROM wf\.EditRequest (?:WHERE Id = @id|WITH \(UPDLOCK,HOLDLOCK\) WHERE Id=@id)/.test(text)) {
+    return [{ Id: 7, SOID: '900000901', Status: 'PENDING', RequestedBy: 43, RequestType: 'EDIT', HoldTruck: 1 }];
+  }
+  if (/UPDATE wf\.EditRequest SET Status='APPROVED'/.test(text)) return { rowsAffected: [1] };
   return [];
 }, { activeUserIds: h.TEST_USERS });
 
@@ -83,9 +93,20 @@ test('bulk cancel and delete refuse it', async () => {
   } finally { current = bill; }
 });
 
-test('the edit request path refuses it at both ends', async () => {
-  refused(await app.call('POST', '/api/edit-requests', { body: { soid: '900000901', reasonCode: 'OTHER', reasonDetail: 'change the date' }, user: sales }));
-  refused(await app.call('PATCH', '/api/edit-requests/7/approve', { body: { note: 'ok' }, user: admin }));
+test('edit requests on a 104 log reason + hold alert for Warehouse and approve without mutating WinSpeed 104', async () => {
+  const before = db.calls.length;
+  const created = await app.call('POST', '/api/edit-requests', { body: { soid: '900000901', reasonCode: 'OTHER', reasonDetail: 'change the date' }, user: sales });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  assert.equal(created.body.holdTruck, true);
+  assert.equal(created.body.issuedDeliveryNo, 'I99-TEST03');
+
+  const approved = await app.call('PATCH', '/api/edit-requests/7/approve', { body: { note: 'ok' }, user: admin });
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.equal(approved.body.winspeedActionRequired, true);
+  assert.equal(approved.body.unlocked, false);
+  assert.equal(approved.body.deliveryNo, 'I99-TEST03');
+  noWinSpeedWrite(before);
+  assert.ok(!db.calls.slice(before).some(c => /UPDATE wf\.SalesOrderExt SET IsUnlocked=1/.test(c.text)));
 });
 
 test('without a 104 the same cancel goes through', async () => {

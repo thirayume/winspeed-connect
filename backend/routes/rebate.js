@@ -11,7 +11,7 @@ const { getPolicySettings, logChangeEvent, validateReasonCode } = require('../se
 const { mapDatabaseError } = require('../services/error-adapter');
 const { applyClaimToDraft } = require('../services/rebate-claim-apply');
 const { autoAssignRebateDocCodes, ensureRebateDocCode } = require('../services/rebate-doc-code');
-const { approvalIdentity, bothHaveRole, isSubmitter, bothQualifyForRegion } = require('../services/approval-identity');
+const { approvalIdentity, bothHaveRole, isSubmitter, bothQualifyForRegion, managerApprovesOwn } = require('../services/approval-identity');
 const { transactionQuery } = require('../services/rebate-sql');
 const { withRebateRouteFence, routeParticipantFence, isShipmentEpoch, rebateFenceMessage } = require('../services/rebate-route-fence');
 const { planShipmentClaim, applyShipmentClaimPlan, claimLinesFromPlan, releaseShipmentClaimReservations } = require('../services/rebate-shipment-claim');
@@ -1324,8 +1324,8 @@ router.post('/claims/:id/approve', async (req, res) => {
         throw Object.assign(new Error(`สถานะของคำขอ (${claim.Status}) ไม่ตรงกับขั้นตอนอนุมัติชั้นที่ ${currentTier}`), { status: 400 });
       }
 
-      // 5. Check Segregation of Duties: Creator cannot approve their own claim unless elevated
-      if (isSubmitter(identity, claim.SalesUserId) && !elevated) {
+      // 5. Check Segregation of Duties: Creator cannot approve their own claim unless MANAGER or above
+      if (isSubmitter(identity, claim.SalesUserId) && !managerApprovesOwn(identity)) {
         throw Object.assign(new Error('ไม่อนุญาตให้ผู้ยื่นคำขออนุมัติคำขอของตนเอง (Segregation of Duties)'), { status: 403 });
       }
 
@@ -1604,8 +1604,8 @@ router.post('/claims/:id/reject', async (req, res) => {
         throw Object.assign(new Error(`ไม่สามารถปฏิเสธคำขอในสถานะ ${claim.Status}`), { status: 400 });
       }
 
-      // 4. Segregation of Duties: Submitter cannot reject their own claim as an approver
-      if (isSubmitter(identity, claim.SalesUserId) && !elevated) {
+      // 4. Segregation of Duties: Submitter cannot reject their own claim unless MANAGER or above
+      if (isSubmitter(identity, claim.SalesUserId) && !managerApprovesOwn(identity)) {
         throw Object.assign(new Error('ไม่อนุญาตให้ผู้ยื่นคำขอปฏิเสธแทนผู้อนุมัติ (Segregation of Duties)'), { status: 403 });
       }
 

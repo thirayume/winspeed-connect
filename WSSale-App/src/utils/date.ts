@@ -65,6 +65,17 @@ function extractBangkokParts(input: string | Date | undefined | null): {
         minutes: Number(wallDt[5]),
       };
     }
+    // Already formatted Thai Buddhist date dd/MM/yyyy [HH:mm[:ss]]
+    const beDt = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::\d{2})?)?$/);
+    if (beDt && Number(beDt[3]) >= 2400) {
+      return {
+        year: Number(beDt[3]),
+        month: Number(beDt[2]),
+        day: Number(beDt[1]),
+        hours: beDt[4] != null ? Number(beDt[4]) : 0,
+        minutes: beDt[5] != null ? Number(beDt[5]) : 0,
+      };
+    }
   }
   const d = input instanceof Date ? input : new Date(input);
   if (isNaN(d.getTime())) return null;
@@ -84,7 +95,7 @@ export function formatThaiDate(dateStr: string | Date | undefined | null, includ
 
   const day = String(p.day).padStart(2, '0');
   const month = String(p.month).padStart(2, '0');
-  const year = p.year + 543;
+  const year = p.year >= 2400 ? p.year : p.year + 543;
 
   let formatted = `${day}/${month}/${year}`;
 
@@ -95,6 +106,10 @@ export function formatThaiDate(dateStr: string | Date | undefined | null, includ
   }
 
   return formatted;
+}
+
+export function formatThaiDateTime(dateStr: string | Date | undefined | null): string {
+  return formatThaiDate(dateStr, true);
 }
 
 export function formatThaiTime24h(dateStr: string | Date | undefined | null): string {

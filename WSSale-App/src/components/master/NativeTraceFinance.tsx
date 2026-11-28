@@ -1,3 +1,5 @@
+import { formatThaiDate } from '../../utils/date';
+
 type Redemption = {
   redemptionId: number;
   redemptionDocuNo: string;
@@ -86,7 +88,7 @@ export function NativeTraceFinance({
                 <span className="font-mono font-bold mr-2">
                   {invoice.docuNo}
                 </span>
-                <span>{invoice.docuDate?.slice(0, 10)}</span>
+                <span>{invoice.docuDate ? formatThaiDate(invoice.docuDate) : '-'}</span>
               </div>
               <div className="font-mono font-bold whitespace-nowrap">
                 {Number(invoice.netAmnt || 0).toLocaleString('th-TH', {

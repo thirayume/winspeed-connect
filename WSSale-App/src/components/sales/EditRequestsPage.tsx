@@ -60,6 +60,7 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 const APPROVER_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'];
+const SELF_APPROVE_ROLES = ['MANAGER', 'C_LEVEL', 'ADMIN'];
 
 const thTime = (v?: string | null) => {
   if (!v) return '—';
@@ -74,7 +75,7 @@ function RequestCard({ r, onDone, cap }: { r: EditRequestRow; onDone: () => void
   const [mode, setMode] = useState<null | 'approve' | 'reject'>(null);
 
   const canApprove = APPROVER_ROLES.includes(String(user?.role || ''))
-    && Number(r.requestedBy) !== Number(user?.id);
+    && (SELF_APPROVE_ROLES.includes(String(user?.role || '')) || Number(r.requestedBy) !== Number(user?.id));
   const isMine = Number(r.requestedBy) === Number(user?.id);
   const pending = r.status === 'PENDING';
 
@@ -84,6 +85,8 @@ function RequestCard({ r, onDone, cap }: { r: EditRequestRow; onDone: () => void
       const result = await fn();
       if (result && typeof result === 'object' && 'holdReleaseWarning' in result && typeof result.holdReleaseWarning === 'string')
         await appAlert(result.holdReleaseWarning, 'warning');
+      else if (result && typeof result === 'object' && 'winspeedActionRequired' in result && (result as { winspeedActionRequired?: boolean }).winspeedActionRequired && 'message' in result && typeof result.message === 'string')
+        await appAlert(result.message, 'info');
       onDone();
     }
     catch (e: any) { setErr(e?.message || 'ทำรายการไม่สำเร็จ'); }
@@ -95,20 +98,35 @@ function RequestCard({ r, onDone, cap }: { r: EditRequestRow; onDone: () => void
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <span className="font-mono text-xs text-gray-400">#{r.id}</span>
 
-        {!!r.holdTruck && pending && (
+        <span className={`rounded border px-1.5 py-0.5 text-[11px] font-bold ${
+          r.requestType === 'CANCEL' ? 'bg-red-600 text-white border-red-600' : 'bg-[#0C447C] text-white border-[#0C447C]'
+        }`}>
+          {r.requestType === 'CANCEL' ? 'ขอยกเลิก' : 'ขอแก้ไข'}
+        </span>
+
+        {!!r.holdTruck && pending ? (
           <span className="inline-flex items-center gap-1">
             <span className="inline-flex items-center gap-1 rounded border border-red-300 bg-red-50 px-1.5 py-0.5 text-[11px] font-semibold text-red-700">
-              <PauseOctagon size={12} /> รถถูก Hold
+              <PauseOctagon size={12} /> HOLD การโหลดสินค้า
             </span>
             <HoldScopeChip cap={cap} />
           </span>
-        )}
+        ) : pending ? (
+          <span className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-semibold text-sky-700">
+            แจ้งเตือน (ไม่ต้อง Hold รถ)
+          </span>
+        ) : null}
 
         <span className={`rounded border px-1.5 py-0.5 text-[11px] ${STAGE_STYLE[r.stageAtRequest] || ''}`}>
           {STAGE_LABEL[r.stageAtRequest] || r.stageAtRequest}
         </span>
 
         <span className="font-mono text-sm font-medium text-gray-800">{r.docuNo || r.soid}</span>
+        {r.issuedDeliveryNo && (
+          <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] font-bold text-emerald-800">
+            104: {r.issuedDeliveryNo}
+          </span>
+        )}
         {r.custName && <span className="text-xs text-gray-600">{r.custName}</span>}
 
         {r.tripCode && (
@@ -225,7 +243,7 @@ function PriceApprovalCard({ pa, onDone }: { pa: PriceApprovalRow; onDone: () =>
   const [mode, setMode] = useState<null | 'approve' | 'reject'>(null);
 
   const canApprove = APPROVER_ROLES.includes(String(user?.role || ''))
-    && (user?.role === 'ADMIN' || user?.role === 'C_LEVEL' || Number(pa.requestedBy) !== Number(user?.id));
+    && (SELF_APPROVE_ROLES.includes(String(user?.role || '')) || Number(pa.requestedBy) !== Number(user?.id));
   const pending = pa.status === 'PENDING';
 
   const run = async (fn: () => Promise<unknown>) => {
@@ -384,7 +402,7 @@ function TripApprovalCard({ ta, canApproveRole, onDone }: { ta: TripMultiCustApp
   const canApprove =
     canApproveRole &&
     APPROVER_ROLES.includes(String(user?.role || '')) &&
-    (user?.role === 'ADMIN' || user?.role === 'C_LEVEL' || Number(ta.requestedBy) !== Number(user?.id));
+    (SELF_APPROVE_ROLES.includes(String(user?.role || '')) || Number(ta.requestedBy) !== Number(user?.id));
   const isMine = Number(ta.requestedBy) === Number(user?.id);
   const pending = ta.status === 'PENDING';
 

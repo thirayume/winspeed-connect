@@ -2,10 +2,11 @@ import { useEffect, useState, useCallback } from 'react';
 import { RefreshCw, ChevronRight, ChevronLeft, Users, Package } from 'lucide-react';
 import { fetchVoucherSummary, fetchCouponCustomers, fetchCouponDetail } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
+import { formatThaiDate } from '../../utils/date';
 import type { VoucherSummary, CouponCustomer, CouponRow } from '../../types';
 
 function getCouponExpiry(c: { expiryDate?: string; daysLeft?: number | null }) {
-  return {expiryDate:c.expiryDate||'ไม่ระบุ',daysLeft:typeof c.daysLeft==='number'?c.daysLeft:null};
+  return {expiryDate:c.expiryDate?formatThaiDate(c.expiryDate):'ไม่ระบุ',daysLeft:typeof c.daysLeft==='number'?c.daysLeft:null};
 }
 
 type HierarchyView = 'summary' | 'customer' | 'coupon';
@@ -267,7 +268,7 @@ export function VoucherPage() {
                         <tr key={c.CouponID} className="hover:bg-gray-50/50">
                           <td className="px-4 py-2.5 font-mono text-xs font-semibold text-[#0C447C] whitespace-nowrap">{c.CouponNo}</td>
                           <td className="px-4 py-2.5 font-mono text-xs text-gray-500 whitespace-nowrap">{c.SONo||'ยอดยกมา'}</td>
-                          <td className="px-4 py-2.5 text-center text-xs text-gray-400 whitespace-nowrap">{c.DocuDate||'ยอดยกมา'}</td>
+                          <td className="px-4 py-2.5 text-center text-xs text-gray-400 whitespace-nowrap">{c.DocuDate ? formatThaiDate(c.DocuDate) : 'ยอดยกมา'}</td>
                           <td className="px-4 py-2.5 text-gray-700 max-w-[220px]">
                             <div className="font-medium truncate" title={c.GoodName}>{c.GoodName}</div>
                             {c.beneficiaries && c.beneficiaries.length > 0 && (

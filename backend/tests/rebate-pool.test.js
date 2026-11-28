@@ -469,21 +469,39 @@ test('Manager Approval & Rejection workflow + anti-self-approval + FIFO exclusio
     (err) => err.code === 'FORBIDDEN_APPROVAL_ROLE'
   );
 
-  // Self-approval blocked even if creator were MANAGER
-  await assert.rejects(
-    () => approveOverLimitRebate(db.query, { ledgerId: created.ledger.id, actorUser: { id: salesUser.id, role: 'MANAGER' } }),
-    (err) => err.code === 'SELF_APPROVAL_FORBIDDEN'
-  );
-
-  // Owner, 21 Nov 2026: ADMIN may approve its own work; only ADMIN acting as itself (Access As shown below stays refused).
-  const { adminApprovesOwn, approvalIdentity } = require('../services/approval-identity');
+  // Owner, 27 Nov 2026: MANAGER and above may self-approve, while lower roles / Access As lower role stay refused.
+  const { adminApprovesOwn, managerApprovesOwn, approvalIdentity } = require('../services/approval-identity');
   assert.equal(adminApprovesOwn(approvalIdentity({ id: salesUser.id, role: 'ADMIN' })), true);
   assert.equal(adminApprovesOwn(approvalIdentity({ id: 202, role: 'MANAGER', actorSub: 101, actorRole: 'ADMIN', actorRoles: ['ADMIN'] })), false);
   assert.equal(adminApprovesOwn(approvalIdentity({ id: 202, role: 'C_LEVEL' })), false);
+  assert.equal(managerApprovesOwn(approvalIdentity({ id: salesUser.id, role: 'MANAGER' })), true);
+  assert.equal(managerApprovesOwn(approvalIdentity({ id: 202, role: 'MANAGER', actorSub: 101, actorRole: 'ADMIN', actorRoles: ['ADMIN'] })), true);
+  assert.equal(managerApprovesOwn(approvalIdentity({ id: 202, role: 'MANAGER', actorSub: 101, actorRole: 'APPROVER', actorRoles: ['APPROVER'] })), false);
 
-  // Access As must check the real actor as well as the effective manager.
+  const selfLedger = await recordRebateTransaction(
+    db.query,
+    {
+      custId: 1099,
+      custName: 'บริษัท ทดสอบตัวเอง จำกัด',
+      goodId: 1094,
+      qtyTons: 2,
+      basePrice: 18000,
+      sellingPrice: 17750,
+      isCashDiscount: false,
+      earnedDate: '2026-01-15',
+      createdByUserId: salesUser.id,
+    },
+    { skipCostCheck: true }
+  );
+  const selfApproved = await approveOverLimitRebate(db.query, {
+    ledgerId: selfLedger.ledger.id,
+    actorUser: { id: salesUser.id, role: 'MANAGER' },
+  });
+  assert.equal(selfApproved.approvalStatus, APPROVAL_STATUS.APPROVED);
+
+  // Custom profile with permission but below MANAGER still cannot self-approve; SALES actor gets FORBIDDEN_APPROVAL_ROLE.
   await assert.rejects(() => approveOverLimitRebate(db.query, { ledgerId: created.ledger.id,
-    actorUser: { id: 202, role: 'MANAGER', actorSub: 101, actorRole: 'ADMIN', actorRoles: ['ADMIN'] } }),
+    actorUser: { id: 202, role: 'APPROVER', permissions: ['rebate.approve-over-limit'], actorSub: 101, actorRole: 'APPROVER', actorRoles: ['APPROVER'], actorPermissions: ['rebate.approve-over-limit'] } }),
   { code: 'SELF_APPROVAL_FORBIDDEN' });
   await assert.rejects(() => approveOverLimitRebate(db.query, { ledgerId: created.ledger.id,
     actorUser: { id: 202, role: 'MANAGER', actorSub: 303, actorRole: 'SALES', actorRoles: ['SALES'] } }),

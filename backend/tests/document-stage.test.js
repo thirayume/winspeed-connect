@@ -220,7 +220,7 @@ test('the screens name every stage the server can send', () => {
   }
   // the words accounting uses, with the document number in brackets
   assert.match(meta, /ใบสั่งจอง \(103\) · รออนุมัติ/);
-  assert.match(meta, /ใบสั่งขาย \(104\) · ออกตั๋วปุ๋ยแล้ว ยังไม่ขน/);
+  assert.match(meta, /ใบสั่งขาย \(104\) · รอรับสินค้า/);
   assert.match(meta, /ตัดตั๋ว \(116\) · ขนครบ รอใบส่งของ \(107\)/);
   assert.match(meta, /ใบส่งของ \(107\) · ออกครบแล้ว/);
 });

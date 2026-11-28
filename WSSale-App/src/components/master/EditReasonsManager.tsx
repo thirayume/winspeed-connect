@@ -30,7 +30,7 @@ import {
 const NAVY = '#0C447C';
 
 const STAGE_LABEL: Record<string, string> = {
-  CONFIRMED:  'ยืนยันแล้ว',
+  CONFIRMED:  '104 ออกแล้ว (รอรับสินค้า)',
   REGISTERED: 'รถลงทะเบียนแล้ว',
   LOADING:    'กำลังโหลดสินค้า',
 };
@@ -38,6 +38,14 @@ const STAGE_STYLE: Record<string, string> = {
   CONFIRMED:  'bg-blue-50 text-blue-800 border-blue-200',
   REGISTERED: 'bg-sky-50 text-sky-800 border-sky-200',
   LOADING:    'bg-amber-50 text-amber-900 border-amber-200',
+};
+
+const OPERATIONAL_104_STAGES = new Set(['CONFIRMED', 'REGISTERED', 'LOADING', 'SO_CANCEL']);
+const isOperational104Reason = (appliesTo: string | string[]) => {
+  const list = Array.isArray(appliesTo)
+    ? appliesTo
+    : String(appliesTo || '').split(',').map(s => s.trim()).filter(Boolean);
+  return list.some(s => OPERATIONAL_104_STAGES.has(s));
 };
 
 type Draft = {
@@ -51,7 +59,7 @@ type Draft = {
 
 const emptyDraft = (): Draft => ({
   reasonCode: '', reasonText: '', appliesTo: ['CONFIRMED'],
-  requiresHold: false, sortOrder: 100, isActive: true,
+  requiresHold: true, sortOrder: 100, isActive: true,
 });
 
 const toDraft = (r: EditReasonAdmin): Draft => ({
@@ -140,8 +148,8 @@ function ReasonForm({ draft, setDraft, stages, isNew, onSave, onCancel, busy, er
             onChange={e => setDraft({ ...draft, isActive: e.target.checked })} />
           เปิดใช้งาน
         </label>
-        <span className="text-[11px] text-gray-500">
-          Hold มีผลเฉพาะขั้นที่มีรถแล้ว — ขั้น &ldquo;ยืนยันแล้ว&rdquo; ไม่มีรถให้หยุด ระบบจะไม่ Hold
+        <span className="text-[11px] text-amber-800 font-medium">
+          หมายเหตุ: ตั้งแต่สถานะ 104 เป็นต้นไป ระบบจะสั่ง Hold รถอัตโนมัติทุกคำขอแก้ไข/ยกเลิก และต้องได้รับอนุมัติจาก Manager ขึ้นไป
         </span>
       </div>
 
@@ -226,17 +234,17 @@ export function EditReasonsManager() {
   const tally = useMemo(() => ({
     total: rows.length,
     active: rows.filter(r => r.isActive).length,
-    hold: rows.filter(r => r.requiresHold && r.isActive).length,
+    hold: rows.filter(r => r.isActive && (r.requiresHold || isOperational104Reason(r.appliesTo))).length,
   }), [rows]);
 
   return (
     <div className="space-y-3 p-4">
       <div className="flex flex-wrap items-center gap-3">
         <h3 className="flex items-center gap-2 text-base font-semibold" style={{ color: NAVY }}>
-          <ListChecks size={18} /> เหตุผลการขอแก้ไขหลังยืนยัน
+          <ListChecks size={18} /> เหตุผลการขอแก้ไข / ยกเลิกเอกสาร (ตั้งแต่สถานะ 104 ขึ้นไป)
         </h3>
         <span className="text-xs text-gray-500">
-          ทั้งหมด {tally.total} · เปิดใช้งาน {tally.active} · สั่ง Hold รถ {tally.hold}
+          ทั้งหมด {tally.total} · เปิดใช้งาน {tally.active} · สั่ง Hold รถอัตโนมัติ {tally.hold}
         </span>
         <div className="ml-auto flex gap-2">
           <button
@@ -255,10 +263,15 @@ export function EditReasonsManager() {
         </div>
       </div>
 
-      <p className="rounded border border-gray-200 bg-gray-50 px-3 py-2 text-[11px] text-gray-600">
-        รายการนี้กำหนดสองอย่าง — เหตุผลนี้ใช้ขอแก้ใน<b>ขั้นไหน</b>ได้บ้าง และเหตุผลนี้
-        <b>ต้อง Hold รถ</b>หรือไม่ · เหตุผลที่เคยถูกใช้แล้วจะลบไม่ได้ เพราะประวัติคำขอเดิมอ้างถึงอยู่ ให้ปิดใช้งานแทน
-      </p>
+      <div className="rounded border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-950 space-y-0.5">
+        <div>
+          <strong>นโยบายตั้งแต่สถานะ 104 ขึ้นไป:</strong> ใบจอง <b>103</b> (ก่อนออก 104) สามารถแก้ไข/ยกเลิกได้โดยตรง · เมื่อเข้าสถานะใบสั่งขาย <b>104</b> แล้ว
+          คำขอแก้ไข/ยกเลิกทุกกรณีต้องได้รับอนุมัติจากระดับ <b>Manager ขึ้นไป</b> และระบบจะสั่ง <b>Hold รถอัตโนมัติ</b> ทันที
+        </div>
+        <div className="text-amber-800">
+          เหตุผลที่เคยถูกใช้แล้วจะลบไม่ได้ เพราะประวัติคำขอเดิมอ้างถึงอยู่ ให้ปิดใช้งานแทน
+        </div>
+      </div>
 
       {err && (
         <div className="flex items-center gap-2 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -290,6 +303,7 @@ export function EditReasonsManager() {
               const isEditing = editing === r.reasonCode;
               const used = Number(r.usageCount || 0);
               const pending = Number(r.pendingCount || 0);
+              const autoHold104 = isOperational104Reason(r.appliesTo);
               return (
                 <tr key={r.reasonCode} className={`border-b border-gray-100 ${r.isActive ? '' : 'bg-gray-50/60 text-gray-400'}`}>
                   {isEditing ? (
@@ -312,7 +326,11 @@ export function EditReasonsManager() {
                         </div>
                       </td>
                       <td className="px-3 py-2 text-center">
-                        {r.requiresHold ? (
+                        {autoHold104 ? (
+                          <span className="inline-flex items-center gap-0.5 rounded border border-red-300 bg-red-50 px-1.5 py-px text-[10px] font-semibold text-red-700 whitespace-nowrap">
+                            <PauseOctagon size={9} /> Hold อัตโนมัติ (104+)
+                          </span>
+                        ) : r.requiresHold ? (
                           <span className="inline-flex items-center gap-0.5 rounded border border-red-300 bg-red-50 px-1.5 py-px text-[10px] font-semibold text-red-700">
                             <PauseOctagon size={9} /> Hold
                           </span>

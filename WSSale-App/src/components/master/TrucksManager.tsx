@@ -1,15 +1,17 @@
 import { useEffect, useState, useMemo } from 'react';
 import { Truck, Search, History, RefreshCw, X, Calendar, FileText, ArrowUpDown, TrendingUp } from 'lucide-react';
-import { fetchTruckStats, fetchTruckHistory } from '../../services/api';
+import { fetchTruckStats, fetchTruckHistory, fetchTruckTypes, upsertTruckPlateProfile } from '../../services/api';
 import { formatThaiDate } from '../../utils/date';
 import { DataSummaryCard } from '../ui/DataSummaryCard';
 import { appAlert } from '../ui/AppAlert';
-import type { TruckStats, TruckHistoryItem } from '../../types';
+import type { TruckStats, TruckHistoryItem, TruckType } from '../../types';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
 export const TrucksManager = ({ initialSearch = '' }: { initialSearch?: string }) => {
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState<TruckStats[]>([]);
+  const [truckTypes, setTruckTypes] = useState<TruckType[]>([]);
+  const [savingPlate, setSavingPlate] = useState<string | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [truckHistory, setTruckHistory] = useState<TruckHistoryItem[]>([]);
   const [selectedTruck, setSelectedTruck] = useState<TruckStats | null>(null);
@@ -39,12 +41,34 @@ export const TrucksManager = ({ initialSearch = '' }: { initialSearch?: string }
   async function loadData() {
     setLoading(true);
     try {
-      const res = await fetchTruckStats();
+      const [res, types] = await Promise.all([
+        fetchTruckStats(),
+        fetchTruckTypes().catch(() => [] as TruckType[]),
+      ]);
       setStats(res);
+      setTruckTypes((types || []).filter(t => t.IsActive !== false));
     } catch (err) {
       console.error(err);
     }
     setLoading(false);
+  }
+
+  async function handleChangeTruckType(plate: string, nextTypeId: string) {
+    if (!plate || !nextTypeId) return;
+    setSavingPlate(plate);
+    try {
+      const updated = await upsertTruckPlateProfile(plate, nextTypeId);
+      setStats(prev => prev.map(row => row.truckPlate === plate ? {
+        ...row,
+        truckTypeId: updated.truckTypeId,
+        truckTypeName: updated.truckTypeName,
+        maxWeightTotal: updated.maxWeightTotal,
+      } : row));
+    } catch (err: any) {
+      await appAlert(err?.message || 'ปรับปรุงชนิดรถไม่สำเร็จ', 'error');
+    } finally {
+      setSavingPlate(null);
+    }
   }
 
   useEffect(() => {
@@ -215,6 +239,7 @@ export const TrucksManager = ({ initialSearch = '' }: { initialSearch?: string }
               <tr>
                 <th className="px-6 py-4 border-b border-gray-100 w-16 text-center whitespace-nowrap">ลำดับ</th>
                 <SortableHeader title="ทะเบียนรถ" sortKey="truckPlate" />
+                <th className="px-6 py-4 border-b border-gray-100 whitespace-nowrap">ชนิดรถ / พิกัด</th>
                 <SortableHeader title="ลูกค้าหลัก" sortKey="custName" />
                 <SortableHeader title="ความถี่ (ครั้ง)" sortKey="count" align="center" />
                 <SortableHeader title="เข้ารับของล่าสุด" sortKey="lastVisit" />
@@ -224,7 +249,7 @@ export const TrucksManager = ({ initialSearch = '' }: { initialSearch?: string }
             <tbody className="divide-y divide-gray-50">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="px-6 py-16 text-center whitespace-nowrap">
+                  <td colSpan={7} className="px-6 py-16 text-center whitespace-nowrap">
                     <div className="flex flex-col items-center justify-center text-[#0C447C]">
                       <RefreshCw size={32} className="animate-spin mb-4 opacity-50" />
                       <p className="text-sm font-medium animate-pulse opacity-70">กำลังโหลดข้อมูลรถบรรทุก...</p>
@@ -233,7 +258,7 @@ export const TrucksManager = ({ initialSearch = '' }: { initialSearch?: string }
                 </tr>
               ) : paginatedStats.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-6 py-12 text-center text-gray-400 whitespace-nowrap">
+                  <td colSpan={7} className="px-6 py-12 text-center text-gray-400 whitespace-nowrap">
                     <Truck size={32} className="mx-auto mb-3 opacity-30" />
                     <p>ไม่พบข้อมูลสถิติรถบรรทุก</p>
                   </td>
@@ -246,6 +271,26 @@ export const TrucksManager = ({ initialSearch = '' }: { initialSearch?: string }
                       <div className="inline-flex items-center gap-2 bg-yellow-100 text-yellow-800 border border-yellow-300 px-2 py-0.5 rounded text-xs">
                         {stat.truckPlate}
                       </div>
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      {isControlTicket(stat.truckPlate) ? (
+                        <span className="text-xs text-gray-400">—</span>
+                      ) : (
+                        <select
+                          aria-label={`ชนิดรถของทะเบียน ${stat.truckPlate}`}
+                          disabled={savingPlate === stat.truckPlate}
+                          value={stat.truckTypeId || ''}
+                          onChange={e => handleChangeTruckType(stat.truckPlate, e.target.value)}
+                          className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 focus:outline-none focus:ring-1 focus:ring-[#0C447C] disabled:opacity-50"
+                        >
+                          <option value="">— ยังไม่ระบุชนิดรถ —</option>
+                          {truckTypes.map(tt => (
+                            <option key={tt.Id} value={tt.Id}>
+                              {tt.Name} ({Number(tt.MaxWeightMain || 0) + Number(tt.MaxWeightTrailer || 0)} ตัน)
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </td>
                     <td className="px-6 py-4 text-gray-700 truncate max-w-[200px]">{stat.custName}</td>
                     <td className="px-6 py-4 text-center whitespace-nowrap">

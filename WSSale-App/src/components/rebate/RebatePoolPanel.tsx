@@ -377,7 +377,7 @@ function EnabledRebatePoolPanel() {
       setBalanceRevision(n => n + 1);
       sessionStorage.removeItem(attemptKey);
       await appAlert(
-        `แปลงตั๋วปุ๋ยสำเร็จ (${res.conversion.conversionNo})\nจำนวน ${fmtTons(res.conversion.convertedTons)} ตัน · ตัดยอด ${fmtMoney(res.conversion.convertedValueBaht)} บาท\nหมดอายุ ${res.ticket.expiryDate}`,
+        `แปลงตั๋วปุ๋ยสำเร็จ (${res.conversion.conversionNo})\nจำนวน ${fmtTons(res.conversion.convertedTons)} ตัน · ตัดยอด ${fmtMoney(res.conversion.convertedValueBaht)} บาท\nหมดอายุ ${formatThaiDate(res.ticket.expiryDate)}`,
         'info'
       );
       setConvNote('');

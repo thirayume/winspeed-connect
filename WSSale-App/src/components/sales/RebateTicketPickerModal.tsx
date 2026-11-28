@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { X, Ticket } from 'lucide-react';
 import { fetchUsableRebateTickets, type UsableRebateTicket } from '../../services/api';
+import { formatThaiDate } from '../../utils/date';
 
 // Owner, 22 Nov 2026: a Rebate ticket is used as a price-0 line of the ticket's goods inside a normal bill. The tickets
 // are deducted when the 103 is issued and the deduction becomes final when the line's 116 is cut.
@@ -59,7 +60,7 @@ export function RebateTicketPickerModal({ isOpen, onClose, customerId, customerN
                 {g.bags !== left && <span> · อยู่ในบิลนี้แล้ว {g.bags - left} กระสอบ</span>}
               </div>
               <ul className="text-[11px] text-gray-500">
-                {g.tickets.map(t => <li key={t.id}>{t.ticketNo} · เหลือ {Number(t.remainingTon).toFixed(2)} ตัน · หมดอายุ {t.expiryDate}</li>)}
+                {g.tickets.map(t => <li key={t.id}>{t.ticketNo} · เหลือ {Number(t.remainingTon).toFixed(2)} ตัน · หมดอายุ {formatThaiDate(t.expiryDate)}</li>)}
               </ul>
               <div className="flex items-center gap-2">
                 <label className="text-xs">จำนวนกระสอบ

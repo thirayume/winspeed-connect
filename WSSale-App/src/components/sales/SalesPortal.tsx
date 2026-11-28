@@ -6,7 +6,7 @@ import { cn } from '../ui/Base';
 import { useExport } from '../../hooks/useExport';
 import { useErpStore } from '../../store/erp-store';
 import { useAppStore } from '../../store/app-store';
-import { fetchSalesOrders, fetchSalesOrder, fetchCustomers, fetchTripBoard, fetchTrip } from '../../services/api';
+import { fetchSalesOrders, fetchSalesOrder, fetchCustomers, fetchTripBoard, fetchTrip, fetchSalesOrderWeighingLinks, confirmWghdPlate } from '../../services/api';
 import { appAlert } from '../ui/AppAlert';
 import { useSocketEvent } from '../../hooks/useSocket';
 import './SOStatusBadge';
@@ -27,6 +27,38 @@ import { Pagination, usePageSize } from '../ui/Pagination';
 
 // /api/so returns at most 100 bills per page.
 const SALES_PAGE_SIZES = [10, 20, 50, 100];
+
+const isUnassignedTruckPlate = (plate?: string | null) => {
+  const raw = String(plate || '').trim();
+  return !raw || ['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ไม่ต้องระบุรถ'].includes(raw);
+};
+
+const isRealTruckPlate = (plate?: string | null) => {
+  const raw = String(plate || '').trim();
+  return Boolean(raw && !['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม', 'ไม่ต้องระบุรถ'].includes(raw));
+};
+
+const isControlTicketOrder = (o: SalesOrder) =>
+  Boolean((o as any).isControlTicket || String(o.truckPlate || '').trim() === 'ตั๋วคุม' || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
+
+const isCompleted107Order = (o: SalesOrder) =>
+  o.docStage?.code === 'INVOICED' || o.status === 'IMPORTED';
+
+const canConfirmWghdPlate = (o: SalesOrder) =>
+  isUnassignedTruckPlate(o.truckPlate) &&
+  !isControlTicketOrder(o) &&
+  Number(o.weighingLink?.weighedOutCount || 0) > 0 &&
+  Boolean(o.weighingLink?.actualPlate) &&
+  o.weighingLink?.linkStatus !== 'AMBIGUOUS' &&
+  o.weighingLink?.vehicleStatus !== 'MULTIPLE_VEHICLES';
+
+type TripMetaSummary = {
+  tripId: number;
+  tripCode?: string;
+  transRegistration?: string | null;
+  truckTypeId?: string | null;
+};
+
 export const SalesPortal = () => {
   const can = useCan();
   const companyInfo = useCompanyStore(s => s.companyInfo);
@@ -62,10 +94,14 @@ export const SalesPortal = () => {
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [showFilters, setShowFilters] = useState(false);
   const [statusFilter, setStatusFilter] = useState<SOStatus | ''>('');
+  const [hideCompleted107, setHideCompleted107] = useState(true);
+  const [plateTab, setPlateTab]       = useState<'assigned' | 'unassigned'>('assigned');
+  const [plateCounts, setPlateCounts] = useState<{ assigned: number; unassigned: number } | null>(null);
   const [sortBy,setSortBy]=useState<'docuDate'|'docuNo'|'docuType'|'status'|'deliveryDate'>('docuDate');
   const [sortDirection,setSortDirection]=useState<'asc'|'desc'>('desc');
 
   const [viewingTrip, setViewingTrip] = useState<any>(null);
+  const [tripMetaById, setTripMetaById] = useState<Record<number, TripMetaSummary>>({});
 
   const unlockRequests  = useErpStore(s => s.unlockRequests);
   const setUnlockRequests = useErpStore(s => s.setUnlockRequests);
@@ -111,6 +147,8 @@ export const SalesPortal = () => {
           search: debouncedSearch || undefined,
           dateFrom: dateFrom || undefined,
           dateTo: dateTo || undefined,
+          plateFilter: plateTab,
+          includePlateCounts: 1,
           page,
           limit,
           sortBy,sortDirection,
@@ -120,26 +158,60 @@ export const SalesPortal = () => {
         fetchTripBoard(),
       ]);
 
+      setPlateCounts(res.plateCounts ?? null);
+
+      // The scale is authoritative for the physical vehicle/status, but WGHD
+      // points to booking 103.  Resolve native list rows in one read-only call;
+      // an unavailable scale lookup must never hide the bill list itself.
+      const nativeDocuments = (res.data || []).flatMap(order => {
+        const soid = Number(order.id);
+        const docuType = Number(order.docuType);
+        return Number.isSafeInteger(soid) && soid > 0 && (docuType === 103 || docuType === 104)
+          ? [{ soid, docuType: docuType as 103 | 104 }] : [];
+      });
+      let weighingLinks: Record<string, import('../../services/api').SalesOrderWeighingLink> = {};
+      if (nativeDocuments.length) {
+        try {
+          weighingLinks = (await fetchSalesOrderWeighingLinks(nativeDocuments)).data || {};
+        } catch (weighingError) {
+          console.warn('sales weighing link lookup skipped', weighingError);
+        }
+      }
+
       const orderTripMap = new Map<string, { tripId: number; tripCode?: string }>();
+      const nextTripMetaById: Record<number, TripMetaSummary> = {};
       for (const trip of (boardRes.data || [])) {
+        const tid = Number(trip.tripId);
+        if (tid > 0) {
+          nextTripMetaById[tid] = {
+            tripId: tid,
+            tripCode: trip.tripCode,
+            transRegistration: trip.transRegistration ?? null,
+            truckTypeId: (trip as any).truckTypeId ?? null,
+          };
+        }
         for (const cust of (trip.customers || [])) {
           for (const booking of (cust.bookings || [])) {
             if (booking.memberId) {
               orderTripMap.set(String(booking.memberId), {
-                tripId: Number(trip.tripId),
+                tripId: tid,
                 tripCode: trip.tripCode,
               });
             }
           }
         }
       }
+      setTripMetaById(nextTripMetaById);
 
       const mappedOrders = (res.data || []).map(o => {
         const tripInfo = orderTripMap.get(String(o.id));
+        const weighingLink = (Number(o.docuType) === 103 || Number(o.docuType) === 104)
+          ? (weighingLinks[`${o.id}:${o.docuType}`] || null) : null;
         return {
           ...o,
           tripId: tripInfo ? tripInfo.tripId : o.tripId,
           tripCode: tripInfo ? tripInfo.tripCode : o.tripCode,
+          weighingLink,
         };
       });
 
@@ -158,7 +230,7 @@ export const SalesPortal = () => {
           : 'โหลดรายการขายหรือเที่ยวรถไม่สำเร็จ กรุณาลองใหม่');
     }
     setLoading(false);
-  }, [page, limit, debouncedSearch, statusFilter, dateFrom, dateTo,sortBy,sortDirection, setUnlockRequests]);
+  }, [page, limit, debouncedSearch, statusFilter, dateFrom, dateTo, plateTab, sortBy, sortDirection, setUnlockRequests]);
 
   useEffect(() => { loadData(); }, [loadData]);
 
@@ -205,29 +277,86 @@ export const SalesPortal = () => {
 
   const totalPages = Math.ceil(totalOrders / limit) || 1;
 
+  const handleConfirmWghdPlate = useCallback(async (orderId: number | string, actualPlate: string) => {
+    try {
+      await confirmWghdPlate(orderId, actualPlate);
+      await loadData();
+    } catch (e: unknown) {
+      void appAlert((e as Error).message || 'ยืนยันทะเบียนรถไม่สำเร็จ', 'error');
+    }
+  }, [loadData]);
+
+  const hidden107Count = useMemo(() => {
+    if (!hideCompleted107 || statusFilter === 'IMPORTED') return 0;
+    return orders.filter(o => isCompleted107Order(o) && !canConfirmWghdPlate(o)).length;
+  }, [orders, hideCompleted107, statusFilter]);
+
   const groupedOrders = useMemo(() => {
-    const map = new Map<string, { tripId?: number; tripCode?: string; dateDisplay: string; cust: string; custCount: number; truck: string; orders: SalesOrder[]; totalAmt: number; totalTon: number }>();
-    for (const o of orders) {
+    const visibleOrders = (hideCompleted107 && statusFilter !== 'IMPORTED')
+      ? orders.filter(o => !isCompleted107Order(o) || canConfirmWghdPlate(o))
+      : orders;
+    const map = new Map<string, { tripId?: number; tripCode?: string; truckTypeId?: string | null; dateDisplay: string; cust: string; custCount: number; truck: string; orders: SalesOrder[]; totalAmt: number; totalTon: number; ticketTon: number }>();
+    for (const o of visibleOrders) {
       const dateRaw = o.deliveryDate ? o.deliveryDate.split('T')[0] : '9999-12-31';
       const dateDisplay = o.deliveryDate ? formatThaiDate(o.deliveryDate) : 'ไม่ระบุวันรับ';
-      const truck = o.truckPlate || 'ไม่ระบุทะเบียนรถ';
+      const unassigned = isUnassignedTruckPlate(o.truckPlate);
+      const truck = unassigned ? 'ไม่ระบุทะเบียนรถ' : (o.truckPlate || 'ไม่ระบุทะเบียนรถ');
+      const custCode = o.custCode || custCodeMap[o.custId] || '';
+      const custGroupKey = getCustomerGroupKey({ custId: o.custId, custCode, custName: o.custName }) || o.custId || String(o.id);
 
       // P1 Finding 2: จัดกลุ่มตาม tripId จริงเป็นหลักเมื่อมี tripId เพื่อคง identity เดียวกันตลอด workflow
       const tripId = o.tripId;
       const tripCode = o.tripCode;
       const key = (tripId && Number(tripId) > 0)
         ? `trip::${tripId}`
-        : `${dateRaw}::${truck}::${o.status}`;
+        : unassigned
+          ? `noplate::${dateRaw}::${custGroupKey}::${o.status}`
+          : `${dateRaw}::${truck}::${o.status}`;
 
-      if (!map.has(key)) map.set(key, { tripId: (tripId && Number(tripId) > 0) ? Number(tripId) : undefined, tripCode, dateDisplay, cust: '', custCount: 0, truck, orders: [], totalAmt: 0, totalTon: 0 });
+      if (!map.has(key)) {
+        map.set(key, {
+          tripId: (tripId && Number(tripId) > 0) ? Number(tripId) : undefined,
+          tripCode,
+          truckTypeId: (o as any).truckTypeId || null,
+          dateDisplay,
+          cust: '',
+          custCount: 0,
+          truck,
+          orders: [],
+          totalAmt: 0,
+          totalTon: 0,
+          ticketTon: 0,
+        });
+      }
       const g = map.get(key)!;
       const orderWithCode = o.custCode || !custCodeMap[o.custId] ? o : { ...o, custCode: custCodeMap[o.custId] };
       g.orders.push(orderWithCode);
       g.totalAmt += (o.lines || []).reduce((s, l) => s + (l.qtyTon * l.pricePerTon), 0);
-      g.totalTon += (o.lines || []).reduce((s, l) => s + (l.isGiveaway ? 0 : l.qtyTon), 0);
+      const billTon = (o.lines || []).reduce((s, l) => s + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0);
+      if (isControlTicketOrder(o)) {
+        g.ticketTon += billTon;
+      } else {
+        g.totalTon += billTon;
+      }
     }
-    // สรุปชื่อลูกค้าหลังจัดกลุ่มเสร็จ — รวมรหัสลูกค้าที่มี prefix หน้า "-" เดียวกันเป็นรายเดียวกัน
+    // สรุปชื่อลูกค้าและทะเบียนรถหลักหลังจัดกลุ่มเสร็จ — หากทริปมีรถที่เลือกไว้ให้ใช้ทะเบียนรถเป็นหลัก ไม่แสดงเป็นตั๋วคุม
     for (const g of map.values()) {
+      const meta = g.tripId ? tripMetaById[g.tripId] : undefined;
+      if (meta?.truckTypeId) g.truckTypeId = meta.truckTypeId;
+      const metaPlate = isRealTruckPlate(meta?.transRegistration) ? String(meta!.transRegistration).trim() : '';
+      const orderRealPlate = g.orders
+        .filter(o => !isControlTicketOrder(o) && isRealTruckPlate(o.truckPlate))
+        .map(o => String(o.truckPlate).trim())[0] || '';
+      if (metaPlate) {
+        g.truck = metaPlate;
+      } else if (orderRealPlate) {
+        g.truck = orderRealPlate;
+      } else if (g.orders.length > 0 && g.orders.every(isControlTicketOrder)) {
+        g.truck = 'ตั๋วคุม';
+      } else {
+        g.truck = 'ไม่ระบุทะเบียนรถ';
+      }
+
       const custGroups = new Map<string, string>();
       const primaryGroups = new Set<string>();
       for (const o of g.orders) {
@@ -248,7 +377,7 @@ export const SalesPortal = () => {
     }
     const sorted = Array.from(map.values()); // preserve the server's full-page document order
     return sorted;
-  }, [orders, customersMap, custCodeMap]);
+  }, [orders, customersMap, custCodeMap, tripMetaById]);
   // Handle Jump to SO
   useEffect(() => {
     if (navParams?.soId) {
@@ -266,17 +395,28 @@ export const SalesPortal = () => {
             if (!so) return;
             const dateDisplay = so.deliveryDate ? formatThaiDate(so.deliveryDate) : 'ไม่ระบุวันรับ';
             const totalAmt = (so.lines || []).reduce((s, l) => s + (Number(l.qtyTon || 0) * Number(l.pricePerTon || 0)), 0);
-            const totalTon = (so.lines || []).reduce((s, l) => s + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0);
+            const totalTon = isControlTicketOrder(so)
+              ? 0
+              : (so.lines || []).reduce((s, l) => s + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0);
+            const ticketTon = isControlTicketOrder(so)
+              ? (so.lines || []).reduce((s, l) => s + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0)
+              : 0;
+            const meta = so.tripId ? tripMetaById[Number(so.tripId)] : undefined;
+            const resolvedPlate = isRealTruckPlate(meta?.transRegistration)
+              ? String(meta!.transRegistration).trim()
+              : (so.truckPlate || 'ไม่ระบุรถ');
             setViewingTrip({
               tripId: so.tripId,
               tripCode: so.tripCode,
+              truckTypeId: meta?.truckTypeId || null,
               dateDisplay,
               cust: so.custName || '',
               custCount: 1,
-              truck: so.truckPlate || 'ไม่ระบุรถ',
+              truck: resolvedPlate,
               orders: [so],
               totalAmt,
               totalTon,
+              ticketTon,
             });
           }).catch(console.error);
         }
@@ -337,31 +477,63 @@ export const SalesPortal = () => {
     if (tripOrders.length === 0) return null;
 
     const totalAmt = tripOrders.reduce((s, l) => s + (l.lines || []).reduce((ss, ll) => ss + (ll.qtyTon * ll.pricePerTon), 0), 0);
-    const totalTon = tripOrders.reduce((s, l) => s + (l.lines || []).reduce((ss, ll) => ss + (ll.isGiveaway ? 0 : ll.qtyTon), 0), 0);
-    const custIds = Array.from(new Set(tripOrders.map(o => String(o.custId || o.custName || '')).filter(Boolean)));
-    const custLabel = custIds.length === 1 ? (tripOrders[0]?.custName || custIds[0]) : `${custIds.length} ลูกค้า`;
+    const totalTon = tripOrders.reduce((s, o) => s + (isControlTicketOrder(o) ? 0 : (o.lines || []).reduce((ss, ll) => ss + (ll.isGiveaway ? 0 : Number(ll.qtyTon || 0)), 0)), 0);
+    const ticketTon = tripOrders.reduce((s, o) => s + (isControlTicketOrder(o) ? (o.lines || []).reduce((ss, ll) => ss + (ll.isGiveaway ? 0 : Number(ll.qtyTon || 0)), 0) : 0), 0);
+    const meta = activeTrip.tripId ? tripMetaById[Number(activeTrip.tripId)] : undefined;
+    const activePlate = isRealTruckPlate(activeTrip.truckPlate)
+      ? String(activeTrip.truckPlate).trim()
+      : isRealTruckPlate(meta?.transRegistration)
+        ? String(meta!.transRegistration).trim()
+        : (tripOrders.filter(o => !isControlTicketOrder(o) && isRealTruckPlate(o.truckPlate)).map(o => String(o.truckPlate).trim())[0]
+          || (tripOrders.every(isControlTicketOrder) ? 'ตั๋วคุม' : ''));
+    const custKeys = Array.from(new Set(tripOrders.map(o => getCustomerGroupKey({ custId: o.custId, custCode: o.custCode || custCodeMap[o.custId], custName: o.custName })).filter(Boolean)));
+    const firstCustName = customersMap[tripOrders[0]?.custId] || tripOrders[0]?.custName || custKeys[0] || '';
+    const custLabel = custKeys.length <= 1 ? firstCustName : `${custKeys.length} ลูกค้า`;
 
     return {
       tripId: activeTrip.tripId,
       tripCode: activeTrip.tripCode,
+      truckTypeId: activeTrip.truckTypeId ?? meta?.truckTypeId ?? null,
       dateDisplay: activeTrip.deliveryDate ? formatThaiDate(activeTrip.deliveryDate) : 'ไม่ระบุวันรับ',
       cust: custLabel,
-      custCount: custIds.length,
-      truck: activeTrip.truckPlate || '',
+      custCount: custKeys.length,
+      truck: activePlate,
       orders: tripOrders,
       totalAmt,
-      totalTon
+      totalTon,
+      ticketTon,
     };
-  }, [activeTrip, orders, activeOrders]);
+  }, [activeTrip, orders, activeOrders, custCodeMap, customersMap, tripMetaById]);
 
   const displayGroupedOrders = groupedOrders;
 
   useEffect(() => {
-    if (shouldOpenActiveTripSummary && !loading && activeTripGroup) {
-      setViewingTrip(activeTripGroup);
-      setShouldOpenActiveTripSummary(false);
+    if (shouldOpenActiveTripSummary && !loading) {
+      if (returnToTripFromSoId) {
+        const group = groupedOrders.find(g => g.orders.some(o => String(o.id) === returnToTripFromSoId));
+        if (group) {
+          setViewingTrip(group);
+          setReturnToTripFromSoId(null);
+          setShouldOpenActiveTripSummary(false);
+          return;
+        }
+      }
+      if (activeTrip?.tripId) {
+        const group = groupedOrders.find(g => Number(g.tripId) === Number(activeTrip.tripId));
+        if (group) {
+          setViewingTrip(group);
+          setReturnToTripFromSoId(null);
+          setShouldOpenActiveTripSummary(false);
+          return;
+        }
+      }
+      if (activeTripGroup) {
+        setViewingTrip(activeTripGroup);
+        setReturnToTripFromSoId(null);
+        setShouldOpenActiveTripSummary(false);
+      }
     }
-  }, [shouldOpenActiveTripSummary, loading, activeTripGroup]);
+  }, [shouldOpenActiveTripSummary, loading, activeTripGroup, activeTrip?.tripId, groupedOrders, returnToTripFromSoId]);
 
   // Auto-restore viewingTrip if returning from edit or create
   useEffect(() => {
@@ -370,6 +542,7 @@ export const SalesPortal = () => {
         const group = groupedOrders.find(g => g.orders.some(o => String(o.id) === returnToTripFromSoId));
         if (group) setViewingTrip(group);
         setReturnToTripFromSoId(null);
+        setShouldOpenActiveTripSummary(false);
       } else if (returnToTripKey) {
         const group = groupedOrders.find(g => {
           const dateRaw = g.orders[0]?.deliveryDate ? g.orders[0].deliveryDate.split('T')[0] : '9999-12-31';
@@ -378,16 +551,17 @@ export const SalesPortal = () => {
         });
         if (group) setViewingTrip(group);
         setReturnToTripKey(null);
+        setShouldOpenActiveTripSummary(false);
       }
     }
   }, [groupedOrders, returnToTripFromSoId, returnToTripKey, isCreating, editingSoId, orders.length, loading]);
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden" style={{ background: '#F1EFE8' }}>
-      {/* Header - hide on mobile when creating or viewing details to save space */}
+      {/* Header - hide when creating/editing a bill or viewing details to maximize workspace height */}
       <div className={cn(
-        "px-6 py-5 border-b border-gray-200 bg-white shadow-sm flex-wrap items-center justify-between gap-4",
-        (isCreating || selectedId) ? "hidden md:flex" : "flex"
+        "px-6 py-4 border-b border-gray-200 bg-white shadow-sm flex-wrap items-center justify-between gap-4",
+        (isCreating || editingSoId || selectedId) ? "hidden" : "flex"
       )}>
         <div>
           <h1 className="text-2xl font-black tracking-tight flex items-center gap-2" style={{ color: '#0C447C' }}>
@@ -432,14 +606,70 @@ export const SalesPortal = () => {
              isOpen={editingSoId ? can('so.edit') : isCreating && can('so.create')}
              editSoId={editingSoId || undefined}
              onClose={() => { setIsCreating(false); setEditingSoId(null); clearTrip(); }}
-             onCreated={() => { loadData(); setIsCreating(false); setEditingSoId(null); setShouldOpenActiveTripSummary(true); }}
+             onCreated={(info) => {
+               if (info?.soIds?.[0]) {
+                 setReturnToTripFromSoId(String(info.soIds[0]));
+               }
+               setShouldOpenActiveTripSummary(true);
+               setIsCreating(false);
+               setEditingSoId(null);
+               loadData();
+             }}
           />
         ) : (
           <>
             {/* List pane */}
             <div className={cn('flex flex-col overflow-hidden border-r border-gray-200 bg-white/50', 'flex-1')}>
-          {/* Search */}
-          <div className="p-4 space-y-3 bg-white border-b border-gray-100">
+          {/* Truck Plate Tabs + Search */}
+          <div className="px-4 pt-3 pb-4 space-y-3 bg-white border-b border-gray-100">
+            <div className="flex items-center gap-2 border-b border-gray-100 pb-2.5">
+              <button
+                type="button"
+                onClick={() => { if (plateTab !== 'assigned') { setPlateTab('assigned'); setPage(1); } }}
+                className={cn(
+                  'flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold border transition-all',
+                  plateTab === 'assigned'
+                    ? 'bg-[#0C447C] text-white border-[#0C447C] shadow-sm'
+                    : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                )}
+              >
+                <Truck size={15} />
+                <span>ระบุทะเบียนรถ</span>
+                {plateCounts !== null && (
+                  <span className={cn(
+                    'px-1.5 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums',
+                    plateTab === 'assigned' ? 'bg-white/20 text-white' : 'bg-gray-100 text-gray-700'
+                  )}>
+                    {plateCounts.assigned}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => { if (plateTab !== 'unassigned') { setPlateTab('unassigned'); setPage(1); } }}
+                className={cn(
+                  'flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold border transition-all',
+                  plateTab === 'unassigned'
+                    ? 'bg-[#0C447C] text-white border-[#0C447C] shadow-sm'
+                    : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                )}
+              >
+                <Package size={15} />
+                <span>ไม่ระบุทะเบียนในเอกสาร</span>
+                {plateCounts !== null && (
+                  <span className={cn(
+                    'px-1.5 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums',
+                    plateTab === 'unassigned'
+                      ? 'bg-white/20 text-white'
+                      : plateCounts.unassigned > 0
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-gray-100 text-gray-700'
+                  )}>
+                    {plateCounts.unassigned}
+                  </span>
+                )}
+              </button>
+            </div>
             <div className="relative">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={16} />
               <input
@@ -473,6 +703,22 @@ export const SalesPortal = () => {
                     className="flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600">
                     {statusFilter ? SO_STATUS_META[statusFilter]?.label : ''} x
                   </button>
+                )}
+                {statusFilter !== 'IMPORTED' && (
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-gray-200 bg-white text-xs font-medium text-gray-700 cursor-pointer hover:bg-gray-50">
+                    <input
+                      type="checkbox"
+                      checked={hideCompleted107}
+                      onChange={e => setHideCompleted107(e.target.checked)}
+                      className="rounded border-gray-300"
+                    />
+                    <span>ซ่อนบิล 107 (ปิดงานขาย)</span>
+                    {hidden107Count > 0 && (
+                      <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold tabular-nums">
+                        ซ่อน {hidden107Count}
+                      </span>
+                    )}
+                  </label>
                 )}
               </div>
               <button
@@ -538,9 +784,12 @@ export const SalesPortal = () => {
                   loading={loading}
                   unlockRequests={unlockRequests}
                   customersMap={customersMap}
+                  emptyTitle={plateTab === 'unassigned' ? 'ไม่พบรายการที่ไม่ระบุทะเบียนในเอกสาร' : undefined}
+                  emptySubtitle={plateTab === 'unassigned' ? 'บิลที่ไม่มีทะเบียนใน 103/104 จะแสดงที่นี่ และอาจมีทะเบียนรถจริงจาก WGHD' : undefined}
                   onViewTrip={setViewingTrip}
                   onOpenQuote={(quoteId, quoteNo) => navigate('quotation', { quoteId, quoteNo })}
                   onLoadData={loadData}
+                  onConfirmWghdPlate={handleConfirmWghdPlate}
                 />}
               </div>
             </div>
@@ -587,11 +836,12 @@ export const SalesPortal = () => {
         onAddBill={() => {
           if (!can('so.create')) return;
           if (viewingTrip) {
+            const cleanTruck = ['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ'].includes(viewingTrip.truck || '') ? '' : viewingTrip.truck;
             setTrip({
               tripId: viewingTrip.tripId,
               tripCode: viewingTrip.tripCode,
-              truckPlate: viewingTrip.truck,
-              deliveryDate: viewingTrip.orders[0]?.deliveryDate?.split('T')[0] || ''
+              truckPlate: cleanTruck,
+              deliveryDate: ''
             });
             const dateRaw = viewingTrip.orders[0]?.deliveryDate ? viewingTrip.orders[0].deliveryDate.split('T')[0] : '9999-12-31';
             setReturnToTripKey(`${dateRaw}::${viewingTrip.truck}::${viewingTrip.orders[0]?.status}`);

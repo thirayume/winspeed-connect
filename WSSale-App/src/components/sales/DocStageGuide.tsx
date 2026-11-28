@@ -55,10 +55,32 @@ export function DocStageGuide({ isOpen, onClose }: { isOpen: boolean; onClose: (
         </section>
 
         <section>
+          <h4 className="font-bold text-[#0C447C] mb-2">ตั้งแต่ใบจอง 103 จนปิดงานขาย ต้องอ่านสองสถานะคู่กัน</h4>
+          <div className="overflow-x-auto rounded-xl border border-gray-100">
+            <table className="min-w-full text-left text-xs">
+              <thead className="bg-gray-50 text-gray-500">
+                <tr><th className="px-3 py-2">ขั้น</th><th className="px-3 py-2">เอกสาร/สถานะที่ยืนยัน</th><th className="px-3 py-2">ความหมาย</th></tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                <tr><td className="px-3 py-2 font-bold">1</td><td className="px-3 py-2">103 · รออนุมัติ/ได้ AI</td><td className="px-3 py-2">เป็นใบจองต้นทาง ยังไม่ใช่หลักฐานว่าส่งสินค้า</td></tr>
+                <tr><td className="px-3 py-2 font-bold">2</td><td className="px-3 py-2">104 + ตั๋ว C/D + 202</td><td className="px-3 py-2">ออกใบสั่งขายแล้วและเกิดลูกหนี้ แต่ยังต้องตรวจการขนจริงแยกต่างหาก</td></tr>
+                <tr><td className="px-3 py-2 font-bold">3</td><td className="px-3 py-2">WGHD 1 / 2 / 3</td><td className="px-3 py-2">รถลงทะเบียน / ชั่งเข้า / ชั่งออก ตามลำดับ; WGHD.SPID ผูกกับ 103 และ CarNo คือรถที่มาชั่งจริง</td></tr>
+                <tr><td className="px-3 py-2 font-bold">4</td><td className="px-3 py-2">116</td><td className="px-3 py-2">ตัดตั๋วตามการรับสินค้า อาจเกิดบางส่วนและหลายครั้งได้</td></tr>
+                <tr><td className="px-3 py-2 font-bold">5</td><td className="px-3 py-2">107 เล่ม J/N</td><td className="px-3 py-2">Post Invoice ของส่วนที่ขน ตัดสต๊อกและบันทึกยอดขาย; ออกครบตาม 116 จึงปิดงานขาย</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[11px] text-gray-400 mt-2">
+            ปิดงานขาย (107) ไม่เท่ากับรับชำระเงินครบ: ฝ่ายบัญชียังติดตามและรับชำระจากลูกหนี้ 202 ตามเครดิตเทอมต่อไป
+          </p>
+        </section>
+
+        <section>
           <h4 className="font-bold text-[#0C447C] mb-2">สถานะเอกสารที่แสดงในรายการบิล</h4>
           <ul className="space-y-2">
             {DOC_STAGE_ORDER.map(code => {
               const meta = DOC_STAGE_META[code];
+              if (!meta?.label) return null;
               return (
                 <li key={code} className="flex flex-col gap-1 sm:flex-row sm:items-start sm:gap-3">
                   <span className={`inline-flex w-fit shrink-0 items-center rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${meta.badgeClass}`}>

@@ -18,44 +18,44 @@ export const SO_STATUS_META: Record<SOStatus, {
   badgeClass: string;
 }> = {
   DRAFT: {
-    label: 'ร่าง',
-    color: '#9CA3AF',
+    label: 'ร่าง · ยังไม่มีเอกสาร',
+    color: '#6B7280',
     bg: '#F3F4F6',
     badgeClass: 'bg-gray-100 text-gray-600 border-gray-200',
   },
   PENDING_APPROVAL: {
-    label: 'รออนุมัติใบสั่งจอง (103)',
-    color: '#D97706',
+    label: '103 · รออนุมัติ AI',
+    color: '#EA580C',
     bg: '#FFF7ED',
     badgeClass: 'bg-orange-50 text-orange-700 border-orange-200',
   },
   CONFIRMED: {
-    label: 'รอจัดส่ง',
+    label: 'รอรับสินค้า (103 + AI)',
     color: '#0C447C',
     bg: '#EFF6FF',
     badgeClass: 'bg-blue-50 text-blue-700 border-blue-200',
   },
   PICKING: {
-    label: 'รอรับสินค้า',
-    color: '#F59E0B',
+    label: 'กำลังรับสินค้า (104 ออกแล้ว)',
+    color: '#D97706',
     bg: '#FFFBEB',
     badgeClass: 'bg-amber-50 text-amber-700 border-amber-200',
   },
   LOADED: {
-    label: 'โหลดสินค้า',
+    label: 'โหลดสินค้า · รอชั่งออก',
     color: '#7C3AED',
     bg: '#F5F3FF',
     badgeClass: 'bg-violet-50 text-violet-700 border-violet-200',
   },
   SHIPPED: {
-    label: 'ส่งออกจากตาชั่ง',
-    color: '#059669',
-    bg: '#ECFDF5',
-    badgeClass: 'bg-green-50 text-green-700 border-green-200',
+    label: 'ชั่งออก / ตัดตั๋ว (116)',
+    color: '#0D9488',
+    bg: '#F0FDFA',
+    badgeClass: 'bg-teal-50 text-teal-700 border-teal-200',
   },
   IMPORTED: {
-    label: 'ออกใบสั่งขาย (104) แล้ว',
-    color: '#10B981',
+    label: '107 Post Invoice แล้ว · ปิดงานขาย',
+    color: '#059669',
     bg: '#ECFDF5',
     badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   },
@@ -67,9 +67,12 @@ export const SO_STATUS_META: Record<SOStatus, {
   },
 };
 
-/** What a bill's chip should say: the list keeps a booking waiting for AI approval as CONFIRMED and flags it. */
-export const displayStatus = (o?: { status?: SOStatus | string | null; awaitingAi?: boolean | null } | null): SOStatus =>
-  (o?.awaitingAi && o.status === 'CONFIRMED' ? 'PENDING_APPROVAL' : (o?.status as SOStatus)) || 'DRAFT';
+/** Keep the operational state distinct from the native document-stage badge. */
+export const displayStatus = (o?: { status?: SOStatus | string | null; awaitingAi?: boolean | null } | null): SOStatus => {
+  const raw = o?.status;
+  if (!raw) return 'DRAFT';
+  return raw as SOStatus;
+};
 
 export const soStatusLabel = (status?: string | null) =>
   status && status in SO_STATUS_META ? SO_STATUS_META[status as SOStatus].label : (status || '-');

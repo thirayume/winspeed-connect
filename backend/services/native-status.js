@@ -15,11 +15,12 @@ function nativeStatusSql(hd = 'hd', ext = 'ext') {
   return `CASE
     WHEN ${hd}.DocuStatus = 'C' THEN 'CANCELLED'
     WHEN ${ext}.WeighOutWeight IS NOT NULL OR ${hd}.clearflag = 'Y' THEN 'SHIPPED'
-    WHEN ${hd}.DocuType = 104 THEN 'IMPORTED'
     WHEN ${ext}.IsLoaded = 1 THEN 'LOADED'
-    WHEN ${hd}.PkgStatus = 'Y' THEN 'PICKING'
+    WHEN ${hd}.PkgStatus = 'Y' OR ${hd}.DocuType = 104 THEN 'PICKING'
     WHEN ${ext}.IsUnlocked = 1 THEN 'DRAFT'
-    WHEN ${hd}.AppvFlag = 'W' AND ${hd}.AppvDocuNo IS NULL THEN 'PENDING_APPROVAL'
+    WHEN ${hd}.DocuType = 103
+      AND ISNULL(${hd}.AppvFlag, 'W') <> 'Y'
+      AND NULLIF(RTRIM(ISNULL(${hd}.AppvDocuNo, '')), '') IS NULL THEN 'PENDING_APPROVAL'
     ELSE 'CONFIRMED'
   END`;
 }
@@ -57,6 +58,24 @@ function nativeDedupSql(hd = 'hd', { boundedByStartDate = false } = {}) {
  * The 104 WinSpeed issued from a booking, or null. From then on WinSpeed holds the sale (its ticket and 202, perhaps
  * 116 and 107), so the app must not cancel or rewrite the booking under it (UAT round trip 2026-11-03).
  */
+async function findIssuedDeliveryInfo(soid, queryFn) {
+  const fn = queryFn || require('../db').wfQuery;
+  const { sql } = require('../db');
+  const r = await fn(`
+    SELECT TOP 1 d.SOID, RTRIM(d.DocuNo) AS DocuNo, RTRIM(ISNULL(d.RefNo, '')) AS AiNo
+    FROM dbo.SOHD b WITH (NOLOCK)
+    JOIN dbo.SOHD d WITH (NOLOCK) ON d.DocuType = 104 AND d.RefNo = COALESCE(NULLIF(RTRIM(b.AppvDocuNo), ''), b.DocuNo)
+      AND d.CustID = b.CustID AND d.BrchID = b.BrchID AND ISNULL(d.DocuStatus, '') <> 'C'
+    WHERE b.SOID = @soid AND b.DocuType = 103
+    UNION ALL
+    SELECT TOP 1 d.SOID, RTRIM(d.DocuNo) AS DocuNo, RTRIM(ISNULL(d.RefNo, '')) AS AiNo
+    FROM dbo.SOHD d WITH (NOLOCK)
+    WHERE d.SOID = @soid AND d.DocuType = 104 AND ISNULL(d.DocuStatus, '') <> 'C'`,
+    { soid: { type: sql.Int, value: Number(soid) } });
+  const row = r.recordset?.[0];
+  return row ? { soid: Number(row.SOID), docuNo: row.DocuNo, aiNo: row.AiNo || null } : null;
+}
+
 async function findIssuedDelivery(soid) {
   const { sql, wfQuery } = require('../db');
   const r = await wfQuery(`
@@ -68,4 +87,61 @@ async function findIssuedDelivery(soid) {
   return r.recordset?.[0]?.DocuNo || null;
 }
 
-module.exports = { nativeStatusSql, nativeDedupSql, findIssuedDelivery };
+async function attachIssuedDeliveryMeta(orders, queryFn) {
+  if (!Array.isArray(orders) || orders.length === 0) return orders;
+  const fn = queryFn || require('../db').wfQuery;
+  const { sql } = require('../db');
+  const ids = [...new Set(
+    orders
+      .map(o => String(o?.id ?? '').trim())
+      .filter(s => /^\d+$/.test(s) && Number(s) > 0 && Number(s) <= 2147483647)
+      .map(Number)
+  )];
+  if (ids.length === 0) return orders;
+  try {
+    const idParams = ids.map((_, i) => `@dlvId${i}`).join(',');
+    const inputs = Object.fromEntries(ids.map((v, i) => [`dlvId${i}`, { type: sql.Int, value: v }]));
+    const r = await fn(`
+      SELECT b.SOID AS BookingSOID,
+             b.DocuType AS BookingDocuType,
+             RTRIM(b.DocuNo) AS BookingDocuNo,
+             RTRIM(ISNULL(b.AppvDocuNo, '')) AS AiNo,
+             RTRIM(ISNULL(b.RefNo, '')) AS RefNo,
+             d.SOID AS DeliverySOID,
+             RTRIM(d.DocuNo) AS DeliveryNo
+      FROM dbo.SOHD b WITH (NOLOCK)
+      OUTER APPLY (
+        SELECT TOP 1 d.SOID, d.DocuNo
+        FROM dbo.SOHD d WITH (NOLOCK)
+        WHERE d.DocuType = 104
+          AND ISNULL(d.DocuStatus, '') <> 'C'
+          AND d.CustID = b.CustID
+          AND d.BrchID = b.BrchID
+          AND d.RefNo = COALESCE(NULLIF(RTRIM(b.AppvDocuNo), ''), b.DocuNo)
+        ORDER BY d.SOID DESC
+      ) d
+      WHERE b.SOID IN (${idParams}) AND b.DocuType IN (103, 104)`, inputs);
+    const byId = new Map();
+    for (const row of (r.recordset || [])) {
+      const is104 = Number(row.BookingDocuType) === 104;
+      byId.set(String(row.BookingSOID), {
+        aiNo: is104 ? (row.RefNo || null) : (row.AiNo || null),
+        deliverySoid: is104 ? Number(row.BookingSOID) : (row.DeliverySOID != null ? Number(row.DeliverySOID) : null),
+        deliveryNo: is104 ? (row.BookingDocuNo || null) : (row.DeliveryNo || null),
+      });
+    }
+    for (const o of orders) {
+      const meta = byId.get(String(o?.id ?? ''));
+      if (meta) {
+        o.aiNo = meta.aiNo;
+        o.deliverySoid = meta.deliverySoid;
+        o.deliveryNo = meta.deliveryNo;
+      }
+    }
+  } catch (e) {
+    console.warn('[native-status] attachIssuedDeliveryMeta skipped:', e?.message || '');
+  }
+  return orders;
+}
+
+module.exports = { nativeStatusSql, nativeDedupSql, findIssuedDelivery, findIssuedDeliveryInfo, attachIssuedDeliveryMeta };

@@ -18,6 +18,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, X, AlertTriangle } from 'lucide-react';
 import { fetchWeighingTicket, type WeighingTicket } from '../../services/api';
+import { formatThaiDate } from '../../utils/date';
 
 const PRINT_CSS = `
 @media print {
@@ -90,7 +91,7 @@ export function WeighTicketPrint({ id, onClose }: { id: number; onClose: () => v
                 </div>
                 <h1 className="mt-1 text-2xl font-bold">{(data.WGType && WGTYPE[data.WGType]) || data.WGType || 'การชั่ง'}</h1>
                 <div className="pt-1 text-right text-[15px]">
-                  <div>วันที่ {String(data.DateReg || '').slice(0, 10)}</div>
+                  <div>วันที่ {formatThaiDate(data.DateReg)}</div>
                   <div className="mt-1 text-gray-600">สถานะ {data.Status} · {data.StatusText}</div>
                 </div>
               </div>
@@ -109,12 +110,12 @@ export function WeighTicketPrint({ id, onClose }: { id: number; onClose: () => v
                   <tr>
                     <td className="py-1 pr-4 align-top">{labelIn}</td>
                     <td className="py-1 pr-8 text-right tabular-nums">{weight(data.WeightIn)}</td>
-                    <td className="py-1 text-gray-600">{data.DateInText || ''}</td>
+                    <td className="py-1 text-gray-600">{data.DateInText ? formatThaiDate(data.DateInText, true) : ''}</td>
                   </tr>
                   <tr>
                     <td className="py-1 pr-4 align-top">{labelOut}</td>
                     <td className="py-1 pr-8 text-right tabular-nums">{weight(data.WeightOut)}</td>
-                    <td className="py-1 text-gray-600">{data.DateOutText || ''}</td>
+                    <td className="py-1 text-gray-600">{data.DateOutText ? formatThaiDate(data.DateOutText, true) : ''}</td>
                   </tr>
                   <tr className="border-t border-gray-300 font-semibold">
                     <td className="py-1.5 pr-4">น้ำหนักสินค้าสุทธิ</td>

@@ -372,13 +372,14 @@ test.describe.serial('SO-05 Browser UAT on Hostinger Test', () => {
 
     // ── Phase 2: Manager logs in and approves the price request in UI ──
     await login(page, MANAGER_USER, MANAGER_NAME);
-    await openSidebar(page, 'คำขอแก้ไข');
-    await expect(page.getByRole('heading', { name: 'คำขอแก้ไขหลังยืนยัน / Hold รถ' })).toBeVisible();
+    await page.getByTitle('ศูนย์รวมการอนุมัติ (Approval Center)').click();
+    await expect(page.getByRole('dialog', { name: 'ศูนย์รวมการอนุมัติ (Approval Center)' })).toBeVisible();
 
     // Switch to tab "ขออนุมัติราคาต่ำกว่าประกาศ"
     const priceTabBtn = page.getByRole('button', { name: 'ขออนุมัติราคาต่ำกว่าประกาศ' });
     await expect(priceTabBtn).toBeVisible();
     await priceTabBtn.click();
+    await expect(page.getByRole('heading', { name: 'คำขออนุมัติราคาขายต่ำกว่าราคาประกาศ' })).toBeVisible();
     await waitForUiIdle(page);
     await page.waitForTimeout(1000);
 

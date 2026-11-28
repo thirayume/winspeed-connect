@@ -1,58 +1,68 @@
 import { useState } from 'react';
 import {
   Settings,
-  Calendar,
-  ShieldAlert,
-  Percent,
-  Truck,
-  Ticket,
   Tag,
-  History,
+  Truck,
+  ClipboardList,
   FileSpreadsheet,
-  CreditCard,
-  RotateCcw,
+  Database,
+  Calendar,
   ToggleLeft,
-  Gift,
+  History,
 } from 'lucide-react';
 import { SystemSettingsModal, type TabKey } from './SystemSettingsModal';
 import { AdminReportTemplateModal } from './AdminReportTemplateModal';
 import { GlobalDataWindowSetting } from './GlobalDataWindowSetting';
-import { ResetRebateSetting } from './ResetRebateSetting';
-import { useFeature } from '../../utils/capabilities';
+import { SystemDatabaseSetting } from './SystemDatabaseSetting';
 import { MenuSwitchesSetting } from './MenuSwitchesSetting';
-import { GiveawaySetZeroSetting } from './GiveawaySetZeroSetting';
 import { useAuthStore } from '../../store/auth-store';
+import { canDo } from '../../utils/capabilities';
 import { confirmLeaveEditors } from '../../utils/unsaved-changes';
 
-export type SettingsTabKey = TabKey | 'reports' | 'data-window' | 'rebate-reset' | 'menus' | 'giveaway-zero';
+export type SettingsTabKey = 'sales-credit' | 'ops-logistics' | 'budget' | 'reports' | 'system';
+type SystemSubTabKey = 'data-window' | 'database' | 'menus' | 'history';
 
-const TABS: { key: SettingsTabKey; name: string; Icon: any }[] = [
-  { key: 'pickup', name: 'กำหนดรับสินค้า', Icon: Calendar },
-  { key: 'ticket', name: 'ตั๋วคุม & หมดอายุ', Icon: ShieldAlert },
-  { key: 'rebate', name: 'สัดส่วนรีเบท', Icon: Percent },
-  { key: 'weight', name: 'เที่ยวรถ & เครื่องชั่ง', Icon: Truck },
-  { key: 'settle', name: 'ตัดตั๋ว & ของแถม', Icon: Ticket },
-  { key: 'sales', name: 'ราคา & เอกสาร', Icon: Tag },
-  { key: 'credit', name: 'เครดิต & Aging', Icon: CreditCard },
-  { key: 'data-window', name: 'วันเริ่มข้อมูล', Icon: Calendar },
-  { key: 'rebate-reset', name: 'เริ่มยอด Rebate ใหม่', Icon: RotateCcw },
-  { key: 'giveaway-zero', name: 'Set Zero ของแถม', Icon: Gift },
-  { key: 'history', name: 'ประวัติ Version', Icon: History },
-  { key: 'reports', name: 'แม่แบบ & หัวกระดาษรายงาน', Icon: FileSpreadsheet },
-  { key: 'menus', name: 'เปิด/ปิดเมนูและรายงาน', Icon: ToggleLeft },
+const TABS: { key: SettingsTabKey; name: string; Icon: any; reqAction: 'settings.manage' | 'reports.manage' }[] = [
+  { key: 'sales-credit', name: 'ขาย · ราคา · เครดิต', Icon: Tag, reqAction: 'settings.manage' },
+  { key: 'ops-logistics', name: 'คลัง · ขนส่ง · ตั๋วคุม', Icon: Truck, reqAction: 'settings.manage' },
+  { key: 'budget', name: 'งบประมาณ (Budget Plan)', Icon: ClipboardList, reqAction: 'settings.manage' },
+  { key: 'reports', name: 'รายงาน & แม่แบบเอกสาร', Icon: FileSpreadsheet, reqAction: 'reports.manage' },
+  { key: 'system', name: 'ระบบ · ฐานข้อมูล · ประวัติ', Icon: Database, reqAction: 'settings.manage' },
+];
+
+const SYSTEM_SUB_TABS: { key: SystemSubTabKey; label: string; Icon: any }[] = [
+  { key: 'data-window', label: 'วันเริ่มข้อมูล / Go-Live', Icon: Calendar },
+  { key: 'database', label: 'ฐานข้อมูล & การเชื่อมต่อ', Icon: Database },
+  { key: 'menus', label: 'เปิด/ปิดเมนูและรายงาน', Icon: ToggleLeft },
+  { key: 'history', label: 'ประวัติ Version นโยบาย', Icon: History },
 ];
 
 export function AppSettingsPage() {
-  const [activeTab, setActiveTab] = useState<SettingsTabKey>('pickup');
-  const [revision, setRevision] = useState<number | undefined>(undefined);
-  // UAT feedback 18 Nov 2026 (picture 6): show "start Rebate again" only while the Rebate Pool switch is on.
-  // The tab stays in the code: the owner's Rebate reset on Production still needs it.
-  const rebatePoolOn = useFeature()('rebate-pool-103');
-  // Owner closed handover acceptance on 31 October 2026; retain audit history outside the settings UI.
   const authUser = useAuthStore(s => s.user);
-  const isAdmin = authUser?.role === 'ADMIN' || Boolean(authUser?.roles?.includes('ADMIN'));
-  const tabs = TABS.filter(t => (t.key !== 'rebate-reset' || rebatePoolOn) && (!['menus', 'giveaway-zero'].includes(t.key) || isAdmin));
-  const shownTab: SettingsTabKey = tabs.some(t => t.key === activeTab) ? activeTab : 'pickup';
+  const canManageSettings = canDo(authUser, 'settings.manage');
+  const canManageReports = canDo(authUser, 'reports.manage');
+
+  const [activeTab, setActiveTab] = useState<SettingsTabKey>(() => (canManageSettings ? 'sales-credit' : 'reports'));
+  const [systemSubTab, setSystemSubTab] = useState<SystemSubTabKey>('data-window');
+  const [revision, setRevision] = useState<number | undefined>(undefined);
+
+  const tabs = TABS.filter(t => (t.reqAction === 'settings.manage' ? canManageSettings : canManageReports));
+  const shownTab: SettingsTabKey = tabs.some(t => t.key === activeTab) ? activeTab : tabs[0]?.key || 'reports';
+
+  const showPolicyModal =
+    shownTab === 'sales-credit' ||
+    shownTab === 'ops-logistics' ||
+    shownTab === 'budget' ||
+    (shownTab === 'system' && systemSubTab === 'history');
+
+  const policyActiveTab: TabKey =
+    shownTab === 'system' && systemSubTab === 'history'
+      ? 'history'
+      : shownTab === 'ops-logistics' || shownTab === 'budget' || shownTab === 'sales-credit'
+        ? shownTab
+        : 'sales-credit';
+
+  const isReportOnlyMode = !canManageSettings && canManageReports;
 
   return (
     <div className="h-full flex flex-col bg-[#F1EFE8] overflow-hidden">
@@ -60,14 +70,17 @@ export function AppSettingsPage() {
       <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-gray-200 bg-white shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
         <div>
           <h1 className="text-xl sm:text-2xl font-black flex items-center gap-2 leading-tight" style={{ color: '#0C447C' }}>
-            <Settings className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" /> App Settings · ตั้งค่าแอปพลิเคชัน
+            <Settings className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" />{' '}
+            {isReportOnlyMode ? 'แม่แบบ & หัวกระดาษรายงาน' : 'App Settings · ตั้งค่าแอปพลิเคชัน'}
           </h1>
           <p className="text-xs sm:text-sm text-gray-500 mt-1">
-            นโยบายระบบและแม่แบบรายงาน (ควบคุมพารามิเตอร์หลักตามสิทธิ์ ADMIN พร้อมระบบ Versioning & Change Audit)
+            {isReportOnlyMode
+              ? 'จัดการหัวกระดาษ แม่แบบรายงาน และกำหนดค่าเอกสารตามสิทธิ์บัญชี / ผู้บริหาร'
+              : 'รวมศูนย์นโยบายระบบเป็น 5 หมวดหลักตามสิทธิ์การใช้งาน พร้อมระบบ Versioning & Change Audit'}
           </p>
         </div>
         <div className="flex items-center gap-2.5">
-          {revision !== undefined && (
+          {canManageSettings && revision !== undefined && (
             <span className="text-xs font-mono font-bold px-2.5 py-1 bg-blue-50 text-[#0C447C] border border-blue-200 rounded-lg">
               Revision #{revision}
             </span>
@@ -75,11 +88,11 @@ export function AppSettingsPage() {
         </div>
       </div>
 
-      {/* Primary Top Tab Navigation (Platform Standard) */}
+      {/* Consolidated 5-Tab Navigation */}
       <nav
         role="tablist"
         aria-label="หัวข้อการตั้งค่า"
-        className="bg-white border-b border-gray-200 px-4 sm:px-6 flex gap-4 sm:gap-6 overflow-x-auto scrollbar-hide shrink-0"
+        className="bg-white border-b border-gray-200 px-4 sm:px-6 flex flex-wrap gap-2 sm:gap-5 shrink-0"
       >
         {tabs.map(({ key, name, Icon }) => (
           <button
@@ -88,8 +101,10 @@ export function AppSettingsPage() {
             aria-selected={shownTab === key}
             aria-controls={'tabpanel-' + key}
             id={'tab-' + key}
-            onClick={async () => { if (key === shownTab || await confirmLeaveEditors()) setActiveTab(key); }}
-            className={`py-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors whitespace-nowrap ${
+            onClick={async () => {
+              if (key === shownTab || (await confirmLeaveEditors())) setActiveTab(key);
+            }}
+            className={`py-3 px-1 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors whitespace-nowrap ${
               shownTab === key
                 ? 'border-[#0C447C] text-[#0C447C] font-bold'
                 : 'border-transparent text-gray-500 hover:text-gray-800'
@@ -102,39 +117,79 @@ export function AppSettingsPage() {
       </nav>
 
       {/* Main Content Area */}
-      <main className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
-        {/* Policy Tabs (pickup, ticket, rebate, weight, settle, sales, credit, history) */}
-        <div
-          role="tabpanel"
-          id="tabpanel-policy"
-          aria-labelledby={'tab-' + shownTab}
-          hidden={['reports', 'data-window', 'rebate-reset', 'menus', 'giveaway-zero'].includes(shownTab)}
-          className="w-full"
-        >
-          <SystemSettingsModal
-            isOpen={true}
-            embedded={true}
-            activeTab={['reports', 'data-window', 'rebate-reset', 'menus', 'giveaway-zero'].includes(shownTab) ? 'pickup' : (shownTab as TabKey)}
-            onRevisionLoaded={setRevision}
-            onClose={() => {}}
-          />
-        </div>
+      <main className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 space-y-4">
+        {shownTab === 'system' && canManageSettings && (
+          <div className="flex flex-wrap items-center gap-2 bg-white border border-gray-200 rounded-2xl p-2 shadow-2xs">
+            {SYSTEM_SUB_TABS.map(({ key, label, Icon }) => {
+              const active = systemSubTab === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={async () => {
+                    if (key === systemSubTab || (await confirmLeaveEditors())) setSystemSubTab(key);
+                  }}
+                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors ${
+                    active
+                      ? 'bg-[#0C447C] text-white shadow-xs'
+                      : 'text-gray-600 hover:bg-slate-100 hover:text-gray-900'
+                  }`}
+                >
+                  <Icon size={15} />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
-        {shownTab === 'data-window' && <div role="tabpanel" id="tabpanel-data-window" aria-labelledby="tab-data-window"><GlobalDataWindowSetting /></div>}
-        {shownTab === 'rebate-reset' && <div role="tabpanel" id="tabpanel-rebate-reset" aria-labelledby="tab-rebate-reset"><ResetRebateSetting /></div>}
-        {shownTab === 'menus' && <div role="tabpanel" id="tabpanel-menus" aria-labelledby="tab-menus"><MenuSwitchesSetting /></div>}
-        {shownTab === 'giveaway-zero' && <div role="tabpanel" id="tabpanel-giveaway-zero" aria-labelledby="tab-giveaway-zero"><GiveawaySetZeroSetting /></div>}
+        {/* Policy Tabs (sales-credit, ops-logistics, budget) + system -> history */}
+        {canManageSettings && (
+          <div
+            role="tabpanel"
+            id={'tabpanel-' + shownTab}
+            aria-labelledby={'tab-' + shownTab}
+            hidden={!showPolicyModal}
+            className="w-full"
+          >
+            <SystemSettingsModal
+              isOpen={true}
+              embedded={true}
+              activeTab={policyActiveTab}
+              onRevisionLoaded={setRevision}
+              onClose={() => {}}
+            />
+          </div>
+        )}
+
+        {shownTab === 'system' && canManageSettings && systemSubTab === 'data-window' && (
+          <div role="tabpanel" id="tabpanel-system-data-window" aria-labelledby="tab-system">
+            <GlobalDataWindowSetting />
+          </div>
+        )}
+        {shownTab === 'system' && canManageSettings && systemSubTab === 'database' && (
+          <div role="tabpanel" id="tabpanel-system-database" aria-labelledby="tab-system">
+            <SystemDatabaseSetting />
+          </div>
+        )}
+        {shownTab === 'system' && canManageSettings && systemSubTab === 'menus' && (
+          <div role="tabpanel" id="tabpanel-system-menus" aria-labelledby="tab-system">
+            <MenuSwitchesSetting />
+          </div>
+        )}
 
         {/* Reports Template & Header Management Tab */}
-        <div
-          role="tabpanel"
-          id="tabpanel-reports"
-          aria-labelledby="tab-reports"
-          hidden={shownTab !== 'reports'}
-          className="w-full"
-        >
-          <AdminReportTemplateModal isOpen={true} embedded={true} onClose={() => {}} />
-        </div>
+        {canManageReports && (
+          <div
+            role="tabpanel"
+            id="tabpanel-reports"
+            aria-labelledby="tab-reports"
+            hidden={shownTab !== 'reports'}
+            className="w-full"
+          >
+            <AdminReportTemplateModal isOpen={true} embedded={true} onClose={() => {}} />
+          </div>
+        )}
       </main>
     </div>
   );

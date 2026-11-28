@@ -338,7 +338,7 @@ function LotPicker({ lots, onUse, seeMoney }: { lots: RebateAccrualLot[]; onUse:
           <tbody>
             {lots.map(l => (
               <tr key={`${l.SourceSOID}-${l.SourceListNo}`} className="border-t border-gray-100 hover:bg-blue-50/40">
-                <td className="px-2 py-1.5 text-gray-500 whitespace-nowrap">{String(l.SourceDocuDate || '').slice(0, 10)}</td>
+                <td className="px-2 py-1.5 text-gray-500 whitespace-nowrap">{formatThaiDate(l.SourceDocuDate)}</td>
                 <td className="px-2 py-1.5 whitespace-nowrap">{l.SourceDocuNo}</td>
                 <td className="px-2 py-1.5 text-gray-700">{l.GoodName || l.GoodCode}</td>
                 <td className="px-2 py-1.5 text-right tabular-nums">{ton(l.RemainingTon)}</td>

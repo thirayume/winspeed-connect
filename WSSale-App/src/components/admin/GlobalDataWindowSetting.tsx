@@ -24,10 +24,10 @@ export function GlobalDataWindowSetting(){
     }catch(e){setError(e instanceof Error?e.message:'บันทึกไม่สำเร็จ');}finally{setBusy(false);}
   }
   return <section className="rounded-2xl border border-blue-200 bg-white p-5 space-y-4">
-    <h2 className="font-bold text-[#0C447C]">วันเริ่มข้อมูลของระบบ</h2>
-    <p className="text-sm text-gray-600">ค่ากลางสำหรับทุกฐานที่สลับใช้ในระบบนี้ เวลาเริ่มต้น 00:00 น. ตามเวลาประเทศไทย รายการก่อนวันเริ่มถูกซ่อน โดยคงข้อมูลตั้งต้นและยอดยกมาสำหรับการคำนวณ</p>
+    <h2 className="font-bold text-[#0C447C]">วันเริ่มข้อมูล / วันเริ่มใช้งานระบบ (Go-Live)</h2>
+    <p className="text-sm text-gray-600">ค่ากลางเดียวกันทั้งระบบสำหรับทุกฐานข้อมูล เวลาเริ่มต้น 00:00 น. ตามเวลาประเทศไทย — การบันทึกค่านี้จะอัปเดตทั้ง <strong>วันเริ่มข้อมูลของระบบ</strong>, <strong>วันเริ่มใช้งานระบบ (Go-Live ใบตัดตั๋ว)</strong> และ <strong>วันที่เริ่มแสดงใบสั่งจอง WinSpeed</strong> ให้ตรงกันโดยอัตโนมัติ (โดยคงยอดยกมาจากปีก่อนไว้คำนวณ)</p>
     <div className="max-w-xs">
-      <label className="block text-sm font-semibold text-gray-700 mb-1">วันเริ่มข้อมูล (วัน/เดือน/ปี พ.ศ.)</label>
+      <label className="block text-sm font-semibold text-gray-700 mb-1">วันเริ่มข้อมูล &amp; Go-Live (วัน/เดือน/ปี พ.ศ.)</label>
       <ThaiDatePicker ariaLabel="วันเริ่มข้อมูล" value={value} disabled={!saved||busy} onChange={val=>{setValue(val);setMessage('');}} className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]" />
     </div>
     {error&&<p role="alert" className="text-sm text-red-700">{error}</p>}

@@ -2,8 +2,8 @@
 
 /**
  * Owner, 3 November 2026: the scale record closes a bill by itself; when it does not check out, the bill stays open for a
- * person to decide, and the reason is kept as a rule incident. A truck leaving before WinSpeed approves is allowed and
- * recorded.
+ * person to decide, and the reason is kept as a rule incident. A 103 that has
+ * not received AI approval never reaches physical delivery/104 automatically.
  */
 
 const test = require('node:test');
@@ -69,16 +69,14 @@ test('plates ignore spacing and a bill with no plate named', () => {
   assert.equal(plateMatches('70-1234', '70-9999'), false);
 });
 
-test('the scale closes a bill that WinSpeed has not approved yet', async () => {
+test('the scale does not close a bill that WinSpeed has not approved yet', async () => {
   const before = db.calls.length;
   const r = await so.autoShipFromScale('289040', event);
-  assert.equal(r.shipped, true);
+  assert.equal(r.shipped, false);
   const calls = db.calls.slice(before);
   const ticket = calls.find(c => /INSERT INTO wf\.WeighTicket/.test(c.text));
-  assert.ok(ticket);
-  assert.equal(ticket.inputs.shipSource?.value ?? ticket.inputs.shipSource, 'SCALE_AUTO');
-  assert.equal(ticket.inputs.scaleEventId?.value ?? ticket.inputs.scaleEventId, 4600);
-  assert.ok(calls.some(c => /UPDATE wf\.SalesOrderExt SET WeighOutWeight/.test(c.text)));
+  assert.equal(ticket, undefined);
+  assert.equal(calls.some(c => /UPDATE wf\.SalesOrderExt SET WeighOutWeight/.test(c.text)), false);
 });
 
 test('a bill already shipped, cancelled or under edit is left alone', async () => {
@@ -92,10 +90,11 @@ test('a bill already shipped, cancelled or under edit is left alone', async () =
 test('a truck gone before the warehouse acknowledged the plan is kept as an incident', async () => {
   tripStatus = 'SALE_CONFIRMED';
   incidents.length = 0;
+  current = { ...bill, Status: 'CONFIRMED' };
   try {
     await so.autoShipFromScale('289040', event);
     assert.ok(incidents.includes('SHIP_BEFORE_LOAD_ACK'));
-  } finally { tripStatus = 'WAREHOUSE_ACK'; }
+  } finally { tripStatus = 'WAREHOUSE_ACK'; current = bill; }
 });
 
 test('the warehouse can confirm from the scale record at any open stage', async () => {

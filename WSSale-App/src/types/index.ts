@@ -334,6 +334,23 @@ export type DocStage = {
   invoiceBook?: string | null;
 };
 
+/** Read-only TruckScale evidence, resolved through WGHD.SPID → booking 103. */
+export type SalesOrderWeighingLink = {
+  linkStatus: 'LINKED' | 'AMBIGUOUS' | 'UNLINKED';
+  bookingSoid: number | null;
+  weighingCount: number;
+  waitingCount: number;
+  weighedInCount: number;
+  weighedOutCount: number;
+  vehicleStatus: 'NO_WEIGHING' | 'SINGLE_VEHICLE' | 'MULTIPLE_VEHICLES' | 'PLATE_MISSING';
+  actualPlate: string | null;
+  lastWeighing: {
+    id: number; status: number; statusText: string; plate: string | null; moveBill: string | null;
+    dateReg: string | null; dateIn: string | null; dateOut: string | null;
+    weightNet: number | null; totalTon: number | null;
+  } | null;
+};
+
 export type SalesOrderLine = {
   id?: number;
   /** client-side ordering used when composing a save payload */
@@ -369,8 +386,13 @@ export type SalesOrder = {
   docuDate?:string|null;
   docuType?:number;
   awaitingAi?: boolean;
+  aiNo?: string | null;
+  deliveryNo?: string | null;
+  deliverySoid?: number | null;
   /** set by the bill list; null when the stage could not be read */
   docStage?: DocStage | null;
+  /** WGHD evidence; populated for native 103/104 rows on the Sales Portal list. */
+  weighingLink?: SalesOrderWeighingLink | null;
   id?: string | number;
   wfRef?: string;
   soPrefix: SOPrefix;
@@ -1072,9 +1094,12 @@ export type Quotation = {
 // ── Paper Trail (Kanban) ──────────────────────────────────────
 export type PaperCard = {
   docuDate?:string|null;
+  deliveryNo?: string | null;
   id: string | number;
   docStage?: DocStage | null;
   wfRef: string;
+  custId?: string;
+  custCode?: string | null;
   custName: string;
   status: SOStatus;
   truckPlate?: string;
@@ -1082,6 +1107,8 @@ export type PaperCard = {
   importedDocuNo?: string;
   createdAt: string;
   deliveryDate?: string;
+  tripPickupDueDate?: string | null;
+  tripCode?: string | null;
   salesName?: string;
   docuType?: number;
   totalQtyTon?: number;
@@ -1100,6 +1127,12 @@ export type PaperCard = {
   couponNo?: string | null;
   beneficiaryCustName?: string | null;
   ownerCustCode?: string | null;
+  pSling?: boolean;
+  loadInOrder?: boolean;
+  truckPlateSource?: 'BILL' | 'TRIP' | 'BOOKING_103' | 'WGHD' | null;
+  wghdStatus?: number | null;
+  wghdStatusText?: string | null;
+  wghdMoveBill?: string | null;
 };
 
 export type PaperBoard = {
@@ -1169,6 +1202,20 @@ export type TruckStats = {
   custName: string;
   count: number;
   lastVisit: string;
+  truckTypeId?: string | null;
+  truckTypeName?: string | null;
+  maxWeightTotal?: number | null;
+};
+
+export type TruckPlateProfile = {
+  plateKey: string;
+  truckPlate: string;
+  truckTypeId: string;
+  truckTypeName: string | null;
+  maxWeightMain: number;
+  maxWeightTrailer: number;
+  maxWeightTotal: number;
+  updatedAt?: string | null;
 };
 
 export type TruckHistoryItem = {

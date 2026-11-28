@@ -1101,7 +1101,7 @@ router.get('/goods', async (req, res) => {
              g.GoodGroupID,
              COALESCE(gg.GoodGroupName, N'ไม่ระบุกลุ่ม') AS GoodGroupName,
              0                                AS SetPrice,
-             g.StockQty,
+             COALESCE(st.RealStockQty, g.StockQty, 0) AS StockQty,
              g.RemaQty,
              gx.ImageUrl,
              ISNULL(g.Inactive, 'A')          AS Inactive,
@@ -1110,6 +1110,12 @@ router.get('/goods', async (req, res) => {
       FROM dbo.EMGood g WITH (NOLOCK)
       LEFT JOIN wf.GoodExtra gx WITH (NOLOCK) ON gx.GoodId = g.GoodID
       LEFT JOIN dbo.EMGoodGroup gg WITH (NOLOCK) ON g.GoodGroupID = gg.GoodGroupID
+      LEFT JOIN (
+        SELECT d.GoodID,
+               CAST(SUM(CAST(d.StockFlag AS INT) * ISNULL(d.GoodStockQty, 0)) AS DECIMAL(18,2)) AS RealStockQty
+        FROM dbo.ICStockDetail d WITH (NOLOCK)
+        GROUP BY d.GoodID
+      ) st ON st.GoodID = g.GoodID
       WHERE 1=1
         ${inactiveFilter}
         AND g.GoodName1 NOT LIKE N'%ไม่ใช้%' AND g.GoodName1 NOT LIKE N'%ยกเลิก%'
@@ -1851,10 +1857,44 @@ router.get('/customers/:id/top-goods', async (req, res) => {
 // GET /api/master/truck-plates — ทะเบียนรถเก่าของลูกค้า (autocomplete)
 router.get('/truck-plates', async (req, res) => {
   try {
-    const { custId } = req.query;
-    if (!custId) return res.json([]);
-    if (!await customerVisible(req.user, custId))
-      return res.status(404).json({ message: 'ไม่พบลูกค้า' });
+    const { custId, custIds } = req.query;
+    const requestedIds = custIds
+      ? [...new Set(String(custIds).split(',').map(s => s.trim()).filter(Boolean))].slice(0, 50)
+      : (custId ? [String(custId).trim()].filter(Boolean) : []);
+    if (requestedIds.length === 0) return res.json([]);
+    for (const rid of requestedIds) {
+      if (!await customerVisible(req.user, rid))
+        return res.status(404).json({ message: 'ไม่พบลูกค้า' });
+    }
+
+    // Expand to sibling branch accounts sharing the same base CustCode (e.g. 0462002 & 0462002-1)
+    const { getBaseCustCode } = require('../services/trip-multi-cust-approval');
+    let expandedIds = [...requestedIds];
+    try {
+      const numericReqIds = [...new Set(requestedIds.filter(id => /^\d{1,9}$/.test(id)).map(Number))];
+      if (numericReqIds.length > 0) {
+        const idPlaceholders = numericReqIds.map((_, i) => `@reqCid${i}`).join(',');
+        const cidInputs = Object.fromEntries(numericReqIds.map((n, i) => [`reqCid${i}`, { type: sql.Int, value: n }]));
+        const custRows = await query(`SELECT CustID, RTRIM(CustCode) AS CustCode FROM dbo.EMCust WITH (NOLOCK) WHERE CustID IN (${idPlaceholders})`, cidInputs);
+        const baseCodes = [...new Set((custRows || []).map(r => getBaseCustCode(r.CustCode)).filter(Boolean))];
+        if (baseCodes.length > 0) {
+          const codeClauses = baseCodes.map((_, i) => `(RTRIM(CustCode) = @baseCode${i} OR RTRIM(CustCode) LIKE @basePrefix${i})`).join(' OR ');
+          const codeInputs = {};
+          baseCodes.forEach((b, i) => {
+            codeInputs[`baseCode${i}`] = { type: sql.VarChar(50), value: b };
+            codeInputs[`basePrefix${i}`] = { type: sql.VarChar(60), value: `${b}-%` };
+          });
+          const siblingRows = await query(`SELECT CustID FROM dbo.EMCust WITH (NOLOCK) WHERE ${codeClauses}`, codeInputs);
+          for (const sr of (siblingRows || [])) {
+            const sid = String(sr.CustID ?? '').trim();
+            if (sid && !expandedIds.includes(sid) && await customerVisible(req.user, sid)) {
+              expandedIds.push(sid);
+            }
+          }
+        }
+      }
+    } catch { /* non-fatal fallback to requested IDs */ }
+
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
     // UAT 17 Nov 2026: reading wf.v_AllSalesOrders here (every native 103/104, joined on converted ids) ran past
     // the 30 s SQL limit on every call, and the bill screen's "เลือกรถ" waited on it. Read the two base tables by
@@ -1873,25 +1913,64 @@ router.get('/truck-plates', async (req, res) => {
         Object.assign(ownerInputs, draftOwner.inputs, nativeOwner.inputs);
       }
     }
-    const custNo = /^\d{1,9}$/.test(String(custId).trim()) ? Number(String(custId).trim()) : null;
-    const inputs = { custId: { type: sql.NVarChar(20), value: String(custId) }, custNo: { type: sql.Int, value: custNo },
-      globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant }, globalStartDate: { type: sql.Date, value: dataWindow.businessDate }, ...ownerInputs };
+
+    if (!custIds && expandedIds.length <= 1) {
+      const singleId = expandedIds[0];
+      const custNo = /^\d{1,9}$/.test(singleId) ? Number(singleId) : null;
+      const inputs = { custId: { type: sql.NVarChar(20), value: singleId }, custNo: { type: sql.Int, value: custNo },
+        globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant }, globalStartDate: { type: sql.Date, value: dataWindow.businessDate }, ...ownerInputs };
+      const rows = await query(`
+        SELECT DISTINCT Plate FROM (
+          SELECT s.TruckPlate AS Plate
+          FROM wf.SalesOrder s WITH (NOLOCK)
+          WHERE s.CustId = @custId AND s.TruckPlate IS NOT NULL AND s.TruckPlate <> ''
+            AND NULLIF(LTRIM(RTRIM(s.ImportedDocuNo)), '') IS NULL AND s.CreatedAt >= @globalStartUtc
+            ${draftOwnerWhere}
+          UNION ALL
+          SELECT hd.TransRegistration AS Plate
+          FROM dbo.SOHD hd WITH (NOLOCK)
+          LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
+          WHERE @custNo IS NOT NULL AND hd.CustID = @custNo AND hd.DocuType IN (103, 104)
+            AND hd.TransRegistration IS NOT NULL AND hd.TransRegistration <> '' AND hd.DocuDate >= @globalStartDate
+            ${nativeOwnerWhere}
+        ) p
+      `, inputs);
+      return res.json(rows.map(r => r.Plate));
+    }
+
+    const strParams = expandedIds.map((_, i) => `@cid${i}`).join(',');
+    const multiInputs = {
+      globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
+      globalStartDate: { type: sql.Date, value: dataWindow.businessDate },
+      ...ownerInputs,
+    };
+    expandedIds.forEach((id, i) => {
+      multiInputs[`cid${i}`] = { type: sql.NVarChar(20), value: id };
+    });
+    const numericExpanded = [...new Set(expandedIds.filter(id => /^\d{1,9}$/.test(id)).map(Number))];
+    const nativeCustClause = numericExpanded.length > 0
+      ? `hd.CustID IN (${numericExpanded.map((_, i) => `@cno${i}`).join(',')})`
+      : '1 = 0';
+    numericExpanded.forEach((n, i) => {
+      multiInputs[`cno${i}`] = { type: sql.Int, value: n };
+    });
+
     const rows = await query(`
       SELECT DISTINCT Plate FROM (
         SELECT s.TruckPlate AS Plate
         FROM wf.SalesOrder s WITH (NOLOCK)
-        WHERE s.CustId = @custId AND s.TruckPlate IS NOT NULL AND s.TruckPlate <> ''
+        WHERE s.CustId IN (${strParams}) AND s.TruckPlate IS NOT NULL AND s.TruckPlate <> ''
           AND NULLIF(LTRIM(RTRIM(s.ImportedDocuNo)), '') IS NULL AND s.CreatedAt >= @globalStartUtc
           ${draftOwnerWhere}
         UNION ALL
         SELECT hd.TransRegistration AS Plate
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
-        WHERE @custNo IS NOT NULL AND hd.CustID = @custNo AND hd.DocuType IN (103, 104)
+        WHERE ${nativeCustClause} AND hd.DocuType IN (103, 104)
           AND hd.TransRegistration IS NOT NULL AND hd.TransRegistration <> '' AND hd.DocuDate >= @globalStartDate
           ${nativeOwnerWhere}
       ) p
-    `, inputs);
+    `, multiInputs);
 
     res.json(rows.map(r => r.Plate));
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
@@ -1934,8 +2013,21 @@ router.get('/trucks-stats', async (req, res) => {
       GROUP BY TruckPlate
       ORDER BY count DESC
     `, inputs);
-    
-    res.json(rows);
+
+    const { listTruckPlateProfiles, normalizePlateKey } = require('../services/truck-plate-profile');
+    const profiles = await listTruckPlateProfiles();
+    const profileByKey = new Map(profiles.map(p => [p.plateKey, p]));
+    const enriched = (rows || []).map(row => {
+      const p = profileByKey.get(normalizePlateKey(row.truckPlate));
+      return {
+        ...row,
+        truckTypeId: p?.truckTypeId ?? null,
+        truckTypeName: p?.truckTypeName ?? null,
+        maxWeightTotal: p?.maxWeightTotal ?? null,
+      };
+    });
+
+    res.json(enriched);
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
@@ -2193,6 +2285,35 @@ router.get('/truck-types', async (req, res) => {
     res.json(rows.recordset || []);
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
+
+// GET /api/master/truck-plate-profiles — รายการจับคู่ทะเบียนรถ ↔ ชนิดรถตามพิกัดกฎหมาย
+router.get('/truck-plate-profiles', async (_req, res) => {
+  try {
+    const { listTruckPlateProfiles } = require('../services/truck-plate-profile');
+    res.json(await listTruckPlateProfiles());
+  } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
+});
+
+// PUT /api/master/truck-plate-profiles — บันทึก/ปรับปรุงชนิดรถประจำทะเบียนรถ
+router.put(
+  '/truck-plate-profiles',
+  requireRole('SALES', 'COUNTER_SALES', 'WAREHOUSE', 'MANAGER', 'C_LEVEL', 'ADMIN', 'ACCOUNTING'),
+  async (req, res) => {
+    try {
+      const { truckPlate, truckTypeId } = req.body || {};
+      const { upsertTruckPlateProfile } = require('../services/truck-plate-profile');
+      const profile = await upsertTruckPlateProfile({
+        truckPlate,
+        truckTypeId,
+        userId: req.user?.sub,
+      });
+      res.json(profile);
+    } catch (e) {
+      console.error(e);
+      res.status(e.status || 500).json({ message: e.message });
+    }
+  },
+);
 
 // POST /api/master/truck-types — สร้างประเภทรถบรรทุกใหม่
 router.post('/truck-types', requireRole('ADMIN', 'MANAGER'), async (req, res) => {

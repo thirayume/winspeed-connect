@@ -7,6 +7,7 @@ import { appAlert, appConfirm } from '../ui/AppAlert';
 import type { EMGood, EMGoodGroup, CurrentPrice } from '../../types';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
+import { ImageLightboxModal } from '../ui/ImageLightboxModal';
 export const GoodsManager = ({ onViewPrices }: { onViewPrices?: (target: { goodId: string; goodCode?: string; goodName?: string }) => void }) => {
   const [goods, setGoods] = useState<EMGood[]>([]);
   const [prices, setPrices] = useState<CurrentPrice[]>([]);
@@ -15,6 +16,7 @@ export const GoodsManager = ({ onViewPrices }: { onViewPrices?: (target: { goodI
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [showInactive, setShowInactive] = useState(false);
+  const [lightbox, setLightbox] = useState<{ src: string; title: string; subtitle?: string } | null>(null);
   
   // Modals
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -524,13 +526,26 @@ export const GoodsManager = ({ onViewPrices }: { onViewPrices?: (target: { goodI
                     <Fragment key={good.GoodID}>
                       <tr className="hover:bg-gray-50/50 transition-colors">
                         <td className="px-6 py-3 whitespace-nowrap">
-                          <div className="h-10 w-10 bg-gray-100 rounded-lg flex items-center justify-center overflow-hidden border border-gray-200">
-                            {good.ImageUrl ? (
+                          {good.ImageUrl ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLightbox({
+                                  src: good.ImageUrl!,
+                                  title: good.GoodName,
+                                  subtitle: good.GoodCode,
+                                })
+                              }
+                              className="h-10 w-10 bg-gray-100 rounded-lg flex items-center justify-center overflow-hidden border border-gray-200 hover:ring-2 hover:ring-[#0C447C] transition cursor-zoom-in"
+                              title="คลิกเพื่อขยายดูภาพ"
+                            >
                               <img src={good.ImageUrl} alt={good.GoodCode} className="h-full w-full object-cover" />
-                            ) : (
+                            </button>
+                          ) : (
+                            <div className="h-10 w-10 bg-gray-100 rounded-lg flex items-center justify-center overflow-hidden border border-gray-200">
                               <ImageIcon className="text-gray-400" size={16} />
-                            )}
-                          </div>
+                            </div>
+                          )}
                         </td>
                         <td className="px-6 py-3 whitespace-nowrap">
                           {isEditing ? (
@@ -1099,6 +1114,15 @@ export const GoodsManager = ({ onViewPrices }: { onViewPrices?: (target: { goodI
             </div>
           </div>
         </div>
+      )}
+
+      {lightbox && (
+        <ImageLightboxModal
+          src={lightbox.src}
+          title={lightbox.title}
+          subtitle={lightbox.subtitle}
+          onClose={() => setLightbox(null)}
+        />
       )}
     </div>
   );

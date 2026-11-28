@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Calendar, ChevronLeft, ChevronRight, Clock } from 'lucide-react';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { useFloatingPopover } from './useFloatingPopover';
 
 interface ThaiDateTimePickerProps {
   value: string; // YYYY-MM-DDTHH:mm or ISO datetime
@@ -55,6 +57,13 @@ export const ThaiDateTimePicker: React.FC<ThaiDateTimePickerProps> = ({
   const [currentYear, setCurrentYear] = useState(initialYear);
   const [currentMonth, setCurrentMonth] = useState(initialMonth);
   const containerRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  const popoverStyle = useFloatingPopover(isOpen && !disabled, containerRef, popoverRef, {
+    preferredWidth: 290,
+    estimatedHeight: 365,
+    repositionKey: `${currentYear}-${currentMonth}`,
+  });
 
   useEffect(() => {
     const p = parseIncomingValue(value);
@@ -71,12 +80,21 @@ export const ThaiDateTimePicker: React.FC<ThaiDateTimePickerProps> = ({
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setIsOpen(false);
+      const target = e.target as Node;
+      if (containerRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
       }
+      setIsOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsOpen(false);
     };
     document.addEventListener('mousedown', onOutside);
-    return () => document.removeEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const emit = (dateStr: string, h: string, m: string) => {
@@ -113,8 +131,13 @@ export const ThaiDateTimePicker: React.FC<ThaiDateTimePickerProps> = ({
         />
       </div>
 
-      {isOpen && !disabled && (
-        <div className="absolute left-0 mt-1 z-50 bg-white border border-gray-200 rounded-xl shadow-xl p-3 w-[290px]">
+      {isOpen && !disabled && createPortal(
+        <div
+          ref={popoverRef}
+          style={popoverStyle}
+          onMouseDown={e => e.stopPropagation()}
+          className="bg-white border border-gray-200 rounded-xl shadow-2xl p-3 w-[290px] overflow-y-auto"
+        >
           <div className="flex justify-between items-center mb-2">
             <button
               type="button"
@@ -243,7 +266,8 @@ export const ThaiDateTimePicker: React.FC<ThaiDateTimePickerProps> = ({
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

@@ -7,12 +7,14 @@ import { appAlert } from '../ui/AppAlert';
 import type { GiveawayItem, GiveawayWithdrawal } from '../../types';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
+import { ImageLightboxModal } from '../ui/ImageLightboxModal';
 export const GiveawaysManager = () => {
   const [loading, setLoading] = useState(true);
   const [items, setItems] = useState<GiveawayItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedBrand, setSelectedBrand] = useState<string>('ALL');
   const [showInactive, setShowInactive] = useState(false);
+  const [lightbox, setLightbox] = useState<{ src: string; title: string; subtitle?: string } | null>(null);
   
   // Create Giveaway Modal
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -421,13 +423,26 @@ export const GiveawaysManager = () => {
                 paginatedItems.map(item => (
                   <tr key={item.Id} className="hover:bg-gray-50/50 transition-colors">
                     <td className="px-6 py-3 whitespace-nowrap">
-                      <div className="h-10 w-10 bg-gray-100 rounded-lg flex items-center justify-center overflow-hidden border border-gray-200">
-                        {item.ImageUrl ? (
+                      {item.ImageUrl ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLightbox({
+                              src: item.ImageUrl!,
+                              title: item.ItemName,
+                              subtitle: item.GoodCode || `ID: ${item.Id}`,
+                            })
+                          }
+                          className="h-10 w-10 bg-gray-100 rounded-lg flex items-center justify-center overflow-hidden border border-gray-200 hover:ring-2 hover:ring-[#0C447C] transition cursor-zoom-in"
+                          title="คลิกเพื่อขยายดูภาพ"
+                        >
                           <img src={item.ImageUrl} alt={item.GoodCode || item.ItemName} className="h-full w-full object-cover" />
-                        ) : (
+                        </button>
+                      ) : (
+                        <div className="h-10 w-10 bg-gray-100 rounded-lg flex items-center justify-center overflow-hidden border border-gray-200">
                           <ImageIcon className="text-gray-400" size={16} />
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </td>
                     <td className="px-6 py-3 whitespace-nowrap">
                       <div className="font-bold text-gray-800 text-sm whitespace-normal">{item.ItemName}</div>
@@ -573,13 +588,26 @@ export const GiveawaysManager = () => {
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">รูปภาพของแถม</label>
                 <div className="flex items-center gap-3">
-                  <div className="h-16 w-16 bg-gray-100 rounded-lg flex items-center justify-center overflow-hidden border border-gray-200 shrink-0">
-                    {editForm.ImageUrl ? (
+                  {editForm.ImageUrl ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightbox({
+                          src: editForm.ImageUrl!,
+                          title: editForm.GoodName || editingItem.ItemName || 'รูปภาพของแถม',
+                          subtitle: editingItem.GoodCode || `ID: ${editingItem.Id}`,
+                        })
+                      }
+                      className="h-16 w-16 bg-gray-100 rounded-lg flex items-center justify-center overflow-hidden border border-gray-200 shrink-0 hover:ring-2 hover:ring-[#0C447C] transition cursor-zoom-in"
+                      title="คลิกเพื่อขยายดูภาพ"
+                    >
                       <img src={editForm.ImageUrl} alt="Preview" className="h-full w-full object-cover" />
-                    ) : (
+                    </button>
+                  ) : (
+                    <div className="h-16 w-16 bg-gray-100 rounded-lg flex items-center justify-center overflow-hidden border border-gray-200 shrink-0">
                       <ImageIcon className="text-gray-400" size={24} />
-                    )}
-                  </div>
+                    </div>
+                  )}
                   <div className="flex-1 space-y-2">
                     <label className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-gray-300 rounded-lg cursor-pointer hover:bg-gray-50 text-xs font-medium text-gray-700 shadow-2xs">
                       <Upload size={14} /> อัปโหลดไฟล์รูป
@@ -907,6 +935,15 @@ export const GiveawaysManager = () => {
             </form>
           </div>
         </div>
+      )}
+
+      {lightbox && (
+        <ImageLightboxModal
+          src={lightbox.src}
+          title={lightbox.title}
+          subtitle={lightbox.subtitle}
+          onClose={() => setLightbox(null)}
+        />
       )}
     </div>
   );

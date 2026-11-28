@@ -64,9 +64,12 @@ test('Access As requires permission and scope for both identities, with distinct
     {code:'REBATE_APPROVAL_PERMISSION_REQUIRED'});
 });
 
-test('a manager cannot self-approve and conflicting previous evidence is not overwritten',async()=>{
+test('MANAGER can self-approve while non-manager self-approval is refused and conflicting evidence is not overwritten',async()=>{
   const f=fixture(),fp=await f.fingerprint();f.state.owner=1;
-  await assert.rejects(reviewBookingPricing(f.query,payload(fp),{getVisibleScope:f.scope}),{code:'REBATE_APPROVAL_SELF_FORBIDDEN'});
+  const selfOk=await reviewBookingPricing(f.query,payload(fp),{getVisibleScope:f.scope});
+  assert.equal(selfOk.id,7);
+  await assert.rejects(reviewBookingPricing(f.query,{...payload(fp),user:{sub:1,role:'APPROVER',permissions:['rebate.approve-over-limit']}},{getVisibleScope:f.scope}),{code:'REBATE_APPROVAL_SELF_FORBIDDEN'});
+  await assert.rejects(reviewBookingPricing(f.query,{...payload(fp),user:{sub:1,role:'MANAGER',permissions:['rebate.approve-over-limit'],actorSub:2,actorRole:'APPROVER',actorRoles:['APPROVER'],actorPermissions:['rebate.approve-over-limit'],isImpersonating:true}},{getVisibleScope:f.scope}),{code:'REBATE_APPROVAL_SELF_FORBIDDEN'});
   f.state.owner=99;f.state.existing=[{Id:8,Decision:'REJECTED'}];
   await assert.rejects(reviewBookingPricing(f.query,payload(fp),{getVisibleScope:f.scope}),{code:'REBATE_APPROVAL_CONFLICT'});
 });

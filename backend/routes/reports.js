@@ -91,6 +91,8 @@ const REPORTS = {
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
           ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), hd.SOID)
         WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND /*ORG_SCOPE:ext.SalesUserId:hd.EmpID*/
+          AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)
+          AND ISNULL(ext.IsDeleted, 0) = 0
         GROUP BY
           CASE
             WHEN hd.DocuStatus = 'C' THEN 'CANCELLED'
@@ -1282,7 +1284,7 @@ router.get('/:type/export', async (req, res) => {
         `⚠️ ข้อสังเกต (Notice): ตรวจพบเอกสาร ${data.meta.missingDetailCount} ใบที่ไม่มีบรรทัด${['daily-invoice','net-sales-detail','cn-returns'].includes(req.params.type)?'สินค้า (SOInvDT)':'บัญชี (GLDT)'} กรุณาตรวจต้นทางก่อนใช้รายงาน`
       ]);
     }
-    if(data.meta?.costBasis)headerRows.push(['กำไร = ยอดสุทธิไม่รวม VAT หลังส่วนลด − ต้นทุนตัดสต็อก ICCostDetail.PayAmnt']);
+    if(data.meta?.costBasis)headerRows.push(['กำไร = ยอดสุทธิหลังส่วนลด − ต้นทุนตัดสต็อก ICCostDetail.PayAmnt']);
     if(data.meta?.costPendingCount)headerRows.push([`⚠️ ต้นทุนยังไม่ครบ ${data.meta.costPendingCount} บรรทัด เว้นต้นทุนและกำไรเป็นค่าว่างและไม่รวมยอดสองช่องนี้`]);
     headerRows.push([]); // บรรทัดว่างคั่นหัวกระดาษกับตาราง
     if(data.meta?.filters)headerRows.splice(headerRows.length-1,0,[Object.entries(data.meta.filters).filter(([,v])=>v).map(([k,v])=>`${k}: ${v}`).join(' | ')]);

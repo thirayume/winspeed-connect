@@ -1,5 +1,4 @@
 'use strict';
-const {randomUUID}=require('crypto');
 const {sql}=require('../db');
 const invalid=(message,status=400)=>Object.assign(Error(message),{status});
 async function createDraftTrip(tx,user,orders,setup){
@@ -22,7 +21,8 @@ async function createDraftTrip(tx,user,orders,setup){
  const date=String(setup.deliveryDate||'').trim();
  if(date&&(!/^\d{4}-\d{2}-\d{2}$/.test(date)||Number.isNaN(new Date(date+'T00:00:00Z').getTime())))throw invalid('วันที่รับสินค้าไม่ถูกต้อง');
  if(date){const {resolvePickupPolicy,evaluateTripLeadTime}=require('./so-pickup-policy'),policy=await resolvePickupPolicy();const check=evaluateTripLeadTime(date,policy.leadTimeDays,policy.strictMode);if(!check.valid&&check.blocked)throw invalid(check.error);}
- const code='TRIP-'+randomUUID(),preSling=orders.some(o=>Boolean(o.pSling));
+ const code=await require('./trip-code').generateNextTripCode(tx);
+ const preSling=orders.some(o=>Boolean(o.pSling));
  const result=await q(`INSERT INTO wf.SalesTrip(TripCode,TransRegistration,TruckCapacityTon,TruckTypeId,CreatedBy,PickupDueDate,DocumentRevision,PreSlingRequired)
   OUTPUT inserted.TripId VALUES(@code,@plate,@capacity,@type,@owner,@date,1,@sling)`,{
   code:{type:sql.VarChar(50),value:code},plate:{type:sql.VarChar(50),value:plate},capacity:{type:sql.Decimal(18,2),value:capacity},

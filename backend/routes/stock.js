@@ -121,6 +121,7 @@ router.get('/atp', requireRole('SALES', 'COUNTER_SALES', 'WAREHOUSE', 'MANAGER',
           SELECT 1 FROM dbo.WGHD wg WITH (NOLOCK)
           WHERE wg.SPID = hd.SOID AND wg.WGType = 'SO' AND RTRIM(wg.Status) = '3'))
         AND ${legacyCutoffSql('hd')}
+        AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)
         ${confTripClause}
       GROUP BY RTRIM(g.GoodCode)
     `, confInputs);

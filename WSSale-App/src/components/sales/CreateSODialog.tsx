@@ -2,8 +2,8 @@ import { bookingNoteError } from '../../utils/bookingNotes';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { X, Plus, Minus, Truck, Package, Search, Calendar, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock } from 'lucide-react';
-import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, type CustomerTopGood, type PriceBook } from '../../services/api';
+import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock, Info, Users } from 'lucide-react';
+import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, type CustomerTopGood, type PriceBook } from '../../services/api';
 import type { EffectivePriceRow, AtpStockRow, PriceLevel } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { GiveawayBorrowModal } from './GiveawayBorrowModal';
@@ -16,6 +16,7 @@ import { canViewRebateAmounts } from '../../utils/permissions';
 import { useCan, useFeature } from '../../utils/capabilities';
 import { appAlert, appConfirm } from '../ui/AppAlert';
 import { formatThaiDate, bangkokDate } from '../../utils/date';
+import { getCustomerGroupKey } from '../../utils/customer-identity';
 import type { EMCust, EMGood, CurrentPrice, SalesOrderLine, SOPrefix, AdminUser, GiveawayQuota, CustomerCreditStatus, TruckType } from '../../types';
 
 import { Pagination } from '../ui/Pagination';
@@ -31,7 +32,7 @@ type DraftLine = SalesOrderLine & {
   // Owner, 22 Nov 2026: a Rebate ticket line - the ticket's goods at price 0 (migration 258)
   isRebateTicket?: boolean;
 };
-type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; pSling?: boolean; wfRef?: string; custId?: string; custName?: string; };
+type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; pSling?: boolean; wfRef?: string; custId?: string; custCode?: string; custName?: string; };
 
 const HISTORY_TAB = 'รายการที่เคยสั่งซื้อ';
 const GIVEAWAY_GROUP = 'ของแถม';
@@ -71,14 +72,14 @@ async function loadSaleGoods(salesUserId?: string, excludeSoId?: string) {
 const DEFAULT_PRICE_STEP = 100;
 function getPriceBand(level?: PriceLevel, priceStep: number = DEFAULT_PRICE_STEP) {
   switch (level) {
-    case 'GREEN': return { label: 'สูงกว่าราคาประกาศ', className: 'border-emerald-300 bg-emerald-50 text-emerald-700' };
-    case 'EQUAL': return { label: 'เท่าราคาประกาศ', className: 'border-gray-300 bg-white text-gray-700' };
-    case 'BELOW_STANDARD': return { label: 'ต่ำกว่าราคาประกาศ (ไม่ต้องขออนุมัติ)', className: 'border-sky-300 bg-sky-50 text-sky-800' };
-    case 'YELLOW': return { label: 'ต่ำกว่าราคาประกาศเกินเกณฑ์ (ต้องขออนุมัติ)', className: 'border-yellow-300 bg-yellow-50 text-yellow-800' };
-    case 'RED': return { label: 'ลดราคาเกินเพดาน (บันทึกไม่ได้)', className: 'border-red-300 bg-red-50 text-red-700' };
-    case 'OFF_STEP': return { label: `ปรับราคาได้ทีละ ${priceStep.toLocaleString()} บาท (บันทึกไม่ได้)`, className: 'border-red-300 bg-red-50 text-red-700' };
-    case 'NONE': return { label: 'ไม่มีราคาประกาศ (ต้องขออนุมัติ)', className: 'border-gray-300 bg-gray-50 text-gray-600' };
-    default: return { label: '', className: 'border-gray-200 bg-white text-gray-700' };
+    case 'GREEN': return { shortLabel: 'สูงกว่าประกาศ', label: 'สูงกว่าราคาประกาศ', className: 'border-emerald-300 bg-emerald-50 text-emerald-700' };
+    case 'EQUAL': return { shortLabel: 'ราคาประกาศ', label: 'เท่าราคาประกาศ', className: 'border-gray-300 bg-white text-gray-700' };
+    case 'BELOW_STANDARD': return { shortLabel: 'ลดในเกณฑ์', label: 'ต่ำกว่าราคาประกาศ (ไม่ต้องขออนุมัติ)', className: 'border-sky-300 bg-sky-50 text-sky-800' };
+    case 'YELLOW': return { shortLabel: 'รออนุมัติราคา', label: 'ต่ำกว่าราคาประกาศเกินเกณฑ์ (ต้องขออนุมัติ)', className: 'border-yellow-300 bg-yellow-50 text-yellow-800' };
+    case 'RED': return { shortLabel: 'เกินเพดาน', label: 'ลดราคาเกินเพดาน (บันทึกไม่ได้)', className: 'border-red-300 bg-red-50 text-red-700' };
+    case 'OFF_STEP': return { shortLabel: 'ผิดขั้นราคา', label: `ปรับราคาได้ทีละ ${priceStep.toLocaleString()} บาท (บันทึกไม่ได้)`, className: 'border-red-300 bg-red-50 text-red-700' };
+    case 'NONE': return { shortLabel: 'ไม่มีราคาประกาศ', label: 'ไม่มีราคาประกาศ (ต้องขออนุมัติ)', className: 'border-gray-300 bg-gray-50 text-gray-600' };
+    default: return { shortLabel: '', label: '', className: 'border-gray-200 bg-white text-gray-700' };
   }
 }
 
@@ -91,7 +92,7 @@ export function CreateSODialog({
 }: {
   isOpen: boolean;
   onClose: () => void;
-  onCreated?: () => void;
+  onCreated?: (info?: { tripId?: number; soIds?: (string | number)[] }) => void;
   editSoId?: string;
   convertFromQuoteId?: number;
 }) {
@@ -118,12 +119,14 @@ export function CreateSODialog({
   const [transpId, setTranspId] = useState<number | ''>('');
   const [isTruckOpen, setIsTruckOpen] = useState(false);
   const [deliveryDate, setDeliveryDate] = useState('');
-  const [notifiedAt, setNotifiedAt] = useState('');
   const [isOwnTruck, setIsOwnTruck] = useState(false);
   const [noTruckRequired, setNoTruckRequired] = useState(false);
   const [pSling, setPSling] = useState(false);
   const [loadInOrder, setLoadInOrder] = useState(false);
   const [salesUserId, setSalesUserId] = useState<string | number>('');
+  const [minCustThreshold, setMinCustThreshold] = useState(2);
+  const [tripExistingOrders, setTripExistingOrders] = useState<{ id?: string | number; custId?: string; custCode?: string; custName?: string }[]>([]);
+  const [showMultiCustAlertDetail, setShowMultiCustAlertDetail] = useState(false);
   const [rebateBalance, setRebateBalance] = useState<{ customerId: string; amount: number | null; status: 'loading' | 'ready' | 'error'; source?: 'legacy' | 'shipment' } | null>(null);
   const [rebateAvailability,setRebateAvailability]=useState<{customerId:string;status:'loading'|'available'|'none'|'unavailable'}|null>(null);
   
@@ -191,7 +194,9 @@ export function CreateSODialog({
   // Mobile UX State
   const [mobileView, setMobileView] = useState<'products' | 'cart'>('products');
   const [isTruckInfoCollapsed, setIsTruckInfoCollapsed] = useState(false);
-  const draftSnapshot = JSON.stringify({ bills, truckPlate, truckTypeId, controlTicketNo, transpId, deliveryDate, notifiedAt,
+  const [expandedLineAlertId, setExpandedLineAlertId] = useState<string | null>(null);
+  const [showFooterAlertDetail, setShowFooterAlertDetail] = useState(false);
+  const draftSnapshot = JSON.stringify({ bills, truckPlate, truckTypeId, controlTicketNo, transpId, deliveryDate,
     isOwnTruck, noTruckRequired, pSling, loadInOrder, salesUserId });
   useEffect(() => {
     if (!initializing && !initialError && initialSnapshot === null) setInitialSnapshot(draftSnapshot);
@@ -300,6 +305,7 @@ export function CreateSODialog({
         if (disposed) return;
         setEditingNative(!!((so as any).importedDocuNo || (so as any).ImportedDocuNo));
         const soCustId = (so as any).custId || (so as any).custID || (so as any).CustId || (so as any).CustID || '';
+        const soCustCode = (so as any).custCode || (so as any).CustCode || '';
         const soCustName = (so as any).custName || (so as any).CustName || '';
         const soCreditDays = (so as any).creditDays ?? (so as any).CreditDays ?? 0;
         setTruckPlate((so as any).truckPlate || (so as any).TruckPlate || '');
@@ -307,8 +313,6 @@ export function CreateSODialog({
         setTranspId((so as any).transpId || (so as any).TranspId || '');
         setSalesUserId((so as any).salesUserId || (so as any).salesUserID || (so as any).SalesUserId || (so as any).SalesUserID || '');
         setDeliveryDate(so.deliveryDate ? so.deliveryDate.split('T')[0] : '');
-        const rawNotified = (so as any).notifiedAt || (so as any).requestedAt || (so as any).RequestedAt;
-        setNotifiedAt(rawNotified ? String(rawNotified).slice(0, 10) : '');
         setIsOwnTruck(!!(so as any).isOwnTruck);
         setNoTruckRequired(!!(so as any).noTruckRequired);
         setPSling(!!(so as any).pSling);
@@ -333,6 +337,7 @@ export function CreateSODialog({
           wfRef: (so as any).wfRef || (so as any).WfRef || '',
           creditDays: soCreditDays,
           custId: soCustId,
+          custCode: soCustCode,
           custName: soCustName,
           lines: (so.lines || []).map((l: any, i: number) => ({
             ...l,
@@ -364,7 +369,7 @@ export function CreateSODialog({
       setBills([{ id: 'bill-1', soPrefix: 'I', lines: [], remark: '', creditDays: 0, isControlTicket: false, pSling: false }]);
       setActiveBillId('bill-1');
       setTruckPlate(''); setTruckTypeId(activeTrip?.truckTypeId || ''); setTranspId(''); setSalesUserId('');
-      setNotifiedAt(''); setIsOwnTruck(false); 
+      setIsOwnTruck(false); 
       setNoTruckRequired(activeTrip?.isControlTicket ? true : false); 
       setPSling(false);
       setLoadInOrder(activeTrip?.loadInOrder ? true : false);
@@ -374,8 +379,9 @@ export function CreateSODialog({
       const local = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
       
       if (activeTrip) {
-        setTruckPlate(activeTrip.truckPlate || '');
-        setDeliveryDate(activeTrip.deliveryDate || local.toISOString().slice(0, 10));
+        const cleanActivePlate = ['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ'].includes(activeTrip.truckPlate || '') ? '' : (activeTrip.truckPlate || '');
+        setTruckPlate(cleanActivePlate);
+        setDeliveryDate(local.toISOString().slice(0, 10));
       } else {
         setDeliveryDate(local.toISOString().slice(0, 10));
         setTruckPlates([]);
@@ -403,18 +409,47 @@ export function CreateSODialog({
     return (matching || activeBooks[0]).Id;
   }, [priceBooks, deliveryDate]);
 
-  // Load PriceBooks and giveaway policy setting once on open
+  // Load PriceBooks, policy settings, and existing trip customers (for multi-customer detection) once on open
   useEffect(() => {
     if (!isOpen) return;
+    setTripExistingOrders([]);
+    setShowMultiCustAlertDetail(false);
     fetchPriceBooks().then(setPriceBooks).catch(console.error);
-    apiFetch<{ settings?: Record<string, any> }>('/master/system-settings')
+    apiFetch<{ raw?: Record<string, any>; settings?: Record<string, any> }>('/master/system-settings')
       .then(res => {
         if (res?.settings && res.settings.GIVEAWAY_ALLOW_NEGATIVE_QUOTA !== undefined) {
           setAllowNegativeGiveaway(Boolean(res.settings.GIVEAWAY_ALLOW_NEGATIVE_QUOTA));
         }
+        const rawMin = res?.raw?.TRIP_MULTI_CUST_APPROVAL_MIN_CUSTOMERS ?? res?.settings?.TRIP_MULTI_CUST_APPROVAL_MIN_CUSTOMERS;
+        const parsedMin = parseInt(String(rawMin ?? '2'), 10);
+        if (Number.isInteger(parsedMin) && parsedMin >= 2) setMinCustThreshold(parsedMin);
       })
       .catch(() => {});
-  }, [isOpen]);
+    const tripIdForLoad = (activeTrip as any)?.tripId;
+    if (tripIdForLoad && Number(tripIdForLoad) > 0) {
+      fetchTrip(Number(tripIdForLoad))
+        .then(res => {
+          setTripExistingOrders(
+            (res.orders || [])
+              .filter((o: any) => !editSoId || String(o.id) !== String(editSoId))
+              .map((o: any) => ({
+                id: o.id,
+                custId: o.custId != null ? String(o.custId) : undefined,
+                custCode: o.custCode || undefined,
+                custName: o.custName || undefined,
+              }))
+          );
+          if (res.transRegistration && !editSoId) {
+            const srvPlate = ['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ'].includes(res.transRegistration) ? '' : res.transRegistration;
+            if (srvPlate) setTruckPlate(prev => prev || srvPlate);
+          }
+          if ((res as any).truckTypeId && !editSoId) {
+            setTruckTypeId(prev => prev || String((res as any).truckTypeId));
+          }
+        })
+        .catch(() => setTripExistingOrders([]));
+    }
+  }, [isOpen, activeTrip, editSoId]);
 
   const activeBill = bills.find(b => b.id === activeBillId) || bills[0];
   const currentBillCustId = activeBill?.custId || '';
@@ -1005,11 +1040,30 @@ export function CreateSODialog({
     return requested > available ? { requested, available, short: Number((requested - available).toFixed(3)) } : null;
   };
 
+  const multiCustSummary = useMemo(() => {
+    const byCust = new Map<string, { code: string; name: string }>();
+    const addMember = (custId?: string, custCode?: string, custName?: string) => {
+      if (!custId) return;
+      const found = customers.find(c => String(c.CustID) === String(custId));
+      const code = custCode || found?.CustCode || custId;
+      const name = custName || found?.CustName || custId;
+      const key = getCustomerGroupKey({ custId, custCode: code, custName: name });
+      if (key && !byCust.has(key)) byCust.set(key, { code, name });
+    };
+    for (const o of tripExistingOrders) addMember(o.custId, o.custCode, o.custName);
+    for (const b of bills) addMember(b.custId, b.custCode, b.custName);
+    const list = Array.from(byCust.values());
+    return {
+      count: list.length,
+      requiresApproval: list.length >= minCustThreshold,
+      customers: list,
+    };
+  }, [tripExistingOrders, bills, customers, minCustThreshold]);
+
   const totalTons = bills.reduce((s, b) => s + b.lines.reduce((ls, l) => ls + (l.isGiveaway ? 0 : (Number(l.qtyTon) || 0)), 0), 0);
   const totalRebateDiscount = 0;
   // เลขตั๋วที่ถูกเบิกจริงในบิลทั้งหมด — ใช้เป็น placeholder ให้ผู้ใช้เห็นว่าถ้าเว้นว่างจะได้อะไร
   const totalPayable = bills.reduce((s, b) => s + b.lines.reduce((ls, l) => ls + (l.isControlTicketDrawn ? 0 : (Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0)), 0), 0);
-  const totalOffset = bills.reduce((s, b) => s + b.lines.reduce((ls, l) => ls + (l.isControlTicketDrawn ? (Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0) : 0), 0), 0);
   const totalCartItems = bills.reduce((s, b) => s + b.lines.length, 0);
 
   async function handleSubmit() {
@@ -1021,11 +1075,6 @@ export function CreateSODialog({
     }
     const hasInvalidCust = bills.some(b => !b.custId);
     if (hasInvalidCust) { setError('กรุณาเลือกลูกค้าให้ครบถ้วนทุกบิล'); return; }
-
-    if (notifiedAt && notifiedAt.slice(0, 10) < bangkokDate()) {
-      setError('วันที่นัดรับ ห้ามระบุวันในอดีต');
-      return;
-    }
 
     const allControlTicketBills = bills.every(b => b.isControlTicket || b.soPrefix === 'AI');
     const cleanedTruckPlate = truckPlate.trim();
@@ -1125,6 +1174,8 @@ export function CreateSODialog({
 
     setError(''); setSubmitting(true);
     try {
+      let createdTripId: number | undefined = (activeTrip as any)?.tripId ? Number((activeTrip as any).tripId) : undefined;
+      let createdSoIds: (string | number)[] = [];
       if (editSoId) {
         // EditSODialog — การแก้ไขบิลทำผ่าน SO state machine (cancel + create ใหม่)
         const b = bills[0];
@@ -1141,8 +1192,7 @@ export function CreateSODialog({
           // เว้นว่างได้ — ฝั่ง WINSpeed จะรวบเลขจากบรรทัดที่เบิกมาแทน
           controlTicketNo: controlTicketNo.trim() || undefined,
           deliveryDate: deliveryDate || undefined,
-          notifiedAt: notifiedAt || undefined,
-          requestedAt: notifiedAt || undefined,
+          truckTypeId: truckTypeId || undefined,
           isOwnTruck,
           noTruckRequired: Boolean(noTruckRequired),
           pSling: Boolean(b.pSling ?? pSling),
@@ -1172,6 +1222,7 @@ export function CreateSODialog({
         };
         const res = await updateSO(editSoId, payload);
         setIsSaveCommitted(true);
+        createdSoIds = [(res as any)?.id || editSoId];
         // both notices when both apply: a price awaiting the manager does not hide the voided WinSpeed approval
         const notes = [res.needsApproval ? `⚠ มีรายการราคาที่ต้องอนุมัติ (ไม่พบราคาประกาศหรือราคาต่ำกว่าประกาศ)\nต้องการอนุมัติจาก ผจก. ก่อน confirm` : '✓ แก้ไขบิลสำเร็จ'];
         if (res.winspeedReapprovalRequired) notes.push(`มีการเปลี่ยนสินค้า/จำนวน/ราคา — ใบอนุมัติเดิมใน WinSpeed${res.voidedApproval && res.voidedApproval !== '-' ? ` (${res.voidedApproval})` : ''} ถูกยกเลิก ต้องอนุมัติใบสั่งจองใน WinSpeed ใหม่ก่อนส่งของ`);
@@ -1192,12 +1243,11 @@ export function CreateSODialog({
             custName: billCustName,
             tripId: (activeTrip as any)?.tripId ? Number((activeTrip as any).tripId) : undefined,
             truckPlate: b.isControlTicket ? 'ตั๋วคุม' : (truckPlate || undefined),
+            truckTypeId: truckTypeId || undefined,
             isControlTicket: Boolean(b.isControlTicket),
             // เว้นว่างได้ — ฝั่ง WINSpeed จะรวบเลขจากบรรทัดที่เบิกมาแทน
             controlTicketNo: controlTicketNo.trim() || undefined,
             deliveryDate: deliveryDate || undefined,
-            notifiedAt: notifiedAt || undefined,
-            requestedAt: notifiedAt || undefined,
             isOwnTruck,
             noTruckRequired: Boolean(noTruckRequired),
             pSling: Boolean(b.pSling),
@@ -1233,16 +1283,20 @@ export function CreateSODialog({
         const anyBillPSling = bills.some(b => Boolean(b.pSling));
         // One server transaction creates the trip, all bills and their audit.
         // A retry after a known validation failure cannot leave unlinked bills.
-        const savePayload=payload.map((order,i)=>i===0?{...order,createRequestId,...(!(activeTrip as any)?.tripId?{tripSetup:{transRegistration:cleanPlate,deliveryDate:deliveryDate||undefined,truckTypeId:truckTypeId||undefined}}:{})}:order);
+        const savePayload=payload.map((order,i)=>i===0?{...order,createRequestId,...(!(activeTrip as any)?.tripId?{tripSetup:{transRegistration:cleanPlate,truckTypeId:truckTypeId||undefined}}:{})}:order);
         const res = await createSO(savePayload);
         setIsSaveCommitted(true);
+        createdSoIds = Array.isArray((res as any)?.ids)
+          ? (res as any).ids
+          : ((res as any)?.id ? [(res as any).id] : []);
         if (res.trip) {
+            createdTripId = res.trip.tripId;
             useTripStore.getState().setTrip({
               tripId: res.trip.tripId,
               tripCode: res.trip.tripCode,
               truckPlate: allControlTicket ? 'ตั๋วคุม' : (cleanPlate || undefined),
               truckTypeId: res.trip.truckTypeId || undefined,
-              deliveryDate: deliveryDate || '',
+              deliveryDate: '',
               isControlTicket: allControlTicket,
               pSling: anyBillPSling,
               loadInOrder,
@@ -1262,8 +1316,11 @@ export function CreateSODialog({
         await appAlert(notes.join('\n\n'), (res.needsApproval || serverWarnings.length > 0) ? 'info' : 'success');
       }
       releaseDraftGuard();
-      onCreated?.();
-      onClose();
+      if (onCreated) {
+        onCreated({ tripId: createdTripId, soIds: createdSoIds });
+      } else {
+        onClose();
+      }
     } catch (e: unknown) {
       setError((e as Error).message || 'เกิดข้อผิดพลาด');
     } finally {
@@ -1315,8 +1372,8 @@ export function CreateSODialog({
     if (serverAlreadyBound) {
       setIsSaveCommitted(true);
       await appAlert('ใบสั่งขายได้รับการบันทึกบนเซิร์ฟเวอร์เรียบร้อยแล้ว (ตรวจพบรายการผูกกับใบสั่งขายสำเร็จ)', 'info');
-      onCreated?.();
-      onClose();
+      if (onCreated) onCreated();
+      else onClose();
       return;
     }
 
@@ -1344,120 +1401,137 @@ export function CreateSODialog({
   return (
     <>
       <div inert={submitting} aria-busy={submitting} className="flex-1 flex flex-col h-full bg-white relative w-full overflow-hidden max-w-full" data-testid="create-so-dialog">
-        <div className="flex items-center justify-between px-4 py-2 sm:px-6 sm:py-3 border-b border-gray-100 bg-[#0C447C] text-white shrink-0">
-          <div>
-            <h2 className="text-base sm:text-xl font-bold flex items-center gap-2"><Truck size={20} className="sm:w-6 sm:h-6"/> {(activeTrip && !editSoId) ? 'เพิ่มบิลในทริป' : 'บิล'}</h2>
-            <p className="hidden sm:block text-xs text-blue-200 mt-1">{`ทะเบียนรถปัจจุบัน: ${truckPlate || 'ยังไม่ได้เลือกรถ'} | ชนิดรถ: ${selectedTruckType ? selectedTruckType.Name : 'ยังไม่ระบุ (รอคลังสินค้ายืนยัน)'} | วันที่: ${deliveryDate ? formatThaiDate(deliveryDate) : '-'} | จำนวน ${bills.length} บิล`}</p>
+        <div className="flex items-center justify-between px-4 py-1.5 border-b border-gray-100 bg-[#0C447C] text-white shrink-0">
+          <div className="flex items-center gap-3 min-w-0 flex-wrap">
+            <h2 className="text-sm sm:text-base font-bold flex items-center gap-1.5 shrink-0"><Truck size={18}/> {(activeTrip && !editSoId) ? 'เพิ่มบิลในทริป' : 'บิล'}</h2>
+            <p className="hidden sm:block text-[11px] text-blue-200 truncate">{`ทะเบียนรถปัจจุบัน: ${truckPlate || 'ยังไม่ได้เลือกรถ'} | ชนิดรถ: ${selectedTruckType ? selectedTruckType.Name : 'ยังไม่ระบุ (รอคลังสินค้ายืนยัน)'} | วันที่: ${deliveryDate ? formatThaiDate(deliveryDate) : '-'} | จำนวน ${bills.length} บิล`}</p>
           </div>
-          <button onClick={handleCloseModal} data-testid="btn-close-dialog" className="text-white/80 hover:text-white rounded-full p-1.5 sm:p-2 hover:bg-white/10">
-            <X size={20} />
+          <button onClick={handleCloseModal} data-testid="btn-close-dialog" className="text-white/80 hover:text-white rounded-full p-1 hover:bg-white/10">
+            <X size={18} />
           </button>
         </div>
 
-        {/* TRUCK INFO BAR — shared across all bills */}
+        {/* TRUCK INFO BAR — compact single-row bar shared across all bills */}
         <div className="bg-white border-b border-gray-200 shrink-0 flex flex-col">
           <div 
-            className="flex items-center justify-between px-4 sm:px-6 py-1.5 bg-gray-50 border-b border-gray-100 cursor-pointer lg:hidden"
+            className="flex items-center justify-between px-4 py-1 bg-gray-50 border-b border-gray-100 cursor-pointer lg:hidden"
             onClick={() => setIsTruckInfoCollapsed(!isTruckInfoCollapsed)}
           >
             <div className="flex items-center gap-2">
-              <Truck size={14} className="text-gray-500" />
+              <Truck size={13} className="text-gray-500" />
               <span className="text-xs font-bold text-gray-700">
                 เที่ยวรถ {truckPlate ? `[${truckPlate}]` : '[ยังไม่ได้เลือกรถ]'} ({bills.length} บิล)
               </span>
             </div>
-            {isTruckInfoCollapsed ? <ChevronDown size={16} className="text-gray-400" /> : <ChevronUp size={16} className="text-gray-400" />}
+            {isTruckInfoCollapsed ? <ChevronDown size={15} className="text-gray-400" /> : <ChevronUp size={15} className="text-gray-400" />}
           </div>
           
-          <div className={`px-4 sm:px-6 py-3 transition-all overflow-hidden bg-gray-50/50 ${isTruckInfoCollapsed ? 'hidden lg:block' : 'block'}`}>
-            <div className="flex flex-col xl:flex-row gap-6">
-              {/* SECTION 1: Document & Schedule Info */}
-              <div className="flex-1 bg-white p-4 rounded-xl border border-blue-100 shadow-sm relative">
-                <div className="absolute -top-3 left-4 bg-blue-50 text-blue-700 px-2 py-0.5 rounded text-[10px] font-bold border border-blue-200">
-                  ข้อมูลเอกสาร & การนัดหมาย
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-2">
-                  {userRole === 'ADMIN' && (
-                    <div className="min-w-[180px]">
-                      <label className="text-[10px] font-bold text-amber-700 block mb-1">ทำรายการแทน (Admin)</label>
-                      <select value={salesUserId} onChange={e => setSalesUserId(e.target.value)}
-                        className="w-full border border-amber-200 rounded-lg px-2 py-1.5 text-sm bg-amber-50 text-amber-900 focus:ring-amber-500 focus:outline-none">
-                        <option value="">-- เป็นตัวเอง --</option>
-                        {salesUsers.map(u => <option key={u.Id} value={u.Id}>{u.DisplayName} ({u.Username})</option>)}
-                      </select>
-                    </div>
-                  )}
-                  <div className="min-w-[150px]">
-                    <label className="text-[10px] font-bold text-gray-700 block mb-1">วันที่เอกสาร</label>
-                    <ThaiDatePicker value={deliveryDate} onChange={setDeliveryDate} className="w-full text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-[#0C447C] bg-gray-50 focus:bg-white" />
+          <div className={`px-3 sm:px-4 py-1.5 transition-all overflow-hidden bg-gray-50/70 ${isTruckInfoCollapsed ? 'hidden lg:block' : 'block'}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* Left: Document & Schedule Info */}
+              <div className="flex flex-wrap items-center gap-2 bg-white px-2.5 py-1 rounded-lg border border-blue-100 shadow-2xs">
+                {userRole === 'ADMIN' && (
+                  <div className="flex items-center gap-1.5">
+                    <label className="text-[10px] font-bold text-amber-700 whitespace-nowrap">ทำรายการแทน:</label>
+                    <select value={salesUserId} onChange={e => setSalesUserId(e.target.value)}
+                      className="border border-amber-200 rounded px-1.5 py-0.5 text-xs bg-amber-50 text-amber-900 focus:ring-amber-500 focus:outline-none">
+                      <option value="">-- เป็นตัวเอง --</option>
+                      {salesUsers.map(u => <option key={u.Id} value={u.Id}>{u.DisplayName} ({u.Username})</option>)}
+                    </select>
                   </div>
-                  <div className="min-w-[170px]">
-                    <label className="text-[10px] font-bold text-gray-700 block mb-1"><Calendar size={10} className="inline mr-1 text-gray-400"/>วันที่นัดรับ</label>
-                    <ThaiDatePicker
-                      value={notifiedAt}
-                      onChange={setNotifiedAt}
-                      min={bangkokDate()}
-                      className="w-full text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-[#0C447C] bg-gray-50 focus:bg-white"
-                    />
-                  </div>
+                )}
+                <div className="flex items-center gap-1.5">
+                  <label className="text-[10px] font-bold text-gray-600 whitespace-nowrap">วันที่เอกสาร</label>
+                  <ThaiDatePicker value={deliveryDate} onChange={setDeliveryDate} className="w-[130px] text-xs border border-gray-200 rounded px-2 py-0.5 focus:outline-none focus:ring-1 focus:ring-[#0C447C] bg-gray-50 focus:bg-white" />
                 </div>
               </div>
 
-              {/* SECTION 2: Pre-Sling, Load In Order & Selected Truck Status */}
-              <div className="flex-1 bg-white p-4 rounded-xl border border-gray-200 shadow-sm relative">
-                <div className="absolute -top-3 left-4 bg-gray-100 text-gray-600 px-2 py-0.5 rounded text-[10px] font-bold border border-gray-200">
-                  เงื่อนไขการขึ้นของ & รถขนส่ง (ระบุรถจากปุ่ม "เลือกรถ" ของลูกค้า)
-                </div>
-                <div className="flex flex-col gap-3 mt-2">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-gray-700 bg-gray-50 hover:bg-gray-100 transition-colors border border-gray-200 rounded-lg px-3 py-2 cursor-pointer" title="เงื่อนไข Pre-Sling แยกตามบิลที่กำลังเลือกอยู่">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(activeBill?.pSling)}
-                        onChange={e => {
-                          updateBillInfo(activeBillId, { pSling: e.target.checked });
-                          setPSling(e.target.checked);
-                        }}
-                        className="h-4 w-4 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
-                      />
-                      <span>Pre-Sling (บิลที่ {bills.findIndex(b => b.id === activeBillId) + 1})</span>
-                    </label>
-                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-gray-700 bg-gray-50 hover:bg-gray-100 transition-colors border border-gray-200 rounded-lg px-3 py-2 cursor-pointer" title="เงื่อนไขขึ้นของตามลำดับของรถคันนี้">
-                      <input
-                        type="checkbox"
-                        checked={loadInOrder}
-                        onChange={e => setLoadInOrder(e.target.checked)}
-                        className="h-4 w-4 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
-                      />
-                      <span>ขึ้นของตามลำดับ</span>
-                    </label>
+              {/* Right: Pre-Sling, Load In Order, Multi-Customer Notice & Selected Truck Status */}
+              <div className="flex flex-wrap items-center gap-1.5 bg-white px-2.5 py-1 rounded-lg border border-gray-200 shadow-2xs relative">
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-gray-700 bg-gray-50 hover:bg-gray-100 transition-colors border border-gray-200 rounded px-2 py-1 cursor-pointer" title="เงื่อนไข Pre-Sling แยกตามบิลที่กำลังเลือกอยู่">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(activeBill?.pSling)}
+                    onChange={e => {
+                      updateBillInfo(activeBillId, { pSling: e.target.checked });
+                      setPSling(e.target.checked);
+                    }}
+                    className="h-3.5 w-3.5 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
+                  />
+                  <span>Pre-Sling (บิลที่ {bills.findIndex(b => b.id === activeBillId) + 1})</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-gray-700 bg-gray-50 hover:bg-gray-100 transition-colors border border-gray-200 rounded px-2 py-1 cursor-pointer" title="เงื่อนไขขึ้นของตามลำดับของรถคันนี้">
+                  <input
+                    type="checkbox"
+                    checked={loadInOrder}
+                    onChange={e => setLoadInOrder(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
+                  />
+                  <span>ขึ้นของตามลำดับ</span>
+                </label>
 
-                    <div
-                      data-testid="current-selected-truck-badge"
-                      className={`inline-flex items-center gap-2 text-xs font-bold rounded-lg px-3 py-2 border ${
-                        truckPlate
-                          ? 'bg-blue-50 text-[#0C447C] border-blue-200'
-                          : 'bg-amber-50 text-amber-800 border-amber-200'
-                      }`}
+                <div
+                  data-testid="current-selected-truck-badge"
+                  className={`inline-flex items-center gap-1.5 text-[11px] font-bold rounded px-2 py-1 border ${
+                    truckPlate
+                      ? 'bg-blue-50 text-[#0C447C] border-blue-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  <Truck size={13} className="shrink-0" />
+                  <span>
+                    รถที่เลือกปัจจุบัน:{' '}
+                    <strong>{truckPlate || 'ยังไม่ได้เลือกรถ (กดปุ่ม "เลือกรถ" ที่ชื่อลูกค้า)'}</strong>
+                    {selectedTruckType ? ` · ชนิดรถ: ${selectedTruckType.Name}` : (truckPlate ? ' · ชนิดรถ: ยังไม่ระบุ (รอคลังยืนยัน)' : '')}
+                  </span>
+                </div>
+
+                {multiCustSummary.requiresApproval && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      data-testid="multi-cust-policy-warning-badge"
+                      onClick={() => setShowMultiCustAlertDetail(v => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded px-2 py-1 cursor-pointer transition-colors"
+                      title="คลิกดูรายชื่อลูกค้าในทริปนี้"
                     >
-                      <Truck size={14} className="shrink-0" />
-                      <span>
-                        รถที่เลือกปัจจุบัน:{' '}
-                        <strong>{truckPlate || 'ยังไม่ได้เลือกรถ (กดปุ่ม "เลือกรถ" ที่ชื่อลูกค้า)'}</strong>
-                        {selectedTruckType ? ` · ชนิดรถ: ${selectedTruckType.Name}` : (truckPlate ? ' · ชนิดรถ: ยังไม่ระบุ (รอคลังยืนยัน)' : '')}
-                      </span>
-                    </div>
+                      <Users size={12} className="shrink-0 text-amber-700" />
+                      <span>ลูกค้า {multiCustSummary.count} ราย (ต้องขออนุมัติก่อนยืนยัน)</span>
+                      <Info size={11} className="shrink-0 opacity-75" />
+                    </button>
+                    {showMultiCustAlertDetail && (
+                      <>
+                        <div className="fixed inset-0 z-30" onClick={() => setShowMultiCustAlertDetail(false)} />
+                        <div className="absolute right-0 top-full mt-1 z-40 w-72 rounded-xl border border-amber-200 bg-white p-2.5 shadow-xl text-xs space-y-1.5">
+                          <div className="flex items-center justify-between font-bold text-amber-900 border-b border-amber-100 pb-1">
+                            <span>นโยบายทริปหลายลูกค้า (ตั้งแต่ {minCustThreshold} รายขึ้นไป)</span>
+                            <button type="button" onClick={() => setShowMultiCustAlertDetail(false)} className="text-gray-400 hover:text-gray-600"><X size={13} /></button>
+                          </div>
+                          <p className="text-[11px] text-gray-600">
+                            ทริปนี้มีลูกค้าต่างรายกัน {multiCustSummary.count} ราย ระบบจะกำหนดให้ต้องส่งขออนุมัติทริปหลายลูกค้าในหน้าสรุปเที่ยวรถก่อนจึงจะกดยืนยันสั่งซื้อได้:
+                          </p>
+                          <ul className="space-y-1 max-h-36 overflow-y-auto">
+                            {multiCustSummary.customers.map((c, idx) => (
+                              <li key={idx} className="text-[11px] font-semibold text-[#0C447C] bg-blue-50 px-2 py-0.5 rounded">
+                                [{c.code}] {c.name}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      </>
+                    )}
                   </div>
+                )}
 
-                  {(truckPlate || loadInOrder) && !truckTypeId && (
-                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 bg-amber-50/90 border border-amber-200 rounded-lg px-3 py-1.5">
-                      <AlertTriangle size={13} className="shrink-0 text-amber-600" />
-                      <span>
-                        คำแนะนำ: กรุณาระบุชนิดรถในปุ่ม <strong>"เลือกรถ"</strong> (ถ้าทราบ) เพื่อให้สอดคล้องกับการขึ้นของตามลำดับ — หากไม่ทราบสามารถเว้นว่างไว้เพื่อให้ฝ่ายคลังสินค้ายืนยันได้
-                      </span>
-                    </div>
-                  )}
-                </div>
+                {(truckPlate || loadInOrder) && !truckTypeId && (
+                  <span
+                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5"
+                    title='คำแนะนำ: กรุณาระบุชนิดรถในปุ่ม "เลือกรถ" (ถ้าทราบ) เพื่อให้สอดคล้องกับการขึ้นของตามลำดับ — หากไม่ทราบสามารถเว้นว่างไว้เพื่อให้ฝ่ายคลังสินค้ายืนยันได้'
+                  >
+                    <AlertTriangle size={11} className="shrink-0 text-amber-600" />
+                    <span className="hidden 2xl:inline">แนะนำระบุชนิดรถในปุ่ม "เลือกรถ" (ถ้าทราบ)</span>
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -1523,79 +1597,78 @@ export function CreateSODialog({
             <div className={`lg:col-span-8 flex-col border-r border-gray-200 bg-white flex-1 min-w-0 min-h-0 ${mobileView === 'products' ? 'flex' : 'hidden lg:flex'}`}>
               
               {/* PC Tabs */}
-              <div className="hidden lg:flex items-center px-4 pt-1.5 sm:pt-3 border-b border-gray-200 bg-gray-50 overflow-x-auto scrollbar-hide w-full">
+              <div className="hidden lg:flex items-center px-3 pt-1.5 border-b border-gray-200 bg-gray-50 overflow-x-auto scrollbar-hide w-full shrink-0">
                 {bills.map((b, i) => {
                   const billTotal = b.lines.reduce((s, l) => s + (l.isControlTicketDrawn ? 0 : l.qtyTon * l.pricePerTon), 0);
                   return (
                     <div 
                       key={b.id} 
                       onClick={() => setActiveBillId(b.id)}
-                      className={`flex items-center gap-2 px-3 py-1.5 sm:px-4 sm:py-2 rounded-t-lg border-t border-x cursor-pointer transition-colors whitespace-nowrap ${
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg border-t border-x cursor-pointer transition-colors whitespace-nowrap text-xs ${
                         activeBillId === b.id 
                           ? `bg-white border-gray-200 font-bold border-b-white ${b.soPrefix === 'AI' || b.isControlTicket ? 'text-purple-800' : 'text-[#0C447C]'}` 
                           : `bg-transparent border-transparent ${b.soPrefix === 'AI' || b.isControlTicket ? 'text-purple-500 hover:text-purple-700' : 'text-gray-500 hover:text-gray-800'}`
                       }`}
                       style={{ marginBottom: '-1px' }}
                     >
-                      <FileText size={16} /> 
+                      <FileText size={14} /> 
                       <span>บิลที่ {i+1} {b.wfRef ? `(เลขที่: ${b.wfRef})` : `(${b.soPrefix})`}</span>
-                      {b.isControlTicket && <span className="ml-1 text-[9px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">ตั๋วคุม</span>}
-                      {b.pSling && <span className="ml-1 text-[9px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold">Pre-Sling</span>}
-                      <span className={`ml-1 text-[10px] px-1.5 py-0.5 rounded-full border ${billTotal > 0 ? 'bg-blue-100 text-blue-800 border-blue-200' : 'bg-amber-100 text-amber-800 border-amber-200'}`}>฿{billTotal.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+                      {b.isControlTicket && <span className="ml-0.5 text-[9px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">ตั๋วคุม</span>}
+                      {b.pSling && <span className="ml-0.5 text-[9px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold">Pre-Sling</span>}
+                      <span className={`ml-0.5 text-[10px] px-1.5 py-0.5 rounded-full border ${billTotal > 0 ? 'bg-blue-100 text-blue-800 border-blue-200' : 'bg-amber-100 text-amber-800 border-amber-200'}`}>฿{billTotal.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
                       {!editSoId && bills.length > 1 && (
-                        <X size={14} className="ml-2 text-gray-400 hover:text-red-500" onClick={(e) => { e.stopPropagation(); removeBill(b.id); }} />
+                        <X size={13} className="ml-1 text-gray-400 hover:text-red-500" onClick={(e) => { e.stopPropagation(); removeBill(b.id); }} />
                       )}
                     </div>
                 )})}
                 {!editSoId && (
-                  <button onClick={addNewBill} className="ml-2 px-3 py-2 text-sm text-blue-600 hover:text-blue-800 font-bold flex items-center gap-1">
-                    <Plus size={16} /> เพิ่มบิลในรถคันนี้
+                  <button onClick={addNewBill} className="ml-2 px-2.5 py-1.5 text-xs text-blue-600 hover:text-blue-800 font-bold flex items-center gap-1">
+                    <Plus size={14} /> เพิ่มบิลในรถคันนี้
                   </button>
                 )}
               </div>
 
               {/* Product Picker */}
-              <div className="p-2 sm:p-4 flex flex-col flex-1 overflow-hidden min-h-0">
-                {goodsWarning && <div role="alert" className="mb-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">{goodsWarning}</div>}
-                <div className="flex flex-col sm:flex-row justify-between gap-2 sm:gap-4 mb-2 sm:mb-4">
-                  <div className="flex-1 flex flex-col gap-2">
-                    {/* Search Input */}
-                    <div className="relative">
-                      <input 
-                        type="text" 
-                        placeholder="ค้นหาสินค้า (ชื่อ, รหัส)..." 
-                        value={goodSearch} 
-                        onChange={e => setGoodSearch(e.target.value)}
-                        className="border border-gray-200 rounded-lg pl-8 pr-8 py-1.5 text-sm w-full focus:ring-1 focus:ring-[#0C447C] outline-none"
-                      />
-                      <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
-                      {goodSearch && (
-                        <button 
-                          onClick={() => setGoodSearch('')} 
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 p-0.5"
-                        >
-                          <X size={14} />
-                        </button>
-                      )}
-                    </div>
-                    {/* Category Filter */}
-                    <div className="flex flex-wrap items-center gap-1.5 pb-1">
-                      {categories.map(cat => (
+              <div className="p-2 sm:p-2.5 flex flex-col flex-1 overflow-hidden min-h-0">
+                {goodsWarning && <div role="alert" className="mb-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">{goodsWarning}</div>}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 mb-2 shrink-0">
+                  {/* Search Input */}
+                  <div className="relative sm:w-64 shrink-0">
+                    <input 
+                      type="text" 
+                      placeholder="ค้นหาสินค้า (ชื่อ, รหัส)..." 
+                      value={goodSearch} 
+                      onChange={e => setGoodSearch(e.target.value)}
+                      className="border border-gray-200 rounded-lg pl-7 pr-7 py-1 text-xs w-full focus:ring-1 focus:ring-[#0C447C] outline-none"
+                    />
+                    <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
+                    {goodSearch && (
+                      <button 
+                        onClick={() => setGoodSearch('')} 
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 p-0.5"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+                  {/* Category Filter */}
+                  <div className="flex flex-wrap items-center gap-1 flex-1">
+                    {categories.map(cat => (
                       <button
                         key={cat}
                         onClick={() => { setActiveTab(cat); setCurrentPage(1); }}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap flex items-center gap-1.5 transition-all ${
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap flex items-center gap-1 transition-all ${
                           activeTab === cat 
-                            ? 'bg-[#0C447C] text-white shadow-sm' 
+                            ? 'bg-[#0C447C] text-white shadow-2xs' 
                             : cat === HISTORY_TAB
                             ? 'bg-blue-50 text-[#0C447C] hover:bg-blue-100 border border-blue-200'
                             : 'bg-gray-100 text-gray-500 hover:bg-gray-200'
                         }`}
                       >
-                        {cat === HISTORY_TAB && <Sparkles size={12} className={activeTab === cat ? 'text-amber-300' : 'text-[#0C447C]'} />}
+                        {cat === HISTORY_TAB && <Sparkles size={11} className={activeTab === cat ? 'text-amber-300' : 'text-[#0C447C]'} />}
                         <span>{cat}</span>
                         {cat === HISTORY_TAB && customerTopGoods.length > 0 && (
-                          <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-black ${
+                          <span className={`text-[9px] px-1 py-0.2 rounded-full font-black ${
                             activeTab === cat ? 'bg-white/20 text-white' : 'bg-blue-200 text-[#0C447C]'
                           }`}>
                             {customerTopGoods.length}
@@ -1604,12 +1677,11 @@ export function CreateSODialog({
                       </button>
                     ))}
                   </div>
-                  </div>
                 </div>
 
                 {activeTab === HISTORY_TAB && customerTopGoods.length === 0 && (
-                  <div className="py-12 text-center text-gray-500 bg-white rounded-2xl border border-dashed border-gray-200 p-6 my-2">
-                    <Sparkles size={32} className="mx-auto text-blue-400 mb-2" />
+                  <div className="py-10 text-center text-gray-500 bg-white rounded-2xl border border-dashed border-gray-200 p-5 my-2">
+                    <Sparkles size={28} className="mx-auto text-blue-400 mb-2" />
                     <div className="font-bold text-gray-700 text-sm">
                       {!activeBill?.custId ? 'กรุณาเลือกลูกค้าประจำบิลนี้ก่อน' : 'ไม่พบประวัติการสั่งซื้อของลูกค้ารายนี้'}
                     </div>
@@ -1626,7 +1698,7 @@ export function CreateSODialog({
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 flex-1 content-start overflow-y-auto scrollbar-hide pb-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 flex-1 content-start overflow-y-auto scrollbar-hide pb-1">
                   {paginatedGoods.map(g => {
                     const pObj = priceObj(g.GoodID);
                     const epObj = effectivePriceObj(g.GoodID);
@@ -1643,76 +1715,107 @@ export function CreateSODialog({
                         data-testid={`card-good-${g.GoodID}`}
                         onClick={() => addGoodToActiveBill(g)}
                         disabled={suspended}
-                        className={`text-left p-3 rounded-xl border transition-all ${
+                        className={`text-left p-2 rounded-xl border transition-all flex items-stretch gap-2 min-h-[112px] ${
                           suspended
                             ? 'border-red-200 bg-red-50/70 opacity-60 cursor-not-allowed'
                             : inCart 
-                            ? 'border-blue-300 bg-blue-50' 
+                            ? 'border-blue-300 bg-blue-50 shadow-2xs' 
                             : isGiveaway && (g.RemainingQty || 0) <= 0
                               ? 'border-red-200 bg-red-50 hover:border-red-300 hover:bg-red-100'
                               : 'border-gray-100 bg-gray-50 hover:border-gray-200 hover:bg-white'
                         }`}
                       >
-                        <div className="text-sm font-bold text-[#0C447C] line-clamp-2 leading-tight mb-1 h-10" title={g.GoodName}>{g.GoodName}</div>
-                        {topGoodRank.has(String(g.GoodID)) && (
-                          <div className="inline-flex items-center gap-1 bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded text-[10px] font-bold mb-1">
-                            <Sparkles size={10} className="text-amber-600" />
-                            <span>เคยซื้อ {topGoodRank.get(String(g.GoodID))!.item.TotalQty.toLocaleString()} {isGiveaway ? (g.UnitName || 'ชิ้น') : 'ตัน'} ({topGoodRank.get(String(g.GoodID))!.item.OrderCount} ครั้ง)</span>
+                        {g.ImageUrl && (
+                          <div className="w-[62px] xl:w-[70px] self-stretch rounded-lg bg-white border border-gray-100 flex items-center justify-center p-1 shrink-0 overflow-hidden shadow-2xs">
+                            <img
+                              src={g.ImageUrl}
+                              alt={g.GoodName}
+                              className="w-full h-full max-h-[110px] object-contain"
+                            />
                           </div>
                         )}
-                        {suspended && (
-                          <div className="text-[10px] font-bold text-red-600 mb-0.5">⛔ งดขาย</div>
-                        )}
-                        {discontinuing && !suspended && (
-                          <div className="text-[10px] font-bold text-amber-600 mb-0.5">⚠ กำลังยกเลิก</div>
-                        )}
-                        {(() => {
-                           const atp = atpOfGood(g);
-                           if (!atp || isGiveaway) return null;
-                           if (atp.state === 'UNKNOWN') {
-                             return <div className="text-[9px] text-gray-500 mb-1" title={atp.stateReason || undefined}>❓ สถานะคลังไม่ชัดเจน</div>;
-                           }
-                           if (atp.state === 'FULLY_READY') {
-                             return <div className="text-[9px] text-emerald-600 font-bold mb-1">✅ พร้อมจ่าย {atp.totalAvailable} ตัน</div>;
-                           }
-                           if (atp.state === 'OUT_OF_STOCK') {
-                             return <div className="text-[9px] text-red-600 font-bold mb-1">⛔ ไม่มีของในคลัง</div>;
-                           }
-                           return <div className="text-[9px] text-red-600 font-bold mb-1" title={atp.stateReason || undefined}>⏳ ยอดจองเกินของที่มี (มี {atp.totalOnHand} จอง {atp.unallocatedDemand} ตัน)</div>;
-                        })()}
-                        {!isGiveaway ? (
-                          <>
-                            <div className="space-y-0.5">
-                              <div className="text-[11px] text-gray-600 flex items-center justify-between">
-                                <span>ราคาประกาศ:</span>
-                                <span className="font-bold text-gray-800">
-                                  {epObj?.StandardPrice != null ? `฿${Number(epObj.StandardPrice).toLocaleString()}` : (g.SetPrice || g.GoodPrice1 || g.GoodPrice ? `฿${Number(g.SetPrice || g.GoodPrice1 || g.GoodPrice).toLocaleString()}` : (net > 0 && !isExpired ? `฿${net.toLocaleString()}` : '-'))}
-                                </span>
+                        <div className="min-w-0 flex-1 flex flex-col justify-between py-0.5">
+                          <div>
+                            <div className="text-xs sm:text-[13px] font-bold text-[#0C447C] line-clamp-2 leading-snug mb-1" title={g.GoodName}>{g.GoodName}</div>
+                            <div className="flex flex-wrap items-center gap-1 mb-1">
+                              {suspended && (
+                                <span className="text-[10px] font-bold text-red-600 bg-red-100 px-1.5 py-0.2 rounded">⛔ งดขาย</span>
+                              )}
+                              {discontinuing && !suspended && (
+                                <span className="text-[10px] font-bold text-amber-700 bg-amber-100 px-1.5 py-0.2 rounded">⚠ กำลังยกเลิก</span>
+                              )}
+                              {(() => {
+                                 const atp = atpOfGood(g);
+                                 if (!atp || isGiveaway) return null;
+                                 if (atp.state === 'UNKNOWN') {
+                                   return <span className="text-[10px] text-gray-500" title={atp.stateReason || undefined}>❓ คลังไม่ชัดเจน</span>;
+                                 }
+                                 if (atp.state === 'FULLY_READY') {
+                                   return <span className="text-[10px] text-emerald-600 font-bold">✅ พร้อมจ่าย {atp.totalAvailable} ตัน</span>;
+                                 }
+                                 if (atp.state === 'OUT_OF_STOCK') {
+                                   return <span className="text-[10px] text-red-600 font-bold">⛔ ไม่มีของในคลัง</span>;
+                                 }
+                                 return (
+                                   <span
+                                     className="text-[10px] text-red-600 font-bold truncate"
+                                     title={`ยอดจองเกินของที่มี (มี ${atp.totalOnHand} ตัน / จอง ${atp.unallocatedDemand} ตัน)${atp.stateReason ? ` · ${atp.stateReason}` : ''}`}
+                                   >
+                                     ⏳ จองเกิน (มี {atp.totalOnHand} / จอง {atp.unallocatedDemand}t)
+                                   </span>
+                                 );
+                              })()}
+                            </div>
+                            {topGoodRank.has(String(g.GoodID)) && (
+                              <div className="inline-flex items-center gap-1 bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.2 rounded text-[9px] font-bold mb-1">
+                                <Sparkles size={9} className="text-amber-600 shrink-0" />
+                                <span className="truncate">เคยซื้อ {topGoodRank.get(String(g.GoodID))!.item.TotalQty.toLocaleString()} {isGiveaway ? (g.UnitName || 'ชิ้น') : 't'} ({topGoodRank.get(String(g.GoodID))!.item.OrderCount} ครั้ง)</span>
                               </div>
-                              {canSeeRebate && <div className="text-[11px] flex items-center justify-between">
-                                <span className="text-gray-500">ราคา NET:</span>
-                                {net > 0 && !isExpired ? (
-                                  <span className="font-bold text-[#0C447C]">
-                                    ฿{net.toLocaleString()}
-                                    {bestP.source === 'special' && <span className="ml-1 text-[8px] px-1 py-0.2 rounded bg-purple-100 text-purple-700">พิเศษ</span>}
-                                  </span>
-                                ) : (
-                                  <span className="text-[10px] text-amber-600 font-medium">
-                                    - (ไม่เกิดรีเบท)
-                                  </span>
-                                )}
-                              </div>}
+                            )}
+                          </div>
+
+                          {!isGiveaway ? (() => {
+                            const announcedPrice = epObj?.StandardPrice != null
+                              ? Number(epObj.StandardPrice)
+                              : Number(g.SetPrice || g.GoodPrice1 || g.GoodPrice || 0);
+                            const effectiveNet = net > 0 && !isExpired ? Number(net) : 0;
+                            const primaryPrice = (bestP.source === 'special' && effectiveNet > 0)
+                              ? effectiveNet
+                              : (announcedPrice > 0 ? announcedPrice : effectiveNet);
+                            return (
+                              <div>
+                                <div className="flex items-baseline gap-1.5 flex-wrap">
+                                  {primaryPrice > 0 ? (
+                                    <>
+                                      <span className="text-base sm:text-lg font-black text-[#0C447C] leading-none">
+                                        ฿{primaryPrice.toLocaleString()}
+                                      </span>
+                                      <span className="text-[10px] text-gray-500 font-semibold">/ตัน</span>
+                                      {bestP.source === 'special' && effectiveNet > 0 && (
+                                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-purple-100 text-purple-700 font-bold">พิเศษ</span>
+                                      )}
+                                      {announcedPrice > 0 && effectiveNet > 0 && announcedPrice !== effectiveNet && (
+                                        <span className="text-[10px] text-gray-400 line-through">
+                                          ฿{announcedPrice.toLocaleString()}
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <span className="text-sm font-bold text-gray-400">-</span>
+                                  )}
+                                </div>
+                                <div className="text-[9px] text-gray-400 mt-0.5">{g.BagPerTon} กระสอบ/ตัน · {g.WeightKgPerBag}kg</div>
+                              </div>
+                            );
+                          })() : (
+                            <div>
+                              <div className={`text-[11px] font-bold ${(g.RemainingQty || 0) > 0 ? 'text-emerald-600' : 'text-red-500'}`}>
+                                โควต้าคงเหลือ: {(g.RemainingQty || 0).toLocaleString()} {g.UnitName || 'ชิ้น'}
+                              </div>
+                              <div className="text-[9px] text-gray-400 mt-0.5">หน่วยนับ: {g.UnitName || 'ชิ้น'}</div>
                             </div>
-                            <div className="text-[9px] text-gray-300 mt-1">{g.BagPerTon} กระสอบ/ตัน · {g.WeightKgPerBag}kg</div>
-                          </>
-                        ) : (
-                          <>
-                            <div className={`text-[11px] font-bold ${(g.RemainingQty || 0) > 0 ? 'text-emerald-600' : 'text-red-500'}`}>
-                              โควต้าคงเหลือ: {(g.RemainingQty || 0).toLocaleString()} {g.UnitName || 'ชิ้น'}
-                            </div>
-                            <div className="text-[9px] text-gray-300 mt-0.5">หน่วยนับ: {g.UnitName || 'ชิ้น'}</div>
-                          </>
-                        )}
+                          )}
+                        </div>
                       </button>
                     );
                   })}
@@ -1720,7 +1823,7 @@ export function CreateSODialog({
 
                 {/* Pagination */}
                 {totalPages > 1 && (
-                  <div className="mt-2 sm:mt-4 pt-2 sm:pt-3 border-t border-gray-100">
+                  <div className="mt-1.5 pt-1.5 border-t border-gray-100 shrink-0">
                     <Pagination
                       compact
                       page={currentPage}
@@ -1733,17 +1836,17 @@ export function CreateSODialog({
               </div>
             </div>
 
-            {/* RIGHT PANEL: Active Bill Lines */}
-            <div className={`lg:col-span-4 p-4 flex-col gap-4 overflow-y-auto bg-[#f9fafb] ${mobileView === 'cart' ? 'flex' : 'hidden lg:flex'}`}>
+            {/* RIGHT PANEL: Active Bill Lines (Compact View — shows 5+ items) */}
+            <div className={`lg:col-span-4 p-2 flex-col overflow-hidden bg-[#f9fafb] min-h-0 ${mobileView === 'cart' ? 'flex' : 'hidden lg:flex'}`}>
 
               {/* Active Bill Config */}
-              <div className="bg-white p-4 rounded-xl border border-blue-200 shadow-sm border-t-4 border-t-[#0C447C] flex flex-col flex-1 min-h-[300px]">
-                <div className="flex flex-col gap-2.5 mb-3 pb-3 border-b border-gray-100">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-bold text-[#0C447C] text-sm">
+              <div className="bg-white p-2.5 rounded-xl border border-blue-200 shadow-sm border-t-4 border-t-[#0C447C] flex flex-col flex-1 min-h-0 overflow-hidden">
+                <div className="flex flex-col gap-1.5 mb-2 pb-2 border-b border-gray-100 shrink-0">
+                  <div className="flex items-center justify-between gap-1 flex-wrap">
+                    <h3 className="font-bold text-[#0C447C] text-xs sm:text-sm truncate">
                       รายการในบิล {activeBill?.wfRef ? `(เลขที่: ${activeBill?.wfRef})` : activeBill?.soPrefix}
                     </h3>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <button
                         type="button"
                         onClick={() => {
@@ -1753,11 +1856,11 @@ export function CreateSODialog({
                           }
                           setIsCouponPickerOpen(true);
                         }}
-                        className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-bold text-[#0C447C] hover:bg-blue-100 transition-colors shadow-sm"
+                        className="flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-[#0C447C] hover:bg-blue-100 transition-colors"
                         data-testid="btn-open-coupon-picker"
                         title="เลือกใช้ตั๋วปุ๋ยที่มีสิทธิ์สำหรับลูกค้ารายนี้"
                       >
-                        <Ticket size={14} className="text-blue-600" />
+                        <Ticket size={12} className="text-blue-600" />
                         <span>ใช้ตั๋วปุ๋ย</span>
                       </button>
                       {rebatePoolOn && can('rebate.ticket-redeem') && !editingNative && (
@@ -1767,11 +1870,11 @@ export function CreateSODialog({
                             if (!activeBill?.custId) { setError('กรุณาเลือกลูกค้าประจำบิลนี้ก่อนใช้ตั๋ว Rebate'); return; }
                             setIsRebateTicketPickerOpen(true);
                           }}
-                          className="flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-800 hover:bg-emerald-100 transition-colors shadow-sm"
+                          className="flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 transition-colors"
                           data-testid="btn-open-rebate-ticket-picker"
                           title="ใช้ตั๋ว Rebate ของลูกค้ารายนี้เป็นบรรทัดสินค้าราคา 0"
                         >
-                          <Ticket size={14} className="text-emerald-600" />
+                          <Ticket size={12} className="text-emerald-600" />
                           <span>ใช้ตั๋ว Rebate</span>
                         </button>
                       )}
@@ -1780,76 +1883,77 @@ export function CreateSODialog({
                         <select 
                           value={activeBill?.soPrefix} 
                           onChange={e => updateBillInfo(activeBillId, { soPrefix: e.target.value as SOPrefix })}
-                          className="border border-gray-200 rounded text-xs px-2 py-1 font-bold bg-gray-50"
+                          className="border border-gray-200 rounded text-[11px] px-1.5 py-0.5 font-bold bg-gray-50"
                         >
                           <option value="I">I - บัญชี 1</option>
                           <option value="K">K - บัญชี 2</option>
                         </select>
                       </div>
                       {can('so.control-ticket') && (
-                        <label className="flex items-center gap-1.5 text-[10px] text-gray-500 font-bold cursor-pointer hover:text-amber-600 transition-colors ml-1" title="ติ๊กเพื่อระบุว่าบิลนี้เป็นตั๋วคุม (ไม่ต้องใช้ทะเบียนรถ)">
-                          <input type="checkbox" checked={!!activeBill?.isControlTicket} onChange={e => updateBillInfo(activeBillId, { isControlTicket: e.target.checked })} className="w-3.5 h-3.5 accent-amber-500" />
+                        <label className="flex items-center gap-1 text-[10px] text-gray-500 font-bold cursor-pointer hover:text-amber-600 transition-colors" title="ติ๊กเพื่อระบุว่าบิลนี้เป็นตั๋วคุม (ไม่ต้องใช้ทะเบียนรถ)">
+                          <input type="checkbox" checked={!!activeBill?.isControlTicket} onChange={e => updateBillInfo(activeBillId, { isControlTicket: e.target.checked })} className="w-3 h-3 accent-amber-500" />
                           เป็นตั๋วคุม
                         </label>
                       )}
                     </div>
                   </div>
 
-                  {/* Customer and Credit for this Bill */}
-                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-blue-50/50 p-2 rounded-lg border border-blue-100">
-                    <div className="flex-1 relative">
-                      <div className="flex items-center justify-between text-[10px] font-bold text-gray-600 mb-0.5">
-                        <span>ลูกค้าประจำบิลนี้ <span className="text-red-500">*</span></span>
-                        {activeBill?.custId && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              updateBillInfo(activeBillId, { custId: undefined, custName: undefined });
-                              setBillCustSearch('');
-                              setIsBillCustOpen(true);
-                            }}
-                            className="text-[10px] text-blue-600 hover:text-red-600 underline"
-                          >
-                            เปลี่ยนลูกค้า
-                          </button>
-                        )}
-                      </div>
-                      {activeBill?.custId ? (
-                        <div className="flex items-center justify-between bg-white border border-blue-200 rounded-lg px-2.5 py-1 text-xs text-[#0C447C] font-semibold gap-2">
-                          <span className="truncate">
-                            [{activeBill.custId}] {activeBill.custName || customers.find(c => c.CustID === activeBill.custId)?.CustName || activeBill.custId}
+                  {/* Customer and Credit for this Bill — Compact 1-Row */}
+                  <div className="flex items-center gap-1.5 bg-blue-50/50 px-2 py-1 rounded-lg border border-blue-100">
+                    <div className="flex-1 min-w-0 relative">
+                      {activeBill?.custId ? (() => {
+                        const matchedCust = customers.find(c => String(c.CustID) === String(activeBill.custId));
+                        const displayCustCode = activeBill.custCode || matchedCust?.CustCode || activeBill.custId;
+                        const displayCustName = activeBill.custName || matchedCust?.CustName || activeBill.custId;
+                        return (
+                        <div className="flex items-center justify-between bg-white border border-blue-200 rounded-md px-2 py-0.5 text-xs text-[#0C447C] font-semibold gap-1.5">
+                          <span className="truncate" title={`[${displayCustCode}] ${displayCustName}`}>
+                            [{displayCustCode}] {displayCustName}
                           </span>
-                          <button
-                            type="button"
-                            data-testid="btn-customer-truck-picker"
-                            onClick={() => {
-                              // Open at once: the plate box works while the history loads (it used to wait for it).
-                              setCustomerTrucks([]);
-                              setTruckPickerOpen(true);
-                              setLoadingTrucks(true);
-                              fetchTruckPlates(activeBill.custId!)
-                                .then(plates => setCustomerTrucks(plates || []))
-                                .catch(() => setCustomerTrucks([]))
-                                .finally(() => setLoadingTrucks(false));
-                            }}
-                            className={`flex items-center gap-1 px-2 py-0.5 rounded-md font-bold text-[11px] border transition-colors shrink-0 shadow-xs cursor-pointer ${
-                              truckPlate
-                                ? 'bg-blue-100 hover:bg-blue-200 text-[#0C447C] border-blue-300'
-                                : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border-amber-300'
-                            }`}
-                            title="เลือกรถที่ลูกค้ารายนี้เคยใช้ขนส่ง (หรือระบุคันใหม่)"
-                          >
-                            <Truck size={13} className={truckPlate ? 'text-[#0C447C]' : 'text-amber-700'} />
-                            <span>
-                              {truckPlate
-                                ? `เลือกรถ (${truckPlate}${selectedTruckType ? ` · ${selectedTruckType.Name}` : ''})`
-                                : 'เลือกรถ'}
-                            </span>
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateBillInfo(activeBillId, { custId: undefined, custCode: undefined, custName: undefined });
+                                setBillCustSearch('');
+                                setIsBillCustOpen(true);
+                              }}
+                              className="text-[10px] text-blue-600 hover:text-red-600 underline font-normal"
+                            >
+                              เปลี่ยนลูกค้า
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="btn-customer-truck-picker"
+                              onClick={() => {
+                                setCustomerTrucks([]);
+                                setTruckPickerOpen(true);
+                                setLoadingTrucks(true);
+                                fetchTruckPlates(activeBill.custId!)
+                                  .then(plates => setCustomerTrucks(plates || []))
+                                  .catch(() => setCustomerTrucks([]))
+                                  .finally(() => setLoadingTrucks(false));
+                              }}
+                              className={`flex items-center gap-1 px-1.5 py-0.5 rounded font-bold text-[10px] border transition-colors shrink-0 cursor-pointer ${
+                                truckPlate
+                                  ? 'bg-blue-100 hover:bg-blue-200 text-[#0C447C] border-blue-300'
+                                  : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border-amber-300'
+                              }`}
+                              title="เลือกรถที่ลูกค้ารายนี้เคยใช้ขนส่ง (หรือระบุคันใหม่)"
+                            >
+                              <Truck size={11} className={truckPlate ? 'text-[#0C447C]' : 'text-amber-700'} />
+                              <span>
+                                {truckPlate
+                                  ? `เลือกรถ (${truckPlate}${selectedTruckType ? ` · ${selectedTruckType.Name}` : ''})`
+                                  : 'เลือกรถ'}
+                              </span>
+                            </button>
+                          </div>
                         </div>
-                      ) : (
+                        );
+                      })() : (
                         <div className="relative">
-                          <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
+                          <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-400" />
                           <input
                             type="text"
                             value={billCustSearch}
@@ -1858,8 +1962,8 @@ export function CreateSODialog({
                               setIsBillCustOpen(true);
                             }}
                             onFocus={() => setIsBillCustOpen(true)}
-                            placeholder="ค้นหารหัสหรือชื่อลูกค้า..."
-                            className="w-full border border-gray-200 rounded-lg pl-8 pr-3 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-[#0C447C] bg-white"
+                            placeholder="เลือกลูกค้าประจำบิลนี้ * (ค้นหารหัสหรือชื่อ)..."
+                            className="w-full border border-gray-200 rounded-md pl-7 pr-2 py-0.5 text-xs focus:outline-none focus:ring-1 focus:ring-[#0C447C] bg-white"
                           />
                           {isBillCustOpen && (
                             <>
@@ -1875,6 +1979,7 @@ export function CreateSODialog({
                                       onClick={() => {
                                         updateBillInfo(activeBillId, {
                                           custId: c.CustID,
+                                          custCode: c.CustCode,
                                           custName: c.CustName,
                                           creditDays: c.CreditDays !== undefined && c.CreditDays !== null ? c.CreditDays : activeBill?.creditDays
                                         });
@@ -1898,32 +2003,30 @@ export function CreateSODialog({
                       )}
                     </div>
 
-                    <div className="shrink-0 flex flex-col items-end sm:self-end sm:pb-0.5">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[10px] text-gray-600 font-bold whitespace-nowrap">เครดิต(วัน):</span>
-                        <input
-                          type="number"
-                          min="0"
-                          value={activeBill?.creditDays !== undefined ? activeBill.creditDays : ''}
-                          onChange={e => updateBillInfo(activeBillId, { creditDays: e.target.value !== '' ? Math.max(0, Number(e.target.value)) : 0 })}
-                          className={`border rounded text-xs px-2 py-1 font-bold bg-white w-14 text-center focus:ring-1 outline-none ${
-                            activeBill?.creditDays != null && activeBill.creditDays > (creditStatus?.maxPolicyAgingDays ?? 90)
-                              ? 'border-red-500 text-red-700 bg-red-50 focus:ring-red-400'
-                              : 'border-gray-200 focus:ring-[#0C447C]'
-                          }`}
-                          placeholder="0"
-                        />
-                      </div>
+                    <div className="shrink-0 flex items-center gap-1">
+                      <span className="text-[10px] text-gray-600 font-bold whitespace-nowrap">เครดิต(วัน):</span>
+                      <input
+                        type="number"
+                        min="0"
+                        value={activeBill?.creditDays !== undefined ? activeBill.creditDays : ''}
+                        onChange={e => updateBillInfo(activeBillId, { creditDays: e.target.value !== '' ? Math.max(0, Number(e.target.value)) : 0 })}
+                        className={`border rounded text-xs px-1.5 py-0.5 font-bold bg-white w-12 text-center focus:ring-1 outline-none ${
+                          activeBill?.creditDays != null && activeBill.creditDays > (creditStatus?.maxPolicyAgingDays ?? 90)
+                            ? 'border-red-500 text-red-700 bg-red-50 focus:ring-red-400'
+                            : 'border-gray-200 focus:ring-[#0C447C]'
+                        }`}
+                        placeholder="0"
+                      />
                       {activeBill?.creditDays != null && activeBill.creditDays > (creditStatus?.maxPolicyAgingDays ?? 90) && (
-                        <span className="text-[9px] font-bold text-red-600 mt-0.5">
-                          เกินนโยบาย {creditStatus?.maxPolicyAgingDays ?? 90} วัน
+                        <span className="text-[9px] font-bold text-red-600 whitespace-nowrap">
+                          เกิน {creditStatus?.maxPolicyAgingDays ?? 90}d
                         </span>
                       )}
                     </div>
                   </div>
 
                   {canSeeRebate && activeBill?.custId && rebateBalance?.customerId === currentBillCustId && (
-                    <div role="status" className="rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 text-xs text-[#0C447C]">
+                    <div role="status" className="rounded-md border border-blue-100 bg-blue-50 px-2 py-0.5 text-[11px] text-[#0C447C] truncate">
                       {rebateBalance.status === 'loading' && 'กำลังตรวจยอด Rebate ของลูกค้า...'}
                       {rebateBalance.status === 'error' && 'ตรวจยอด Rebate ไม่สำเร็จ กรุณาตรวจสอบอีกครั้งก่อนขอใช้'}
                       {rebateBalance.status === 'ready' && <>
@@ -1934,7 +2037,7 @@ export function CreateSODialog({
                   )}
 
                   {!canSeeRebate && activeBill?.custId && rebateAvailability?.customerId===currentBillCustId && (
-                    <div role="status" className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-[#0C447C]">
+                    <div role="status" className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] text-[#0C447C] truncate">
                       {rebateAvailability.status==='loading'&&'กำลังตรวจสิทธิ์ Rebate ของลูกค้า...'}
                       {rebateAvailability.status==='available'&&'ลูกค้ามี Rebate พร้อมยื่นคำขอใช้ตามสิทธิ์'}
                       {rebateAvailability.status==='none'&&'ไม่มียอด Rebate ที่พร้อมยื่นคำขอในขณะนี้'}
@@ -1946,219 +2049,331 @@ export function CreateSODialog({
                   {activeBill?.custId && (
                     <>
                       <CustomerCreditAlertBanner creditStatus={creditStatus} loading={creditLoading || creditSnapshot.signature !== custCreditSignature} />
-                      {activeCreditFailed && !creditLoading && <div role="alert" className="mt-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-900">ตรวจสอบเครดิตไม่ได้ กรุณาลองใหม่ก่อนบันทึก <button type="button" className="font-bold underline" onClick={() => setCreditRetry(value => value + 1)}>ลองตรวจอีกครั้ง</button></div>}
+                      {activeCreditFailed && !creditLoading && <div role="alert" className="mt-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] text-amber-900">ตรวจสอบเครดิตไม่ได้ กรุณาลองใหม่ก่อนบันทึก <button type="button" className="font-bold underline" onClick={() => setCreditRetry(value => value + 1)}>ลองตรวจอีกครั้ง</button></div>}
                     </>
                   )}
                 </div>
 
                 {activeBill?.lines.length === 0 ? (
                   <div className="flex-1 flex flex-col items-center justify-center text-gray-400">
-                    <Package size={32} className="mb-2 opacity-50"/>
-                    <p className="text-sm">ยังไม่มีสินค้าในบิลนี้</p>
+                    <Package size={28} className="mb-1.5 opacity-50"/>
+                    <p className="text-xs">ยังไม่มีสินค้าในบิลนี้</p>
                   </div>
                 ) : (
-                  <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+                  <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1">
                     {activeBill?.lines.map(l => {
                       const good = goods.find(g => g.GoodID === l.goodId);
-                      const priceBand = getPriceBand(priceLevels[l.tempId], priceStep);
+                      const level = priceLevels[l.tempId];
+                      const priceBand = getPriceBand(level, priceStep);
                       const shortfall = l.isGiveaway ? null : stockShortfall(good);
+                      const isNormalPriced = !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway;
+                      const isBelowThreshold = isNormalPriced && Boolean(belowThresholdMap[l.tempId]);
+                      const isMissingCost = isNormalPriced && Boolean(missingCostMap[l.tempId]);
+                      const hasPriceNotice = isNormalPriced && Boolean(priceBand.label);
+
+                      // Collect all details for the clickable alert icon popover
+                      const alertDetails: { type: 'danger' | 'warn' | 'info'; text: string }[] = [];
+                      if (shortfall) {
+                        alertDetails.push({
+                          type: 'warn',
+                          text: `สต๊อกไม่พอ: ต้องการ ${shortfall.requested} ตัน พร้อมจ่าย ${shortfall.available} ตัน (ขาด ${shortfall.short} ตัน) ยังออกบิลได้ แต่ควรแจ้งคลัง`,
+                        });
+                      }
+                      if (isBelowThreshold) {
+                        alertDetails.push({
+                          type: 'danger',
+                          text: 'ไม่อยู่ในเกณฑ์ที่บริษัทกำหนด กรุณาตรวจสอบและแก้ไขราคา',
+                        });
+                      } else if (hasPriceNotice) {
+                        alertDetails.push({
+                          type: level === 'RED' || level === 'OFF_STEP' ? 'danger' : level === 'YELLOW' || level === 'NONE' ? 'warn' : 'info',
+                          text: `สถานะราคา: ${priceBand.label}`,
+                        });
+                      }
+                      if (isMissingCost) {
+                        alertDetails.push({
+                          type: 'warn',
+                          text: 'ยังตรวจเกณฑ์ราคาของรายการนี้ไม่ได้ สามารถดำเนินการต่อได้',
+                        });
+                      }
+
+                      // Determine concise primary pill label + color
+                      const primaryAlertLabel = isBelowThreshold
+                        ? 'ราคาต่ำกว่าเกณฑ์'
+                        : (level === 'RED' || level === 'OFF_STEP' || level === 'YELLOW' || level === 'NONE')
+                          ? priceBand.shortLabel
+                          : shortfall
+                            ? `สต๊อกขาด ${shortfall.short}t`
+                            : isMissingCost
+                              ? 'รอตรวจเกณฑ์'
+                              : priceBand.shortLabel || 'ข้อมูล';
+                      const hasDangerAlert = alertDetails.some(a => a.type === 'danger');
+                      const hasWarnAlert = alertDetails.some(a => a.type === 'warn');
+                      const isAlertOpen = expandedLineAlertId === l.tempId;
+
                       return (
-                      <div key={l.tempId} data-testid={l.isCouponDrawn ? 'cart-coupon-line' : l.isRebateTicket ? 'cart-rebate-ticket-line' : `cart-line-${l.goodId}`} className={`p-3 rounded-lg border ${l.isControlTicketDrawn ? 'border-amber-200 bg-amber-50' : l.isCouponDrawn ? 'border-blue-200 bg-blue-50/70' : l.isRebateTicket ? 'border-emerald-200 bg-emerald-50/70' : 'border-gray-100 bg-white'}`}>
-                        <div className="flex justify-between items-start mb-2">
-                          <div>
-                            <div className="text-xs font-bold text-gray-800 line-clamp-2">{l.goodName}</div>
+                      <div key={l.tempId} data-testid={l.isCouponDrawn ? 'cart-coupon-line' : l.isRebateTicket ? 'cart-rebate-ticket-line' : `cart-line-${l.goodId}`} className={`p-2 rounded-xl border transition-colors ${l.isControlTicketDrawn ? 'border-amber-200 bg-amber-50' : l.isCouponDrawn ? 'border-blue-200 bg-blue-50/70' : l.isRebateTicket ? 'border-emerald-200 bg-emerald-50/70' : 'border-gray-200 bg-white hover:border-blue-200'}`}>
+                        {/* ROW 1: Thumbnail + Name + Giveaway + Combined Clickable Alert Badge + Total + Remove */}
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            {good?.ImageUrl && (
+                              <img src={good.ImageUrl} alt="" className="w-5 h-6 rounded-xs object-contain bg-gray-50 border border-gray-100 shrink-0" />
+                            )}
+                            <span className="text-xs sm:text-[13px] font-bold text-gray-800 truncate" title={l.goodName}>{l.goodName}</span>
                             {l.isControlTicketDrawn && (
-                              <div className="text-[10px] text-amber-700 font-bold bg-amber-100 inline-block px-1.5 py-0.5 rounded mt-1">
-                                เบิกตั๋วคุม: {l.refControlTicketNo}
-                              </div>
+                              <span className="text-[9px] text-amber-700 font-bold bg-amber-100 px-1 py-0.2 rounded shrink-0">
+                                ตั๋วคุม: {l.refControlTicketNo}
+                              </span>
                             )}
                             {l.isCouponDrawn && (
-                              <div className="text-[10px] text-blue-700 font-bold bg-blue-100 inline-flex items-center gap-1 px-1.5 py-0.5 rounded mt-1">
-                                <Ticket size={11} className="inline mr-0.5" />
-                                <span>ตั๋วปุ๋ย: {l.refCouponDocuNo || 'ตั๋วร่วม'}</span>
-                              </div>
+                              <span className="text-[9px] text-blue-700 font-bold bg-blue-100 inline-flex items-center gap-0.5 px-1 py-0.2 rounded shrink-0">
+                                <Ticket size={10} />
+                                <span>{l.refCouponDocuNo || 'ตั๋วปุ๋ย'}</span>
+                              </span>
                             )}
                             {l.isRebateTicket && (
-                              <div className="text-[10px] text-emerald-700 font-bold bg-emerald-100 inline-flex items-center gap-1 px-1.5 py-0.5 rounded mt-1">
-                                <Ticket size={11} className="inline mr-0.5" />
-                                <span>ตั๋ว Rebate {Math.round(Number(l.qtyTon) * 20)} กระสอบ</span>
-                              </div>
+                              <span className="text-[9px] text-emerald-700 font-bold bg-emerald-100 inline-flex items-center gap-0.5 px-1 py-0.2 rounded shrink-0">
+                                <Ticket size={10} />
+                                <span>Rebate {Math.round(Number(l.qtyTon) * 20)} ถุง</span>
+                              </span>
+                            )}
+                            {!l.isControlTicketDrawn && !l.isRebateTicket && (
+                              <label className="inline-flex items-center gap-1 rounded border border-green-200 bg-green-50 px-1.5 py-0.5 text-[10px] font-bold text-green-700 cursor-pointer shrink-0">
+                                <input
+                                  type="checkbox"
+                                  checked={!!l.isGiveaway}
+                                  onChange={e => updateActiveLine(l.tempId, { isGiveaway: e.target.checked })}
+                                  className="h-3 w-3 rounded border-green-300 text-green-600 focus:ring-green-500"
+                                />
+                                <span>ของแถม</span>
+                                {l.isGiveaway && <span className="text-amber-600">รออนุมัติ</span>}
+                              </label>
+                            )}
+
+                            {/* Combined Clickable Alert / Status Icon Button */}
+                            {alertDetails.length > 0 && (
+                              <button
+                                type="button"
+                                data-testid={shortfall ? 'cart-stock-warning' : undefined}
+                                onClick={() => setExpandedLineAlertId(isAlertOpen ? null : l.tempId)}
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold border transition-colors shrink-0 cursor-pointer ${
+                                  hasDangerAlert
+                                    ? 'bg-red-50 text-red-700 border-red-300 hover:bg-red-100'
+                                    : hasWarnAlert
+                                      ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                                      : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                                }`}
+                                title="คลิกเพื่อดูรายละเอียดแจ้งเตือนและสถานะราคา"
+                              >
+                                {hasDangerAlert || hasWarnAlert ? (
+                                  <AlertTriangle size={11} className={hasDangerAlert ? 'text-red-600' : 'text-amber-600'} />
+                                ) : (
+                                  <Info size={11} className="text-blue-600" />
+                                )}
+                                <span>{primaryAlertLabel}</span>
+                                {alertDetails.length > 1 && (
+                                  <span className={`px-1 rounded-full text-[9px] font-black ${
+                                    hasDangerAlert ? 'bg-red-200/80 text-red-900' : hasWarnAlert ? 'bg-amber-200/80 text-amber-900' : 'bg-gray-200 text-gray-700'
+                                  }`}>
+                                    +{alertDetails.length - 1}
+                                  </span>
+                                )}
+                                <span className="sr-only">{alertDetails.map(a => a.text).join(' | ')}</span>
+                              </button>
                             )}
                           </div>
-                          <button onClick={() => removeActiveLine(l.tempId)} data-testid={l.isCouponDrawn ? 'btn-remove-coupon-line' : 'btn-remove-line'} className="text-gray-400 hover:text-red-500 shrink-0"><X size={14}/></button>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {!l.isControlTicketDrawn && !l.isGiveaway && (
+                              <div className="flex items-center gap-1 text-[10px]">
+                                {!l.rebatePricingMode && canSeeRebate && l.netPricePerTon > 0 && l.pricePerTon > l.netPricePerTon && (
+                                  <span className="text-orange-600 font-semibold hidden xl:inline" title="รีเบทสะสม">
+                                    รีเบท ฿{((l.pricePerTon - l.netPricePerTon) * l.qtyTon).toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                                  </span>
+                                )}
+                                <span className="text-sm font-black text-[#0C447C]">
+                                  ฿{(l.pricePerTon * l.qtyTon).toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                                </span>
+                              </div>
+                            )}
+                            <button onClick={() => removeActiveLine(l.tempId)} data-testid={l.isCouponDrawn ? 'btn-remove-coupon-line' : 'btn-remove-line'} className="text-gray-400 hover:text-red-500 p-1 rounded hover:bg-red-50 shrink-0"><X size={14}/></button>
+                          </div>
                         </div>
-                        {shortfall && (
-                          <div data-testid="cart-stock-warning" className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-1">
-                            ⚠ สต๊อกไม่พอ: ต้องการ {shortfall.requested} ตัน พร้อมจ่าย {shortfall.available} ตัน (ขาด {shortfall.short} ตัน) ยังออกบิลได้ แต่ควรแจ้งคลัง
+
+                        {/* Expandable Alert Detail Box when user clicks the Alert Icon */}
+                        {isAlertOpen && alertDetails.length > 0 && (
+                          <div className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] space-y-1 animate-in fade-in duration-100">
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold text-gray-700 text-[10px]">รายละเอียดแจ้งเตือน & เกณฑ์ราคา</span>
+                              <button type="button" onClick={() => setExpandedLineAlertId(null)} className="text-[10px] text-gray-500 hover:text-gray-800 underline">ซ่อน</button>
+                            </div>
+                            {alertDetails.map((item, idx) => (
+                              <div key={idx} className={`flex items-start gap-1.5 font-semibold ${
+                                item.type === 'danger' ? 'text-red-700' : item.type === 'warn' ? 'text-amber-800' : 'text-gray-700'
+                              }`}>
+                                <span className="shrink-0">{item.type === 'danger' ? '⛔' : item.type === 'warn' ? '⚠' : 'ℹ'}</span>
+                                <span>{item.text}</span>
+                              </div>
+                            ))}
                           </div>
                         )}
-                        <div className="flex flex-col gap-1.5 mt-2">
-                          <div className="flex justify-between items-end">
-                            <div className="flex flex-col gap-1.5">
-                              <div className="flex items-center gap-2">
-                                {l.isCouponDrawn || l.isRebateTicket ? (
-                                  <div className="flex items-center border border-blue-200 rounded bg-white px-2 py-1">
-                                    <span className="text-xs font-mono font-bold text-blue-900">{l.qtyTon}</span>
-                                    <span className="text-[9px] text-blue-500 ml-1 font-medium">{l.isRebateTicket ? '(ตามตั๋ว Rebate ที่เลือก)' : '(ล็อกตามยอดจอง)'}</span>
-                                  </div>
-                                ) : (
-                                  <div className="flex items-center border border-gray-200 rounded bg-white">
-                                    <button onClick={() => updateActiveLine(l.tempId, { qtyTon: Math.max(0.001, l.qtyTon - 1) })} className="px-2 py-1 text-gray-500 hover:bg-gray-100"><Minus size={12} /></button>
-                                    <input type="number" step="0.001" max={l.maxQtyTon} value={l.qtyTon || ''} onChange={e => updateActiveLine(l.tempId, { qtyTon: Number(e.target.value) })} onBlur={e => e.target.value = parseFloat(e.target.value || '0').toFixed(3)} className="w-16 text-center text-xs font-mono font-bold py-1 focus:outline-none" />
-                                    <button onClick={() => updateActiveLine(l.tempId, { qtyTon: l.qtyTon + 1 })} disabled={l.maxQtyTon !== undefined && l.qtyTon >= l.maxQtyTon} className="px-2 py-1 text-gray-500 hover:bg-gray-100 disabled:opacity-30"><Plus size={12} /></button>
-                                  </div>
-                                )}
-                                <span className="text-[10px] text-gray-500 font-medium">{l.isGiveaway ? (goods.find(g => g.GoodID === l.goodId)?.UnitName || 'ชิ้น') : 'ตัน'}</span>
+
+                        {/* ROW 2: Ergonomic Weight Stepper (Left) + Compact Mother/Child/Seq + Ergonomic Price Stepper (Right) */}
+                        <div className="flex items-center justify-between gap-1.5 mt-1.5 flex-wrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {l.isCouponDrawn || l.isRebateTicket ? (
+                              <div className="flex items-center h-8 border border-blue-200 rounded-lg bg-white px-2.5">
+                                <span className="text-xs font-mono font-extrabold text-blue-900">{l.qtyTon}</span>
+                                <span className="text-[10px] text-blue-500 ml-1 font-medium">{l.isRebateTicket ? '(ตั๋ว Rebate)' : '(ยอดจอง)'}</span>
                               </div>
-                              <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                                <div className="flex items-center border border-blue-100 rounded px-1 bg-blue-50/50" title="ปริมาณขึ้นตัวแม่ (ตัน)">
-                                  <span className="text-[10px] text-blue-500 font-medium mr-1">แม่(t)</span>
-                                  <input type="number" step="0.001" min="0" max={l.qtyTon} value={l.masterQty !== undefined && l.masterQty !== null ? l.masterQty : l.qtyTon} onChange={e => {
-                                    let val = e.target.value === '' ? undefined : Number(e.target.value);
-                                    if (val !== undefined && val > l.qtyTon) val = l.qtyTon;
-                                    updateActiveLine(l.tempId, { masterQty: val, childQty: val !== undefined ? Number((l.qtyTon - val).toFixed(3)) : undefined });
-                                  }} onBlur={e => e.target.value = parseFloat(e.target.value || '0').toFixed(3)} className="w-14 text-right text-xs font-mono py-1 focus:outline-none bg-transparent text-blue-900 font-bold" />
-                                </div>
-                                <div className="flex items-center border border-purple-100 rounded px-1 bg-purple-50/50" title="ปริมาณขึ้นตัวลูก (ตัน)">
-                                  <span className="text-[10px] text-purple-500 font-medium mr-1">ลูก(t)</span>
-                                  <input type="number" step="0.001" min="0" max={l.qtyTon} value={l.childQty !== undefined && l.childQty !== null ? l.childQty : 0} onChange={e => {
-                                    let val = e.target.value === '' ? undefined : Number(e.target.value);
-                                    if (val !== undefined && val > l.qtyTon) val = l.qtyTon;
-                                    updateActiveLine(l.tempId, { childQty: val, masterQty: val !== undefined ? Number((l.qtyTon - val).toFixed(3)) : undefined });
-                                  }} onBlur={e => e.target.value = parseFloat(e.target.value || '0').toFixed(3)} className="w-14 text-right text-xs font-mono py-1 focus:outline-none bg-transparent text-purple-900 font-bold" />
-                                </div>
-                                {loadInOrder && (
-                                  <div className="flex items-center border border-amber-100 rounded px-1 bg-amber-50" title="ลำดับการขึ้นของ">
-                                    <span className="text-[10px] text-amber-600 font-medium mr-1">ลำดับ</span>
-                                    <input type="number" min="1" value={l.loadSequence || ''} onChange={e => updateActiveLine(l.tempId, { loadSequence: e.target.value ? Number(e.target.value) : undefined })} className="w-10 text-center text-xs font-mono py-1 focus:outline-none bg-transparent text-amber-900 font-bold" placeholder="-" />
-                                  </div>
-                                )}
+                            ) : (
+                              <div className="inline-flex items-center rounded-lg border border-gray-300 bg-white shadow-2xs overflow-hidden">
+                                <button
+                                  type="button"
+                                  onClick={() => updateActiveLine(l.tempId, { qtyTon: Math.max(0.001, l.qtyTon - 1) })}
+                                  className="h-8 w-8 flex items-center justify-center bg-gray-50 hover:bg-blue-50 active:bg-blue-100 text-gray-700 hover:text-[#0C447C] border-r border-gray-200 transition-colors cursor-pointer"
+                                  title="ลดน้ำหนัก 1 ตัน"
+                                >
+                                  <Minus size={14} strokeWidth={2.5} />
+                                </button>
+                                <input
+                                  type="number"
+                                  step="0.001"
+                                  max={l.maxQtyTon}
+                                  value={l.qtyTon || ''}
+                                  onChange={e => updateActiveLine(l.tempId, { qtyTon: Number(e.target.value) })}
+                                  onBlur={e => e.target.value = parseFloat(e.target.value || '0').toFixed(3)}
+                                  className="h-8 w-14 text-center text-xs sm:text-sm font-mono font-extrabold text-[#0C447C] bg-white focus:outline-none focus:bg-blue-50/30"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => updateActiveLine(l.tempId, { qtyTon: l.qtyTon + 1 })}
+                                  disabled={l.maxQtyTon !== undefined && l.qtyTon >= l.maxQtyTon}
+                                  className="h-8 w-8 flex items-center justify-center bg-gray-50 hover:bg-blue-50 active:bg-blue-100 text-gray-700 hover:text-[#0C447C] border-l border-gray-200 transition-colors cursor-pointer disabled:opacity-30"
+                                  title="เพิ่มน้ำหนัก 1 ตัน"
+                                >
+                                  <Plus size={14} strokeWidth={2.5} />
+                                </button>
                               </div>
-                            </div>
-                            
-                            <div className="flex flex-col items-end gap-1">
-                              {l.isControlTicketDrawn ? (
-                                  <div className="text-xs font-bold text-amber-600">฿0 (หักยอดตั๋ว)</div>
-                              ) : l.isCouponDrawn ? (
-                                  <div className="flex flex-col items-end gap-0.5">
-                                    <div className="text-xs font-bold text-blue-700">฿0 (เบิกตั๋วปุ๋ย)</div>
-                                    <div className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                      ✓ ไม่ต้องอนุมัติราคา
-                                    </div>
-                                  </div>
-                              ) : l.isRebateTicket ? (
-                                  <div className="flex flex-col items-end gap-0.5">
-                                    <div className="text-xs font-bold text-emerald-700">฿0 (ใช้ตั๋ว Rebate)</div>
-                                    <div className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                      ✓ ไม่ต้องอนุมัติราคา
-                                    </div>
-                                  </div>
-                              ) : l.isGiveaway ? (
-                                  <div className="text-xs font-bold text-blue-600">ของแถม (฿0)</div>
-                              ) : (
-                                  <div className="flex items-center gap-1">
-                                    <span className="text-[10px] text-gray-500">฿/ตัน</span>
-                                    <button type="button" aria-label={`ลดราคา ${priceStep} บาท`} data-testid={`price-down-${l.tempId}`}
-                                      onClick={() => updateActiveLine(l.tempId, { pricePerTon: Math.max(0, (Number(l.pricePerTon) || 0) - priceStep) })}
-                                      className="h-6 w-6 shrink-0 rounded border border-gray-200 bg-white text-xs font-bold text-gray-600 hover:bg-gray-50">−</button>
-                                    <input
-                                      type="number"
-                                      step={priceStep}
-                                      min="0"
-                                      aria-label="ราคาต่อตัน"
-                                      value={l.pricePerTon || ''}
-                                      onChange={e => updateActiveLine(l.tempId, { pricePerTon: Number(e.target.value) })}
-                                      className={`w-20 text-right border rounded px-1.5 py-1 text-xs font-mono font-bold focus:outline-none focus:border-blue-400 ${
-                                        belowThresholdMap[l.tempId]
-                                          ? 'border-red-500 bg-red-50 text-red-700 ring-1 ring-red-300'
-                                          : priceBand.className
-                                      }`}
-                                    />
-                                    <button type="button" aria-label={`เพิ่มราคา ${priceStep} บาท`} data-testid={`price-up-${l.tempId}`}
-                                      onClick={() => updateActiveLine(l.tempId, { pricePerTon: (Number(l.pricePerTon) || 0) + priceStep })}
-                                      className="h-6 w-6 shrink-0 rounded border border-gray-200 bg-white text-xs font-bold text-gray-600 hover:bg-gray-50">+</button>
-                                  </div>
-                              )}
-                              {!l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && belowThresholdMap[l.tempId] ? (
-                                <div className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-red-400 bg-red-50 text-red-700 text-right max-w-[190px]">
-                                  ไม่อยู่ในเกณฑ์ที่บริษัทกำหนด กรุณาตรวจสอบและแก้ไขราคา
-                                </div>
-                              ) : !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && priceBand.label && (
-                                <div className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${priceBand.className}`}>
-                                  {priceBand.label}
-                                </div>
-                              )}
-                              {!l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && missingCostMap[l.tempId] && (
-                                <div className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 text-right max-w-[190px]">
-                                  ยังตรวจเกณฑ์ราคาของรายการนี้ไม่ได้ สามารถดำเนินการต่อได้
+                            )}
+                            <span className="text-[11px] text-gray-600 font-bold">{l.isGiveaway ? (goods.find(g => g.GoodID === l.goodId)?.UnitName || 'ชิ้น') : 'ตัน'}</span>
+
+                            {/* Compact Mother / Child / Sequence group */}
+                            <div className="inline-flex items-center gap-1">
+                              <div className="flex items-center h-7 border border-blue-200 rounded-md px-1.5 bg-blue-50/60" title="ปริมาณขึ้นตัวแม่ (ตัน)">
+                                <span className="text-[10px] text-blue-600 font-bold mr-0.5">แม่</span>
+                                <input type="number" step="0.001" min="0" max={l.qtyTon} value={l.masterQty !== undefined && l.masterQty !== null ? l.masterQty : l.qtyTon} onChange={e => {
+                                  let val = e.target.value === '' ? undefined : Number(e.target.value);
+                                  if (val !== undefined && val > l.qtyTon) val = l.qtyTon;
+                                  updateActiveLine(l.tempId, { masterQty: val, childQty: val !== undefined ? Number((l.qtyTon - val).toFixed(3)) : undefined });
+                                }} onBlur={e => e.target.value = parseFloat(e.target.value || '0').toFixed(3)} className="w-9 text-right text-xs font-mono focus:outline-none bg-transparent text-blue-900 font-extrabold" />
+                              </div>
+                              <div className="flex items-center h-7 border border-purple-200 rounded-md px-1.5 bg-purple-50/60" title="ปริมาณขึ้นตัวลูก (ตัน)">
+                                <span className="text-[10px] text-purple-600 font-bold mr-0.5">ลูก</span>
+                                <input type="number" step="0.001" min="0" max={l.qtyTon} value={l.childQty !== undefined && l.childQty !== null ? l.childQty : 0} onChange={e => {
+                                  let val = e.target.value === '' ? undefined : Number(e.target.value);
+                                  if (val !== undefined && val > l.qtyTon) val = l.qtyTon;
+                                  updateActiveLine(l.tempId, { childQty: val, masterQty: val !== undefined ? Number((l.qtyTon - val).toFixed(3)) : undefined });
+                                }} onBlur={e => e.target.value = parseFloat(e.target.value || '0').toFixed(3)} className="w-9 text-right text-xs font-mono focus:outline-none bg-transparent text-purple-900 font-extrabold" />
+                              </div>
+                              {loadInOrder && (
+                                <div className="flex items-center h-7 border border-amber-200 rounded-md px-1.5 bg-amber-50" title="ลำดับการขึ้นของ">
+                                  <span className="text-[10px] text-amber-700 font-bold mr-0.5">#</span>
+                                  <input type="number" min="1" value={l.loadSequence || ''} onChange={e => updateActiveLine(l.tempId, { loadSequence: e.target.value ? Number(e.target.value) : undefined })} className="w-6 text-center text-xs font-mono focus:outline-none bg-transparent text-amber-900 font-extrabold" placeholder="-" />
                                 </div>
                               )}
                             </div>
                           </div>
 
-                          {!l.isControlTicketDrawn && !l.isRebateTicket && (
-                            <label className="mt-1 inline-flex w-fit items-center gap-1.5 rounded border border-green-100 bg-green-50 px-2 py-1 text-[10px] font-bold text-green-700">
-                              <input
-                                type="checkbox"
-                                checked={!!l.isGiveaway}
-                                onChange={e => updateActiveLine(l.tempId, { isGiveaway: e.target.checked })}
-                                className="h-3 w-3 rounded border-green-300 text-green-600 focus:ring-green-500"
-                              />
-                              ของแถม
-                              {l.isGiveaway && <span className="text-amber-600">รอผู้จัดการอนุมัติ</span>}
-                            </label>
-                          )}
-                          
-                          {rebatePoolOn && !editingNative && !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && (
-                            <label className="mt-2 flex flex-wrap items-center gap-2 text-xs font-medium text-gray-700">
-                              ประเภทส่วนลด
-                              <select aria-label={`ประเภทส่วนลด ${l.goodName}`} value={l.rebatePricingMode || ''}
-                                onChange={e => updateActiveLine(l.tempId, { rebatePricingMode: (e.target.value || null) as 'POOL' | 'CASH' | null })}
-                                className="rounded border border-gray-300 bg-white px-2 py-1 text-xs">
-                                <option value="">เลือกประเภทส่วนลด</option>
-                                <option value="POOL">สะสม Rebate</option>
-                                <option value="CASH">ส่วนลดเงินสด</option>
-                              </select>
-                            </label>
-                          )}
-                          {!l.isControlTicketDrawn && !l.isGiveaway && (
-                            <div className="flex justify-between items-center mt-1 pt-1 border-t border-dashed border-gray-100">
-                              <div className="text-[10px] font-medium">
-                                {l.rebatePricingMode ? (
-                                  <span className="text-gray-500">ตรวจราคาตามวันออกใบจอง</span>
-                                ) : !canSeeRebate ? null : !l.netPricePerTon || Number(l.netPricePerTon) <= 0 ? (
-                                  <span className="text-gray-400">ไม่เกิดรีเบท (ไม่มีราคา NET)</span>
-                                ) : l.pricePerTon > l.netPricePerTon ? (
-                                  <span className="text-orange-500">รีเบทสะสม: ฿{((l.pricePerTon - l.netPricePerTon) * l.qtyTon).toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
-                                ) : null}
+                          <div className="flex items-center gap-1.5 justify-end">
+                            {l.isControlTicketDrawn ? (
+                              <span className="text-xs font-bold text-amber-600">฿0 (หักตั๋วคุม)</span>
+                            ) : l.isCouponDrawn ? (
+                              <span className="text-[11px] font-bold px-2 py-1 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                ฿0 (ตั๋วปุ๋ย)
+                              </span>
+                            ) : l.isRebateTicket ? (
+                              <span className="text-[11px] font-bold px-2 py-1 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                ฿0 (ตั๋ว Rebate)
+                              </span>
+                            ) : l.isGiveaway ? (
+                              <span className="text-xs font-bold text-blue-600">ของแถม (฿0)</span>
+                            ) : (
+                              <div className="flex items-center gap-1">
+                                <span className="text-[10px] font-bold text-gray-500">฿/ตัน</span>
+                                <div className="inline-flex items-center rounded-lg border border-gray-300 bg-white shadow-2xs overflow-hidden">
+                                  <button
+                                    type="button"
+                                    aria-label={`ลดราคา ${priceStep} บาท`}
+                                    data-testid={`price-down-${l.tempId}`}
+                                    onClick={() => updateActiveLine(l.tempId, { pricePerTon: Math.max(0, (Number(l.pricePerTon) || 0) - priceStep) })}
+                                    className="h-8 w-8 shrink-0 flex items-center justify-center bg-gray-50 hover:bg-blue-50 active:bg-blue-100 text-sm font-black text-gray-700 hover:text-[#0C447C] border-r border-gray-200 transition-colors cursor-pointer"
+                                    title={`ลดราคา ${priceStep} บาท/ตัน`}
+                                  >
+                                    −
+                                  </button>
+                                  <input
+                                    type="number"
+                                    step={priceStep}
+                                    min="0"
+                                    aria-label="ราคาต่อตัน"
+                                    value={l.pricePerTon || ''}
+                                    onChange={e => updateActiveLine(l.tempId, { pricePerTon: Number(e.target.value) })}
+                                    className={`h-8 w-[76px] text-center px-1 text-xs sm:text-sm font-mono font-extrabold focus:outline-none ${
+                                      isBelowThreshold
+                                        ? 'bg-red-50 text-red-700'
+                                        : priceBand.className
+                                    }`}
+                                  />
+                                  <button
+                                    type="button"
+                                    aria-label={`เพิ่มราคา ${priceStep} บาท`}
+                                    data-testid={`price-up-${l.tempId}`}
+                                    onClick={() => updateActiveLine(l.tempId, { pricePerTon: (Number(l.pricePerTon) || 0) + priceStep })}
+                                    className="h-8 w-8 shrink-0 flex items-center justify-center bg-gray-50 hover:bg-blue-50 active:bg-blue-100 text-sm font-black text-gray-700 hover:text-[#0C447C] border-l border-gray-200 transition-colors cursor-pointer"
+                                    title={`เพิ่มราคา ${priceStep} บาท/ตัน`}
+                                  >
+                                    +
+                                  </button>
+                                </div>
                               </div>
-                              <div className="text-xs font-bold text-[#0C447C]">
-                                {l.rebatePricingMode ? 'ราคาขายที่ระบุ' : 'รวม'}: ฿{(l.pricePerTon * l.qtyTon).toLocaleString('th-TH', { maximumFractionDigits: 0 })}
-                              </div>
-                            </div>
-                          )}
+                            )}
+                          </div>
                         </div>
+
+                        {rebatePoolOn && !editingNative && !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && (
+                          <label className="mt-1 flex items-center gap-1.5 text-[10px] font-medium text-gray-700">
+                            ประเภทส่วนลด
+                            <select aria-label={`ประเภทส่วนลด ${l.goodName}`} value={l.rebatePricingMode || ''}
+                              onChange={e => updateActiveLine(l.tempId, { rebatePricingMode: (e.target.value || null) as 'POOL' | 'CASH' | null })}
+                              className="rounded border border-gray-300 bg-white px-1.5 py-0.5 text-[10px]">
+                              <option value="">เลือกประเภทส่วนลด</option>
+                              <option value="POOL">สะสม Rebate</option>
+                              <option value="CASH">ส่วนลดเงินสด</option>
+                            </select>
+                          </label>
+                        )}
                       </div>
                       );
                     })}
                   </div>
                 )}
                 
-                <div className="mt-3 pt-3 border-t">
-                  {activeBill && activeBill.lines.length > 0 && (() => {
-                    const totalAmt = activeBill.lines.reduce((s, l) => s + (l.isControlTicketDrawn ? 0 : l.qtyTon * l.pricePerTon), 0);
-                    const totalRebate = canSeeRebate ? activeBill.lines.reduce((s, l) => s + (!l.isControlTicketDrawn && l.netPricePerTon > 0 && l.pricePerTon > l.netPricePerTon ? (l.pricePerTon - l.netPricePerTon) * l.qtyTon : 0), 0) : 0;
-                    return (
-                      <div className="mb-2">
-                        <div className="flex justify-between items-center mb-1">
-                          <span className="text-xs text-gray-600">{activeBill.lines.some(l => l.rebatePricingMode) ? 'ยอดตามราคาขายที่ระบุ' : 'ยอดรวมบิลนี้'}</span>
-                          <span className="text-sm font-bold text-[#0C447C]">฿{totalAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+                <div className="mt-2 pt-2 border-t border-gray-100 shrink-0">
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 min-w-0">
+                      <input type="text" maxLength={255} placeholder={`หมายเหตุบิลนี้... (แสดงใน Description WinSpeed · ${Array.from(activeBill?.remark || '').length}/255)`} value={activeBill?.remark} onChange={e => updateBillInfo(activeBillId, { remark: e.target.value })} className="w-full text-xs border border-gray-200 rounded px-2 py-1" />
+                    </div>
+                    {activeBill && activeBill.lines.length > 0 && (() => {
+                      const totalAmt = activeBill.lines.reduce((s, l) => s + (l.isControlTicketDrawn ? 0 : l.qtyTon * l.pricePerTon), 0);
+                      return (
+                        <div className="flex items-baseline gap-1.5 shrink-0">
+                          <span className="text-[11px] text-gray-500">{activeBill.lines.some(l => l.rebatePricingMode) ? 'ยอดตามราคาขายที่ระบุ:' : 'ยอดรวมบิลนี้:'}</span>
+                          <span className="text-sm font-extrabold text-[#0C447C]">฿{totalAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
                         </div>
-                      </div>
-                    );
-                  })()}
-                  <input type="text" maxLength={255} placeholder="หมายเหตุบิลนี้..." value={activeBill?.remark} onChange={e => updateBillInfo(activeBillId, { remark: e.target.value })} className="w-full text-xs border border-gray-200 rounded px-2 py-1.5 mt-1" />
-                  <div className="text-xs text-gray-500">แสดงใน Description ของบิลนี้ใน WinSpeed · {Array.from(activeBill?.remark || '').length}/255</div>
+                      );
+                    })()}
+                  </div>
                 </div>
               </div>
             </div>
@@ -2166,23 +2381,19 @@ export function CreateSODialog({
         </div>
 
         {/* FOOTER */}
-        <div className="border-t border-gray-200 bg-white p-2 sm:p-3 px-3 sm:px-4 flex flex-col sm:flex-row items-center justify-between gap-2 sm:gap-4 shrink-0">
-          <div className="flex flex-wrap sm:flex-nowrap justify-between w-full sm:w-auto gap-3 sm:gap-6">
-            <div className="flex-1 sm:flex-none">
-              <div className="text-[10px] sm:text-xs text-gray-500 font-bold">น้ำหนักรวม</div>
-              <div className="text-base sm:text-lg font-black text-[#0C447C]">{totalTons.toLocaleString()} <span className="text-[10px] sm:text-xs font-normal">ตัน</span></div>
+        <div className="border-t border-gray-200 bg-white py-1.5 px-3 sm:px-4 flex flex-col sm:flex-row items-center justify-between gap-2 shrink-0">
+          <div className="flex flex-wrap sm:flex-nowrap items-center justify-between w-full sm:w-auto gap-3 sm:gap-5">
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-[11px] text-gray-500 font-bold">น้ำหนักรวม</span>
+              <span className="text-sm sm:text-base font-black text-[#0C447C]">{totalTons.toLocaleString()} <span className="text-[10px] font-normal">ตัน</span></span>
             </div>
-            <div className="flex-1 sm:flex-none text-center sm:text-left border-l sm:border-none border-gray-100 pl-4 sm:pl-0">
-              <div className="text-[10px] sm:text-xs text-amber-600 font-bold">ยอดหัก (AI)</div>
-              <div className="text-base sm:text-lg font-black text-amber-600">฿{totalOffset.toLocaleString()}</div>
-            </div>
-            <div className="flex-1 sm:flex-none text-right sm:text-left border-l sm:border-none border-gray-100 pl-4 sm:pl-0">
-              <div className="text-[10px] sm:text-xs text-green-600 font-bold">ยอดสุทธิ</div>
-              <div className="text-lg sm:text-xl font-black text-green-600">฿{totalPayable.toLocaleString()}</div>
+            <div className="flex items-baseline gap-1.5 border-l border-gray-200 pl-3">
+              <span className="text-[11px] text-green-600 font-bold">ยอดสุทธิ</span>
+              <span className="text-base sm:text-lg font-black text-green-600">฿{totalPayable.toLocaleString()}</span>
             </div>
           </div>
 
-          <div className="flex items-center justify-between sm:justify-end w-full sm:w-auto gap-2 sm:gap-3 flex-wrap">
+          <div className="flex items-center justify-between sm:justify-end w-full sm:w-auto gap-2 sm:gap-2.5 flex-wrap relative">
             {(() => {
               const allStatuses = Object.values(custCreditMap);
               const anyBlocked = allStatuses.some(s => s.blocked);
@@ -2196,44 +2407,84 @@ export function CreateSODialog({
                 Boolean(s.isConfiguredAgingOverPolicyMax) ||
                 (s.warnings?.length ?? 0) > 0
               ) || anyManualOver;
+              const hasMissingCost = Object.values(missingCostMap).some(Boolean);
+
+              const footerAlerts: { type: 'danger' | 'warn'; shortText: string; fullText: string }[] = [];
               if (anyBlocked) {
-                return (
-                  <div className="flex items-center gap-1.5 rounded-lg border-2 border-red-500 bg-red-100 px-2.5 py-1 text-[11px] font-extrabold text-red-800">
+                footerAlerts.push({ type: 'danger', shortText: 'ถูกบล็อกเครดิต', fullText: 'ถูกบล็อก (Credit Hold / Strict Rule)' });
+              } else if (anyCritical) {
+                footerAlerts.push({ type: 'danger', shortText: `Aging วิกฤติ ${worstAging}d`, fullText: `Aging วิกฤติ ${worstAging.toLocaleString()} วัน (เกินนโยบาย ${policyMax} วัน)` });
+              } else if (anyWarning) {
+                footerAlerts.push({ type: 'warn', shortText: 'เตือนเครดิต/Aging', fullText: 'แจ้งเตือนเครดิต / Aging' });
+              }
+              if (multiCustSummary.requiresApproval) {
+                footerAlerts.push({
+                  type: 'warn',
+                  shortText: `ลูกค้า ${multiCustSummary.count} ราย`,
+                  fullText: `ทริปนี้มีลูกค้า ${multiCustSummary.count} ราย (${multiCustSummary.customers.map(c => `[${c.code}] ${c.name}`).join(', ')}) ต้องขออนุมัติทริปหลายลูกค้าในหน้าสรุปเที่ยวรถก่อนยืนยันสั่งซื้อ`,
+                });
+              }
+              if (billBelowThreshold) {
+                footerAlerts.push({ type: 'danger', shortText: 'ราคาต่ำกว่าเกณฑ์', fullText: 'ไม่อยู่ในเกณฑ์ที่บริษัทกำหนด กรุณาตรวจสอบและแก้ไขราคา' });
+              }
+              if (hasMissingCost) {
+                footerAlerts.push({ type: 'warn', shortText: 'รอตรวจเกณฑ์ราคา', fullText: 'บางรายการยังตรวจเกณฑ์ราคาไม่ได้ สามารถดำเนินการต่อได้' });
+              }
+
+              if (footerAlerts.length === 0) return null;
+              const hasDanger = footerAlerts.some(a => a.type === 'danger');
+
+              return (
+                <div className="relative">
+                  <button
+                    type="button"
+                    role="status"
+                    onClick={() => setShowFooterAlertDetail(v => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold cursor-pointer transition-colors ${
+                      hasDanger
+                        ? 'border-red-400 bg-red-50 text-red-700 hover:bg-red-100'
+                        : 'border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                    }`}
+                    title="คลิกเพื่อดูรายละเอียดการแจ้งเตือน"
+                  >
                     <AlertTriangle size={14} className="shrink-0" />
-                    <span>ถูกบล็อก (Credit Hold / Strict Rule)</span>
-                  </div>
-                );
-              }
-              if (anyCritical) {
-                return (
-                  <div className="flex items-center gap-1.5 rounded-lg border-2 border-red-400 bg-red-50 px-2.5 py-1 text-[11px] font-extrabold text-red-700 animate-pulse">
-                    <Clock size={14} className="shrink-0" />
-                    <span>Aging วิกฤติ {worstAging.toLocaleString()} วัน (เกินนโยบาย {policyMax} วัน)</span>
-                  </div>
-                );
-              }
-              if (anyWarning) {
-                return (
-                  <div className="flex items-center gap-1.5 rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-800">
-                    <AlertTriangle size={14} className="shrink-0" />
-                    <span>แจ้งเตือนเครดิต / Aging</span>
-                  </div>
-                );
-              }
-              return null;
+                    <span>{footerAlerts[0].shortText}</span>
+                    {footerAlerts.length > 1 && (
+                      <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
+                        hasDanger ? 'bg-red-200 text-red-900' : 'bg-amber-200 text-amber-900'
+                      }`}>
+                        +{footerAlerts.length - 1}
+                      </span>
+                    )}
+                    {showFooterAlertDetail ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                    <span className="sr-only">{footerAlerts.map(a => a.fullText).join(' | ')}</span>
+                  </button>
+
+                  {showFooterAlertDetail && (
+                    <>
+                      <div className="fixed inset-0 z-30" onClick={() => setShowFooterAlertDetail(false)} />
+                      <div className="absolute bottom-full right-0 mb-2 z-40 w-80 sm:w-96 rounded-xl border border-gray-200 bg-white p-3 shadow-xl space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between border-b border-gray-100 pb-1.5">
+                          <span className="font-bold text-gray-800">รายละเอียดการแจ้งเตือน ({footerAlerts.length})</span>
+                          <button type="button" onClick={() => setShowFooterAlertDetail(false)} className="text-gray-400 hover:text-gray-600">
+                            <X size={14} />
+                          </button>
+                        </div>
+                        {footerAlerts.map((a, idx) => (
+                          <div key={idx} className={`flex items-start gap-1.5 p-1.5 rounded-lg font-semibold ${
+                            a.type === 'danger' ? 'bg-red-50 text-red-700 border border-red-200' : 'bg-amber-50 text-amber-900 border border-amber-200'
+                          }`}>
+                            <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                            <span>{a.fullText}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
             })()}
-            {billBelowThreshold && (
-              <div className="flex items-center gap-1.5 rounded-lg border border-red-400 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-700">
-                <AlertTriangle size={14} className="shrink-0" />
-                <span>ไม่อยู่ในเกณฑ์ที่บริษัทกำหนด กรุณาตรวจสอบและแก้ไขราคา</span>
-              </div>
-            )}
-            {Object.values(missingCostMap).some(Boolean) && (
-              <div role="status" className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-900">
-                บางรายการยังตรวจเกณฑ์ราคาไม่ได้ สามารถดำเนินการต่อได้
-              </div>
-            )}
-            {priceCheckError && <div role="alert" className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900">ตรวจเกณฑ์ราคายังไม่สำเร็จ <button type="button" className="underline" onClick={() => setPriceCheckRetry(v => v + 1)}>ลองตรวจอีกครั้ง</button></div>}
+            {priceCheckError && <div role="alert" className="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900">ตรวจราคายังไม่สำเร็จ <button type="button" className="underline" onClick={() => setPriceCheckRetry(v => v + 1)}>ลองตรวจอีกครั้ง</button></div>}
             {error && <div className="text-red-500 text-[10px] sm:text-xs font-bold bg-red-50 px-2 py-1 sm:px-3 sm:py-1.5 rounded-lg border border-red-100">{error}</div>}
             <button onClick={handleCloseModal} data-testid="btn-cancel-dialog" className="px-4 py-2 text-sm font-bold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-lg sm:rounded-xl transition-colors">ยกเลิก</button>
             <button
@@ -2289,14 +2540,17 @@ export function CreateSODialog({
       />
 
       {/* Customer Truck Quick-Picker Modal */}
-      {truckPickerOpen && (
+      {truckPickerOpen && (() => {
+        const pickerCust = customers.find(c => String(c.CustID) === String(activeBill?.custId));
+        const pickerCustCode = activeBill?.custCode || pickerCust?.CustCode || activeBill?.custId;
+        return (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-gray-100 flex flex-col animate-in fade-in zoom-in-95 duration-150">
             <div className="p-4 border-b border-gray-100 flex items-center justify-between bg-blue-50">
               <div className="flex items-center gap-2">
                 <Truck className="w-5 h-5 text-[#0C447C]" />
                 <h3 className="font-bold text-[#0C447C] text-sm">
-                  เลือกรถขนส่งสำหรับลูกค้า [{activeBill?.custId}]
+                  เลือกรถขนส่งสำหรับลูกค้า [{pickerCustCode}]
                 </h3>
               </div>
               <button
@@ -2326,6 +2580,11 @@ export function CreateSODialog({
                     </div>
                   </div>
                 </div>
+              </div>
+
+              <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5 font-medium">
+                <AlertTriangle size={13} className="shrink-0 text-amber-600" />
+                <span>การเปลี่ยนรถจะมีผลกับบิลทุกใบในเที่ยวรถนี้ทันที</span>
               </div>
 
               {/* Truck Type Selector + Load In Order */}
@@ -2466,7 +2725,8 @@ export function CreateSODialog({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Giveaway Overdraft vs Borrow Decision Modal */}
       {giveawayOverdraftModal.isOpen && giveawayOverdraftModal.good && (

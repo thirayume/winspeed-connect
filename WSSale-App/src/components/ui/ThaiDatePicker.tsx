@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { parseThaiDateToGregorian, toThaiDateInputFormat } from '../../utils/date';
 import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
 import { bangkokDate } from '../../utils/date';
+import { useFloatingPopover } from './useFloatingPopover';
 
 interface ThaiDatePickerProps {
   value: string; // Expected in YYYY-MM-DD
@@ -38,7 +40,14 @@ export const ThaiDatePicker: React.FC<ThaiDatePickerProps> = ({
   const [currentYear, setCurrentYear] = useState(new Date().getFullYear());
   
   const containerRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const popoverStyle = useFloatingPopover(isOpen && !disabled, containerRef, popoverRef, {
+    preferredWidth: 280,
+    estimatedHeight: 330,
+    repositionKey: `${currentYear}-${currentMonth}`,
+  });
 
   const normalizedValue = value ? String(value).slice(0, 10) : '';
 
@@ -61,12 +70,21 @@ export const ThaiDatePicker: React.FC<ThaiDatePickerProps> = ({
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setIsOpen(false);
+      const target = event.target as Node;
+      if (containerRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
       }
+      setIsOpen(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsOpen(false);
     };
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
   }, []);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -231,8 +249,13 @@ export const ThaiDatePicker: React.FC<ThaiDatePickerProps> = ({
         />
       </div>
 
-      {isOpen && (
-        <div className="absolute left-0 mt-1 z-50 bg-white border border-gray-200 rounded-lg shadow-lg p-3 w-[280px]">
+      {isOpen && !disabled && createPortal(
+        <div
+          ref={popoverRef}
+          style={popoverStyle}
+          onMouseDown={e => e.stopPropagation()}
+          className="bg-white border border-gray-200 rounded-lg shadow-2xl p-3 w-[280px] overflow-y-auto"
+        >
           <div className="flex justify-between items-center mb-3">
             <button type="button" onClick={handlePrevMonth} className="p-1 hover:bg-gray-100 rounded-full text-gray-600 transition-colors">
               <ChevronLeft size={18} />
@@ -271,7 +294,8 @@ export const ThaiDatePicker: React.FC<ThaiDatePickerProps> = ({
               วันนี้
             </button>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );
