@@ -1,9 +1,17 @@
 -- @transaction
--- Unify Go-Live / Data Window / Legacy Doc cutoff to 2026-01-01 (01/01/2569),
--- update CREDIT_AGING_MAX_DAYS = 120, and apply approved Budget Plan Policy defaults.
+-- Widen wf.SystemSetting.SettingValue/Description to NVARCHAR(500), unify Go-Live / Data Window /
+-- Legacy Doc cutoff to 2026-01-01 (01/01/2569), update CREDIT_AGING_MAX_DAYS = 120,
+-- and apply approved Budget Plan Policy defaults.
 -- SQL Server 2008 R2 compatible (compat level 80). Zero real staff names hardcoded (looks up wf.AppUser by Username).
 SET ANSI_NULLS ON;
 SET QUOTED_IDENTIFIER ON;
+GO
+
+IF OBJECT_ID('wf.SystemSetting', 'U') IS NOT NULL
+BEGIN
+  ALTER TABLE wf.SystemSetting ALTER COLUMN SettingValue NVARCHAR(500) NOT NULL;
+  ALTER TABLE wf.SystemSetting ALTER COLUMN Description NVARCHAR(500) NULL;
+END;
 GO
 
 IF EXISTS (SELECT 1 FROM wf.SystemSetting WITH (UPDLOCK, HOLDLOCK) WHERE SettingKey = 'GLOBAL_DATA_START_DATE')
@@ -81,7 +89,7 @@ BEGIN
   DECLARE @esc21 NVARCHAR(200);
   DECLARE @esc08 NVARCHAR(200);
   DECLARE @escCoord NVARCHAR(350);
-  DECLARE @supJson NVARCHAR(450);
+  DECLARE @supJson NVARCHAR(500);
 
   SET @esc19 = REPLACE(REPLACE(COALESCE(@u19, N''), N'\', N'\\'), N'"', N'\"');
   SET @esc21 = REPLACE(REPLACE(COALESCE(@u21, N''), N'\', N'\\'), N'"', N'\"');

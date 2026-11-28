@@ -879,7 +879,7 @@ async function updatePolicySettings({ updates, expectedRevision, userId, reasonC
       if (isImmediate) {
         const reqMerge = tx.request();
         reqMerge.input('k', sql.NVarChar(50), key);
-        reqMerge.input('v', sql.NVarChar(200), newVal);
+        reqMerge.input('v', sql.NVarChar(500), newVal);
         reqMerge.input('desc', sql.NVarChar(500), POLICY_DEFINITIONS[key]?.description || null);
         await reqMerge.query(`
           MERGE wf.SystemSetting AS t
