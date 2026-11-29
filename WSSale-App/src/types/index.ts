@@ -651,6 +651,10 @@ export type ShippedRow = {
   // Downstream documents
   Delivery104No?: string | null;
   Delivery104Date?: string | null;
+  Finance202No?: string | null;
+  PaymentStatus?: 'Y' | 'P' | 'N' | 'NONE' | 'C' | string;
+  FinanceNetAmnt?: number | null;
+  FinanceRemaAmnt?: number | null;
   Slip116No?: string | null;
   Slip116Date?: string | null;
   Invoice107No?: string | null;
@@ -669,6 +673,8 @@ export type AccountingBillDetail = {
     BookingNo: string;
     BookingDate: string;
     DocuStatus: string;
+    PaymentStatus?: 'Y' | 'P' | 'N' | 'NONE' | 'C' | string;
+    FinanceRemaAmnt?: number | null;
     CustID: string | number;
     CustCode?: string;
     CustName: string;
@@ -722,7 +728,10 @@ export type AccountingBillDetail = {
     FullDateOut?: string;
   } | null;
   trace: {
+    DocAI?: string;
     Doc104?: string;
+    Tickets?: string;
+    Doc202?: string;
     Doc116?: string;
     Doc107?: string;
   };
@@ -1096,6 +1105,8 @@ export type PaperCard = {
   docuDate?:string|null;
   deliveryNo?: string | null;
   id: string | number;
+  bookingSoid?: number | null;
+  approved104EditAction?: 'EDIT' | 'CANCEL' | string | null;
   docStage?: DocStage | null;
   wfRef: string;
   custId?: string;
@@ -1237,6 +1248,7 @@ export type AgingRow = {
   WfRef: string;
   SoId: string | number;
   CreatedAt?: string;
+  PickupDueDate?: string | null;
   TruckPlate?: string;
 };
 

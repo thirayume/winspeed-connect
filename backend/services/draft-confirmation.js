@@ -11,6 +11,7 @@ const {linePieces}=require('./giveaway-quota');
 const {captureBookingOrigin}=require('./initial-booking-ai');
 const {assertPricesAboveCost,assertPriceBookLinesSellable}=require('./cost-authority');
 const {hasRole,canConfirmWithoutCounterVerify}=require('./role-capabilities');
+const {isControlTicketPlate,isPlaceholderPlate,formatCutTicketPlate,hasCutTicketLines}=require('./plate-utils');
 const fail=(message,status=400)=>{throw Object.assign(new Error(message),{status});};
 function assertLegacyRebateAllowed(so,env=process.env){
  const rebateDiscountAmt=Number(so.RebateDiscountAmt)||0;
@@ -53,22 +54,23 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  if(expectedRevision!==undefined && Number(so.DocumentRevision)!==Number(expectedRevision)) fail('SO revision changed; reload',409);
  if(!hasRole(user,'COUNTER_SALES','APPROVER','ACCOUNTING','MANAGER','C_LEVEL','ADMIN') && hasRole(user,'SALES') && Number(so.SalesUserId)!==Number(user.sub)) fail('Cannot confirm another salesperson document',403);
  if(!canConfirmWithoutCounterVerify(user) && !so.VerifiedAt) fail('ต้องตรวจซ้ำ (Counter-Sales) ก่อนยืนยัน (FR-022)');
- const isControlTicket = Boolean(so.IsControlTicket) || so.TruckPlate === 'ตั๋วคุม' || so.SoPrefix === 'AI';
+ const isControlTicket = Boolean(so.IsControlTicket) || isControlTicketPlate(so.TruckPlate) || so.SoPrefix === 'AI';
  if(isControlTicket){
   const roles=require('./role-capabilities'),actor=require('./business-identity').actorPerspective(user);
   if(!roles.hasPermission(user,'so.control-ticket')||!roles.hasPermission(actor,'so.control-ticket'))fail('เฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้นที่จำหน่ายตั๋วปุ๋ยได้',403);
  }
  const isNoTruck = Boolean(so.NoTruckRequired) || isControlTicket;
  if (isControlTicket) {
-   so.TruckPlate = 'ตั๋วคุม';
+   const currentPlate = String(so.TruckPlate || '').trim();
+   so.TruckPlate = isControlTicketPlate(currentPlate) ? currentPlate : 'ตั๋วคุม';
    so.NoTruckRequired = 1;
    await confirmationQuery('UPDATE wf.SalesOrder SET NoTruckRequired = 1, TruckPlate = @plate WHERE Id = @id', {
-     plate: { type: sql.NVarChar(30), value: 'ตั๋วคุม' },
+     plate: { type: sql.NVarChar(30), value: so.TruckPlate },
      id: { type: sql.Int, value: so.Id }
    });
  } else {
    const rawPlate = String(truckPlate === undefined ? so.TruckPlate || '' : truckPlate || '').trim();
-   const cleanPlate = rawPlate && !['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม'].includes(rawPlate) ? rawPlate : null;
+   const cleanPlate = !isPlaceholderPlate(rawPlate) ? rawPlate : null;
    so.TruckPlate = cleanPlate;
    await confirmationQuery('UPDATE wf.SalesOrder SET TruckPlate = @plate WHERE Id = @id', {
      plate: { type: sql.NVarChar(30), value: so.TruckPlate },
@@ -84,6 +86,16 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  if(quote)fail('ต้องยืนยันใบเสนอราคาก่อน');
  const lines=(await confirmationQuery('SELECT * FROM wf.SalesOrderLine WITH (UPDLOCK,HOLDLOCK) WHERE SoId=@id ORDER BY LineNum',{id:{type:sql.Int,value:so.Id}})).recordset;
  if(!lines.length)fail('ไม่พบรายการสินค้า');
+ if (!isControlTicket && so.TruckPlate && hasCutTicketLines(lines)) {
+   const nextCutPlate = formatCutTicketPlate(so.TruckPlate, true, 30);
+   if (nextCutPlate !== so.TruckPlate) {
+     so.TruckPlate = nextCutPlate;
+     await confirmationQuery('UPDATE wf.SalesOrder SET TruckPlate = @plate WHERE Id = @id', {
+       plate: { type: sql.NVarChar(30), value: so.TruckPlate },
+       id: { type: sql.Int, value: so.Id },
+     });
+   }
+ }
  if(lines.every(l=>l.IsGiveaway))fail('บิลต้องมีสินค้าขายอย่างน้อย 1 รายการ ของแถมอย่างเดียวออกใบสั่งจองไม่ได้');
  if(lines.some(l=>l.IsGiveaway && l.GiveawayApprovalStatus!=='APPROVED'))fail('ของแถมยังไม่ได้รับอนุมัติ');
  const credit=(await confirmationQuery('SELECT CreditHold FROM wf.CreditMaster WITH (UPDLOCK,HOLDLOCK) WHERE CustId=@c',{c:{type:sql.NVarChar(20),value:String(so.CustId)}})).recordset[0];
@@ -125,6 +137,32 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  await assertPricesAboveCost({ lines, asOfDate: so.DeliveryDate || null, rebateDiscountAmt, queryFn: confirmationQuery });
  let rebatePriceDecisions=null, rebateQuery=null;
  if(process.env.REBATE_POOL_103_ENABLED==='true') {
+   const missingModeLines = lines.filter(l =>
+     !l.IsGiveaway &&
+     !l.IsRebateTicket &&
+     !l.IsCouponDrawn &&
+     !l.IsControlTicketDrawn &&
+     !['POOL', 'CASH'].includes(l.RebatePricingMode)
+   );
+   if (missingModeLines.length > 0) {
+     const defaultSettingRows = await confirmationQuery(
+       `SELECT TOP 1 SettingValue FROM wf.SystemSetting WITH (NOLOCK) WHERE SettingKey = 'REBATE_DEFAULT_PRICING_MODE'`
+     ).then(r => r.recordset || []).catch(() => []);
+     const rawDefault = defaultSettingRows[0]?.SettingValue ?? 'POOL';
+     const defaultMode = ['POOL', 'CASH'].includes(String(rawDefault || '').toUpperCase()) ? String(rawDefault).toUpperCase() : 'POOL';
+     for (const l of missingModeLines) {
+       await confirmationQuery(
+         `UPDATE wf.SalesOrderLine SET RebatePricingMode = @mode
+          WHERE SoId = @soId AND LineNum = @lineNum AND RebatePricingMode IS NULL`,
+         {
+           mode: { type: sql.VarChar(8), value: defaultMode },
+           soId: { type: sql.Int, value: Number(so.Id) },
+           lineNum: { type: sql.Int, value: Number(l.LineNum) },
+         }
+       );
+       l.RebatePricingMode = defaultMode;
+     }
+   }
    const {transactionQuery:rebateTransactionQuery}=require('./rebate-sql');
    const {stageBookingInvoicePrices}=require('./rebate-booking-transaction');
    rebateQuery=rebateTransactionQuery(confirmationTx,sql);
@@ -443,6 +481,8 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
     await enqueue('SO_CONFIRMED', newSoid, { soId: newSoid, custId: so.CustId, by: req.user.sub }, `SO_CONFIRMED:${newSoid}`, {query: confirmationQuery, strict: true});
     return ({
       id: newSoid,
+      wfRef: so.WfRef,
+      isControlTicket: Boolean(isControlTicket),
       status: 'CONFIRMED',
       aiNo: issuedAiNo,
       pickupDueDate: pickupResult.pickupDueDate,

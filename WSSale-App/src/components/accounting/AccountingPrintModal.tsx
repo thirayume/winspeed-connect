@@ -1,5 +1,6 @@
 import { X, Printer } from 'lucide-react';
 import { formatThaiDate } from '../../utils/date';
+import { formatNumber, formatQty } from '../../utils/number';
 import type { ShippedRow } from '../../types';
 
 interface Props {
@@ -69,11 +70,11 @@ export function AccountingPrintModal({ startDate, endDate, rows, onClose }: Prop
             </div>
             <div>
               <span className="text-gray-500 block">ยอดรวมสั่งจอง (ตัน)</span>
-              <span className="font-bold text-emerald-700 text-sm">{totalTons.toFixed(2)} ตัน</span>
+              <span className="font-bold text-emerald-700 text-sm">{formatQty(totalTons, 2)} ตัน</span>
             </div>
             <div>
               <span className="text-gray-500 block">น้ำหนักชั่งสุทธิโรงงาน</span>
-              <span className="font-bold text-gray-800 text-sm">{(totalScaleKg / 1000).toFixed(2)} ตัน</span>
+              <span className="font-bold text-gray-800 text-sm">{formatQty(totalScaleKg / 1000, 2)} ตัน</span>
             </div>
           </div>
 
@@ -106,9 +107,9 @@ export function AccountingPrintModal({ startDate, endDate, rows, onClose }: Prop
                     <td className="py-1 px-1.5 border border-gray-300 whitespace-nowrap">{r.TruckPlate || r.TripPlate || '-'}</td>
                     <td className="py-1 px-1.5 border border-gray-300 max-w-[140px] truncate" title={r.CustName}>{r.CustName}</td>
                     <td className="py-1 px-1.5 border border-gray-300 font-mono font-semibold text-gray-800 whitespace-nowrap">{r.WfRef}</td>
-                    <td className="py-1 px-1.5 border border-gray-300 text-right tabular-nums font-semibold">{Number(r.TotalTon).toFixed(2)}</td>
+                    <td className="py-1 px-1.5 border border-gray-300 text-right tabular-nums font-semibold">{formatQty(r.TotalTon, 2)}</td>
                     <td className="py-1 px-1.5 border border-gray-300 text-center font-mono">{r.MoveBill || '-'}</td>
-                    <td className="py-1 px-1.5 border border-gray-300 text-right tabular-nums">{r.WeightNet ? Number(r.WeightNet).toLocaleString() : '-'}</td>
+                    <td className="py-1 px-1.5 border border-gray-300 text-right tabular-nums">{r.WeightNet ? formatNumber(r.WeightNet, 0) : '-'}</td>
                     <td className="py-1 px-1.5 border border-gray-300 font-mono">{r.Delivery104No || '-'}</td>
                     <td className="py-1 px-1.5 border border-gray-300 font-mono">{r.Slip116No || '-'}</td>
                     <td className="py-1 px-1.5 border border-gray-300 font-mono">
@@ -127,9 +128,9 @@ export function AccountingPrintModal({ startDate, endDate, rows, onClose }: Prop
               <tfoot className="bg-gray-100 font-bold border-t border-gray-400">
                 <tr>
                   <td colSpan={6} className="py-1.5 px-2 border border-gray-300 text-right">ยอดรวมทั้งหมด</td>
-                  <td className="py-1.5 px-1.5 border border-gray-300 text-right tabular-nums">{totalTons.toFixed(2)}</td>
+                  <td className="py-1.5 px-1.5 border border-gray-300 text-right tabular-nums">{formatQty(totalTons, 2)}</td>
                   <td className="py-1.5 px-1.5 border border-gray-300"></td>
-                  <td className="py-1.5 px-1.5 border border-gray-300 text-right tabular-nums">{totalScaleKg ? totalScaleKg.toLocaleString() : '-'}</td>
+                  <td className="py-1.5 px-1.5 border border-gray-300 text-right tabular-nums">{totalScaleKg ? formatNumber(totalScaleKg, 0) : '-'}</td>
                   <td colSpan={4} className="py-1.5 px-1.5 border border-gray-300"></td>
                 </tr>
               </tfoot>

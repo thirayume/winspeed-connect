@@ -17,6 +17,8 @@ import { SearchableSelect } from '../ui/SearchableSelect';
 import type { CustomerRequest, EMCust, CustomerGroup } from '../../types';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { formatMoney } from '../../utils/number';
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
 
 function CreditAgingSection({
@@ -67,13 +69,13 @@ function CreditAgingSection({
           <label className="block text-xs font-semibold text-gray-700 mb-1">
             {creditLimitLabel}
           </label>
-          <input
-            type="number"
-            step="1000"
-            min="0"
+          <ThaiNumberInput
+            decimals={2}
+            min={0}
             value={creditLimit ?? ''}
-            onChange={e => onCreditLimitChange(e.target.value === '' ? null : Number(e.target.value))}
-            placeholder="เช่น 100000 (0 = ไม่จำกัด)"
+            onValueChange={val => onCreditLimitChange(val)}
+            onChange={() => {}}
+            placeholder="เช่น 100,000.00 (0 = ไม่จำกัด)"
             className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]/40"
           />
           <p className="text-[10px] text-gray-400 mt-1">ยอดค้างชำระตรวจสอบจาก dbo.SOInvHD</p>
@@ -757,7 +759,7 @@ export const CustomersManager = ({ onViewTrucks }: { onViewTrucks?: (custName: s
                     <span className={`font-semibold text-[11px] ${
                       r.AgingDays != null && r.AgingDays > maxAgingDays ? 'text-rose-700' : 'text-emerald-700'
                     }`}>
-                      {r.CreditLimit != null && r.CreditLimit > 0 ? `วงเงิน ฿${Number(r.CreditLimit).toLocaleString()} ` : ''}
+                      {r.CreditLimit != null && r.CreditLimit > 0 ? `วงเงิน ฿${formatMoney(r.CreditLimit)} ` : ''}
                       {r.AgingDays === 0
                         ? '(ขายเงินสด 0 วัน)'
                         : r.AgingDays == null
@@ -980,7 +982,7 @@ export const CustomersManager = ({ onViewTrucks }: { onViewTrucks?: (custName: s
                             <div className="text-xs font-semibold text-gray-800 flex items-center gap-1">
                               <CreditCard size={12} className="text-[#0C447C]" />
                               {cust.CreditLimit != null && Number(cust.CreditLimit) > 0 ? (
-                                `฿${Number(cust.CreditLimit).toLocaleString()}`
+                                `฿${formatMoney(cust.CreditLimit)}`
                               ) : (
                                 <span className="text-gray-400">ไม่จำกัดวงเงิน</span>
                               )}

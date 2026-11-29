@@ -15,6 +15,8 @@
 const XLSX = require('xlsx');
 const { sql, wfQuery } = require('../db');
 const { getBangkokDateString } = require('./so-pickup-policy');
+const { colLetter, setFormula, setNumberFormat, setLandscapePageSetup } = require('./excel-formula-utils');
+const { formatThaiBeDate: formatThaiBeDateRaw } = require('./thai-format');
 
 const THAI_MONTHS_SHORT = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
 const THAI_MONTHS_LONG = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
@@ -27,9 +29,13 @@ function toBangkokParts(input) {
     if (dateOnly) {
       return { y: Number(dateOnly[1]), m: Number(dateOnly[2]), d: Number(dateOnly[3]), hh: 0, mm: 0 };
     }
-    const isoMidnight = s.match(/^(\d{4})-(\d{2})-(\d{2})T00:00:00(?:\.000)?Z?$/);
+    const isoMidnight = s.match(/^(\d{4})-(\d{2})-(\d{2})T00:00:00(?:\.000)?(?:Z|[+-]\d{2}:\d{2})?$/);
     if (isoMidnight) {
       return { y: Number(isoMidnight[1]), m: Number(isoMidnight[2]), d: Number(isoMidnight[3]), hh: 0, mm: 0 };
+    }
+    const wallDt = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/);
+    if (wallDt) {
+      return { y: Number(wallDt[1]), m: Number(wallDt[2]), d: Number(wallDt[3]), hh: Number(wallDt[4]), mm: Number(wallDt[5]) };
     }
   }
   const dt = input instanceof Date ? input : new Date(input);
@@ -45,15 +51,7 @@ function toBangkokParts(input) {
 }
 
 function formatThaiBeDate(input, includeTime = false) {
-  const p = toBangkokParts(input);
-  if (!p) return '-';
-  const dd = String(p.d).padStart(2, '0');
-  const mm = String(p.m).padStart(2, '0');
-  const yyyy = String(p.y + 543);
-  if (includeTime) {
-    return `${dd}/${mm}/${yyyy} ${String(p.hh).padStart(2, '0')}:${String(p.mm).padStart(2, '0')}`;
-  }
-  return `${dd}/${mm}/${yyyy}`;
+  return formatThaiBeDateRaw(input, includeTime) || '-';
 }
 
 function formatMonthLabel(monthKey) {
@@ -772,6 +770,7 @@ function buildSheetWorkbook({ reportData }) {
   const wb = XLSX.utils.book_new();
   if (!layout) {
     const ws = XLSX.utils.json_to_sheet(reportData?.rows || []);
+    setLandscapePageSetup(ws);
     XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
     return wb;
   }
@@ -799,6 +798,7 @@ function buildSheetWorkbook({ reportData }) {
       { s: { r: 4, c: 9 }, e: { r: 4, c: 13 } },
     );
 
+    const pairRowIndices = [];
     const pushPairs = (sectionHeader, pairs) => {
       if (!pairs.length) return;
       const hr = aoa.length;
@@ -807,6 +807,7 @@ function buildSheetWorkbook({ reportData }) {
       for (const p of pairs) {
         const l = p.left;
         const r = p.right;
+        pairRowIndices.push(aoa.length);
         aoa.push([
           l ? l.no : '',
           l ? `${l.goodCode ? `[${l.goodCode}] ` : ''}${l.goodName}` : '',
@@ -845,6 +846,7 @@ function buildSheetWorkbook({ reportData }) {
     aoa.push([[layout.footnote,reportData.meta?.comparisonNotice].filter(Boolean).join(' | '), ...Array(13).fill('')]);
     merges.push({ s: { r: footRow, c: 0 }, e: { r: footRow, c: 13 } });
 
+    const specialRowIndices = [];
     if (layout.specialPrices && layout.specialPrices.length > 0) {
       aoa.push(Array(14).fill(''));
       const spTitle = aoa.length;
@@ -852,6 +854,7 @@ function buildSheetWorkbook({ reportData }) {
       merges.push({ s: { r: spTitle, c: 0 }, e: { r: spTitle, c: 13 } });
       aoa.push(['รหัสลูกค้า', 'ชื่อร้านค้า', 'สูตรปุ๋ย', 'ราคาพิเศษ (บาท/ตัน)', 'สถานะ', 'หมายเหตุ', '', '', '', '', '', '', '', '']);
       for (const sp of layout.specialPrices) {
+        specialRowIndices.push(aoa.length);
         aoa.push([sp.custId, sp.custName, sp.goodName, sp.price, sp.status, sp.reasonText, '', '', '', '', '', '', '', '']);
       }
     }
@@ -862,6 +865,16 @@ function buildSheetWorkbook({ reportData }) {
       { wch: 6 }, { wch: 30 }, { wch: 13 }, { wch: 10 }, { wch: 16 }, { wch: 4 }, { wch: 4 },
       { wch: 6 }, { wch: 30 }, { wch: 13 }, { wch: 10 }, { wch: 16 }, { wch: 4 }, { wch: 4 },
     ];
+    for (const rIdx of pairRowIndices) {
+      setNumberFormat(ws, rIdx, 0, '#,##0');
+      setNumberFormat(ws, rIdx, 2, '#,##0.00');
+      setNumberFormat(ws, rIdx, 7, '#,##0');
+      setNumberFormat(ws, rIdx, 9, '#,##0.00');
+    }
+    for (const rIdx of specialRowIndices) {
+      setNumberFormat(ws, rIdx, 3, '#,##0.00');
+    }
+    setLandscapePageSetup(ws);
     XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
     return wb;
   }
@@ -877,6 +890,7 @@ function buildSheetWorkbook({ reportData }) {
     { s: { r: 1, c: 0 }, e: { r: 1, c: colsCount - 1 } },
   );
 
+  const cmpDataStart = aoa.length;
   for (const row of reportData.rows || []) {
     aoa.push((reportData.columns || []).map(c => (row[c.key] ?? '')));
   }
@@ -887,6 +901,22 @@ function buildSheetWorkbook({ reportData }) {
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   ws['!merges'] = merges;
   ws['!cols'] = (reportData.columns || []).map((c, idx) => ({ wch: idx === 3 ? 34 : 16 }));
+  const periodCount = Array.isArray(layout.selectedPeriods) ? layout.selectedPeriods.length : 0;
+  const deltaColIdx = (reportData.columns || []).findIndex(c => c.key === 'Delta');
+  const firstPCol = colLetter(4);
+  const lastPCol = periodCount >= 2 ? colLetter(4 + periodCount - 1) : firstPCol;
+  (reportData.rows || []).forEach((row, idx) => {
+    const r = cmpDataStart + idx;
+    setNumberFormat(ws, r, 1, '#,##0');
+    for (let p = 0; p < periodCount; p++) {
+      setNumberFormat(ws, r, 4 + p, '#,##0.00');
+    }
+    if (periodCount >= 2 && deltaColIdx >= 0) {
+      const fmla = `IF(AND(ISNUMBER(${firstPCol}${r + 1}),ISNUMBER(${lastPCol}${r + 1})),${lastPCol}${r + 1}-${firstPCol}${r + 1},"")`;
+      setFormula(ws, r, deltaColIdx, fmla, row.Delta === '' || row.Delta == null ? '' : Number(row.Delta), '#,##0.00');
+    }
+  });
+  setLandscapePageSetup(ws);
   XLSX.utils.book_append_sheet(wb, ws, 'Comparison');
   return wb;
 }

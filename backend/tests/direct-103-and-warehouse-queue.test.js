@@ -17,6 +17,7 @@ let currentSo = {
 let mockSohdDocuType = 103;
 let mockWeighRow = null;
 let mockTripStatus = 'CONFIRMED';
+let mockBoardTrips = [];
 
 const capturedQueries = [];
 
@@ -57,7 +58,10 @@ const db = h.installDbStub(({ text, inputs }) => {
   if (/SELECT TOP 1 DocuType, DocuStatus FROM dbo\.SOHD/i.test(text)) {
     return [{ DocuType: mockSohdDocuType, DocuStatus: 'N' }];
   }
-  if (/FROM dbo\.WGHD w WITH \(NOLOCK\)/i.test(text)) {
+  if (/SELECT SOID FROM dbo\.SOHD\s+WITH\(UPDLOCK,HOLDLOCK\)\s+WHERE SOID=@id AND DocuType=103/i.test(text)) {
+    return mockSohdDocuType === 103 ? [{ SOID: Number(currentSo.Id) }] : [];
+  }
+  if (/FROM dbo\.WGHD w WITH \(NOLOCK\)/i.test(text) && !/WITH Orders AS/i.test(text) && !/FROM wf\.v_TripMember/i.test(text)) {
     return mockWeighRow ? [mockWeighRow] : [];
   }
   if (/FROM wf\.v_AllSalesOrders WHERE CAST\(Id AS INT\) = @id/i.test(text)) return [currentSo];
@@ -67,7 +71,7 @@ const db = h.installDbStub(({ text, inputs }) => {
   if (/FROM dbo\.EMCust/i.test(text)) return [{ CustID: 1086, CustCode: '0340001' }];
   if (/FROM dbo\.EMSetPriceHD/i.test(text)) return [{ SetPriceID: 1, ListNo: 1, AnnouncedPrice: 18200, PriceSource: 'EMSetPrice' }];
   if (/FROM wf\.SalesTrip t/i.test(text) && /ORDER BY ISNULL\(t\.PickupDueDate, '9999-12-31'\)/i.test(text)) {
-    return [];
+    return mockBoardTrips;
   }
   if (/WITH Orders AS/i.test(text) && /TripPickupDueDate/i.test(text)) {
     return [{
@@ -233,4 +237,61 @@ test('Policy 2: GET /api/papertrail/board exposes tripPickupDueDate, tripCode, c
   assert.equal(card.custCode, '0340001');
   assert.equal(card.tripCode, 'TRIP-15');
   assert.ok(card.tripPickupDueDate);
+});
+
+test('warehouseQueue excludes ตั๋วคุม from trips, trip members and standalone 103s, while non-warehouse board keeps them', async () => {
+  const wh = { sub: 2, role: 'WAREHOUSE' };
+  const admin = { sub: 1, role: 'ADMIN' };
+  mockBoardTrips = [{ TripId: 99, TripCode: 'T-99', TransRegistration: '70-9999', Status: 'CONFIRMED', CreatedAt: new Date() }];
+  try {
+    const startWh = capturedQueries.length;
+    const whRes = await app.call('GET', '/api/trips/board?warehouseQueue=true&includeStandalone103=true', { user: wh });
+    assert.equal(whRes.status, 200);
+    const whQueries = capturedQueries.slice(startWh);
+    const whTripQ = whQueries.find(x => /FROM wf\.SalesTrip t/i.test(x.text));
+    const whMemberQ = whQueries.find(x => /FROM wf\.v_TripMember m/i.test(x.text));
+    const whStandaloneQ = whQueries.find(x => /FROM dbo\.SOHD hd WITH \(NOLOCK\)/i.test(x.text));
+    assert.ok(whTripQ && whMemberQ && whStandaloneQ);
+    assert.match(whTripQ.text, /LTRIM\(RTRIM\(ISNULL\(t\.TransRegistration, N''\)\)\) NOT LIKE N'ตั๋วคุม%'/);
+    assert.match(whMemberQ.text, /LTRIM\(RTRIM\(ISNULL\(document\.TransRegistration, N''\)\)\) NOT LIKE N'ตั๋วคุม%'/);
+    assert.match(whStandaloneQ.text, /LTRIM\(RTRIM\(ISNULL\(hd\.TransRegistration, N''\)\)\) NOT LIKE N'ตั๋วคุม%'/);
+
+    const startSales = capturedQueries.length;
+    const salesRes = await app.call('GET', '/api/trips/board?includeStandalone103=true', { user: admin });
+    assert.equal(salesRes.status, 200);
+    const salesQueries = capturedQueries.slice(startSales);
+    const salesTripQ = salesQueries.find(x => /FROM wf\.SalesTrip t/i.test(x.text));
+    const salesStandaloneQ = salesQueries.find(x => /FROM dbo\.SOHD hd WITH \(NOLOCK\)/i.test(x.text));
+    assert.ok(salesTripQ && salesStandaloneQ);
+    assert.doesNotMatch(salesTripQ.text, /NOT LIKE N'ตั๋วคุม%'/);
+    assert.doesNotMatch(salesStandaloneQ.text, /NOT LIKE N'ตั๋วคุม%'/);
+  } finally {
+    mockBoardTrips = [];
+  }
+});
+
+test('warehouseQueue excludes WGHD Status=3 in SQL before TOP truncation and validates docDateFrom', async () => {
+  const wh = { sub: 2, role: 'WAREHOUSE' };
+  const bad = await app.call('GET', '/api/trips/board?warehouseQueue=true&docDateFrom=30-10-2026', { user: wh });
+  assert.equal(bad.status, 400);
+
+  mockBoardTrips = [{ TripId: 99, TripCode: 'T-99', TransRegistration: '70-9999', Status: 'CONFIRMED', CreatedAt: new Date() }];
+  try {
+    const start = capturedQueries.length;
+    const ok = await app.call('GET', '/api/trips/board?warehouseQueue=true&includeStandalone103=true&docDateFrom=2026-10-30', { user: wh });
+    assert.equal(ok.status, 200);
+    const qs = capturedQueries.slice(start);
+    const tripQ = qs.find(x => /FROM wf\.SalesTrip t/i.test(x.text));
+    const memberQ = qs.find(x => /FROM wf\.v_TripMember m/i.test(x.text));
+    const standaloneQ = qs.find(x => /FROM dbo\.SOHD hd WITH \(NOLOCK\)/i.test(x.text));
+    assert.ok(tripQ && memberQ && standaloneQ);
+    assert.equal(tripQ.inputs.docDateFrom, '2026-10-30');
+    assert.equal(standaloneQ.inputs.stDocDateFrom, '2026-10-30');
+    assert.match(memberQ.text, /FROM dbo\.WGHD w WITH \(NOLOCK\)[\s\S]*w\.Status = '3'[\s\S]*ISNULL\(ws_out\.IsOut, 0\) = 0/);
+    assert.match(standaloneQ.text, /SELECT TOP 500/);
+    assert.match(standaloneQ.text, /FROM dbo\.WGHD w WITH \(NOLOCK\)[\s\S]*w\.Status = '3'[\s\S]*ISNULL\(ws_out\.IsOut, 0\) = 0/);
+    assert.match(standaloneQ.text, /hd\.DocuDate >= @stDocDateFrom/);
+  } finally {
+    mockBoardTrips = [];
+  }
 });

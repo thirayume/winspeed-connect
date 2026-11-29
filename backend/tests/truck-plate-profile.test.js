@@ -77,9 +77,11 @@ test.beforeEach(() => {
 
 test('normalizePlateKey trims/uppercases/strips spaces and rejects placeholder strings', () => {
   assert.equal(normalizePlateKey(' นว  71-2302/3 '), 'นว71-2302/3');
+  assert.equal(normalizePlateKey('นม71-2050 (ตัดตั๋ว)'), 'นม71-2050');
   assert.equal(normalizePlateKey('ab 1234'), 'AB1234');
   assert.equal(normalizePlateKey('ยังไม่ระบุรถ'), '');
   assert.equal(normalizePlateKey('ตั๋วคุม'), '');
+  assert.equal(normalizePlateKey('ตั๋วคุม (ปุ๋ยสนับสนุนเป็นรางวัล)'), '');
   assert.equal(normalizePlateKey(''), '');
 });
 

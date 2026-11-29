@@ -5,6 +5,7 @@ import { Button, cn } from '../ui/Base';
 import type { SalesOrder, TruckType } from '../../types';
 import { predictTruckCategory } from '../../utils/truckAnalyzer';
 import { fetchTruckTypes } from '../../services/api';
+import { formatNumber, formatQty } from '../../utils/number';
 
 const STACKING_GUIDE_IMG = "/bag_stacking_guide_1782372817658.png";
 
@@ -187,7 +188,7 @@ export const VisualTruckLoader = ({
       >
         <div className={cn("text-white text-center text-[10px] sm:text-xs uppercase tracking-widest py-1.5 font-bold flex justify-between px-3", isOverloaded ? "bg-red-600" : "bg-slate-700")}>
            <span>{label}</span>
-           <span>{totalWeight.toFixed(2)} / {maxWeight.toFixed(1)}t {isOverloaded && '⚠️'}</span>
+           <span>{formatQty(totalWeight, 2)} / {formatQty(maxWeight, 1)}t {isOverloaded && '⚠️'}</span>
         </div>
         <div className="flex flex-col gap-2 p-2 min-h-[320px] overflow-y-auto">
            {lines.length === 0 && (
@@ -228,8 +229,8 @@ export const VisualTruckLoader = ({
                    <button onClick={(e) => handleUnassign(line, e)} className={cn("p-1 rounded-full shrink-0 ml-1 transition-colors", color.hover)}><X size={12} /></button>
                  </div>
                  <div className={cn("flex items-center justify-between text-[10px] font-medium px-2 py-1 rounded-sm mt-1", color.mute)}>
-                   <span className="flex items-center gap-1"><Weight size={12} className={color.icon} /> {line.qtyTon.toFixed(2)}t</span>
-                   <span className="flex items-center gap-1"><Package size={12} className={color.icon} /> {line.qtyBag}</span>
+                   <span className="flex items-center gap-1 tabular-nums"><Weight size={12} className={color.icon} /> {formatQty(line.qtyTon, 2)}t</span>
+                   <span className="flex items-center gap-1 tabular-nums"><Package size={12} className={color.icon} /> {formatNumber(line.qtyBag, 0)}</span>
                  </div>
                </motion.div>
              )
@@ -307,8 +308,8 @@ export const VisualTruckLoader = ({
                       <div className={cn("text-[10px] font-mono mt-1", isSelected ? color.icon : "text-slate-400")}>{l.goodCode}</div>
                     </div>
                     <div className="flex items-center justify-between mt-2 pt-2 border-t border-slate-100/50">
-                        <span className={cn("text-[10px] font-bold px-2 py-1 rounded flex items-center gap-1", isSelected ? color.mute : "bg-blue-50 text-blue-700")}><Weight size={12} /> {l.qtyTon.toFixed(2)}t</span>
-                        <span className={cn("text-[10px] font-bold px-2 py-1 rounded flex items-center gap-1", isSelected ? color.mute : "bg-amber-50 text-amber-700")}><Package size={12} /> {l.qtyBag}</span>
+                        <span className={cn("text-[10px] font-bold px-2 py-1 rounded flex items-center gap-1 tabular-nums", isSelected ? color.mute : "bg-blue-50 text-blue-700")}><Weight size={12} /> {formatQty(l.qtyTon, 2)}t</span>
+                        <span className={cn("text-[10px] font-bold px-2 py-1 rounded flex items-center gap-1 tabular-nums", isSelected ? color.mute : "bg-amber-50 text-amber-700")}><Package size={12} /> {formatNumber(l.qtyBag, 0)}</span>
                     </div>
                   </motion.div>
                 )})}

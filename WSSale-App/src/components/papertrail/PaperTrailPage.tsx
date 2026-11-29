@@ -25,8 +25,11 @@ import { NativeCreditRequests } from './NativeCreditRequests';
 import { NativeDocPrintLauncher } from '../reports/NativeDocPrint';
 import { DocStageChip } from '../sales/DocStageChip';
 import { isDirectEditable103 } from '../../utils/doc103';
+import { formatRebateConfirmError } from '../../utils/rebateBookingErrors';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { bangkokDate } from '../../utils/date';
+import { formatQty } from '../../utils/number';
+import { isControlTicketPlate, isRealTruckPlate as checkRealTruckPlate } from '../../utils/plate';
 
 import { UnlockReviewModal } from './UnlockReviewModal';
 import { SO_STATUS_META, SO_STATUS_ORDER } from '../../constants/soStatus';
@@ -37,7 +40,7 @@ const CAN_PAPER_OPS = ['COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'ACCOUNTING'
 const STATUS_NEXT: Record<string, { label: string; roles: string[] } | undefined> = {
   DRAFT:     { label: 'ยืนยัน / ออกใบจอง (103)', roles: ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'] },
   PENDING_APPROVAL: { label: 'อนุมัติ AI ก่อน', roles: ['WAREHOUSE', 'ADMIN'] },
-  CONFIRMED: { label: 'เริ่มรับสินค้า / ออก 104', roles: ['WAREHOUSE', 'ADMIN'] },
+  CONFIRMED: { label: 'เริ่มรับสินค้า', roles: ['WAREHOUSE', 'ADMIN'] },
   PICKING:   { label: 'โหลดสินค้า', roles: ['WAREHOUSE', 'ADMIN'] },
   LOADED:    { label: 'ส่งออกจากตาชั่ง', roles: ['WAREHOUSE', 'ADMIN', 'MANAGER', 'C_LEVEL'] },
 };
@@ -72,6 +75,8 @@ export function PaperTrailPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [plateFilter, setPlateFilter] = useState<'all' | 'assigned' | 'unassigned'>('all');
   const [pickupDateFilter, setPickupDateFilter] = useState<'all' | 'scheduled' | 'unscheduled'>('all');
+  const [orderKindFilter, setOrderKindFilter] = useState<'all' | 'truck' | 'ticket'>('truck');
+  const [rangeMode, setRangeMode] = useState<'30d' | 'all'>('30d');
   const canApproveUnlock = !!role && CAN_APPROVE_UNLOCK.includes(role);
   
   // New States for Edit and Cancel requests
@@ -85,7 +90,7 @@ export function PaperTrailPage() {
     setLoading(true);
     try {
       const [board, lost] = await Promise.all([
-        fetchPaperBoard(),
+        fetchPaperBoard({ docDateFrom: rangeMode === '30d' ? bangkokDate(30) : undefined }),
         canUsePaperOps ? fetchLostPapers().catch(() => []) : Promise.resolve([]),
       ]);
       setData(board);
@@ -95,7 +100,7 @@ export function PaperTrailPage() {
       }
     } catch (e) { console.error(e); }
     setLoading(false);
-  }, [canApproveUnlock, canUsePaperOps]);
+  }, [canApproveUnlock, canUsePaperOps, rangeMode]);
   useEffect(() => { load(); }, [load]);
   useSocketEvent('so_updated', load);
 
@@ -139,12 +144,12 @@ export function PaperTrailPage() {
         await syncImported(Number(card.id), docuNo);
       }
       await load();
-    } catch (e: unknown) { void appAlert((e as Error).message, 'error'); }
+    } catch (e: unknown) { void appAlert(formatRebateConfirmError(e), 'error'); }
     finally { setBusyId(null); }
   }
 
-  async function advanceGroupToPicking(groupKey: string, pickableCards: PaperCard[]) {
-    const eligible = pickableCards.filter(c => c.truckPlate !== 'ตั๋วคุม');
+  async function advanceGroupToPicking(groupKey: string, pickableCards: PaperCard[], allowControlTickets = false) {
+    const eligible = allowControlTickets ? pickableCards : pickableCards.filter(c => !isControlTicketPlate(c.truckPlate));
     if (eligible.length === 0) return;
     setBusyId(groupKey);
     const errors: string[] = [];
@@ -158,7 +163,12 @@ export function PaperTrailPage() {
       }
       await load();
       if (errors.length > 0) {
-        void appAlert(`เริ่มรอรับสินค้าไม่สำเร็จบางรายการ:\n${errors.join('\n')}`, 'error');
+        void appAlert(
+          `${allowControlTickets ? 'ออกใบสั่งขาย (104) / ตั๋วปุ๋ย' : 'เริ่มรอรับสินค้า'}ไม่สำเร็จบางรายการ:\n${errors.join('\n')}`,
+          'error',
+        );
+      } else if (allowControlTickets) {
+        void appAlert('ออกใบสั่งขาย (104) และตั๋วปุ๋ยเรียบร้อยแล้ว', 'success');
       }
     } finally {
       setBusyId(null);
@@ -257,7 +267,7 @@ export function PaperTrailPage() {
       }
       await load();
     } catch (e: unknown) {
-      void appAlert('ยืนยันล้มเหลว: ' + ((e as Error).message || 'เกิดข้อผิดพลาด'), 'error');
+      void appAlert('ยืนยันล้มเหลว: ' + formatRebateConfirmError(e), 'error');
     } finally {
       setBusyId(null);
     }
@@ -272,11 +282,8 @@ export function PaperTrailPage() {
     try {
       const tripId = group.cards.map(c => Number(c.tripId || 0)).find(n => n > 0) || undefined;
       const isTicketOrder = (o: SalesOrder) =>
-        Boolean((o as any).isControlTicket || String(o.truckPlate || '').trim() === 'ตั๋วคุม' || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
-      const isRealPlate = (p?: string | null) => {
-        const s = String(p || '').trim();
-        return Boolean(s && !['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม', 'ไม่ต้องระบุรถ'].includes(s));
-      };
+        Boolean((o as any).isControlTicket || isControlTicketPlate(o.truckPlate) || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
+      const isRealPlate = (p?: string | null) => checkRealTruckPlate(p);
 
       let tripCode: string | undefined;
       let dateDisplay = group.dateDisplay;
@@ -333,23 +340,22 @@ export function PaperTrailPage() {
   }
 
   const isControlTicketPurchase = (c: PaperCard) =>
-    Boolean(c.soPrefix === 'AI' || c.truckPlate === 'ตั๋วคุม');
+    Boolean(c.soPrefix === 'AI' || isControlTicketPlate(c.truckPlate));
 
-  const isRealTruckPlate = (p?: string | null) => {
-    const s = String(p || '').trim();
-    return Boolean(s && !['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม', 'ไม่ต้องระบุรถ'].includes(s));
+  const isRealTruckPlate = (p?: string | null) => checkRealTruckPlate(p);
+
+  const canShowPostInvoice = (card: PaperCard) => {
+    if (card.status === 'DRAFT' || card.status === 'IMPORTED' || card.status === 'PENDING_APPROVAL') return false;
+    if (card.docStage?.code === 'INVOICED' || card.docStage?.code === 'CANCELLED' || card.docStage?.code === 'BOOKING_WAITING_APPROVAL') return false;
+    const bookingId = card.bookingSoid || (card.docuType === 103 ? card.id : null);
+    if (!bookingId) return false;
+    return (
+      card.status === 'SHIPPED' ||
+      card.docStage?.code === 'CUT_WAITING_INVOICE' ||
+      card.docStage?.code === 'INVOICED_PARTLY' ||
+      card.docStage?.code === 'CUT_PARTLY'
+    );
   };
-
-  const tripIdsWithPhysicalCargo = useMemo(() => {
-    const set = new Set<number>();
-    for (const stageCards of Object.values(data?.board || {})) {
-      for (const c of stageCards) {
-        const tid = Number(c.tripId || 0);
-        if (tid > 0 && !isControlTicketPurchase(c)) set.add(tid);
-      }
-    }
-    return set;
-  }, [data]);
 
   const tripRealPlateById = useMemo(() => {
     const map = new Map<number, string>();
@@ -382,26 +388,64 @@ export function PaperTrailPage() {
     return !c.tripPickupDueDate || !String(c.tripPickupDueDate).trim();
   }, []);
 
-  const { plateCounts, pickupDateCounts } = useMemo(() => {
-    const flatCards = stages.flatMap(stage => (data?.board?.[stage] || []).filter(c =>
-      !isControlTicketPurchase(c) ||
-      (Number(c.tripId || 0) > 0 && tripIdsWithPhysicalCargo.has(Number(c.tripId)))
-    ));
-    let assigned = 0;
-    let unassigned = 0;
-    let scheduled = 0;
-    let unscheduled = 0;
-    for (const c of flatCards) {
-      if (isCardUnassignedPlate(c)) unassigned += 1;
-      else assigned += 1;
-      if (isCardUnscheduledPickup(c)) unscheduled += 1;
-      else scheduled += 1;
-    }
-    return {
-      plateCounts: { all: flatCards.length, assigned, unassigned },
-      pickupDateCounts: { all: flatCards.length, scheduled, unscheduled },
+  const resolveCardGroupMeta = useCallback((card: PaperCard) => {
+    const pickupIso = card.tripPickupDueDate ? String(card.tripPickupDueDate).slice(0, 10) : '';
+    const hasPickupDate = Boolean(pickupIso);
+    const dateDisplay = hasPickupDate ? `นัดรับ ${formatThaiDate(card.tripPickupDueDate!)}` : 'ยังไม่กำหนดวันนัดรับ';
+    const cardTid = Number(card.tripId || 0);
+    const isTicketCard = isControlTicketPurchase(card);
+    const truck = isRealTruckPlate(card.truckPlate)
+      ? String(card.truckPlate).trim()
+      : (cardTid > 0 && tripRealPlateById.has(cardTid)
+        ? tripRealPlateById.get(cardTid)!
+        : (isTicketCard ? 'ตั๋วคุม' : (card.truckPlate || 'ไม่ระบุทะเบียนรถ')));
+    const key = cardTid > 0
+      ? `trip::${cardTid}`
+      : `${pickupIso || '9999-12-31'}::${truck}`;
+    return { pickupIso, hasPickupDate, dateDisplay, truck, key };
+  }, [tripRealPlateById]);
+
+  const { plateCounts, pickupDateCounts, orderKindCounts } = useMemo(() => {
+    const flatCards = stages.flatMap(stage => data?.board?.[stage] || []);
+    const makeBucket = () => ({ bills: 0, keys: new Set<string>() });
+    const finalize = (b: { bills: number; keys: Set<string> }) => ({ bills: b.bills, trips: b.keys.size });
+    const addTo = (b: { bills: number; keys: Set<string> }, key: string) => {
+      b.bills += 1;
+      b.keys.add(key);
     };
-  }, [data, stages, tripIdsWithPhysicalCargo, isCardUnassignedPlate, isCardUnscheduledPickup]);
+    const allBucket = makeBucket();
+    const assigned = makeBucket();
+    const unassigned = makeBucket();
+    const scheduled = makeBucket();
+    const unscheduled = makeBucket();
+    const ticket = makeBucket();
+    const truck = makeBucket();
+    for (const c of flatCards) {
+      const { key } = resolveCardGroupMeta(c);
+      addTo(allBucket, key);
+      if (isCardUnassignedPlate(c)) addTo(unassigned, key);
+      else addTo(assigned, key);
+      if (isCardUnscheduledPickup(c)) addTo(unscheduled, key);
+      else addTo(scheduled, key);
+      if (isControlTicketPurchase(c)) addTo(ticket, key);
+      else addTo(truck, key);
+    }
+    const allSummary = finalize(allBucket);
+    return {
+      plateCounts: { all: allSummary, assigned: finalize(assigned), unassigned: finalize(unassigned) },
+      pickupDateCounts: { all: allSummary, scheduled: finalize(scheduled), unscheduled: finalize(unscheduled) },
+      orderKindCounts: { all: allSummary, truck: finalize(truck), ticket: finalize(ticket) },
+    };
+  }, [data, stages, resolveCardGroupMeta, isCardUnassignedPlate, isCardUnscheduledPickup]);
+
+  const formatCompactBillTrip = (c: { bills: number; trips: number }) =>
+    c.bills > 0 || c.trips > 0 ? `${c.bills}/${c.trips}` : '0';
+
+  const matchesOrderKindFilter = useCallback((c: PaperCard) => {
+    if (orderKindFilter === 'all') return true;
+    const isTicket = isControlTicketPurchase(c);
+    return orderKindFilter === 'ticket' ? isTicket : !isTicket;
+  }, [orderKindFilter]);
 
   const matchesPlateFilter = useCallback((c: PaperCard) => {
     if (plateFilter === 'all') return true;
@@ -609,17 +653,35 @@ export function PaperTrailPage() {
           <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
             <button
               type="button"
+              onClick={() => setRangeMode('30d')}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${rangeMode === '30d' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+            >
+              30 วันล่าสุด
+            </button>
+            <button
+              type="button"
+              onClick={() => setRangeMode('all')}
+              className={`px-2.5 py-1 rounded-lg transition-colors ${rangeMode === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+            >
+              ทั้งหมด
+            </button>
+          </div>
+          <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
+            <button
+              type="button"
               onClick={() => setPickupDateFilter('all')}
+              title={`${pickupDateCounts.all.bills} บิล / ${pickupDateCounts.all.trips} ทริป`}
               className={`px-2.5 py-1 rounded-lg transition-colors ${pickupDateFilter === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
             >
-              นัดรับทั้งหมด ({pickupDateCounts.all})
+              นัดรับทั้งหมด ({formatCompactBillTrip(pickupDateCounts.all)})
             </button>
             <button
               type="button"
               onClick={() => setPickupDateFilter('scheduled')}
+              title={`${pickupDateCounts.scheduled.bills} บิล / ${pickupDateCounts.scheduled.trips} ทริป`}
               className={`px-2.5 py-1 rounded-lg transition-colors ${pickupDateFilter === 'scheduled' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
             >
-              กำหนดวันนัดรับแล้ว ({pickupDateCounts.scheduled})
+              กำหนดวันนัดรับแล้ว ({formatCompactBillTrip(pickupDateCounts.scheduled)})
             </button>
             <button
               type="button"
@@ -628,46 +690,84 @@ export function PaperTrailPage() {
                 setPickupFrom('');
                 setPickupTo('');
               }}
+              title={`${pickupDateCounts.unscheduled.bills} บิล / ${pickupDateCounts.unscheduled.trips} ทริป`}
               className={`px-2.5 py-1 rounded-lg transition-colors ${
                 pickupDateFilter === 'unscheduled'
                   ? 'bg-amber-600 text-white shadow-xs'
-                  : pickupDateCounts.unscheduled > 0
+                  : pickupDateCounts.unscheduled.bills > 0
                     ? 'text-amber-800 hover:bg-amber-50'
                     : 'text-gray-600 hover:text-gray-900'
               }`}
             >
-              ยังไม่กำหนดวันนัดรับ ({pickupDateCounts.unscheduled})
+              ยังไม่กำหนดวันนัดรับ ({formatCompactBillTrip(pickupDateCounts.unscheduled)})
             </button>
           </div>
           <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
             <button
               type="button"
               onClick={() => setPlateFilter('all')}
+              title={`${plateCounts.all.bills} บิล / ${plateCounts.all.trips} ทริป`}
               className={`px-2.5 py-1 rounded-lg transition-colors ${plateFilter === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
             >
-              รถทั้งหมด ({plateCounts.all})
+              รถทั้งหมด ({formatCompactBillTrip(plateCounts.all)})
             </button>
             <button
               type="button"
               onClick={() => setPlateFilter('assigned')}
+              title={`${plateCounts.assigned.bills} บิล / ${plateCounts.assigned.trips} ทริป`}
               className={`px-2.5 py-1 rounded-lg transition-colors ${plateFilter === 'assigned' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
             >
-              ระบุทะเบียนแล้ว ({plateCounts.assigned})
+              ระบุทะเบียนแล้ว ({formatCompactBillTrip(plateCounts.assigned)})
             </button>
             <button
               type="button"
               onClick={() => setPlateFilter('unassigned')}
+              title={`${plateCounts.unassigned.bills} บิล / ${plateCounts.unassigned.trips} ทริป`}
               className={`px-2.5 py-1 rounded-lg transition-colors ${
                 plateFilter === 'unassigned'
                   ? 'bg-amber-600 text-white shadow-xs'
-                  : plateCounts.unassigned > 0
+                  : plateCounts.unassigned.bills > 0
                     ? 'text-amber-800 hover:bg-amber-50'
                     : 'text-gray-600 hover:text-gray-900'
               }`}
             >
-              ไม่ระบุทะเบียนรถ ({plateCounts.unassigned})
+              ไม่ระบุทะเบียนรถ ({formatCompactBillTrip(plateCounts.unassigned)})
             </button>
           </div>
+          {viewMode === 'board' && (
+            <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
+              <button
+                type="button"
+                onClick={() => setOrderKindFilter('all')}
+                title={`${orderKindCounts.all.bills} บิล / ${orderKindCounts.all.trips} ทริป`}
+                className={`px-2.5 py-1 rounded-lg transition-colors ${orderKindFilter === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+              >
+                งานทั้งหมด ({formatCompactBillTrip(orderKindCounts.all)})
+              </button>
+              <button
+                type="button"
+                onClick={() => setOrderKindFilter('truck')}
+                title={`${orderKindCounts.truck.bills} บิล / ${orderKindCounts.truck.trips} ทริป`}
+                className={`px-2.5 py-1 rounded-lg transition-colors ${orderKindFilter === 'truck' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+              >
+                รถมารับของ ({formatCompactBillTrip(orderKindCounts.truck)})
+              </button>
+              <button
+                type="button"
+                onClick={() => setOrderKindFilter('ticket')}
+                title={`${orderKindCounts.ticket.bills} บิล / ${orderKindCounts.ticket.trips} ทริป`}
+                className={`px-2.5 py-1 rounded-lg transition-colors ${
+                  orderKindFilter === 'ticket'
+                    ? 'bg-purple-700 text-white shadow-xs'
+                    : orderKindCounts.ticket.bills > 0
+                      ? 'text-purple-800 hover:bg-purple-50'
+                      : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                ตั๋วคุม ({formatCompactBillTrip(orderKindCounts.ticket)})
+              </button>
+            </div>
+          )}
           {viewMode === 'pickup-queue' && (
             <label className="ml-auto inline-flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
               <input
@@ -688,7 +788,11 @@ export function PaperTrailPage() {
             <div className="px-4 py-3 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2 bg-gray-50/70">
               <div className="flex items-center gap-2">
                 <span className="font-bold text-sm text-[#0C447C]">ออเดอร์ยืนยันแล้ว — เรียงวันนัดรับจากเก่าไปใหม่</span>
-                <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-blue-100 text-[#0C447C]">{pickupQueueRows.length} รายการ</span>
+                <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-blue-100 text-[#0C447C] whitespace-nowrap tabular-nums">
+                  {pickupQueueRows.length > 0
+                    ? `${pickupQueueRows.length.toLocaleString('th-TH')} บิล / ${new Set(pickupQueueRows.map(c => resolveCardGroupMeta(c).key)).size.toLocaleString('th-TH')} ทริป`
+                    : '0'}
+                </span>
               </div>
               <span className="text-xs text-gray-500">
                 รวม {pickupQueueRows.reduce((s, c) => s + Number(c.qtyTon || 0), 0).toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน
@@ -747,7 +851,7 @@ export function PaperTrailPage() {
                           {card.salesName && <div className="text-[10px] text-gray-400">ผู้ขาย: {card.salesName}</div>}
                         </td>
                         <td className="px-3 py-2.5 text-right font-bold tabular-nums text-gray-800 whitespace-nowrap">
-                          {Number(card.qtyTon || 0).toFixed(2)}
+                          {formatQty(card.qtyTon || 0, 2)}
                         </td>
                         <td className="px-3 py-2.5 text-center whitespace-nowrap">
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full" style={{ color: sm.color, background: sm.bg }}>
@@ -780,11 +884,11 @@ export function PaperTrailPage() {
                             >
                               <Printer size={11} /> พิมพ์
                             </button>
-                            {(card.status === 'PENDING_APPROVAL' || (card.status === 'CONFIRMED' && card.docStage?.code === 'BOOKING_WAITING_APPROVAL')) && <NativeAiApprovalButton soid={card.id} onApproved={load} />}
-                            {card.status === 'CONFIRMED' && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && <NativeDeliveryButton soid={card.id} onCreated={load} />}
-                            {card.status === 'CONFIRMED' && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && <NativeManualRedemptionButton soid={card.id} onCreated={load} />}
-                            {card.status === 'CONFIRMED' && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && <NativeInvoiceButton soid={card.id} onCreated={load} />}
-                            {canAdvance && card.status !== 'PENDING_APPROVAL' && !(card.truckPlate === 'ตั๋วคุม' && card.status !== 'DRAFT') && !(card.status === 'DRAFT' && card.tripId) && (
+                            {(card.status === 'PENDING_APPROVAL' || (card.status === 'CONFIRMED' && card.docStage?.code === 'BOOKING_WAITING_APPROVAL')) && <NativeAiApprovalButton soid={card.bookingSoid || card.id} onApproved={load} />}
+                            {card.status === 'CONFIRMED' && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && <NativeDeliveryButton soid={card.bookingSoid || card.id} onCreated={load} />}
+                            {['CONFIRMED', 'PICKING', 'LOADED'].includes(card.status) && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && Boolean(card.bookingSoid || card.docuType === 103) && <NativeManualRedemptionButton soid={card.bookingSoid || card.id} onCreated={load} />}
+                            {canShowPostInvoice(card) && <NativeInvoiceButton soid={card.bookingSoid || card.id} onCreated={load} compact />}
+                            {canAdvance && card.status !== 'PENDING_APPROVAL' && !(isControlTicketPlate(card.truckPlate) && card.status !== 'DRAFT') && !(card.status === 'DRAFT' && card.tripId) && (
                               <button
                                 disabled={busyId === String(card.id)}
                                 onClick={() => advance(card)}
@@ -817,14 +921,12 @@ export function PaperTrailPage() {
           {stages.map(stage => {
             const stageCards = data?.board[stage] || [];
 
-            const allCards = stageCards.filter(c =>
-              !isControlTicketPurchase(c) ||
-              (Number(c.tripId || 0) > 0 && tripIdsWithPhysicalCargo.has(Number(c.tripId)))
-            );
+            const allCards = stageCards;
 
             const cards = allCards.filter(c => {
               if (!matchesPlateFilter(c)) return false;
               if (!matchesPickupDateFilter(c)) return false;
+              if (!matchesOrderKindFilter(c)) return false;
               if (pickupFrom || pickupTo) {
                 const due = c.tripPickupDueDate ? String(c.tripPickupDueDate).slice(0, 10) : '';
                 if (!due) return false;
@@ -860,21 +962,12 @@ export function PaperTrailPage() {
               truck: string;
               cards: PaperCard[];
               totalTon: number;
+              ticketTon: number;
+              isTicketOnly: boolean;
               latestCreatedAt: number;
             }>();
             for (const card of cards) {
-              const pickupIso = card.tripPickupDueDate ? String(card.tripPickupDueDate).slice(0, 10) : '';
-              const hasPickupDate = Boolean(pickupIso);
-              const dateDisplay = hasPickupDate ? `นัดรับ ${formatThaiDate(card.tripPickupDueDate!)}` : 'ยังไม่กำหนดวันนัดรับ';
-              const cardTid = Number(card.tripId || 0);
-              const truck = isRealTruckPlate(card.truckPlate)
-                ? String(card.truckPlate).trim()
-                : (cardTid > 0 && tripRealPlateById.has(cardTid)
-                  ? tripRealPlateById.get(cardTid)!
-                  : (card.truckPlate || 'ไม่ระบุทะเบียนรถ'));
-              const key = cardTid > 0
-                ? `trip::${cardTid}`
-                : `${pickupIso || '9999-12-31'}::${truck}`;
+              const { pickupIso, hasPickupDate, dateDisplay, truck, key } = resolveCardGroupMeta(card);
 
               if (!map.has(key)) {
                 map.set(key, {
@@ -889,6 +982,8 @@ export function PaperTrailPage() {
                   truck,
                   cards: [],
                   totalTon: 0,
+                  ticketTon: 0,
+                  isTicketOnly: false,
                   latestCreatedAt: 0,
                 });
               }
@@ -906,20 +1001,25 @@ export function PaperTrailPage() {
               if (card.pSling) g.hasPreSling = true;
               if (card.loadInOrder) g.hasLoadInOrder = true;
               g.cards.push(card);
-              if (!isControlTicketPurchase(card)) {
+              if (isControlTicketPurchase(card)) {
+                g.ticketTon += Number(card.qtyTon || 0);
+              } else {
                 g.totalTon += Number(card.qtyTon || 0);
               }
             }
 
             for (const g of map.values()) {
               g.cards.sort((a, b) => Number(isControlTicketPurchase(a)) - Number(isControlTicketPurchase(b)));
+              g.isTicketOnly = g.cards.length > 0 && g.cards.every(isControlTicketPurchase);
               const names = Array.from(new Set(g.cards.map(c => c.custName || 'ไม่ระบุลูกค้า')));
               g.custCount = names.length;
               g.cust = names.join(' · ');
             }
 
-            const completenessRank = (g: { hasPickupDate: boolean; truck: string }) =>
-              (!g.hasPickupDate ? 2 : 0) + (!isRealTruckPlate(g.truck) ? 1 : 0);
+            const completenessRank = (g: { hasPickupDate: boolean; truck: string; isTicketOnly: boolean }) => {
+              if (g.isTicketOnly) return 3;
+              return (!g.hasPickupDate ? 2 : 0) + (!isRealTruckPlate(g.truck) ? 1 : 0);
+            };
 
             const groups = Array.from(map.values()).sort((a, b) => {
               const ra = completenessRank(a);
@@ -933,9 +1033,11 @@ export function PaperTrailPage() {
 
             return (
               <div key={stage} className="w-[300px] shrink-0 flex flex-col rounded-xl sm:rounded-2xl border border-gray-200 bg-white/60 overflow-hidden">
-                <div className="px-3 py-2.5 border-b border-gray-100 flex items-center justify-between" style={{ background: m.bg }}>
+                <div className="px-3 py-2.5 border-b border-gray-100 flex items-center justify-between gap-2" style={{ background: m.bg }}>
                   <span className="text-sm font-bold" style={{ color: m.color }}>{m.label}</span>
-                  <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-white/70" style={{ color: m.color }}>{cards.length}</span>
+                  <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-white/70 whitespace-nowrap shrink-0 tabular-nums" style={{ color: m.color }}>
+                    {cards.length > 0 ? `${cards.length.toLocaleString('th-TH')} บิล / ${groups.length.toLocaleString('th-TH')} ทริป` : '0'}
+                  </span>
                 </div>
                 <div className="flex-1 overflow-y-auto p-2 space-y-3">
                   {groups.map((g, idx) => {
@@ -947,6 +1049,11 @@ export function PaperTrailPage() {
                       card.status === 'CONFIRMED' &&
                       !isControlTicketPurchase(card) &&
                       Boolean(role && ['WAREHOUSE', 'ADMIN', 'C_LEVEL'].includes(role))
+                    );
+                    const ticketIssuableCards = g.cards.filter(card =>
+                      card.status === 'CONFIRMED' &&
+                      isControlTicketPurchase(card) &&
+                      Boolean(role && ['COUNTER_SALES', 'ACCOUNTING', 'MANAGER', 'WAREHOUSE', 'C_LEVEL', 'ADMIN'].includes(role))
                     );
                     const loadableCards = g.cards.filter(card =>
                       card.status === 'PICKING' &&
@@ -963,6 +1070,7 @@ export function PaperTrailPage() {
                       busyId === groupBusyKey ||
                       draftConfirmableCards.some(c => busyId === String(c.id)) ||
                       pickableCards.some(c => busyId === String(c.id)) ||
+                      ticketIssuableCards.some(c => busyId === String(c.id)) ||
                       loadableCards.some(c => busyId === String(c.id)) ||
                       shippableCards.some(c => busyId === String(c.id));
 
@@ -983,29 +1091,42 @@ export function PaperTrailPage() {
                       style={{ background: '#F9F9FB' }}
                     >
                       <div className="px-3 py-2 border-b border-gray-100 bg-white flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <div className={`text-[11px] font-bold flex items-center gap-1 px-2 py-0.5 rounded-md ${
-                            g.hasPickupDate
-                              ? 'text-[#0C447C] bg-[#F0F4F8]'
-                              : 'text-amber-700 bg-amber-50 border border-amber-200/70'
-                          }`}>
-                            <Clock size={10} /> {g.dateDisplay}
-                          </div>
-                          <div className="text-[11px] font-bold text-gray-700 bg-[#F1F3F5] px-2 py-0.5 rounded-md">
-                            รวม {g.totalTon.toFixed(2)} ตัน
-                          </div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {g.isTicketOnly ? (
+                            <>
+                              <div className="text-[11px] font-bold flex items-center gap-1 px-2 py-0.5 rounded-md text-purple-700 bg-purple-50 border border-purple-200">
+                                <FileText size={10} /> ตั๋วคุม (ไม่ใช้รถ)
+                              </div>
+                              <div className="text-[11px] font-bold text-purple-800 bg-purple-100 px-2 py-0.5 rounded-md tabular-nums">
+                                ตั๋วคุม {formatQty(g.ticketTon, 2)} ตัน
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className={`text-[11px] font-bold flex items-center gap-1 px-2 py-0.5 rounded-md ${
+                                g.hasPickupDate
+                                  ? 'text-[#0C447C] bg-[#F0F4F8]'
+                                  : 'text-amber-700 bg-amber-50 border border-amber-200/70'
+                              }`}>
+                                <Clock size={10} /> {g.dateDisplay}
+                              </div>
+                              <div className="text-[11px] font-bold text-gray-700 bg-[#F1F3F5] px-2 py-0.5 rounded-md tabular-nums">
+                                รวม {formatQty(g.totalTon, 2)} ตัน
+                              </div>
+                            </>
+                          )}
                         </div>
                         {openingTripKey === groupBusyKey && (
                           <span className="text-[10px] font-semibold text-[#0C447C]">กำลังเปิด...</span>
                         )}
                       </div>
                       <div className="px-3 py-2 bg-white flex items-start gap-2">
-                        <div className="bg-[#1F2937] text-white p-1.5 rounded-lg shrink-0 flex items-center justify-center shadow-sm">
-                          <Truck size={14} />
+                        <div className={`${g.isTicketOnly ? 'bg-purple-600' : 'bg-[#1F2937]'} text-white p-1.5 rounded-lg shrink-0 flex items-center justify-center shadow-sm`}>
+                          {g.isTicketOnly ? <FileText size={14} /> : <Truck size={14} />}
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 min-w-0">
-                            <div className="font-bold text-sm text-gray-900 truncate" title={g.truck}>{g.truck}</div>
+                            <div className="font-bold text-sm text-gray-900 break-words" title={g.truck}>{g.truck}</div>
                             {g.cards.some(c => !isControlTicketPurchase(c) && c.truckPlateSource === 'WGHD') &&
                               !g.cards.some(c => !isControlTicketPurchase(c) && c.truckPlateSource && c.truckPlateSource !== 'WGHD') && (
                               <span className="shrink-0 text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -1013,11 +1134,9 @@ export function PaperTrailPage() {
                               </span>
                             )}
                           </div>
-                          {g.custCount === 1 && (
-                            <div className="text-[10px] text-gray-500 truncate" title={g.cust}>
-                              {g.cust}
-                            </div>
-                          )}
+                          <div className="text-[10px] text-gray-500 mt-0.5">
+                            {g.cards.length.toLocaleString('th-TH')} บิล{g.custCount > 1 ? ` · ${g.custCount} ลูกค้า` : ''}
+                          </div>
                           {(g.hasPreSling || g.hasLoadInOrder) && (
                             <div className="flex flex-wrap items-center gap-1.5 mt-1">
                               {g.hasPreSling && (
@@ -1055,9 +1174,28 @@ export function PaperTrailPage() {
                                       ตั๋วคุม
                                     </span>
                                   )}
+                                  {isTicket && stage === 'PICKING' && (
+                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200">
+                                      ตั้งลูกหนี้ 202 แล้ว
+                                    </span>
+                                  )}
                                 </div>
                               </div>
+                              <div
+                                className="text-[11px] font-semibold text-gray-700 pl-1 mb-1 truncate"
+                                title={card.custName || 'ไม่ระบุลูกค้า'}
+                              >
+                                {card.custCode ? `[${card.custCode}] ` : ''}{card.custName || 'ไม่ระบุลูกค้า'}
+                              </div>
                               <DocStageChip stage={card.docStage} className="mb-1 ml-1" />
+                              {card.approved104EditAction && (
+                                <div className="mb-1 ml-1">
+                                  <span className="inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                    <AlertTriangle size={9} className="shrink-0" />
+                                    อนุมัติคำขอ{card.approved104EditAction === 'CANCEL' ? 'ยกเลิก' : 'แก้ไข'}แล้ว · รอแก้ใบ 104 ใน WinSpeed
+                                  </span>
+                                </div>
+                              )}
                               {card.wghdStatus != null && (
                                 <div className="mb-1 ml-1 flex flex-wrap items-center gap-1">
                                   <span className={`inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded border ${
@@ -1074,15 +1212,15 @@ export function PaperTrailPage() {
                               )}
                               <div className="flex flex-wrap gap-1 text-[9px] text-gray-500 pl-1">
                                 {isTicket ? (
-                                  <span className="bg-purple-50 text-purple-700 font-semibold px-1 rounded border border-purple-100">
-                                    {Number(card.qtyTon || 0).toFixed(2)} ตัน (ไม่นับน้ำหนักรถ)
+                                  <span className="bg-purple-50 text-purple-700 font-semibold px-1 rounded border border-purple-100 tabular-nums">
+                                    {formatQty(card.qtyTon || 0, 2)} ตัน (ไม่นับน้ำหนักรถ)
                                   </span>
                                 ) : card.drawnQtyTon && card.drawnQtyTon > 0 ? (
-                                  <span className="bg-blue-50 text-[#0C447C] font-bold px-1 rounded border border-blue-100">
-                                    {Number(card.qtyTon || 0).toFixed(2)} / {Number(card.totalQtyTon || 0).toFixed(2)} ตัน
+                                  <span className="bg-blue-50 text-[#0C447C] font-bold px-1 rounded border border-blue-100 tabular-nums">
+                                    {formatQty(card.qtyTon || 0, 2)} / {formatQty(card.totalQtyTon || 0, 2)} ตัน
                                   </span>
                                 ) : (
-                                  <span className="bg-gray-100 px-1 rounded">{Number(card.qtyTon || 0).toFixed(2)} ตัน</span>
+                                  <span className="bg-gray-100 px-1 rounded tabular-nums">{formatQty(card.qtyTon || 0, 2)} ตัน</span>
                                 )}
                                 {card.tripPickupDueDate && (
                                   <span className="bg-blue-50 text-[#0C447C] font-semibold px-1 rounded border border-blue-100">
@@ -1116,6 +1254,12 @@ export function PaperTrailPage() {
                                   <AlertTriangle size={10} className="shrink-0" /> เอกสารเปล่า ควรยกเลิก
                                 </div>
                               ) : null}
+
+                              {canAct('invoice.post-native') && canShowPostInvoice(card) && (
+                                <div className="mt-2 ml-1 flex flex-wrap items-center gap-1.5" onClick={e => e.stopPropagation()}>
+                                  <NativeInvoiceButton soid={card.bookingSoid || card.id} onCreated={load} compact />
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -1155,8 +1299,44 @@ export function PaperTrailPage() {
                             style={{ background: m.color }}
                           >
                             {pickableCards.length > 1
-                              ? `เริ่มรับสินค้า / ออก 104 (${pickableCards.length} บิล)`
-                              : 'เริ่มรับสินค้า / ออก 104'}
+                              ? `เริ่มรับสินค้า (${pickableCards.length} บิล)`
+                              : 'เริ่มรับสินค้า'}
+                            <ArrowRight size={13} />
+                          </button>
+                        </div>
+                      )}
+                      {ticketIssuableCards.length > 0 && (
+                        <div className="px-2 pb-2 pt-0.5">
+                          <button
+                            type="button"
+                            data-testid={ticketIssuableCards.length === 1 ? `btn-issue-ticket-104-${ticketIssuableCards[0].id}` : `btn-issue-ticket-104-group-${g.groupKey}`}
+                            disabled={isGroupBusy}
+                            onClick={e => {
+                              e.stopPropagation();
+                              void advanceGroupToPicking(groupBusyKey, ticketIssuableCards, true);
+                            }}
+                            className="w-full h-8 px-3 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold disabled:opacity-50 flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+                          >
+                            {ticketIssuableCards.length > 1
+                              ? `ออกใบสั่งขาย (104) / ตั๋วปุ๋ย (${ticketIssuableCards.length} บิล)`
+                              : 'ออกใบสั่งขาย (104) / ตั๋วปุ๋ย'}
+                            <ArrowRight size={13} />
+                          </button>
+                        </div>
+                      )}
+                      {g.isTicketOnly && stage === 'PICKING' && (
+                        <div className="px-2 pb-2 pt-0.5">
+                          <button
+                            type="button"
+                            data-testid={`btn-open-control-ticket-${g.groupKey}`}
+                            onClick={e => {
+                              e.stopPropagation();
+                              useAppStore.getState().navigate('control-ticket');
+                            }}
+                            className="w-full h-8 px-3 rounded-lg bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            <FileText size={13} />
+                            ดูชุดตั๋วคุม
                             <ArrowRight size={13} />
                           </button>
                         </div>

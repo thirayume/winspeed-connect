@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { fetchRebateCustomerOverview, type RebateCustomerOverview } from '../../services/api';
+import { formatMoney } from '../../utils/number';
 
 export function RebateCustomersOverview({ onSelect, onRequestConversion, refreshKey = 0 }: {
   onSelect: (id: number) => void;
@@ -39,10 +40,10 @@ export function RebateCustomersOverview({ onSelect, onRequestConversion, refresh
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
     {result && <>
       <div className="overflow-x-auto"><table className="w-full text-sm">
-        <thead><tr className="text-left text-gray-500"><th className="p-2">ลูกค้า</th><th className="p-2">ยอดคงเหลือ</th><th className="p-2">สถานะ</th><th className="p-2">รายละเอียด</th></tr></thead>
+        <thead><tr className="text-left text-gray-500"><th className="p-2">ลูกค้า</th><th className="p-2 text-right">ยอดคงเหลือ</th><th className="p-2">สถานะ</th><th className="p-2">รายละเอียด</th></tr></thead>
         <tbody>{result.items.map(row => <tr key={row.custId} className="border-t">
           <td className="p-2">{row.custCode || row.custId} · {row.custName || 'ไม่พบข้อมูลลูกค้า'}</td>
-          <td className="p-2">{row.status === 'ready' && row.balance != null ? `฿${row.balance.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'ไม่พร้อมแสดง'}</td>
+          <td className="p-2 text-right tabular-nums">{row.status === 'ready' && row.balance != null ? `฿${formatMoney(row.balance)}` : 'ไม่พร้อมแสดง'}</td>
           <td className="p-2">{row.status === 'ready' ? 'ตรวจต้นทางแล้ว' : 'ต้องตรวจหลักฐาน'}</td>
           <td className="p-2">
             <div className="flex flex-wrap items-center gap-3">

@@ -3,6 +3,8 @@ import { ShieldCheck, RefreshCw, Plus, Trash2, Power } from 'lucide-react';
 import { fetchPolicies, createPolicy, updatePolicy, deletePolicy, type ApprovalPolicy } from '../../services/api';
 import { appAlert, appConfirm } from '../ui/AppAlert';
 import { formatThaiDate } from '../../utils/date';
+import { formatMoney } from '../../utils/number';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 const CASES = ['UNLOCK', 'REBATE_CLAIM', 'PRICE_CHANGE', 'CREDIT_OVERRIDE', 'GIVEAWAY_OVERRUN', 'MULTI_CUST_TRIP'];
 const ROLES = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'ACCOUNTING', 'APPROVER', 'MANAGER', 'ADMIN'];
@@ -10,7 +12,7 @@ const CASE_LABEL: Record<string, string> = {
   UNLOCK: 'ปลดล็อกบิล', REBATE_CLAIM: 'เคลมรีเบท', PRICE_CHANGE: 'เปลี่ยนราคา',
   CREDIT_OVERRIDE: 'ข้ามเครดิต', GIVEAWAY_OVERRUN: 'ของแถมเกินงบ', MULTI_CUST_TRIP: 'เปิดทริปหลายลูกค้า',
 };
-const fmt = (n: number | null) => n == null ? '—' : `฿${Number(n).toLocaleString()}`;
+const fmt = (n: number | null) => n == null ? '—' : `฿${formatMoney(n)}`;
 
 export function ApprovalPolicyPage() {
   const [rows, setRows] = useState<ApprovalPolicy[]>([]);
@@ -60,8 +62,8 @@ export function ApprovalPolicyPage() {
           <div className="text-sm font-semibold text-gray-700 mb-3 flex items-center gap-1.5"><Plus size={15} /> เพิ่มนโยบาย</div>
           <div className="grid grid-cols-2 md:grid-cols-6 gap-2 items-end">
             <label className="text-xs text-gray-500">Case<select value={form.caseType} onChange={e => setForm({ ...form, caseType: e.target.value })} className="mt-1 w-full border border-gray-200 rounded-lg px-2 py-2 text-sm">{CASES.map(c => <option key={c} value={c}>{CASE_LABEL[c]}</option>)}</select></label>
-            <label className="text-xs text-gray-500">วงเงินต่ำสุด<input value={form.minAmount} onChange={e => setForm({ ...form, minAmount: e.target.value })} placeholder="ว่าง=ไม่จำกัด" className="mt-1 w-full border border-gray-200 rounded-lg px-2 py-2 text-sm" /></label>
-            <label className="text-xs text-gray-500">วงเงินสูงสุด<input value={form.maxAmount} onChange={e => setForm({ ...form, maxAmount: e.target.value })} placeholder="ว่าง=ไม่จำกัด" className="mt-1 w-full border border-gray-200 rounded-lg px-2 py-2 text-sm" /></label>
+            <label className="text-xs text-gray-500">วงเงินต่ำสุด<ThaiNumberInput decimals={2} min={0} value={form.minAmount} onChange={val => setForm({ ...form, minAmount: val })} placeholder="ว่าง=ไม่จำกัด" className="mt-1 w-full border border-gray-200 rounded-lg px-2 py-2 text-sm text-right tabular-nums" /></label>
+            <label className="text-xs text-gray-500">วงเงินสูงสุด<ThaiNumberInput decimals={2} min={0} value={form.maxAmount} onChange={val => setForm({ ...form, maxAmount: val })} placeholder="ว่าง=ไม่จำกัด" className="mt-1 w-full border border-gray-200 rounded-lg px-2 py-2 text-sm text-right tabular-nums" /></label>
             <label className="text-xs text-gray-500">ผู้อนุมัติ<select value={form.requiredRole} onChange={e => setForm({ ...form, requiredRole: e.target.value })} className="mt-1 w-full border border-gray-200 rounded-lg px-2 py-2 text-sm">{ROLES.map(r => <option key={r} value={r}>{r}</option>)}</select></label>
             <label className="text-xs text-gray-500">หมายเหตุ<input value={form.note} onChange={e => setForm({ ...form, note: e.target.value })} className="mt-1 w-full border border-gray-200 rounded-lg px-2 py-2 text-sm" /></label>
             <button onClick={add} disabled={saving} className="px-3 py-2 rounded-lg text-sm font-semibold bg-[#0C447C] text-white hover:opacity-90 disabled:opacity-40">เพิ่ม</button>
@@ -71,7 +73,7 @@ export function ApprovalPolicyPage() {
         <div className="bg-white rounded-none sm:rounded-2xl border-y sm:border border-gray-100 shadow-sm overflow-hidden">
           <table className="w-full text-sm min-w-full">
             <thead className="whitespace-nowrap"><tr className="bg-gray-50 text-gray-500 text-xs uppercase">
-              <th className="text-left px-4 py-3 whitespace-nowrap">Case</th><th className="text-left px-4 py-3 whitespace-nowrap">วงเงิน</th>
+              <th className="text-left px-4 py-3 whitespace-nowrap">Case</th><th className="text-right px-4 py-3 whitespace-nowrap">วงเงิน</th>
               <th className="text-left px-4 py-3 whitespace-nowrap">ผู้อนุมัติ</th><th className="text-left px-4 py-3 whitespace-nowrap">มีผล</th>
               <th className="text-left px-4 py-3 whitespace-nowrap">หมายเหตุ</th><th className="text-center px-4 py-3 whitespace-nowrap">สถานะ</th><th className="text-right px-4 py-3 whitespace-nowrap"></th>
             </tr></thead>
@@ -80,7 +82,7 @@ export function ApprovalPolicyPage() {
               {rows.map(p => (
                 <tr key={p.Id} className={p.IsActive ? '' : 'opacity-50'}>
                   <td className="px-4 py-3 font-semibold text-gray-800 whitespace-nowrap">{CASE_LABEL[p.CaseType] || p.CaseType}</td>
-                  <td className="px-4 py-3 text-gray-600 whitespace-nowrap">{fmt(p.MinAmount)} – {fmt(p.MaxAmount)}</td>
+                  <td className="px-4 py-3 text-right tabular-nums text-gray-600 whitespace-nowrap">{fmt(p.MinAmount)} – {fmt(p.MaxAmount)}</td>
                   <td className="px-4 py-3 whitespace-nowrap"><span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-100 text-blue-700">{p.RequiredRole}</span></td>
                   <td className="px-4 py-3 text-xs text-gray-500 whitespace-nowrap">{p.EffectiveFrom ? formatThaiDate(p.EffectiveFrom) : '-'}{p.EffectiveTo ? ` – ${formatThaiDate(p.EffectiveTo)}` : ''}</td>
                   <td className="px-4 py-3 text-gray-500 text-xs whitespace-nowrap">{p.Note}</td>

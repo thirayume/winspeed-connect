@@ -8,6 +8,8 @@ import { useAuthStore } from '../../store/auth-store';
 import { useAppStore } from '../../store/app-store';
 import type { Quotation, QuoteStatus, EMCust, EMGood, CurrentPrice, AdminUser, CustomerCreditStatus } from '../../types';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { formatMoney, formatQty } from '../../utils/number';
 import { DataSummaryCard } from '../ui/DataSummaryCard';
 import { Search, Check } from 'lucide-react';
 import { appAlert, appConfirm } from '../ui/AppAlert';
@@ -363,8 +365,8 @@ export function QuotationPage() {
                           <div className="text-[10px] text-gray-500 flex items-center gap-1 font-bold">
                             <Clock size={12} /> {q.CreatedAt ? formatThaiDate(q.CreatedAt) : ''}
                           </div>
-                          <div className={`font-bold text-sm ${q.Status === 'ACCEPTED' ? 'text-emerald-700' : 'text-[#0C447C]'}`}>
-                            ฿{total.toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                          <div className={`font-bold text-sm tabular-nums ${q.Status === 'ACCEPTED' ? 'text-emerald-700' : 'text-[#0C447C]'}`}>
+                            ฿{formatMoney(total)}
                           </div>
                         </div>
                         
@@ -1030,31 +1032,27 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                           <div className="flex items-center gap-3 mt-1.5">
                             <div className="flex items-center gap-1.5">
                               <label className="text-[10px] text-gray-500">จำนวน:</label>
-                              <input
-                                type="text" inputMode="decimal"
+                              <ThaiNumberInput
+                                decimals="auto"
+                                maxDecimals={l.isGiveaway ? 0 : 3}
                                 value={l.qtyTon}
-                                onChange={e => {
-                                  const val = e.target.value;
-                                  if (/^\d*\.?\d*$/.test(val)) upd(l.tempId, { qtyTon: val });
-                                }}
-                                className="w-20 border border-gray-200 rounded px-2 py-1 text-sm text-center focus:ring-2 focus:ring-blue-500 outline-none"
+                                onChange={val => upd(l.tempId, { qtyTon: val })}
+                                className="w-24 border border-gray-200 rounded px-2 py-1 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
                               />
                               <span className="text-[10px] text-gray-400">{l.isGiveaway ? 'ชิ้น' : 'ตัน'}</span>
                             </div>
                             <div className="flex items-center gap-1.5">
                               <label className="text-[10px] text-gray-500">ราคา:</label>
                               {l.isGiveaway ? (
-                                <span className="text-sm font-bold text-[#0C447C] ml-1 px-2">ฟรี (฿0)</span>
+                                <span className="text-sm font-bold text-[#0C447C] ml-1 px-2">ฟรี (฿0.00)</span>
                               ) : (
                                 <>
-                                  <input
-                                    type="text" inputMode="decimal"
+                                  <ThaiNumberInput
+                                    decimals="auto"
+                                    maxDecimals={2}
                                     value={l.pricePerTon}
-                                    onChange={e => {
-                                      const val = e.target.value;
-                                      if (/^\d*\.?\d*$/.test(val)) upd(l.tempId, { pricePerTon: val });
-                                    }}
-                                    className={`w-24 border rounded px-2 py-1 text-sm text-right focus:ring-2 focus:ring-blue-500 outline-none ${(Number(l.pricePerTon) || 0) < l.netPricePerTon ? 'border-red-300 bg-red-50' : 'border-gray-200'}`}
+                                    onChange={val => upd(l.tempId, { pricePerTon: val })}
+                                    className={`w-28 border rounded px-2 py-1 text-sm focus:ring-2 focus:ring-blue-500 outline-none ${(Number(l.pricePerTon) || 0) < l.netPricePerTon ? 'border-red-300 bg-red-50' : 'border-gray-200'}`}
                                   />
                                   <span className="text-[10px] text-gray-400">฿/ตัน</span>
                                 </>
@@ -1063,7 +1061,7 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                           </div>
                           {(Number(l.pricePerTon) || 0) < l.netPricePerTon && (
                             <div className="text-[9px] text-red-500 font-bold mt-0.5 flex items-center gap-1">
-                              <AlertTriangle size={10} /> ต่ำกว่าราคากลาง ฿{l.netPricePerTon.toLocaleString()}
+                              <AlertTriangle size={10} /> ต่ำกว่าราคากลาง ฿{formatMoney(l.netPricePerTon)}
                             </div>
                           )}
                           {missingCostLines.has(l.tempId) && (
@@ -1072,10 +1070,10 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                         </div>
                         <div className="text-right shrink-0 px-2 min-w-[70px]">
                           {l.isGiveaway ? (
-                            <div className="text-sm font-bold text-[#0C447C]">฿0</div>
+                            <div className="text-sm font-bold text-[#0C447C] tabular-nums">฿0.00</div>
                           ) : (
-                            <div className="text-sm font-bold text-[#0C447C]">
-                              ฿{((Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0)).toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                            <div className="text-sm font-bold text-[#0C447C] tabular-nums">
+                              ฿{formatMoney((Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0))}
                             </div>
                           )}
                         </div>
@@ -1100,7 +1098,7 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
               <div className="border-t border-gray-100 pt-3 space-y-1">
                 <div className="flex justify-between text-sm">
                   <span className="text-gray-500">ยอดรวม</span>
-                  <span className="font-bold" style={{ color: '#0C447C' }}>฿{total.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+                  <span className="font-bold tabular-nums" style={{ color: '#0C447C' }}>฿{formatMoney(total)}</span>
                 </div>
               </div>
             )}

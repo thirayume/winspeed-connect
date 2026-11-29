@@ -19,6 +19,7 @@ const {
   buildSheetWorkbook,
   formatThaiBeDate,
 } = require('../services/pricelist-report');
+const { formatThaiBeYearMonth, bangkokDateIso } = require('../services/thai-format');
 
 router.use(requireAuth);
 
@@ -32,7 +33,7 @@ const REPORTS = {
     title: 'เหตุการณ์ผิดกฎ (รถชั่งออกก่อนอนุมัติ น้ำหนัก ทะเบียน เล่มเอกสาร)',
     category: 'ops',
     columns: [
-      { key: 'OccurredAt', label: 'เกิดเมื่อ', type: 'text' },
+      { key: 'OccurredAt', label: 'เกิดเมื่อ', type: 'datetime' },
       { key: 'IncidentType', label: 'เรื่อง', type: 'text' },
       { key: 'DocuNo', label: 'เอกสาร', type: 'identifier' },
       { key: 'CustName', label: 'ลูกค้า', type: 'text' },
@@ -125,7 +126,7 @@ const REPORTS = {
       { key: 'Available', label: 'คงเหลือ (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
     ],
     sql: `SELECT u.DisplayName AS SalesName,
-                 CAST(p.PeriodMonth AS VARCHAR)+'/'+CAST(p.PeriodYear AS VARCHAR) AS Period,
+                 RIGHT('0'+CAST(p.PeriodMonth AS VARCHAR),2)+'/'+CAST(CASE WHEN p.PeriodYear < 2400 THEN p.PeriodYear + 543 ELSE p.PeriodYear END AS VARCHAR) AS Period,
                  p.AllocatedAmt, p.AccruedAmt, p.ClaimedAmt,
                  (p.AccruedAmt - p.ClaimedAmt) AS Available
           FROM wf.RebatePool p JOIN wf.AppUser u ON u.Id = p.SalesUserId
@@ -375,7 +376,7 @@ const REPORTS = {
           JOIN dbo.SODT dt WITH (NOLOCK) ON dt.SOID = hd.SOID
           WHERE hd.DocuType = 103 AND ISNULL(hd.DocuStatus, 'N') <> 'C' AND dt.RemaQty > 0 AND /*ORG_SCOPE:-:hd.EmpID*/
             AND hd.DocuDate >= @globalStartDate
-            AND (hd.DocuDate >= @legacyCut OR RTRIM(hd.TransRegistration) = N'ตั๋วคุม')
+            AND (hd.DocuDate >= @legacyCut OR LTRIM(RTRIM(ISNULL(hd.TransRegistration, N''))) LIKE N'ตั๋วคุม%')
           UNION ALL
           SELECT CASE WHEN hd.DocuDate IS NULL THEN N'ยอดค้างส่งไม่ทราบวันที่'
                       WHEN hd.DocuDate < @globalStartDate THEN N'ยอดค้างส่งยกมา'
@@ -390,7 +391,7 @@ const REPORTS = {
           WHERE hd.DocuType = 103 AND ISNULL(hd.DocuStatus, 'N') <> 'C'
             AND /*ORG_SCOPE:-:hd.EmpID*/ AND dt.RemaQty > 0 AND (hd.DocuDate IS NULL OR hd.DocuDate < @globalStartDate
               OR (hd.DocuDate >= @globalStartDate AND hd.DocuDate < @legacyCut
-                AND ISNULL(RTRIM(hd.TransRegistration), N'') <> N'ตั๋วคุม'))
+                AND LTRIM(RTRIM(ISNULL(hd.TransRegistration, N''))) NOT LIKE N'ตั๋วคุม%'))
           GROUP BY hd.CustID, hd.CustName, dt.GoodID, dt.GoodName,
             CASE WHEN hd.DocuDate IS NULL THEN N'ยอดค้างส่งไม่ทราบวันที่'
                  WHEN hd.DocuDate < @globalStartDate THEN N'ยอดค้างส่งยกมา'
@@ -452,9 +453,9 @@ const REPORTS = {
       { key: 'Movebill', label: 'ใบชั่ง', type: 'identifier' },
       { key: 'Plate', label: 'ทะเบียนรถ', type: 'identifier' },
       { key: 'CustName', label: 'ลูกค้า', type: 'text' },
-      { key: 'TargetWeight', label: 'น้ำหนักตามสั่ง (กก.)', type: 'integer', unit: 'กก.' },
-      { key: 'ActualNet', label: 'ชั่งสุทธิ (กก.)', type: 'integer', unit: 'กก.' },
-      { key: 'DiffKg', label: 'ส่วนต่าง (กก.)', type: 'integer', unit: 'กก.' },
+      { key: 'TargetWeight', label: 'น้ำหนักตามสั่ง (กก.)', type: 'money', precision: 2, unit: 'กก.', aggregation: 'sum' },
+      { key: 'ActualNet', label: 'ชั่งสุทธิ (กก.)', type: 'money', precision: 2, unit: 'กก.', aggregation: 'sum' },
+      { key: 'DiffKg', label: 'ส่วนต่าง (กก.)', type: 'money', precision: 2, unit: 'กก.', aggregation: 'sum' },
       { key: 'VariancePct', label: 'ส่วนต่าง %', type: 'percent', precision: 2, unit: '%' },
       { key: 'OverrideReason', label: 'เหตุผลขอผ่าน', type: 'text' },
     ],
@@ -741,7 +742,7 @@ const REPORTS = {
     ],
     sql: `SELECT wt.Id, wt.WfRef, wt.TruckPlate, wt.Movebill, wt.ScaleNo,
                  wt.GrossKg, wt.TareKg, wt.NetKg, wt.VarianceKg, wt.WeightStatus,
-                 CONVERT(VARCHAR(19), wt.WeighOutAt, 120) AS WeighOutAt,
+                 CONVERT(VARCHAR(16), DATEADD(hour, 7, wt.WeighOutAt), 120) AS WeighOutAt,
                  wt.OverrideReason AS Note
           FROM wf.WeighTicket wt WITH (NOLOCK)
           WHERE COALESCE(wt.WeighOutAt, wt.WeighInAt, wt.CreatedAt) >= @globalStartUtc
@@ -1286,15 +1287,24 @@ router.get('/:type/export', async (req, res) => {
     }
     if(data.meta?.costBasis)headerRows.push(['กำไร = ยอดสุทธิหลังส่วนลด − ต้นทุนตัดสต็อก ICCostDetail.PayAmnt']);
     if(data.meta?.costPendingCount)headerRows.push([`⚠️ ต้นทุนยังไม่ครบ ${data.meta.costPendingCount} บรรทัด เว้นต้นทุนและกำไรเป็นค่าว่างและไม่รวมยอดสองช่องนี้`]);
-    headerRows.push([]); // บรรทัดว่างคั่นหัวกระดาษกับตาราง
-    if(data.meta?.filters)headerRows.splice(headerRows.length-1,0,[Object.entries(data.meta.filters).filter(([,v])=>v).map(([k,v])=>`${k}: ${v}`).join(' | ')]);
-    if(data.meta?.periodFrom)headerRows.splice(headerRows.length-1,0,[`${data.meta.periodFrom} - ${data.meta.periodTo} | ประมาณการตามแผน ไม่ใช่ค่าใช้จ่ายจริง`]);
+    let budgetSummaryStartIdx = null;
+    const fmtMetaVal = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '').trim()) ? (formatThaiBeDate(v, false) || String(v)) : v);
+    if(data.meta?.filters)headerRows.push([Object.entries(data.meta.filters).filter(([,v])=>v).map(([k,v])=>`${k}: ${fmtMetaVal(v)}`).join(' | ')]);
+    if(data.meta?.periodFrom)headerRows.push([`${fmtMetaVal(data.meta.periodFrom)} - ${fmtMetaVal(data.meta.periodTo)} | ประมาณการตามแผน ไม่ใช่ค่าใช้จ่ายจริง`]);
+    let budgetSummaryTotIdx = null;
     if(data.meta?.budgetSummary?.length){
-      headerRows.splice(headerRows.length-1,0,['ภาค / หน่วยงาน','วงเงินจัดสรร (บาท)','ประมาณการ (บาท)','วงเงินเหลือ (บาท)']);
-      for(const b of data.meta.budgetSummary)headerRows.splice(headerRows.length-1,0,[b.region,Number(b.allocatedAmount),Number(b.estimatedAmount),Math.round((b.allocatedAmount-b.estimatedAmount)*100)/100]);
+      headerRows.push(['ภาค / หน่วยงาน','วงเงินจัดสรร (บาท)','ประมาณการ (บาท)','วงเงินเหลือ (บาท)']);
+      budgetSummaryStartIdx = headerRows.length;
+      for(const b of data.meta.budgetSummary)headerRows.push([b.region,Number(b.allocatedAmount),Number(b.estimatedAmount),Math.round((b.allocatedAmount-b.estimatedAmount)*100)/100]);
+      const sumAlloc = Math.round(data.meta.budgetSummary.reduce((s, b) => s + Number(b.allocatedAmount || 0), 0) * 100) / 100;
+      const sumEst = Math.round(data.meta.budgetSummary.reduce((s, b) => s + Number(b.estimatedAmount || 0), 0) * 100) / 100;
+      const sumRem = Math.round((sumAlloc - sumEst) * 100) / 100;
+      budgetSummaryTotIdx = headerRows.length;
+      headerRows.push(['รวมงบประมาณ', sumAlloc, sumEst, sumRem]);
     }
-    if(data.meta?.signatures){const s=data.meta.signatures;headerRows.splice(headerRows.length-1,0,[`ผู้จัดทำ: ${s.prepared||'-'}`,`ผู้ตรวจสอบ: ${s.reviewed||'-'}`,`ผู้อนุมัติ: ${s.approved||'-'}`]);}
-    if (data.isoStamp) headerRows.splice(headerRows.length-1,0,[`${data.isoStamp.code} Rev.${data.isoStamp.revision} ${data.isoStamp.effectiveDate || ''}`]);
+    if(data.meta?.signatures){const s=data.meta.signatures;headerRows.push([`ผู้จัดทำ: ${s.prepared||'-'}`,`ผู้ตรวจสอบ: ${s.reviewed||'-'}`,`ผู้อนุมัติ: ${s.approved||'-'}`]);}
+    if (data.isoStamp) headerRows.push([`${data.isoStamp.code} Rev.${data.isoStamp.revision} ${formatThaiBeDate(data.isoStamp.effectiveDate, false) || ''}`.trim()]);
+    headerRows.push([]); // บรรทัดว่างคั่นหัวกระดาษกับตาราง
 
     // 2. หัวตารางภาษาไทย
     const aoa = [...headerRows, data.columns.map(c => c.label)];
@@ -1305,6 +1315,9 @@ router.get('/:type/export', async (req, res) => {
       const rowArr = data.columns.map(c => {
         const val = row[c.key];
         if (val === null || val === undefined) return '';
+        if (c.type === 'date') return formatThaiBeDate(val, false) || String(val);
+        if (c.type === 'datetime') return formatThaiBeDate(val, true) || String(val);
+        if (c.key === 'EffectiveMonth') return formatThaiBeYearMonth(val) || String(val);
         if (c.type === 'identifier' || c.type === 'text') return String(val);
         if (c.type === 'integer' || c.type === 'money' || c.type === 'quantity' || c.type === 'percent') {
           const n = Number(val);
@@ -1317,7 +1330,9 @@ router.get('/:type/export', async (req, res) => {
 
     // 4. แถวสรุปผลรวม (Total Row) เฉพาะคอลัมน์ที่มี aggregation: 'sum' (ไม่รวม ID หรือรหัส)
     const hasSumAgg = data.columns.some(c => c.aggregation === 'sum');
+    let totalRowIdx = null;
     if (hasSumAgg && data.rows.length > 0) {
+      totalRowIdx = aoa.length;
       const totalRow = data.columns.map((c, colIdx) => {
         if (colIdx === 0) return 'รวมทั้งสิ้น (Total)';
         if (c.aggregation === 'sum') {
@@ -1333,6 +1348,9 @@ router.get('/:type/export', async (req, res) => {
     }
 
     const ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!cols'] = data.columns.map(c => ({
+      wch: c.type === 'text' ? 28 : c.type === 'datetime' ? 18 : c.type === 'date' ? 14 : c.type === 'identifier' ? 18 : 16,
+    }));
 
     // บังคับ cell type 's' สำหรับ identifier เพื่อรักษา leading zeros เสมอในทุกโปรแกรม spreadsheet
     data.columns.forEach((c, colIdx) => {
@@ -1347,8 +1365,29 @@ router.get('/:type/export', async (req, res) => {
       }
     });
 
+    if (budgetSummaryStartIdx != null && data.meta?.budgetSummary?.length) {
+      const { setFormula, setNumberFormat } = require('../services/excel-formula-utils');
+      data.meta.budgetSummary.forEach((b, idx) => {
+        const r = budgetSummaryStartIdx + idx;
+        const rem = Math.round((Number(b.allocatedAmount) - Number(b.estimatedAmount)) * 100) / 100;
+        setNumberFormat(ws, r, 1, '#,##0.00');
+        setNumberFormat(ws, r, 2, '#,##0.00');
+        setFormula(ws, r, 3, `B${r + 1}-C${r + 1}`, rem, '#,##0.00');
+      });
+      if (budgetSummaryTotIdx != null) {
+        const first1 = budgetSummaryStartIdx + 1;
+        const last1 = budgetSummaryTotIdx;
+        const sumAlloc = Math.round(data.meta.budgetSummary.reduce((s, b) => s + Number(b.allocatedAmount || 0), 0) * 100) / 100;
+        const sumEst = Math.round(data.meta.budgetSummary.reduce((s, b) => s + Number(b.estimatedAmount || 0), 0) * 100) / 100;
+        setFormula(ws, budgetSummaryTotIdx, 1, `SUM(B${first1}:B${last1})`, sumAlloc, '#,##0.00');
+        setFormula(ws, budgetSummaryTotIdx, 2, `SUM(C${first1}:C${last1})`, sumEst, '#,##0.00');
+        setFormula(ws, budgetSummaryTotIdx, 3, `B${budgetSummaryTotIdx + 1}-C${budgetSummaryTotIdx + 1}`, Math.round((sumAlloc - sumEst) * 100) / 100, '#,##0.00');
+      }
+    }
+    require('../services/report-excel-formulas').applyReportFormulas(ws, data, dataStartRowIdx, totalRowIdx);
+
     const format = String(req.query.format || 'xlsx').toLowerCase();
-    const dateStr = new Date().toISOString().slice(0, 10);
+    const dateStr = formatThaiBeDate(bangkokDateIso(0), false).replace(/\//g, '-') || bangkokDateIso(0);
 
     if (format === 'csv') {
       const csvContent = XLSX.utils.sheet_to_csv(ws);
@@ -1368,7 +1407,7 @@ router.get('/:type/export', async (req, res) => {
           return book;
         })();
     if (data.isoStamp && (data.type === 'pricelist_sheet' || data.type === 'costlist_sheet')) {
-      for (const name of wb.SheetNames) XLSX.utils.sheet_add_aoa(wb.Sheets[name],[[`${data.isoStamp.code} Rev.${data.isoStamp.revision} ${data.isoStamp.effectiveDate || ''}`]],{origin:-1});
+      for (const name of wb.SheetNames) XLSX.utils.sheet_add_aoa(wb.Sheets[name],[[`${data.isoStamp.code} Rev.${data.isoStamp.revision} ${formatThaiBeDate(data.isoStamp.effectiveDate, false) || ''}`.trim()]],{origin:-1});
     }
     const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
     const fname = `${data.type}_${dateStr}.xlsx`;

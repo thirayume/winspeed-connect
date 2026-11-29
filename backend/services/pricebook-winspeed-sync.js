@@ -42,6 +42,14 @@ function parseDateOnly(raw) {
   return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
 }
 
+function addDaysIso(isoDate, deltaDays) {
+  const normalized = parseDateOnly(isoDate);
+  if (!normalized) return null;
+  const [y, m, d] = normalized.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return dt.toISOString().slice(0, 10);
+}
+
 function parseSetIds(raw) {
   if (!raw) return [];
   return String(raw)
@@ -263,6 +271,149 @@ async function execProc(requestSource, procName, configureFn) {
   const req = typeof requestSource.request === 'function' ? requestSource.request() : await requestSource;
   if (configureFn) configureFn(req);
   return req.execute(procName);
+}
+
+/**
+ * Auto-adjusts any overlapping currently-ACTIVE PriceBooks (and linked/unlinked WinSpeed sets)
+ * when a new announcement takes effect mid-cycle:
+ *   - If oldStart < newFrom : clamps oldBook.EffectiveTo = newFrom - 1 day (+ sync WinSpeed EndDate)
+ *   - If oldStart >= newFrom: archives oldBook ('ARCHIVED') so the new announcement takes over cleanly
+ */
+async function supersedeOverlappingActiveBooks({
+  excludeBookId = null,
+  excludeSetIds = [],
+  effectiveFrom,
+  effectiveTo,
+  userId = null,
+  queryFn = wfQuery,
+  tx = null,
+} = {}) {
+  const fromStr = parseDateOnly(effectiveFrom);
+  const toStr = parseDateOnly(effectiveTo || effectiveFrom);
+  if (!fromStr || !toStr) {
+    return { adjustedBooks: [], archivedBooks: [], adjustedWinSpeedSetIds: [] };
+  }
+  const prevDay = addDaysIso(fromStr, -1);
+  const syncReady = await hasSyncColumns(queryFn);
+  const procTarget = tx || null;
+
+  const overlapping = (await queryFn(`
+    SELECT Id, Name, EffectiveMonth, Status, SourceSetPriceIds, Note,
+           CONVERT(VARCHAR(10), COALESCE(EffectiveFrom, CAST(EffectiveMonth + '-01' AS DATE)), 23) AS StartDate,
+           CONVERT(VARCHAR(10), COALESCE(EffectiveTo, DATEADD(DAY, -1, DATEADD(MONTH, 1, CAST(EffectiveMonth + '-01' AS DATE)))), 23) AS EndDate
+    FROM wf.PriceBook WITH (UPDLOCK, HOLDLOCK)
+    WHERE Status = 'ACTIVE'
+      ${excludeBookId ? 'AND Id <> @exId' : ''}
+      AND COALESCE(EffectiveFrom, CAST(EffectiveMonth + '-01' AS DATE)) <= @to
+      AND COALESCE(EffectiveTo, DATEADD(DAY, -1, DATEADD(MONTH, 1, CAST(EffectiveMonth + '-01' AS DATE)))) >= @from
+    ORDER BY StartDate ASC, Id ASC
+  `, {
+    ...(excludeBookId ? { exId: { type: sql.Int, value: Number(excludeBookId) } } : {}),
+    from: { type: sql.Date, value: fromStr },
+    to: { type: sql.Date, value: toStr },
+  })).recordset || [];
+
+  const adjustedBooks = [];
+  const archivedBooks = [];
+  const handledSetIds = new Set((excludeSetIds || []).map(Number).filter(n => Number.isInteger(n) && n > 0));
+  const adjustedWinSpeedSetIds = [];
+
+  for (const oldBook of overlapping) {
+    const oldStart = parseDateOnly(oldBook.StartDate) || fromStr;
+    const oldEnd = parseDateOnly(oldBook.EndDate) || toStr;
+    const oldSetIds = await resolveBookWinSpeedSetIds(oldBook, queryFn, { strict: false });
+    for (const sid of oldSetIds) handledSetIds.add(sid);
+
+    if (oldStart < fromStr && prevDay) {
+      await queryFn(`
+        UPDATE wf.PriceBook
+        SET EffectiveFrom = COALESCE(EffectiveFrom, @oldStart),
+            EffectiveTo = @prevDay
+        WHERE Id = @oldId
+      `, {
+        oldStart: { type: sql.Date, value: oldStart },
+        prevDay: { type: sql.Date, value: prevDay },
+        oldId: { type: sql.Int, value: oldBook.Id },
+      });
+
+      if (syncReady && procTarget && oldSetIds.length > 0) {
+        for (const sid of oldSetIds) {
+          await execProc(procTarget, 'wf.sp_PriceBookSyncHeaderDatesToWinSpeed', r => {
+            r.input('SetPriceID', sql.Int, sid);
+            r.input('BeginDate', sql.Date, oldStart);
+            r.input('EndDate', sql.Date, prevDay);
+            r.input('Remark1', sql.VarChar(255), null);
+          });
+          adjustedWinSpeedSetIds.push(sid);
+        }
+      }
+
+      await queryFn(`
+        INSERT INTO wf.PriceBookAudit (PriceBookId, Action, FromStatus, ToStatus, ByUser, Note)
+        VALUES (@b, 'AUTO_END_DATE_ADJUST', 'ACTIVE', 'ACTIVE', @u, @n)
+      `, {
+        b: { type: sql.Int, value: oldBook.Id },
+        u: { type: sql.Int, value: userId || null },
+        n: {
+          type: sql.NVarChar(300),
+          value: `ปรับวันสิ้นสุดอัตโนมัติ ${formatThaiDateShort(oldEnd)} -> ${formatThaiDateShort(prevDay)} เนื่องจากประกาศราคาใหม่มีผล ${formatThaiDateShort(fromStr)}`,
+        },
+      });
+      adjustedBooks.push({ id: oldBook.Id, name: oldBook.Name, previousEnd: oldEnd, newEnd: prevDay });
+    } else {
+      await queryFn(`
+        UPDATE wf.PriceBook
+        SET Status = 'ARCHIVED'
+        WHERE Id = @oldId
+      `, { oldId: { type: sql.Int, value: oldBook.Id } });
+
+      await queryFn(`
+        INSERT INTO wf.PriceBookAudit (PriceBookId, Action, FromStatus, ToStatus, ByUser, Note)
+        VALUES (@b, 'ARCHIVE', 'ACTIVE', 'ARCHIVED', @u, @n)
+      `, {
+        b: { type: sql.Int, value: oldBook.Id },
+        u: { type: sql.Int, value: userId || null },
+        n: {
+          type: sql.NVarChar(300),
+          value: `เก็บเข้าคลังอัตโนมัติเนื่องจากถูกแทนที่โดยประกาศราคาใหม่มีผล ${formatThaiDateShort(fromStr)}`,
+        },
+      });
+      archivedBooks.push({ id: oldBook.Id, name: oldBook.Name });
+    }
+  }
+
+  // Clamp any unlinked overlapping WinSpeed header whose BeginDate < new effectiveFrom
+  if (syncReady && procTarget && prevDay) {
+    const wsRes = await queryFn(`
+      SELECT hd.SetPriceID,
+             CONVERT(VARCHAR(10), hd.BeginDate, 23) AS BeginDate,
+             CONVERT(VARCHAR(10), COALESCE(hd.EndDate, '2099-12-31'), 23) AS EndDate
+      FROM dbo.EMSetPriceHD hd WITH (UPDLOCK, HOLDLOCK)
+      WHERE hd.CustID IS NULL
+        AND CAST(hd.BeginDate AS DATE) < @from
+        AND (hd.EndDate IS NULL OR CAST(hd.EndDate AS DATE) >= @from)
+        AND EXISTS (SELECT 1 FROM dbo.EMSetPriceDT dt WITH (UPDLOCK, HOLDLOCK) WHERE dt.SetPriceID = hd.SetPriceID AND dt.GoodPriceNet > 0)
+    `, { from: { type: sql.Date, value: fromStr } });
+
+    for (const ws of wsRes?.recordset || []) {
+      const sid = Number(ws.SetPriceID);
+      if (handledSetIds.has(sid)) continue;
+      const wsStart = parseDateOnly(ws.BeginDate);
+      if (!wsStart || wsStart >= fromStr) continue;
+      await execProc(procTarget, 'wf.sp_PriceBookSyncHeaderDatesToWinSpeed', r => {
+        r.input('SetPriceID', sql.Int, sid);
+        r.input('BeginDate', sql.Date, wsStart);
+        r.input('EndDate', sql.Date, prevDay);
+        r.input('Remark1', sql.VarChar(255), null);
+      });
+      adjustedWinSpeedSetIds.push(sid);
+    }
+  }
+
+  if (adjustedBooks.length > 0 || archivedBooks.length > 0 || adjustedWinSpeedSetIds.length > 0) {
+    invalidateReconcileCache();
+  }
+  return { adjustedBooks, archivedBooks, adjustedWinSpeedSetIds };
 }
 
 function transactionQuery(tx) {
@@ -1007,10 +1158,12 @@ async function reconcileFromWinSpeed({ force = false, bookId = null } = {}) {
 
 module.exports = {
   parseDateOnly,
+  addDaysIso,
   parseSetIds,
   hasSyncColumns,
   resolveBookWinSpeedSetIds,
   assertNoPriceOverlap,
+  supersedeOverlappingActiveBooks,
   syncBookToWinSpeed,
   syncSpecialPriceToWinSpeed,
   reconcileFromWinSpeed,

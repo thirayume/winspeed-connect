@@ -3,6 +3,7 @@ import { RefreshCw, ChevronRight, ChevronLeft, Users, Package } from 'lucide-rea
 import { fetchVoucherSummary, fetchCouponCustomers, fetchCouponDetail } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { formatThaiDate } from '../../utils/date';
+import { formatNumber, formatQty } from '../../utils/number';
 import type { VoucherSummary, CouponCustomer, CouponRow } from '../../types';
 
 function getCouponExpiry(c: { expiryDate?: string; daysLeft?: number | null }) {
@@ -183,7 +184,7 @@ export function VoucherPage() {
                   <thead className="bg-gray-50 text-xs text-gray-500 uppercase whitespace-nowrap">
                     <tr>
                       <th className="px-4 py-3 text-left whitespace-nowrap">ลูกค้า</th>
-                      <th className="px-4 py-3 text-center whitespace-nowrap">ใบ</th>
+                      <th className="px-4 py-3 text-right whitespace-nowrap">ใบ</th>
                       <th className="px-4 py-3 text-right whitespace-nowrap">คงค้าง (ตัน)</th>
                       <th className="px-4 py-3 text-center whitespace-nowrap">ใบแรก</th>
                       <th className="px-4 py-3 whitespace-nowrap"></th>
@@ -193,12 +194,12 @@ export function VoucherPage() {
                     {customers.map(c => (
                       <tr key={c.CustID} onClick={() => drillCust(c)} className="hover:bg-blue-50/40 cursor-pointer transition-colors">
                         <td className="px-4 py-3 font-medium text-gray-800 whitespace-nowrap">{c.CustName}</td>
-                        <td className="px-4 py-3 text-center text-gray-500 whitespace-nowrap">{c.CouponCount}</td>
-                        <td className="px-4 py-3 text-right font-bold text-[#0C447C] whitespace-nowrap">
-                          {Number(c.OutstandingTon).toLocaleString(undefined,{maximumFractionDigits:2})}
+                        <td className="px-4 py-3 text-right tabular-nums text-gray-500 whitespace-nowrap">{formatNumber(c.CouponCount, 0)}</td>
+                        <td className="px-4 py-3 text-right tabular-nums font-bold text-[#0C447C] whitespace-nowrap">
+                          {formatQty(c.OutstandingTon, 2)}
                         </td>
                         <td className="px-4 py-3 text-center text-xs text-gray-400 whitespace-nowrap">
-                          {c.OldestDate?.substring(0,10) || '-'}
+                          {c.OldestDate ? formatThaiDate(c.OldestDate) : '-'}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap"><ChevronRight size={16} className="text-gray-300 ml-auto" /></td>
                       </tr>

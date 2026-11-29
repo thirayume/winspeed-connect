@@ -10,6 +10,9 @@ import type {CustomerCreditStatus} from '../../types';
 import {useAuthStore} from '../../store/auth-store';
 import {native116ErrorMessage} from '../../utils/native116Errors';
 import {formatThaiDate} from '../../utils/date';
+import {formatMoney, formatQty} from '../../utils/number';
+import {ThaiDatePicker} from '../ui/ThaiDatePicker';
+import {ThaiNumberInput} from '../ui/ThaiNumberInput';
 
 type Stage=119|104|116|107;
 type Cut={redemptionId:number;redemptionNo:string;lineNo:number;deliveryId:number;couponNo:string;quantity:string;docDate:string};
@@ -43,7 +46,7 @@ const describe=(e:unknown)=>{
  };
  return messages[code]||`ดำเนินการไม่สำเร็จ (${code||'กรุณาลองใหม่'})`;
 };
-export function NativeOperationalAction({soid,stage,onCreated}:{soid:string|number;stage:Stage;onCreated:()=>void}){
+export function NativeOperationalAction({soid,stage,onCreated,compact=false}:{soid:string|number;stage:Stage;onCreated:()=>void;compact?:boolean}){
  const can=useCan(),[open,setOpen]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [context,setContext]=useState<Context|null>(null),[preview,setPreview]=useState<Preview|null>(null),[command,setCommand]=useState<Command|null>(null);
  const [receipt,setReceipt]=useState<Receipt|null>(null),[reason,setReason]=useState(''),[quantities,setQuantities]=useState<Record<number,string>>({});
@@ -62,6 +65,10 @@ export function NativeOperationalAction({soid,stage,onCreated}:{soid:string|numb
   const c=await req<Context>(`/native-documents/booking/${soid}${search?'?couponNo='+encodeURIComponent(search):''}`);
   if(epoch!==identityEpoch.current)throw Error('ND_SESSION_CHANGED');
   setContext(old=>search&&old?{...c,coupons:[...old.coupons.filter(p=>!c.coupons.some(n=>n.id===p.id)),...c.coupons]}:c);
+  if(stage===107){
+   const uniqueGroups=[...new Set(c.cuts.map(cut=>`${cut.deliveryId}:${cut.docDate}`))];
+   if(uniqueGroups.length===1)setInvoiceGroup(old=>old||uniqueGroups[0]);
+  }
   setDocDate(old=>old||c.today);return c;
  }
  async function findCoupon(){
@@ -119,7 +126,14 @@ export function NativeOperationalAction({soid,stage,onCreated}:{soid:string|numb
  const ready=stage===119?!context?.approvalNo:stage===104?!context?.deliveries.length:true;
  const action=stage===119?'อนุมัติใบจอง':stage===104?'ออกใบสั่งขาย (104)':stage===116?'ขอตัดตั๋ว / บันทึกใบขน (116)':'Post Invoice (107)';
  return <>
-  <button onClick={inspect} disabled={busy} className="rounded-lg border border-blue-300 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-900">{action}</button>
+  <button
+   type="button"
+   onClick={e=>{e.stopPropagation();inspect();}}
+   disabled={busy}
+   className={compact
+    ?'h-7 px-2.5 rounded-md border border-blue-300 bg-blue-50 hover:bg-blue-100 text-[11px] font-bold text-[#0C447C] whitespace-nowrap disabled:opacity-50'
+    :'rounded-lg border border-blue-300 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-900'}
+  >{action}</button>
   {open&&createPortal(<div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={action}>
    <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl bg-white p-5 shadow-xl">
     <h2 className="text-lg font-bold text-[#0C447C]">{title(stage)}</h2>
@@ -131,17 +145,17 @@ export function NativeOperationalAction({soid,stage,onCreated}:{soid:string|numb
       <div className="flex gap-2"><input aria-label="เลขตั๋วที่ต้องการค้นหา" value={couponSearch} onChange={e=>setCouponSearch(e.target.value)}
        maxLength={25} placeholder="ค้นหาเลขตั๋วตรงตัว รวมตั๋วยกมา" className="min-w-0 flex-1 rounded border p-2"/>
        <button disabled={busy||!couponSearch.trim()} onClick={findCoupon} className="rounded border px-3 py-2">เพิ่มตั๋วจากการค้นหา</button></div>
-      <div className="max-h-56 overflow-y-auto"><table className="w-full"><thead><tr><th className="text-left">ตั๋ว / สินค้า</th><th>พร้อมใช้ (ตัน)</th><th>ขนครั้งนี้ (ตัน)</th></tr></thead><tbody>
+      <div className="max-h-56 overflow-y-auto"><table className="w-full"><thead><tr><th className="text-left">ตั๋ว / สินค้า</th><th className="text-right">พร้อมใช้ (ตัน)</th><th className="text-right pl-3">ขนครั้งนี้ (ตัน)</th></tr></thead><tbody>
        {context.coupons.map(c=><tr key={c.id} className="border-t"><td className="py-2">{c.couponNo}<small className="block text-gray-500">{c.goodName}</small>
-        {c.reservations.map(r=><label key={r.id} className="mt-2 block text-xs">ใช้ยอดจอง {r.carrierNo||'ยกมา'} (เหลือ {r.remaining} ตัน)
-         <input aria-label={`ใช้ยอดจอง ${r.id}`} type="number" min="0" max={r.remaining} step="0.0001" value={settlements[r.id]||''} disabled={busy}
-          onChange={e=>{setSettlements({...settlements,[r.id]:e.target.value});setPreview(null);}} className="ml-2 w-24 rounded border p-1"/></label>)}
-        </td><td className="text-right">{c.available}<small className="block text-gray-500">คงเหลือ {c.remaining}</small></td><td className="pl-3"><input aria-label={`จำนวน ${c.couponNo}`} type="number" min="0" max={c.remaining} step="0.0001" value={quantities[c.id]||''} disabled={busy} onChange={e=>{setQuantities({...quantities,[c.id]:e.target.value});setPreview(null);}} className="w-28 rounded border p-2"/></td></tr>)}
+        {c.reservations.map(r=><label key={r.id} className="mt-2 flex items-center gap-2 text-xs"><span>ใช้ยอดจอง {r.carrierNo||'ยกมา'} (เหลือ {formatQty(r.remaining, 3)} ตัน)</span>
+         <ThaiNumberInput ariaLabel={`ใช้ยอดจอง ${r.id}`} decimals="auto" maxDecimals={4} min={0} max={Number(r.remaining)} value={settlements[r.id]||''} disabled={busy}
+          onChange={val=>{setSettlements({...settlements,[r.id]:val});setPreview(null);}} className="w-24 rounded border p-1"/></label>)}
+        </td><td className="text-right tabular-nums">{formatQty(c.available, 3)}<small className="block text-gray-500">คงเหลือ {formatQty(c.remaining, 3)}</small></td><td className="pl-3 text-right"><ThaiNumberInput ariaLabel={`จำนวน ${c.couponNo}`} decimals="auto" maxDecimals={4} min={0} max={Number(c.remaining)} value={quantities[c.id]||''} disabled={busy} onChange={val=>{setQuantities({...quantities,[c.id]:val});setPreview(null);}} className="w-28 rounded border p-2"/></td></tr>)}
       </tbody></table></div>
       {context.moreCoupons&&<p>เริ่มแสดงตั๋วล่าสุด 100 ใบ สามารถค้นหาเลขตั๋วเพิ่มเติมเพื่อเลือกในใบขนเดียวกันได้</p>}
       <div className="grid grid-cols-2 gap-2">
        <label>เลขใบขน<input value={slipNo} onChange={e=>{setSlipNo(e.target.value);setPreview(null);}} maxLength={25} className="w-full rounded border p-2"/></label>
-       <label>วันที่ขน<input type="date" max={context.today} value={docDate} onChange={e=>{setDocDate(e.target.value);setPreview(null);}} className="w-full rounded border p-2"/></label>
+       <label>วันที่ขน<ThaiDatePicker max={context.today} value={docDate} onChange={val=>{setDocDate(val);setPreview(null);}} className="w-full rounded border p-2"/></label>
        <label>ผู้รับ<input value={receiver} onChange={e=>{setReceiver(e.target.value);setPreview(null);}} maxLength={100} className="w-full rounded border p-2"/></label>
        <label>ทะเบียนรถ<input value={plate} onChange={e=>{setPlate(e.target.value);setPreview(null);}} maxLength={25} className="w-full rounded border p-2"/></label>
       </div><p className="rounded bg-amber-50 p-2">ใบขนที่ระบุเองต้องให้ผู้จัดการ ผู้บริหาร หรือ ADMIN ตรวจหลักฐานก่อน ผู้บันทึกต้องผูกพนักงาน WinSpeed</p>
@@ -149,15 +163,15 @@ export function NativeOperationalAction({soid,stage,onCreated}:{soid:string|numb
      {stage===107&&<>
       <p>ออกแยกตามใบสั่งขายและวันที่ขน ยอดลูกหนี้อยู่ใน 202 แล้ว ส่วนลงบัญชี GL ให้บัญชีทำต่อใน WinSpeed</p>
       <select aria-label="ชุดใบขนสำหรับ Post Invoice" value={invoiceGroup} onChange={e=>{setInvoiceGroup(e.target.value);setPreview(null);}} className="w-full rounded border p-2">
-       <option value="">เลือกชุดใบขน</option>{groups.map(g=><option key={g} value={g}>{context.deliveries.find(d=>d.id===Number(g.split(':')[0]))?.docNo} · {g.split(':')[1]}</option>)}
+       <option value="">เลือกชุดใบขน</option>{groups.map(g=><option key={g} value={g}>{context.deliveries.find(d=>d.id===Number(g.split(':')[0]))?.docNo} · {formatThaiDate(g.split(':')[1])}</option>)}
       </select>
-      {context.cuts.filter(c=>`${c.deliveryId}:${c.docDate}`===invoiceGroup).map(c=><p key={`${c.redemptionId}:${c.lineNo}`}>ใบขน {c.redemptionNo} · {c.couponNo} · {c.quantity} ตัน</p>)}
+      {context.cuts.filter(c=>`${c.deliveryId}:${c.docDate}`===invoiceGroup).map(c=><p key={`${c.redemptionId}:${c.lineNo}`}>ใบขน {c.redemptionNo} · {c.couponNo} · {formatQty(c.quantity, 3)} ตัน</p>)}
       {!groups.length&&<p>ไม่มีใบขนที่รอ Post Invoice</p>}
      </>}
      {stage===104&&<><p>ออกตั๋วครบทุกบรรทัดและตั้งยอดสุทธิใน 202 พร้อมกัน ต้องให้บัญชีตรวจเครดิตก่อนออกเอกสาร</p>
       <NativeCreditSummary credit={context.credit}/>
-      {context.orderLines.map(l=><p key={l.lineNo}>{l.goodName} · {l.quantity} ตัน × {l.price} บาท/ตัน</p>)}
-      <p className="font-bold">สินค้า {context.gross} · ส่วนลด {context.discount} · ภาษี {context.tax} · สุทธิ {context.amount} บาท</p>
+      {context.orderLines.map(l=><p key={l.lineNo}>{l.goodName} · {formatQty(l.quantity, 3)} ตัน × {formatMoney(l.price)} บาท/ตัน</p>)}
+      <p className="font-bold">สินค้า {formatMoney(context.gross)} · ส่วนลด {formatMoney(context.discount)} · ภาษี {formatMoney(context.tax)} · สุทธิ {formatMoney(context.amount)} บาท</p>
      </>}
      {pending.map(r=><div key={r.requestId} className="rounded border bg-gray-50 p-3">
       <p>{r.status==='PENDING'?'รออนุมัติ':'อนุมัติแล้ว'}{r.slipNo&&` · ใบขน ${r.slipNo} · ${r.quantity} ตัน`}</p>

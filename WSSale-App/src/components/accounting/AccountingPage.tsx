@@ -4,28 +4,52 @@ import {
   Printer, Truck, Calendar, Eye, ChevronDown, ChevronRight, Search, FileText
 } from 'lucide-react';
 import {
-  fetchRebateClaims, approveRebateClaim, fetchShippedToday, READ_CANCELLED,
+  fetchRebateClaims, approveRebateClaim, fetchShippedToday, moveToPicking, READ_CANCELLED,
 } from '../../services/api';
 import { useSocketEvent } from '../../hooks/useSocket';
-import { appAlert, appPrompt } from '../ui/AppAlert';
+import { appAlert, appConfirm, appPrompt } from '../ui/AppAlert';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { formatMoney, formatNumber, formatQty } from '../../utils/number';
+import { isControlTicketPlate } from '../../utils/plate';
 import { AccountingBillDetailModal } from './AccountingBillDetailModal';
 import { AccountingPrintModal } from './AccountingPrintModal';
+import { NativeInvoiceButton } from '../papertrail/NativeInvoiceButton';
+import { useCan } from '../../utils/capabilities';
 import type { RebateClaim, ShippedRow } from '../../types';
 
-const STATUS_LABEL: Record<string, string> = {
+const PAYMENT_STATUS_LABEL: Record<string, string> = {
   'Y': 'ชำระแล้ว',
   'N': 'ค้างชำระ',
-  'P': 'บางส่วน',
+  'P': 'ชำระบางส่วน',
+  'NONE': 'รอออก 104 / 202',
   'C': 'ยกเลิก',
 };
-const STATUS_COLOR: Record<string, string> = {
+const PAYMENT_STATUS_COLOR: Record<string, string> = {
   'Y': 'bg-green-100 text-green-700',
-  'N': 'bg-blue-100 text-blue-700',
-  'P': 'bg-yellow-100 text-yellow-700',
+  'N': 'bg-amber-100 text-amber-800',
+  'P': 'bg-yellow-100 text-yellow-800',
+  'NONE': 'bg-gray-100 text-gray-600',
   'C': 'bg-red-100 text-red-500',
 };
+
+function renderPaymentBadge(b: ShippedRow) {
+  const code = b.PaymentStatus || (b.DocuStatus === 'C' ? 'C' : 'NONE');
+  const rema = b.FinanceRemaAmnt != null ? Number(b.FinanceRemaAmnt) : null;
+  const title = rema != null && rema > 0
+    ? `คงเหลือค้างชำระ ฿${rema.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${b.Finance202No ? ` (202: ${b.Finance202No})` : ''}`
+    : b.Finance202No
+      ? `อ้างอิงเอกสาร 202: ${b.Finance202No}`
+      : undefined;
+  return (
+    <span
+      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap ${PAYMENT_STATUS_COLOR[code] || 'bg-gray-100 text-gray-600'}`}
+      title={title}
+    >
+      {PAYMENT_STATUS_LABEL[code] || code}
+    </span>
+  );
+}
 
 function today() {
   return bangkokDate(0);
@@ -54,17 +78,19 @@ interface TripGroup {
 }
 
 export function AccountingPage() {
+  const can = useCan();
   const [shipped, setShipped] = useState<ShippedRow[]>([]);
   const [claims, setClaims]   = useState<RebateClaim[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId]   = useState<number | null>(null);
+  const [issuing104Id, setIssuing104Id] = useState<string | number | null>(null);
 
   // Date Range (เริ่ม - ถึง)
   const [startDate, setStartDate] = useState(daysAgo(7));
   const [endDate, setEndDate]     = useState(today());
 
-  // View Mode: 'trips' | 'bills'
-  const [viewMode, setViewMode]   = useState<'trips' | 'bills'>('trips');
+  // View Mode: 'trips' | 'bills' | 'pending107'
+  const [viewMode, setViewMode]   = useState<'trips' | 'bills' | 'pending107'>('trips');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedTrips, setExpandedTrips] = useState<Record<string, boolean>>({});
 
@@ -107,8 +133,24 @@ export function AccountingPage() {
 
   useSocketEvent('so_updated', () => load(startDate, endDate));
 
+  async function handleIssueTicket104(b: ShippedRow) {
+    const id = b.SOID || b.Id;
+    if (!id || issuing104Id) return;
+    if (!(await appConfirm(`ออกใบสั่งขาย (104) และตั๋วปุ๋ยสำหรับตั๋วคุม ${b.WfRef}?`))) return;
+    setIssuing104Id(id);
+    try {
+      const res = await moveToPicking(id);
+      await appAlert(`ออกใบสั่งขาย ${res.deliveryNo || '(104)'} และตั๋วปุ๋ยเรียบร้อยแล้ว`, 'success');
+      await load(startDate, endDate);
+    } catch (e: unknown) {
+      await appAlert((e as Error).message || 'ออกใบสั่งขาย (104) ไม่สำเร็จ', 'error');
+    } finally {
+      setIssuing104Id(null);
+    }
+  }
+
   async function doApprove(claim: RebateClaim) {
-    const cn = await appPrompt(`กรอกเลขอ้างอิงเอกสาร WINSpeed สำหรับเคลม ฿${Number(claim.ClaimAmt).toLocaleString()}:\n(เว้นว่างได้ ถ้ายังไม่มีเลขเอกสาร)`);
+    const cn = await appPrompt(`กรอกเลขอ้างอิงเอกสาร WINSpeed สำหรับเคลม ฿${formatMoney(claim.ClaimAmt)}:\n(เว้นว่างได้ ถ้ายังไม่มีเลขเอกสาร)`);
     if (cn === null) return;
     setBusyId(claim.Id);
     try {
@@ -192,6 +234,20 @@ export function AccountingPage() {
     });
     return arr;
   }, [filteredShipped]);
+
+  const pending107Bills = useMemo(() => {
+    return filteredShipped
+      .filter(b => !b.Invoice107No && b.DocuStatus !== 'C' && (b.Slip116No || b.Delivery104No))
+      .slice()
+      .sort((a, b) => {
+        const aHas116 = a.Slip116No ? 1 : 0;
+        const bHas116 = b.Slip116No ? 1 : 0;
+        if (aHas116 !== bHas116) return bHas116 - aHas116;
+        return String(b.DocuDate || '').localeCompare(String(a.DocuDate || ''));
+      });
+  }, [filteredShipped]);
+
+  const displayedBills = viewMode === 'pending107' ? pending107Bills : filteredShipped;
 
   const toggleTrip = (key: string) => {
     setExpandedTrips(prev => ({ ...prev, [key]: !prev[key] }));
@@ -369,6 +425,25 @@ export function AccountingPage() {
                 {filteredShipped.length}
               </span>
             </button>
+            <button
+              onClick={() => setViewMode('pending107')}
+              className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 ${
+                viewMode === 'pending107'
+                  ? 'bg-white text-[#0C447C] shadow-xs'
+                  : 'hover:text-gray-900'
+              }`}
+            >
+              <FileCheck size={14} /> <span>รอ Post Invoice (107)</span>
+              <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${
+                viewMode === 'pending107'
+                  ? 'bg-blue-50 text-[#0C447C]'
+                  : pending107Bills.length > 0
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-gray-200 text-gray-600'
+              }`}>
+                {pending107Bills.length}
+              </span>
+            </button>
           </div>
 
           {/* Search Box */}
@@ -453,12 +528,12 @@ export function AccountingPage() {
                       </div>
                       <div className="text-right">
                         <span className="text-gray-400 block text-[10px]">ยอดรวมตัน</span>
-                        <span className="text-[#0C447C] font-bold tabular-nums">{grp.totalTon.toFixed(2)} ตัน</span>
+                        <span className="text-[#0C447C] font-bold tabular-nums">{formatQty(grp.totalTon, 2)} ตัน</span>
                       </div>
                       {grp.totalWeightNet > 0 && (
                         <div className="text-right hidden sm:block">
                           <span className="text-gray-400 block text-[10px]">ชั่งสุทธิ (กก.)</span>
-                          <span className="text-emerald-700 font-bold tabular-nums">{grp.totalWeightNet.toLocaleString()}</span>
+                          <span className="text-emerald-700 font-bold tabular-nums">{formatNumber(grp.totalWeightNet, 0)}</span>
                         </div>
                       )}
                     </div>
@@ -478,8 +553,8 @@ export function AccountingPage() {
                             <th className="py-2.5 px-4">ใบสั่งขาย (104)</th>
                             <th className="py-2.5 px-4">ใบขน (116)</th>
                             <th className="py-2.5 px-4">ใบส่งของ (107)</th>
-                            <th className="py-2.5 px-4 text-center">สถานะ</th>
-                            <th className="py-2.5 px-4 text-right">ดูบิล</th>
+                            <th className="py-2.5 px-4 text-center">สถานะชำระเงิน</th>
+                            <th className="py-2.5 px-4 text-right">จัดการ</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-gray-100">
@@ -502,7 +577,7 @@ export function AccountingPage() {
                                 {b.CustCode && <span className="text-[10px] text-gray-400 block">[{b.CustCode}]</span>}
                               </td>
                               <td className="py-2.5 px-4 text-right tabular-nums font-bold text-gray-800">
-                                {Number(b.TotalTon).toFixed(2)}
+                                {formatQty(b.TotalTon, 2)}
                               </td>
                               <td className="py-2.5 px-4 text-center font-mono">
                                 {b.MoveBill ? (
@@ -529,19 +604,32 @@ export function AccountingPage() {
                                 )}
                               </td>
                               <td className="py-2.5 px-4 text-center">
-                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${STATUS_COLOR[b.DocuStatus] || 'bg-gray-100 text-gray-600'}`}>
-                                  {STATUS_LABEL[b.DocuStatus] || b.DocuStatus}
-                                </span>
+                                {renderPaymentBadge(b)}
                               </td>
                               <td className="py-2.5 px-4 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => setSelectedBillId(b.SOID || b.Id || b.WfRef)}
-                                  className="p-1.5 text-gray-500 hover:text-[#0C447C] hover:bg-blue-50 rounded-lg transition"
-                                  title="ดูรายละเอียดบิล"
-                                >
-                                  <Eye size={15} />
-                                </button>
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  {!b.Delivery104No && b.DocuStatus !== 'C' && (isControlTicketPlate(b.TruckPlate) || isControlTicketPlate(b.TripPlate)) && (
+                                    <button
+                                      type="button"
+                                      disabled={issuing104Id === (b.SOID || b.Id)}
+                                      onClick={() => void handleIssueTicket104(b)}
+                                      className="h-7 px-2.5 rounded-md border border-purple-300 bg-purple-50 hover:bg-purple-100 text-[11px] font-bold text-purple-800 whitespace-nowrap disabled:opacity-50"
+                                    >
+                                      {issuing104Id === (b.SOID || b.Id) ? 'กำลังออก...' : 'ออก 104 / ตั๋วปุ๋ย'}
+                                    </button>
+                                  )}
+                                  {!b.Invoice107No && b.DocuStatus !== 'C' && (b.Slip116No || b.Delivery104No) && can('invoice.post-native') && (
+                                    <NativeInvoiceButton soid={b.SOID || b.Id} onCreated={() => load(startDate, endDate)} compact />
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedBillId(b.SOID || b.Id || b.WfRef)}
+                                    className="p-1.5 text-gray-500 hover:text-[#0C447C] hover:bg-blue-50 rounded-lg transition"
+                                    title="ดูรายละเอียดบิล"
+                                  >
+                                    <Eye size={15} />
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           ))}
@@ -554,8 +642,21 @@ export function AccountingPage() {
             })}
           </div>
         ) : (
-          /* ── View 2: List of all bills ── */
+          /* ── View 2 & 3: List of all bills or Pending Post Invoice (107) ── */
           <div className="bg-white rounded-2xl border border-gray-200 shadow-xs overflow-hidden">
+            {viewMode === 'pending107' && (
+              <div className="px-4 py-2.5 bg-blue-50/70 border-b border-blue-100 text-xs text-[#0C447C] font-semibold flex items-center gap-2">
+                <Info size={14} className="shrink-0" />
+                <span>บิลที่มีใบสั่งขาย (104) / ใบขน (116) แล้วแต่ยังไม่มีใบส่งของ (107) — กดปุ่ม Post Invoice (107) เพื่อตรวจและออกใบส่งของ</span>
+              </div>
+            )}
+            {displayedBills.length === 0 ? (
+              <div className="py-12 text-center text-gray-400 text-xs font-medium">
+                {viewMode === 'pending107'
+                  ? 'ไม่มีบิลค้างรอ Post Invoice (107) ในช่วงวันที่เลือก'
+                  : 'ไม่พบเอกสารออกของในช่วงวันที่เลือก'}
+              </div>
+            ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left min-w-[900px]">
                 <thead className="bg-gray-50 text-gray-600 font-semibold border-b border-gray-200 uppercase">
@@ -571,12 +672,12 @@ export function AccountingPage() {
                     <th className="py-3 px-4">ใบสั่งขาย (104)</th>
                     <th className="py-3 px-4">ใบขน (116)</th>
                     <th className="py-3 px-4">ใบส่งของ (107)</th>
-                    <th className="py-3 px-4 text-center">สถานะ</th>
+                    <th className="py-3 px-4 text-center">สถานะชำระเงิน</th>
                     <th className="py-3 px-4 text-right">จัดการ</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                  {filteredShipped.map((b, idx) => (
+                  {displayedBills.map((b, idx) => (
                     <tr key={b.Id || idx} className="hover:bg-blue-50/30 transition">
                       <td className="py-2.5 px-4 text-center text-gray-400">{idx + 1}</td>
                       <td className="py-2.5 px-4">
@@ -595,7 +696,7 @@ export function AccountingPage() {
                         <span className="font-semibold text-gray-800">{b.CustName}</span>
                       </td>
                       <td className="py-2.5 px-4 text-right tabular-nums font-bold text-gray-800">
-                        {Number(b.TotalTon).toFixed(2)}
+                        {formatQty(b.TotalTon, 2)}
                       </td>
                       <td className="py-2.5 px-4 text-center font-mono">{b.MoveBill || '-'}</td>
                       <td className="py-2.5 px-4 font-mono">{b.Delivery104No || '-'}</td>
@@ -608,25 +709,39 @@ export function AccountingPage() {
                         ) : '-'}
                       </td>
                       <td className="py-2.5 px-4 text-center">
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${STATUS_COLOR[b.DocuStatus] || 'bg-gray-100 text-gray-600'}`}>
-                          {STATUS_LABEL[b.DocuStatus] || b.DocuStatus}
-                        </span>
+                        {renderPaymentBadge(b)}
                       </td>
                       <td className="py-2.5 px-4 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedBillId(b.SOID || b.Id || b.WfRef)}
-                          className="p-1.5 text-gray-500 hover:text-[#0C447C] hover:bg-blue-50 rounded-lg transition"
-                          title="ดูรายละเอียดบิล"
-                        >
-                          <Eye size={15} />
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {!b.Delivery104No && b.DocuStatus !== 'C' && (isControlTicketPlate(b.TruckPlate) || isControlTicketPlate(b.TripPlate)) && (
+                            <button
+                              type="button"
+                              disabled={issuing104Id === (b.SOID || b.Id)}
+                              onClick={() => void handleIssueTicket104(b)}
+                              className="h-7 px-2.5 rounded-md border border-purple-300 bg-purple-50 hover:bg-purple-100 text-[11px] font-bold text-purple-800 whitespace-nowrap disabled:opacity-50"
+                            >
+                              {issuing104Id === (b.SOID || b.Id) ? 'กำลังออก...' : 'ออก 104 / ตั๋วปุ๋ย'}
+                            </button>
+                          )}
+                          {!b.Invoice107No && b.DocuStatus !== 'C' && (b.Slip116No || b.Delivery104No) && can('invoice.post-native') && (
+                            <NativeInvoiceButton soid={b.SOID || b.Id} onCreated={() => load(startDate, endDate)} compact />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedBillId(b.SOID || b.Id || b.WfRef)}
+                            className="p-1.5 text-gray-500 hover:text-[#0C447C] hover:bg-blue-50 rounded-lg transition"
+                            title="ดูรายละเอียดบิล"
+                          >
+                            <Eye size={15} />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
+            )}
           </div>
         )}
 
@@ -643,7 +758,7 @@ export function AccountingPage() {
                 <div key={c.Id} className="flex items-center gap-3 p-3 rounded-xl border border-gray-100 bg-gray-50">
                   <div className="flex-1">
                     <span className="text-sm font-bold text-gray-700">
-                      ฿{Number(c.ClaimAmt).toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                      ฿{formatMoney(c.ClaimAmt)}
                     </span>
                     <span className="ml-2 text-xs text-gray-500">{c.SalesName}</span>
                     {c.Note && <span className="ml-2 text-[10px] text-gray-400">{c.Note}</span>}

@@ -17,7 +17,7 @@ async function legacyCutoffInput() {
 
 /** SQL condition on a dbo.SOHD alias: on/after the cut-off, or an open control ticket */
 function legacyCutoffSql(alias = 'hd') {
-  return `(${alias}.DocuDate >= @legacyCut OR (RTRIM(${alias}.TransRegistration) = N'ตั๋วคุม'
+  return `(${alias}.DocuDate >= @legacyCut OR (LTRIM(RTRIM(ISNULL(${alias}.TransRegistration, N''))) LIKE N'ตั๋วคุม%'
     AND EXISTS (SELECT 1 FROM dbo.SODT lcd WITH (NOLOCK) WHERE lcd.SOID = ${alias}.SOID AND lcd.RemaQty > 0)))`;
 }
 

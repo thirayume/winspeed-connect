@@ -6,6 +6,8 @@ import { useCan } from '../../utils/capabilities';
 import { appAlert, appConfirm, appPrompt } from '../ui/AppAlert';
 import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableSelect';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { formatMoney } from '../../utils/number';
 
 const labels:Record<string,string> = { PENDING:'รออนุมัติ', APPROVED:'อนุมัติแล้ว', REJECTED:'ไม่อนุมัติ', CANCELLED:'ยกเลิก' };
 export function RebateConversionRequests({ customers, goods, initialCustId, onChanged }: {
@@ -18,7 +20,7 @@ export function RebateConversionRequests({ customers, goods, initialCustId, onCh
   const [unavailable,setUnavailable] = useState(false), [busy,setBusy] = useState(false);
   const [custId,setCustId] = useState(initialCustId || ''), [goodId,setGoodId] = useState('');
   useEffect(()=>{ if(initialCustId) setCustId(initialCustId); },[initialCustId]);
-  const [year,setYear] = useState(String(new Date().getFullYear())), [tons,setTons] = useState('');
+  const [year,setYear] = useState(String(new Date().getFullYear() + 543)), [tons,setTons] = useState('');
   const [all,setAll] = useState(false), [note,setNote] = useState(''), [expiryDate,setExpiryDate] = useState('');
   const refresh = useCallback(async () => {
     try { const result=await fetchRebateConversionRequests(); setItems(result.items);setDatabase(result.database);setUnavailable(false); }
@@ -27,7 +29,7 @@ export function RebateConversionRequests({ customers, goods, initialCustId, onCh
   useEffect(()=>{ if(canRequest || canApprove) void refresh(); },[canRequest,canApprove,refresh]);
   if(!canRequest && !canApprove) return null;
   const submit = async () => {
-    const quantity=Number(tons), standingYear=Number(year);
+    const quantity=Number(tons), rawYear=Number(year), standingYear=rawYear>=2400?rawYear-543:rawYear;
     if(!custId || !goodId || !Number.isInteger(standingYear) || standingYear<2000 || standingYear>2100 ||
       !note.trim() || (!all && (!Number.isFinite(quantity) || quantity<=0))) {
       await appAlert('กรุณาเลือกลูกค้า สินค้า ปีราคา จำนวน และระบุหมายเหตุให้ครบ','warning'); return;
@@ -70,8 +72,8 @@ export function RebateConversionRequests({ customers, goods, initialCustId, onCh
     {canRequest && <div className="grid gap-2 sm:grid-cols-2">
       <div><label className="text-xs">ลูกค้า</label><SearchableSelect options={customers} value={custId} onChange={setCustId} placeholder="เลือกลูกค้า" /></div>
       <div><label className="text-xs">สินค้าที่รับ</label><SearchableSelect options={goods} value={goodId} onChange={setGoodId} placeholder="เลือกสินค้า" /></div>
-      <label className="text-xs">ปีราคายืน 31 ต.ค. (ค.ศ.)<input type="number" value={year} onChange={e=>setYear(e.target.value)} className="block w-full rounded border p-2" /></label>
-      <label className="text-xs">จำนวนที่ขอ (ตัน)<input type="number" min="0" step="0.0001" value={tons} disabled={all} onChange={e=>setTons(e.target.value)} className="block w-full rounded border p-2 disabled:bg-gray-100" /></label>
+      <label className="text-xs">ปีราคายืน 31 ต.ค. (พ.ศ.)<input type="number" value={year} onChange={e=>setYear(e.target.value)} className="block w-full rounded border p-2 text-right tabular-nums" /></label>
+      <div className="text-xs">จำนวนที่ขอ (ตัน)<ThaiNumberInput decimals="auto" maxDecimals={4} min={0} value={tons} disabled={all} onChange={setTons} className="block w-full rounded border p-2 disabled:bg-gray-100 text-right tabular-nums" /></div>
       <label className="text-xs flex items-center gap-2"><input type="checkbox" checked={all} onChange={e=>setAll(e.target.checked)} />ขอแปลงยอดที่ใช้ได้ทั้งหมด</label>
       <div className="text-xs">วันหมดอายุตั๋ว (เว้นว่างใช้ค่าเริ่มต้น)<ThaiDatePicker value={expiryDate} onChange={setExpiryDate} className="block w-full rounded border p-2 mt-0.5" /></div>
       <label className="text-xs sm:col-span-2">หมายเหตุ<input value={note} maxLength={500} onChange={e=>setNote(e.target.value)} className="block w-full rounded border p-2" /></label>
@@ -81,7 +83,7 @@ export function RebateConversionRequests({ customers, goods, initialCustId, onCh
       {items.length===0 && <p className="text-sm text-gray-500">ไม่มีคำขอที่แสดงได้</p>}
       {items.map(row=><div key={row.id} className="rounded border p-2 text-sm flex flex-wrap justify-between gap-2">
         <div><strong>#{row.id} · {row.custCode||row.custId} {row.custName||''}</strong> · {row.goodName||'สินค้า'} · {labels[row.status]||row.status}
-          {row.amount!=null && <span> · ฿{row.amount.toLocaleString('th-TH',{minimumFractionDigits:2})}</span>}</div>
+          {row.amount!=null && <span> · ฿{formatMoney(row.amount)}</span>}</div>
         <div className="flex gap-2">
           {row.canDecide && <><button disabled={busy} onClick={()=>decide(row,'approve')} className="text-green-700 underline">อนุมัติ</button>
             <button disabled={busy} onClick={()=>decide(row,'reject')} className="text-red-700 underline">ไม่อนุมัติ</button></>}

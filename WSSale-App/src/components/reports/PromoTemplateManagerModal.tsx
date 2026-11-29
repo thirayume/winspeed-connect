@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { fetchGiveawayItems, req } from '../../services/api';
 import type { GiveawayItem } from '../../types';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import {
   compareBagFormulaLabels,
   formatBagMasterLabel,
@@ -767,20 +768,19 @@ export function PromoTemplateManagerModal({
                           <option key={r} value={r}>{r}</option>
                         ))}
                       </select>
-                      <input
-                        type="number"
-                        min="0"
-                        step="100"
+                      <ThaiNumberInput
+                        decimals={2}
+                        min={0}
                         value={it.defaultAmount}
-                        onChange={e =>
+                        onChange={val =>
                           setCustDraftItems(prev =>
                             prev.map((row, rIdx) =>
-                              rIdx === idx ? { ...row, defaultAmount: Math.max(0, Number(e.target.value || 0)) } : row,
+                              rIdx === idx ? { ...row, defaultAmount: Math.max(0, Number(val || 0)) } : row,
                             ),
                           )
                         }
-                        title="ยอดเริ่มต้น (บาท)"
-                        className="w-24 rounded border border-slate-200 px-2 py-1 text-right tabular-nums text-xs"
+                        placeholder="ยอดเริ่มต้น (บาท)"
+                        className="w-28 rounded border border-slate-200 px-2 py-1 text-right tabular-nums text-xs"
                       />
                       <div className="flex items-center gap-0.5 shrink-0">
                         <button

@@ -1,0 +1,106 @@
+'use strict';
+
+const NON_CONTROL_PLACEHOLDERS = new Set([
+  'ยังไม่ระบุรถ',
+  'ไม่ระบุทะเบียนรถ',
+  'ไม่ต้องระบุรถ',
+]);
+
+/**
+ * Returns true if the plate string represents a control ticket (ตั๋วคุม),
+ * including legacy WinSpeed suffixes such as:
+ * - "ตั๋วคุม"
+ * - "ตั๋วคุม (ปุ๋ยสนับสนุนเป็นรางวัล)"
+ * - "ตั๋วคุม (ส่งเสริมการขาย คืนเป็นตั๋วปุ๋ย)"
+ * - "ตั๋วคุม (ชุดที่1)"
+ */
+function isControlTicketPlate(plate) {
+  const s = String(plate || '').trim();
+  return s.startsWith('ตั๋วคุม');
+}
+
+/**
+ * Returns true if the plate is empty or a non-vehicle placeholder / control ticket.
+ */
+function isPlaceholderPlate(plate) {
+  const s = String(plate || '').trim();
+  return !s || NON_CONTROL_PLACEHOLDERS.has(s) || isControlTicketPlate(s);
+}
+
+/**
+ * Removes trailing or embedded "(ตัดตั๋ว)" annotations used by WinSpeed legacy conventions.
+ */
+function stripCutTicketSuffix(plate) {
+  return String(plate || '')
+    .replace(/\s*\(\s*ตัดตั๋ว\s*\)\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Appends " (ตัดตั๋ว)" to a real truck plate when the bill/trip draws coupons or tickets,
+ * matching WinSpeed's native convention while respecting column length limits (default 30 chars).
+ */
+function formatCutTicketPlate(plate, hasCutTicket, maxLen = 30) {
+  const trimmed = String(plate || '').trim();
+  if (!hasCutTicket || !trimmed || isPlaceholderPlate(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.includes('ตัดตั๋ว')) {
+    return trimmed.slice(0, maxLen);
+  }
+  const withSpace = `${trimmed} (ตัดตั๋ว)`;
+  if (withSpace.length <= maxLen) {
+    return withSpace;
+  }
+  const withoutSpace = `${trimmed}(ตัดตั๋ว)`;
+  if (withoutSpace.length <= maxLen) {
+    return withoutSpace;
+  }
+  return trimmed.slice(0, maxLen);
+}
+
+/**
+ * Checks whether any non-giveaway order line draws from a coupon, control ticket, or rebate ticket.
+ */
+function hasCutTicketLines(lines) {
+  if (!Array.isArray(lines)) return false;
+  return lines.some((l) => {
+    if (!l || l.isGiveaway || l.IsGiveaway) return false;
+    return Boolean(
+      l.isCouponDrawn ||
+        l.IsCouponDrawn ||
+        l.couponReservationId ||
+        l.CouponReservationId ||
+        l.refCouponDocuNo ||
+        l.RefCouponDocuNo ||
+        l.isControlTicketDrawn ||
+        l.IsControlTicketDrawn ||
+        l.refControlTicketNo ||
+        l.RefControlTicketNo ||
+        l.isRebateTicket ||
+        l.IsRebateTicket
+    );
+  });
+}
+
+/** SQL condition matching all control-ticket plate variants (`LIKE N'ตั๋วคุม%'`). */
+function isControlTicketPlateSql(expr) {
+  return `LTRIM(RTRIM(ISNULL(${expr}, N''))) LIKE N'ตั๋วคุม%'`;
+}
+
+/** SQL condition excluding all control-ticket plate variants (`NOT LIKE N'ตั๋วคุม%'`). */
+function notControlTicketPlateSql(expr) {
+  return `LTRIM(RTRIM(ISNULL(${expr}, N''))) NOT LIKE N'ตั๋วคุม%'`;
+}
+
+module.exports = {
+  NON_CONTROL_PLACEHOLDERS,
+  isControlTicketPlate,
+  isPlaceholderPlate,
+  stripCutTicketSuffix,
+  formatCutTicketPlate,
+  hasCutTicketLines,
+  isControlTicketPlateSql,
+  notControlTicketPlateSql,
+};

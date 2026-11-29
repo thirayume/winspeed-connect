@@ -14,9 +14,11 @@ import { useCan } from '../../utils/capabilities';
 import { isDirectEditable103 } from '../../utils/doc103';
 import { canViewRebateAmounts } from '../../utils/permissions';
 import { formatThaiDate } from '../../utils/date';
+import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import {DocumentDate} from '../common/DocumentDate';
 import { giveawayPieces } from '../../utils/giveaway';
 import type { SalesOrder } from '../../types';
+import { isControlTicketPlate } from '../../utils/plate';
 import { NativeAiApprovalButton } from './NativeAiApprovalButton';
 import { NativeDeliveryButton } from './NativeDeliveryButton';
 
@@ -210,7 +212,7 @@ export function SODetailsPanel({
             <Package size={15} className="text-gray-400 shrink-0" />
             <div>
               <p className="text-xs text-gray-400">น้ำหนัก</p>
-              <p className="font-bold text-gray-700">{totalTon.toFixed(3)} ตัน</p>
+              <p className="font-bold text-gray-700 tabular-nums">{formatQty(totalTon, 3)} ตัน</p>
             </div>
           </div>
         </div>
@@ -363,7 +365,7 @@ export function SODetailsPanel({
                           </div>
                         )}
                         {canSeeRebate && (l.rebatePerTon || 0) > 0 && (
-                          <div className="text-[9px] text-orange-500">รีเบท ฿{(l.rebatePerTon || 0).toFixed(0)}/ตัน</div>
+                          <div className="text-[9px] text-orange-500 tabular-nums">รีเบท ฿{formatMoney(l.rebatePerTon || 0)}/ตัน</div>
                         )}
                         {((l as any).isCouponDrawn || (l as any).couponReservationId) && (
                           <div className="mt-1 text-[10px] text-blue-700 bg-blue-50/80 border border-blue-200/60 rounded px-1.5 py-0.5 space-y-0.5 whitespace-normal">
@@ -401,14 +403,14 @@ export function SODetailsPanel({
                           </div>
                         )}
                       </td>
-                      <td className="px-3 py-2.5 text-right text-xs text-gray-600 tabular-nums whitespace-nowrap">{l.isGiveaway ? `${giveawayPieces(l)} ชิ้น` : l.qtyTon.toFixed(3)}</td>
+                      <td className="px-3 py-2.5 text-right text-xs text-gray-600 tabular-nums whitespace-nowrap">{l.isGiveaway ? `${formatNumber(giveawayPieces(l), 0)} ชิ้น` : formatQty(l.qtyTon, 3)}</td>
                       <td className="px-3 py-2.5 text-right text-xs font-medium text-gray-800 tabular-nums whitespace-nowrap">
                         {l.isGiveaway ? '–' : ((l as any).isCouponDrawn || (l as any).couponReservationId || l.pricePerTon === 0) ? (
                           <div>
-                            <span className="text-gray-500 font-bold">฿0</span>
+                            <span className="text-gray-500 font-bold">฿0.00</span>
                             <div className="text-[9px] text-blue-600 font-semibold">เบิกตั๋วปุ๋ย</div>
                           </div>
-                        ) : `฿${(l.qtyTon * l.pricePerTon).toLocaleString('th-TH', { maximumFractionDigits: 0 })}`}
+                        ) : `฿${formatMoney(l.qtyTon * l.pricePerTon)}`}
                       </td>
                     </tr>
                   );
@@ -422,7 +424,7 @@ export function SODetailsPanel({
         <div className="space-y-1.5 pt-3 border-t border-gray-100">
           <div className="flex justify-between text-sm text-gray-500">
             <span>ยอดรวมสินค้า</span>
-            <span className="font-bold text-gray-800">฿{totalAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+            <span className="font-bold text-gray-800 tabular-nums">฿{formatMoney(totalAmt)}</span>
           </div>
           {so.importedDocuNo && (
             <div className="flex justify-between text-xs text-emerald-600">
@@ -453,7 +455,7 @@ export function SODetailsPanel({
                     className="flex-1 py-2.5 rounded-xl text-white text-sm font-bold disabled:opacity-60 transition-opacity shadow-sm"
                     style={{ background: '#0C447C' }}
                   >
-                    {busy ? 'กำลังยืนยัน...' : (so.truckPlate === 'ตั๋วคุม' ? 'ยืนยันตั๋วคุม (บิลเดี่ยว)' : 'ยืนยันบิล')}
+                    {busy ? 'กำลังยืนยัน...' : (isControlTicketPlate(so.truckPlate) ? 'ยืนยันตั๋วคุม (บิลเดี่ยว)' : 'ยืนยันบิล')}
                   </button>
                 )}
                 {onEdit && can('so.edit') && (
@@ -467,7 +469,7 @@ export function SODetailsPanel({
                 )}
               </div>
             )}
-            {so.tripId && Number(so.tripId) > 0 && so.truckPlate !== 'ตั๋วคุม' && onEdit && can('so.edit') && (
+            {so.tripId && Number(so.tripId) > 0 && !isControlTicketPlate(so.truckPlate) && onEdit && can('so.edit') && (
               <button
                 disabled={busy}
                 onClick={onEdit}

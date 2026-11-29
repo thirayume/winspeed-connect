@@ -42,6 +42,7 @@ import {
 } from '../../utils/budgetPlan';
 import { PromoBreakdownPrintModal } from './PromoBreakdownPrintModal';
 import { PromoTemplateManagerModal } from './PromoTemplateManagerModal';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 interface PromoBreakdownWorkspaceProps {
   plan: any;
@@ -708,14 +709,14 @@ export function PromoBreakdownWorkspace({
             onClick={() => setShowPrint(true)}
             className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-100"
           >
-            <Printer size={14} /> พิมพ์รายงาน (2 หน้า)
+            <Printer size={14} /> พิมพ์รายงาน (A4 แนวนอน)
           </button>
           <button
             type="button"
             onClick={handleExportExcel}
             className="px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold flex items-center gap-1.5 hover:bg-emerald-100"
           >
-            <FileSpreadsheet size={14} /> Export Excel
+            <FileSpreadsheet size={14} /> Export Excel (.xlsx)
           </button>
           {editable && (
             <button
@@ -735,13 +736,13 @@ export function PromoBreakdownWorkspace({
         <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 flex flex-wrap items-center gap-4 text-xs">
           <div className="flex items-center gap-2">
             <span className="font-semibold text-amber-900">1.1 มูลค่ากระเป๋า = รวมใบ ×</span>
-            <input
-              type="number"
-              min="0"
-              step="0.5"
+            <ThaiNumberInput
+              decimals="auto"
+              maxDecimals={2}
+              min={0}
               value={bagRate}
-              onChange={e => setBagRate(e.target.value)}
-              className="w-20 rounded border border-amber-300 bg-white px-2 py-1 text-right tabular-nums"
+              onChange={setBagRate}
+              className="w-24 rounded border border-amber-300 bg-white px-2 py-1 text-right tabular-nums"
             />
             <span>บาท/ใบ</span>
             <button
@@ -754,13 +755,12 @@ export function PromoBreakdownWorkspace({
           </div>
           <div className="flex items-center gap-2">
             <span className="font-semibold text-amber-900">1.2 มูลค่าเสื้อ = จำนวนตัว ×</span>
-            <input
-              type="number"
-              min="0"
-              step="1"
+            <ThaiNumberInput
+              decimals={0}
+              min={0}
               value={shirtRate}
-              onChange={e => setShirtRate(e.target.value)}
-              className="w-20 rounded border border-amber-300 bg-white px-2 py-1 text-right tabular-nums"
+              onChange={setShirtRate}
+              className="w-24 rounded border border-amber-300 bg-white px-2 py-1 text-right tabular-nums"
             />
             <span>บาท/ตัว</span>
             <button
@@ -801,11 +801,11 @@ export function PromoBreakdownWorkspace({
               </td>
               {regions.map(r => (
                 <td key={r} className="border-r border-blue-100 px-2 py-2 text-right tabular-nums">
-                  {formatReportNumber(summary.byRegion[r]?.cap || 0, '0')}
+                  {formatThaiMoney(summary.byRegion[r]?.cap || 0)}
                 </td>
               ))}
               <td className="sticky right-0 z-10 bg-blue-100 border-l border-blue-200 px-3 py-2 text-right tabular-nums">
-                {formatReportNumber(summary.grand.cap, '0')}
+                {formatThaiMoney(summary.grand.cap)}
               </td>
             </tr>
           </thead>
@@ -1062,7 +1062,7 @@ export function PromoBreakdownWorkspace({
                 </td>
               ))}
               <td className="sticky right-0 z-10 bg-blue-100/70 border-l px-3 py-1.5 text-right tabular-nums text-[#0C447C]">
-                {formatReportNumber(summary.grand.bagAmount, '0')}
+                {formatThaiMoney(summary.grand.bagAmount)}
               </td>
             </tr>
 
@@ -1128,7 +1128,7 @@ export function PromoBreakdownWorkspace({
                 </td>
               ))}
               <td className="sticky right-0 z-10 bg-blue-100/70 border-l px-3 py-1.5 text-right tabular-nums text-[#0C447C]">
-                {formatReportNumber(summary.grand.shirtAmount, '0')}
+                {formatThaiMoney(summary.grand.shirtAmount)}
               </td>
             </tr>
 
@@ -1158,11 +1158,11 @@ export function PromoBreakdownWorkspace({
               </td>
               {regions.map(r => (
                 <td key={r} className="border-r border-slate-200 px-2 py-1.5 text-right tabular-nums text-[#0C447C]">
-                  {formatReportNumber(summary.byRegion[r]?.eventAmount || 0, '0')}
+                  {formatThaiMoney(summary.byRegion[r]?.eventAmount || 0)}
                 </td>
               ))}
               <td className="sticky right-0 z-10 bg-slate-100 border-l px-3 py-1.5 text-right tabular-nums text-[#0C447C]">
-                {formatReportNumber(summary.grand.eventAmount, '0')}
+                {formatThaiMoney(summary.grand.eventAmount)}
               </td>
             </tr>
             <tr>
@@ -1270,7 +1270,7 @@ export function PromoBreakdownWorkspace({
                 </td>
               ))}
               <td className="sticky right-0 z-10 bg-slate-50 border-l px-3 py-1.5 text-right font-bold tabular-nums text-slate-900">
-                {formatReportNumber(summary.grand.radioAmount, '0')}
+                {formatThaiMoney(summary.grand.radioAmount)}
               </td>
             </tr>
 
@@ -1295,7 +1295,7 @@ export function PromoBreakdownWorkspace({
                 </td>
               ))}
               <td className="sticky right-0 z-10 bg-slate-50 border-l px-3 py-1.5 text-right font-bold tabular-nums text-slate-900">
-                {formatReportNumber(summary.grand.otherAmount, '0')}
+                {formatThaiMoney(summary.grand.otherAmount)}
               </td>
             </tr>
 
@@ -1313,7 +1313,7 @@ export function PromoBreakdownWorkspace({
                       rt?.isOverBudget ? 'text-red-700 bg-red-50' : 'text-[#0C447C]'
                     }`}
                   >
-                    {formatReportNumber(rt?.total || 0, '0')}
+                    {formatThaiMoney(rt?.total || 0)}
                   </td>
                 );
               })}
@@ -1322,7 +1322,7 @@ export function PromoBreakdownWorkspace({
                   summary.grand.isOverBudget ? 'text-red-700 bg-red-100' : 'text-[#0C447C] bg-blue-100'
                 }`}
               >
-                {formatReportNumber(summary.grand.total, '0')}
+                {formatThaiMoney(summary.grand.total)}
               </td>
             </tr>
 
@@ -1340,7 +1340,7 @@ export function PromoBreakdownWorkspace({
                       rem < 0 ? 'text-red-600 bg-red-50 font-bold' : rem === 0 ? 'text-emerald-700' : 'text-amber-700'
                     }`}
                   >
-                    {formatReportNumber(rem, '0')}
+                    {formatThaiMoney(rem)}
                   </td>
                 );
               })}
@@ -1349,7 +1349,7 @@ export function PromoBreakdownWorkspace({
                   summary.grand.remaining < 0 ? 'text-red-600 font-bold' : 'text-emerald-700'
                 }`}
               >
-                {formatReportNumber(summary.grand.remaining, '0')}
+                {formatThaiMoney(summary.grand.remaining)}
               </td>
             </tr>
           </tbody>
@@ -1599,12 +1599,11 @@ export function PromoBreakdownWorkspace({
                     placeholder="ชื่อร้าน / ชื่อลูกค้า"
                     className="flex-1 min-w-[180px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                   />
-                  <input
-                    type="number"
-                    min="0"
-                    step="100"
+                  <ThaiNumberInput
+                    decimals={2}
+                    min={0}
                     value={customCustAmount}
-                    onChange={e => setCustomCustAmount(e.target.value)}
+                    onChange={setCustomCustAmount}
                     placeholder="งบ (บาท)"
                     className="w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-right tabular-nums"
                   />
@@ -1647,13 +1646,11 @@ export function PromoBreakdownWorkspace({
                         {p.custCode && (
                           <span className="font-mono text-[10px] text-slate-400 shrink-0">{p.custCode}</span>
                         )}
-                        <input
-                          type="number"
-                          min="0"
-                          step="100"
+                        <ThaiNumberInput
+                          decimals={2}
+                          min={0}
                           value={p.amount}
-                          onChange={e => {
-                            const val = e.target.value;
+                          onChange={val => {
                             setPendingCustomers(prev =>
                               prev.map(item => (item.key === p.key ? { ...item, amount: val } : item)),
                             );

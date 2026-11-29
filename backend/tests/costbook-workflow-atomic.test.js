@@ -8,6 +8,13 @@ require.cache[authPath]={id:authPath,filename:authPath,loaded:true,exports:{
  requireAuth:(req,_res,next)=>{req.user=testUser;next();},
  requireCapability:()=> (_req,_res,next)=>next(),
 }};
+const govPath=require.resolve('../services/price-cost-governance');
+require.cache[govPath]={id:govPath,filename:govPath,loaded:true,exports:{
+ resolveUserPricingAuthority:async()=>({canMake:true,canApprove:true,isAdmin:true}),
+ loadPricingGovernance:async()=>({}),
+ requirePricingMaker:(req,_res,next)=>{req.pricingAuthority={canMake:true,canApprove:true,isAdmin:true};next();},
+ requirePricingApprover:(req,_res,next)=>{req.pricingAuthority={canMake:true,canApprove:true,isAdmin:true};next();},
+}};
 let books,events,changeEvents,failAudit,failChangeAudit,priced,lines;
 const db=h.installDbStub(({kind,text,inputs})=>{
  assert.equal(kind,'tx','status workflow must use a single transaction');

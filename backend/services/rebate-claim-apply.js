@@ -129,9 +129,10 @@ async function applyClaimToDraft(queryFnOrTx, { claimId, soId, targetSoId, user 
     (sum, l) => sum + (l.IsGiveaway ? 0 : Number(l.QtyTon || 0) * Number(l.PricePerTon || 0)),
     0
   );
+  const { formatThaiMoney } = require('./thai-format');
   const currentDiscount = Number(targetDraft.RebateDiscountAmt || 0);
   if (currentDiscount + discountAmt > subtotal) {
-    throw Object.assign(new Error(`ยอดส่วนลดรวม (฿${(currentDiscount + discountAmt).toLocaleString()}) เกินมูลค่าสินค้าในบิล (฿${subtotal.toLocaleString()})`), {
+    throw Object.assign(new Error(`ยอดส่วนลดรวม (฿${formatThaiMoney(currentDiscount + discountAmt)}) เกินมูลค่าสินค้าในบิล (฿${formatThaiMoney(subtotal)})`), {
       status: 400,
       code: 'TOTAL_DISCOUNT_EXCEEDS_SUBTOTAL'
     });
@@ -172,7 +173,7 @@ async function applyClaimToDraft(queryFnOrTx, { claimId, soId, targetSoId, user 
   });
 
   // Update wf.RebateClaim (NOTE: wf.RebateClaim has NO UpdatedAt column!)
-  const appliedNote = `ผูกเข้าบิล SO #${cleanSoId} จำนวน ฿${discountAmt.toFixed(2)}`;
+  const appliedNote = `ผูกเข้าบิล SO #${cleanSoId} จำนวน ฿${formatThaiMoney(discountAmt)}`;
   await query(`
     UPDATE wf.RebateClaim
     SET AppliedDraftSoId = @soId,

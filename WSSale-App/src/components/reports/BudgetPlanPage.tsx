@@ -423,52 +423,23 @@ export function BudgetPlanPage() {
               </p>
               {current.Note && <p className="text-xs text-slate-600 mt-1">หมายเหตุ: {current.Note}</p>}
             </div>
-            <div className="flex flex-wrap items-center gap-2 print:hidden">
-              {annualBudget && (
-                <>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setMemoPreview(true)}
-                    className="border border-slate-200 rounded-lg px-3 py-2 text-sm flex gap-1.5 items-center font-semibold text-slate-700 hover:bg-slate-50"
-                  >
-                    <Printer size={16} /> พิมพ์ใบขออนุมัติงบ
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy || exportingDocx}
-                    onClick={async () => {
-                      if (exportingDocx) return;
-                      setExportingDocx(true);
-                      setError('');
-                      try {
-                        await downloadAnnualBudgetDocx(current, getDocHeaderConfig('BUDGET_PLAN'));
-                      } catch (e) {
-                        setError((e as Error).message || 'ไม่สามารถส่งออกไฟล์ Word (.docx) ได้');
-                      } finally {
-                        setExportingDocx(false);
-                      }
-                    }}
-                    className="border border-blue-200 bg-blue-50 text-[#0C447C] hover:bg-blue-100 rounded-lg px-3 py-2 text-sm flex gap-1.5 items-center font-semibold disabled:opacity-60"
-                  >
-                    <FileText size={16} /> {exportingDocx ? 'กำลังสร้าง .docx...' : 'Export Word (.docx)'}
-                  </button>
-                </>
-              )}
-              <button
-                className="border border-[#0C447C] text-[#0C447C] rounded-lg px-3 py-2 text-sm flex gap-1.5 items-center font-semibold hover:bg-blue-50"
-                disabled={busy}
-                onClick={() =>
-                  setEditor({
-                    form: readBudgetForm(current, budgetDefaults),
-                    isNew: false,
-                    database: current._budgetDatabase ?? budgetContext?.database,
-                  })
-                }
-              >
-                {editable ? <Pencil size={16} /> : <Eye size={16} />} {editable ? 'แก้ไขงบประมาณประจำปี' : 'ดูรายละเอียด'}
-              </button>
-            </div>
+            {!annualBudget && (
+              <div className="flex flex-wrap items-center gap-2 print:hidden">
+                <button
+                  className="border border-[#0C447C] text-[#0C447C] rounded-lg px-3 py-2 text-sm flex gap-1.5 items-center font-semibold hover:bg-blue-50"
+                  disabled={busy}
+                  onClick={() =>
+                    setEditor({
+                      form: readBudgetForm(current, budgetDefaults),
+                      isNew: false,
+                      database: current._budgetDatabase ?? budgetContext?.database,
+                    })
+                  }
+                >
+                  {editable ? <Pencil size={16} /> : <Eye size={16} />} {editable ? 'แก้ไขงบประมาณประจำปี' : 'ดูรายละเอียด'}
+                </button>
+              </div>
+            )}
           </div>
 
           {annualBudget ? (
@@ -549,6 +520,54 @@ export function BudgetPlanPage() {
                 />
               ) : (
               <>
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 print:hidden">
+                <span className="text-xs font-bold text-[#0C447C]">
+                  เอกสารแผนงบประมาณประจำปี (ส่วนที่ 1 · 8 หมวด)
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setMemoPreview(true)}
+                    className="border border-slate-200 bg-white rounded-lg px-3 py-1.5 text-xs flex gap-1.5 items-center font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    <Printer size={14} /> พิมพ์ใบขออนุมัติงบ
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || exportingDocx}
+                    onClick={async () => {
+                      if (exportingDocx) return;
+                      setExportingDocx(true);
+                      setError('');
+                      try {
+                        await downloadAnnualBudgetDocx(current, getDocHeaderConfig('BUDGET_PLAN'));
+                      } catch (e) {
+                        setError((e as Error).message || 'ไม่สามารถส่งออกไฟล์ Word (.docx) ได้');
+                      } finally {
+                        setExportingDocx(false);
+                      }
+                    }}
+                    className="border border-blue-200 bg-blue-50 text-[#0C447C] hover:bg-blue-100 rounded-lg px-3 py-1.5 text-xs flex gap-1.5 items-center font-semibold disabled:opacity-60"
+                  >
+                    <FileText size={14} /> {exportingDocx ? 'กำลังสร้าง .docx...' : 'Export Word (.docx)'}
+                  </button>
+                  <button
+                    type="button"
+                    className="border border-[#0C447C] bg-white text-[#0C447C] rounded-lg px-3 py-1.5 text-xs flex gap-1.5 items-center font-semibold hover:bg-blue-50"
+                    disabled={busy}
+                    onClick={() =>
+                      setEditor({
+                        form: readBudgetForm(current, budgetDefaults),
+                        isNew: false,
+                        database: current._budgetDatabase ?? budgetContext?.database,
+                      })
+                    }
+                  >
+                    {editable ? <Pencil size={14} /> : <Eye size={14} />} {editable ? 'แก้ไขงบประมาณประจำปี' : 'ดูรายละเอียด'}
+                  </button>
+                </div>
+              </div>
               <div className="overflow-x-auto border rounded-xl">
                 <table className="w-full text-sm">
                   <thead className="bg-[#0C447C] text-white">

@@ -517,7 +517,7 @@ export function formatReportNumber(value: number | null | undefined, zeroDisplay
   const num = Number(value || 0);
   if (!Number.isFinite(num) || Math.abs(num) < 0.00005) return zeroDisplay;
   const hasFraction = Math.abs(num - Math.round(num)) >= 0.005;
-  return num.toLocaleString('en-US', {
+  return num.toLocaleString('th-TH', {
     minimumFractionDigits: hasFraction ? 2 : 0,
     maximumFractionDigits: hasFraction ? 2 : 0,
   });

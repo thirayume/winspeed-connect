@@ -127,19 +127,20 @@ function buildLineTextMessageForCustomer(customerGroup) {
     return null;
   }
 
+  const { formatThaiBeDate, formatThaiNumber } = require('./thai-format');
   const expired = coupons.filter(c => c.isExpired);
   const soon = coupons.filter(c => c.isExpiringSoon);
 
   const lines = [
     `🔔 แจ้งเตือนตั๋วปุ๋ยคงค้าง: ${custName}`,
-    `ณ วันที่ ${new Date().toLocaleDateString('th-TH')}`,
+    `ณ วันที่ ${formatThaiBeDate(new Date(), false)}`,
     '----------------------------------------',
   ];
 
   if (expired.length > 0) {
     lines.push(`⚠️ ตั๋วที่หมดอายุแล้ว (${expired.length} ใบ):`);
     for (const c of expired) {
-      lines.push(`• ตั๋ว ${c.couponNo} (${c.goodName}): คงเหลือ ${c.remaQty.toFixed(2)} ตัน (หมดอายุ ${c.expiryDate})`);
+      lines.push(`• ตั๋ว ${c.couponNo} (${c.goodName}): คงเหลือ ${formatThaiNumber(c.remaQty, 2)} ตัน (หมดอายุ ${formatThaiBeDate(c.expiryDate, false) || c.expiryDate})`);
     }
     lines.push('');
   }
@@ -147,7 +148,7 @@ function buildLineTextMessageForCustomer(customerGroup) {
   if (soon.length > 0) {
     lines.push(`⏳ ตั๋วที่ใกล้หมดอายุ (${soon.length} ใบ):`);
     for (const c of soon) {
-      lines.push(`• ตั๋ว ${c.couponNo} (${c.goodName}): คงเหลือ ${c.remaQty.toFixed(2)} ตัน (เหลือ ${c.daysLeft} วัน)`);
+      lines.push(`• ตั๋ว ${c.couponNo} (${c.goodName}): คงเหลือ ${formatThaiNumber(c.remaQty, 2)} ตัน (เหลือ ${c.daysLeft} วัน)`);
     }
     lines.push('');
   }

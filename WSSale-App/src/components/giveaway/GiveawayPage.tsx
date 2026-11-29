@@ -9,6 +9,7 @@ import { useCan } from '../../utils/capabilities';
 import { GiveawayQuotaSettings } from './GiveawayQuotaSettings';
 import { GiveawayQuotaLoansPanel } from './GiveawayQuotaLoansPanel';
 import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableSelect';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { formatThaiDate } from '../../utils/date';
 import { appAlert, appPrompt, appConfirm } from '../ui/AppAlert';
 import type { GiveawayRegion, GiveawayBudgetLine, GiveawayWithdrawal, GiveawayItem } from '../../types';
@@ -502,7 +503,7 @@ function WithdrawDialog({
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="text-xs font-semibold text-gray-500 block mb-1">จำนวน (ชิ้น) *</label>
-              <input type="number" min={1} value={qty} onChange={e => setQty(parseInt(e.target.value) || 0)} className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm" />
+              <ThaiNumberInput decimals={0} min={1} value={qty} onChange={val => setQty(parseInt(val, 10) || 0)} className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm text-right tabular-nums" />
             </div>
             <div>
               <label className="text-xs font-semibold text-gray-500 block mb-1">เดือน</label>

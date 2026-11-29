@@ -2059,7 +2059,8 @@ router.patch('/:id/status', requireCapability('quotation.manage'), requireQuotat
       const cur = (await wfQuery(`SELECT Status, ValidUntil, QuoteNo FROM wf.Quotation WHERE Id=@id`,
         { id: { type: sql.Int, value: Number(req.params.id) } })).recordset?.[0];
       if (cur && isPastValidity(cur)) {
-        return res.status(409).json({ message: `ใบเสนอราคา ${cur.QuoteNo} หมดอายุแล้ว (ยืนราคาถึง ${String(new Date(cur.ValidUntil).toISOString()).slice(0, 10)}) กรุณาต่ออายุก่อน` });
+        const { formatThaiBeDate } = require('../services/thai-format');
+        return res.status(409).json({ message: `ใบเสนอราคา ${cur.QuoteNo} หมดอายุแล้ว (ยืนราคาถึง ${formatThaiBeDate(cur.ValidUntil, false)}) กรุณาต่ออายุก่อน` });
       }
     }
 

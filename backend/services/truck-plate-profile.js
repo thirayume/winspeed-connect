@@ -1,18 +1,14 @@
 'use strict';
 
 const { sql, wfQuery } = require('../db');
-
-const IGNORED_PLATES = new Set([
-  'ยังไม่ระบุรถ',
-  'ไม่ระบุทะเบียนรถ',
-  'ตั๋วคุม',
-  'ไม่ต้องระบุรถ',
-]);
+const { isPlaceholderPlate, stripCutTicketSuffix } = require('./plate-utils');
 
 function normalizePlateKey(plate) {
   const raw = String(plate || '').trim();
-  if (!raw || IGNORED_PLATES.has(raw)) return '';
-  return raw.replace(/\s+/g, '').toUpperCase().slice(0, 50);
+  if (isPlaceholderPlate(raw)) return '';
+  const cleaned = stripCutTicketSuffix(raw);
+  if (isPlaceholderPlate(cleaned)) return '';
+  return cleaned.replace(/\s+/g, '').toUpperCase().slice(0, 50);
 }
 
 function mapProfileRow(row) {

@@ -1,5 +1,6 @@
 'use strict';
 const db=require('../db'),sales=require('./invoice-register-report');
+const { formatThaiBeDate } = require('./thai-format');
 const columns=[{key:'EmpCode',label:'รหัสฝ่ายขาย',type:'identifier'},{key:'SalesName',label:'พนักงานขาย',type:'text'},
  {key:'ActualTon',label:'ยอดขายสุทธิ (ตัน)',type:'quantity',precision:4,aggregation:'sum'},
  {key:'ActualAmt',label:'ยอดขายสุทธิ',type:'money',precision:2,aggregation:'sum'},
@@ -16,7 +17,7 @@ function coverage(periods,from,to){
 async function run(params={},options={}){
  const query=options.queryFn||db.wfQuery,{businessDate}=await(options.readGlobalDataWindow||require('./global-data-window-store').readGlobalDataWindow)();
  const f=sales.filters(params,options.now),from=f.from<businessDate?businessDate:f.from;
- if(from>f.to)return {columns,rows:[],meta:{filters:{from:f.from,to:f.to,empCode:f.empCode},dateBasis:'SALES_ADJUSTMENT_DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',targetCoverage:'BEFORE_START',notes:[`ช่วงที่เลือกอยู่ก่อนวันเริ่มข้อมูล ${businessDate}`]}};
+ if(from>f.to)return {columns,rows:[],meta:{filters:{from:f.from,to:f.to,empCode:f.empCode},dateBasis:'SALES_ADJUSTMENT_DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',targetCoverage:'BEFORE_START',notes:[`ช่วงที่เลือกอยู่ก่อนวันเริ่มข้อมูล ${formatThaiBeDate(businessDate,false)||businessDate}`]}};
  const [actual,periodsResult,targetsResult]=await Promise.all([
   (options.runSales||sales.run)('net-sales-detail',{from:f.from,to:f.to,empCode:f.empCode,exportAll:'true'},options.salesOptions||{}),
   query(`/* NATIVE_SALES_TARGET_PERIODS */ SELECT PeriodID,CONVERT(varchar(10),BeginDate,120) BeginDate,CONVERT(varchar(10),EndDate,120) EndDate
@@ -43,6 +44,6 @@ async function run(params={},options={}){
   if(actual.meta?.isTruncated)s='PARTIAL_ACTUAL';
   return {EmpCode:e.EmpCode,SalesName:e.SalesName,ActualTon:Number(e.ActualTon.toFixed(4)),ActualAmt:Number(e.ActualAmt.toFixed(2)),TargetAmt:target,AchievedPct:s==='MATCHED'&&target>0?Number((e.ActualAmt/target*100).toFixed(2)):null,TargetState:labels[s]};
  }).sort((a,b)=>a.EmpCode.localeCompare(b.EmpCode));
- return {columns,rows,meta:{...actual.meta,filters:{from:f.from,to:f.to,empCode:f.empCode},dateBasis:'SALES_ADJUSTMENT_DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',targetCoverage:state,duplicateTargetCount:duplicates,missingTargetCount:missing,notes:['ยอดจริงคือ 107/108 หักลดหนี้หรือรับคืน 109 และเพิ่มหนี้ 110 ตามวันที่เอกสาร ไม่รวมใบจอง 103 หรือใบสั่งขาย 104','เป้ายอดขายอ่านจากงวดและเป้ารายเซลล์ WinSpeed เทียบเฉพาะงวดเต็มที่ตรงช่วงรายงาน ไม่เฉลี่ยเป้ารายวัน','ไม่มีเป้าหรือเป้าซ้ำจะแสดงค่าว่างและงดคำนวณเปอร์เซ็นต์ ไม่ใช้เป้าสมมติ',`เริ่มข้อมูลที่ ${businessDate}; เป้าจำนวนตันไม่ได้กำหนดจากต้นทางรายงานนี้`]}};
+ return {columns,rows,meta:{...actual.meta,filters:{from:f.from,to:f.to,empCode:f.empCode},dateBasis:'SALES_ADJUSTMENT_DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',targetCoverage:state,duplicateTargetCount:duplicates,missingTargetCount:missing,notes:['ยอดจริงคือ 107/108 หักลดหนี้หรือรับคืน 109 และเพิ่มหนี้ 110 ตามวันที่เอกสาร ไม่รวมใบจอง 103 หรือใบสั่งขาย 104','เป้ายอดขายอ่านจากงวดและเป้ารายเซลล์ WinSpeed เทียบเฉพาะงวดเต็มที่ตรงช่วงรายงาน ไม่เฉลี่ยเป้ารายวัน','ไม่มีเป้าหรือเป้าซ้ำจะแสดงค่าว่างและงดคำนวณเปอร์เซ็นต์ ไม่ใช้เป้าสมมติ',`เริ่มข้อมูลที่ ${formatThaiBeDate(businessDate,false)||businessDate}; เป้าจำนวนตันไม่ได้กำหนดจากต้นทางรายงานนี้`]}};
 }
 module.exports={run,columns,coverage};

@@ -1,14 +1,16 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import {
   BookOpen, RefreshCw, Plus, CheckCircle2, Rocket, Archive, FileClock,
-  Tag, Save, UserCheck, AlertTriangle, Search, Edit3,
+  Tag, Save, UserCheck, AlertTriangle, Search, Edit3, Send, RotateCcw, Lock,
 } from 'lucide-react';
 import {
-  fetchPriceBooks, fetchPriceBook, createPriceBook, updatePriceBookHeader,
+  fetchPriceBooks, fetchPriceBook, fetchWinSpeedPricePeriod, fetchPricingGovernance,
+  createPriceBook, updatePriceBookHeader,
   priceBookAction, setPriceBookLines, upsertPriceBookItem,
   fetchPriceBookSpecial, requestPriceBookSpecial, approvePriceBookSpecial,
   fetchGoods, fetchActiveCostMap, getDatabases,
   type PriceBook, type PriceBookLine, type PriceBookAuditRow, type PriceBookSpecialPrice,
+  type PricingGovernanceResponse,
 } from '../../services/api';
 import { socketService } from '../../services/socket';
 import type { EMGood } from '../../types';
@@ -18,12 +20,25 @@ import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { SearchableSelect } from '../ui/SearchableSelect';
 import { CustomerAutocomplete } from '../ui/CustomerAutocomplete';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { formatMoney, formatYearMonthBe } from '../../utils/number';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 const STATUS_COLOR: Record<string, string> = {
-  DRAFT: 'bg-gray-100 text-gray-600',
-  APPROVED: 'bg-amber-100 text-amber-700',
-  ACTIVE: 'bg-green-100 text-green-700',
+  DRAFT: 'bg-gray-100 text-gray-700',
+  PENDING_APPROVAL: 'bg-amber-100 text-amber-800 border border-amber-200',
+  APPROVED: 'bg-blue-100 text-blue-700',
+  ACTIVE: 'bg-emerald-600 text-white',
   ARCHIVED: 'bg-gray-100 text-gray-400',
+  WINSPEED_HISTORY: 'bg-slate-100 text-slate-600 border border-slate-200',
+};
+
+const STATUS_LABEL: Record<string, string> = {
+  DRAFT: 'ฉบับร่าง',
+  PENDING_APPROVAL: 'รออนุมัติ',
+  APPROVED: 'อนุมัติแล้ว',
+  ACTIVE: 'ประกาศใช้งาน',
+  ARCHIVED: 'เก็บเข้าคลัง',
+  WINSPEED_HISTORY: 'WinSpeed',
 };
 
 const LINE_STATUS_BADGE: Record<string, { label: string; style: string }> = {
@@ -75,10 +90,10 @@ export function PriceBookManager({
   const role = user?.role || '';
   const [databaseMode, setDatabaseMode] = useState<'checking' | 'primary' | 'secondary' | 'unavailable'>('checking');
   const hasPricingPermission = actions ? actions.includes('pricing.manage') : ['MANAGER', 'ADMIN', 'C_LEVEL', 'ACCOUNTING'].includes(role);
-  const canManagePricing = hasPricingPermission && databaseMode === 'primary';
   const canViewCost = actions ? (actions.includes('cost.view') || actions.includes('cost.manage')) : ['MANAGER', 'ADMIN', 'C_LEVEL', 'ACCOUNTING'].includes(role);
 
   const [books, setBooks] = useState<PriceBook[]>([]);
+  const [governance, setGovernance] = useState<PricingGovernanceResponse | null>(null);
   const [sel, setSel] = useState<Detail | null>(null);
   const [editableLines, setEditableLines] = useState<PriceBookLine[]>([]);
   const [specials, setSpecials] = useState<PriceBookSpecialPrice[]>([]);
@@ -88,6 +103,12 @@ export function PriceBookManager({
   const [booksError, setBooksError] = useState<string | null>(null);
   const [specialsError, setSpecialsError] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
+  const [rejectNote, setRejectNote] = useState('');
+
+  const authority = governance?.authority;
+  const canMakeHere = databaseMode === 'primary' && hasPricingPermission && Boolean(authority?.canMake);
+  const canApproveHere = databaseMode === 'primary' && hasPricingPermission && Boolean(authority?.canApprove);
 
   useEffect(() => {
     let live = true;
@@ -128,9 +149,14 @@ export function PriceBookManager({
   const [spForm, setSpForm] = useState({ custId: '', custName: '', goodId: '', requestedPrice: '', note: '' });
   const [spApprovedInput, setSpApprovedInput] = useState<Record<number, string>>({});
 
-  const open = useCallback(async (id: number) => {
+  const openBook = useCallback(async (target: number | PriceBook) => {
     try {
-      const b = await fetchPriceBook(id);
+      setRejecting(false);
+      setRejectNote('');
+      const isHistory = typeof target !== 'number' && (target.Status === 'WINSPEED_HISTORY' || target.Id < 0);
+      const b = isHistory
+        ? await fetchWinSpeedPricePeriod(target.SourceSetPriceIds || '')
+        : await fetchPriceBook(typeof target === 'number' ? target : target.Id);
       setSel(b);
       setEditableLines(b.lines ? b.lines.map(l => ({ ...l, LineStatus: l.LineStatus || 'ACTIVE' })) : []);
       setHeaderDraft({
@@ -141,14 +167,19 @@ export function PriceBookManager({
       });
       setEditingHeader(false);
       setSpecialsError(false);
-      const sps = await fetchPriceBookSpecial(id).catch(() => {
-        setSpecialsError(true);
-        return [] as PriceBookSpecialPrice[];
-      });
-      setSpecials(sps);
-      const initInputs: Record<number, string> = {};
-      sps.forEach(s => { initInputs[s.Id] = s.ApprovedPrice != null ? String(s.ApprovedPrice) : String(s.RequestedPrice || ''); });
-      setSpApprovedInput(initInputs);
+      if (isHistory || b.Id < 0) {
+        setSpecials([]);
+        setSpApprovedInput({});
+      } else {
+        const sps = await fetchPriceBookSpecial(b.Id).catch(() => {
+          setSpecialsError(true);
+          return [] as PriceBookSpecialPrice[];
+        });
+        setSpecials(sps);
+        const initInputs: Record<number, string> = {};
+        sps.forEach(s => { initInputs[s.Id] = s.ApprovedPrice != null ? String(s.ApprovedPrice) : String(s.RequestedPrice || ''); });
+        setSpApprovedInput(initInputs);
+      }
       if (canViewCost) {
         fetchActiveCostMap(b.EffectiveFrom ? b.EffectiveFrom.slice(0, 10) : undefined)
           .then(cm => setCostMap(cm.items || {}))
@@ -162,16 +193,18 @@ export function PriceBookManager({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [bookList, goodsList] = await Promise.all([
-        fetchPriceBooks(),
+      const [bookList, goodsList, gov] = await Promise.all([
+        fetchPriceBooks({ includeWinSpeedHistory: true }),
         fetchGoods({ forSale: true }).catch(() => [] as EMGood[]),
+        fetchPricingGovernance().catch(() => null),
       ]);
       setBooksError(null);
       setBooks(bookList);
       setGoods(goodsList);
+      if (gov) setGovernance(gov);
       if (bookList.length > 0 && !sel) {
-        const activeBook = bookList.find(b => b.Status === 'ACTIVE') || bookList[0];
-        if (activeBook) await open(activeBook.Id);
+        const activeBook = bookList.find(b => b.IsCurrentActive) || bookList.find(b => b.Status === 'ACTIVE') || bookList[0];
+        if (activeBook) await openBook(activeBook);
       }
     } catch (e) {
       const status = (e as { status?: number })?.status;
@@ -181,33 +214,33 @@ export function PriceBookManager({
     } finally {
       setLoading(false);
     }
-  }, [sel, open]);
+  }, [sel, openBook]);
 
   useEffect(() => { load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const sock = socketService.connect();
     const handleRemoteUpdate = () => {
-      void fetchPriceBooks().then(setBooks).catch(() => {});
-      if (sel?.Id) {
-        void open(sel.Id);
+      void fetchPriceBooks({ includeWinSpeedHistory: true }).then(setBooks).catch(() => {});
+      if (sel?.Id && sel.Id > 0) {
+        void openBook(sel.Id);
       }
     };
     sock.on('pricebook_updated', handleRemoteUpdate);
     return () => {
       sock.off('pricebook_updated', handleRemoteUpdate);
     };
-  }, [sel?.Id, open]);
+  }, [sel?.Id, openBook]);
 
   useEffect(() => {
     if (targetGood) {
       setLineSearch(targetGood.goodName || targetGood.goodCode || targetGood.goodId || '');
       if (books.length > 0 && !sel) {
-        const activeBook = books.find(b => b.Status === 'ACTIVE') || books[0];
-        if (activeBook) void open(activeBook.Id);
+        const activeBook = books.find(b => b.IsCurrentActive) || books.find(b => b.Status === 'ACTIVE') || books[0];
+        if (activeBook) void openBook(activeBook);
       }
     }
-  }, [targetGood, books, sel, open]);
+  }, [targetGood, books, sel, openBook]);
 
   function openCreatePanel() {
     if (creating) {
@@ -245,7 +278,7 @@ export function PriceBookManager({
       });
       setCreating(false);
       await load();
-      await open(r.id);
+      await openBook(r.id);
       if (r.winSpeedSynced) {
         await appAlert(
           r.docuNo
@@ -277,7 +310,7 @@ export function PriceBookManager({
       });
       setEditingHeader(false);
       await load();
-      await open(sel.Id);
+      await openBook(sel.Id);
       await appAlert(
         res.winSpeedSynced
           ? 'บันทึกหัวตารางและอัปเดตไปยัง WinSpeed เรียบร้อย'
@@ -303,7 +336,7 @@ export function PriceBookManager({
         'success'
       );
       await load();
-      await open(sel.Id);
+      await openBook(sel.Id);
     } catch (e: unknown) {
       await appAlert((e as Error).message, 'error');
     } finally {
@@ -331,7 +364,7 @@ export function PriceBookManager({
         note: addForm.note.trim() || null,
       });
       setAddForm({ goodId: '', price: '', lineStatus: 'ACTIVE', note: '' });
-      await open(sel.Id);
+      await openBook(sel.Id);
       await load();
       await appAlert(
         res.winSpeedSynced
@@ -346,17 +379,37 @@ export function PriceBookManager({
     }
   }
 
-  async function act(action: 'approve' | 'activate' | 'archive') {
+  async function act(action: 'submit' | 'reject' | 'approve' | 'activate' | 'archive', noteText?: string) {
     if (!sel) return;
-    const label = { approve: 'อนุมัติ', activate: 'เปิดใช้งาน (ACTIVE)', archive: 'เก็บเข้าคลัง' }[action];
-    if (!await appConfirm(`ยืนยัน${label} Price Book "${sel.Name}"?`)) return;
+    const label = {
+      submit: 'ส่งขออนุมัติ',
+      reject: canApproveHere ? 'ส่งกลับแก้ไข' : 'ดึงกลับเป็นฉบับร่าง',
+      approve: 'อนุมัติ',
+      activate: 'อนุมัติและประกาศใช้ (ACTIVE)',
+      archive: 'เก็บเข้าคลัง',
+    }[action];
+    if (action !== 'reject' && !await appConfirm(`ยืนยัน${label} Price Book "${sel.Name}"?`)) return;
     setBusy(true);
     try {
-      const res = await priceBookAction(sel.Id, action);
+      const res = await priceBookAction(sel.Id, action, noteText);
+      setRejecting(false);
+      setRejectNote('');
       await load();
-      await open(sel.Id);
-      if (action === 'activate' && res.winSpeedSynced) {
-        await appAlert('เปิดใช้งานและบันทึกไปยัง WinSpeed เรียบร้อย', 'success');
+      await openBook(sel.Id);
+      if (action === 'activate') {
+        const adjMsg = res.adjustedPreviousBooks?.length
+          ? `\n(ปรับวันสิ้นสุดรอบเดิมให้ไม่ชนกันอัตโนมัติ ${res.adjustedPreviousBooks.length} รอบ)`
+          : '';
+        await appAlert(
+          res.winSpeedSynced
+            ? `ประกาศใช้งานและบันทึกไปยัง WinSpeed เรียบร้อย${adjMsg}`
+            : `ประกาศใช้งานเรียบร้อย${adjMsg}`,
+          'success'
+        );
+      } else if (action === 'submit') {
+        await appAlert('ส่งขออนุมัติตารางราคาเรียบร้อย', 'success');
+      } else if (action === 'reject') {
+        await appAlert('ส่งตารางราคากลับเป็นฉบับร่างเรียบร้อย', 'success');
       }
     } catch (e: unknown) {
       await appAlert((e as Error).message, 'error');
@@ -420,7 +473,8 @@ export function PriceBookManager({
   }
 
   const isManagerOrAbove = databaseMode === 'primary' && ['MANAGER', 'ADMIN', 'C_LEVEL', 'ACCOUNTING'].includes(role);
-  const canEditBook = Boolean(sel && canManagePricing && sel.Status !== 'ARCHIVED');
+  const isSelectedReadOnly = Boolean(sel && (sel.ReadOnly || sel.Status === 'WINSPEED_HISTORY' || sel.Status === 'ARCHIVED' || sel.Status === 'PENDING_APPROVAL'));
+  const canEditBook = Boolean(sel && !isSelectedReadOnly && ((sel.Status === 'DRAFT' && canMakeHere) || (sel.Status === 'ACTIVE' && canApproveHere)));
 
   const lineFormulaOptions = useMemo(() => {
     const map = new Map<string, { value: string; label: string; sublabel?: string; keywords?: string }>();
@@ -491,13 +545,13 @@ export function PriceBookManager({
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {canManagePricing && (
+          {canMakeHere && (
             <button
               onClick={openCreatePanel}
               disabled={Boolean(booksError)}
               className="disabled:opacity-40 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-[#0C447C] text-white hover:opacity-90"
             >
-              <Plus size={15} /> สร้างใหม่
+              <Plus size={15} /> สร้างฉบับร่างใหม่
             </button>
           )}
           <button
@@ -508,6 +562,29 @@ export function PriceBookManager({
           </button>
         </div>
       </div>
+
+      {governance?.config && (
+        <div className="px-4 py-2 bg-slate-50 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-600">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span>
+              <strong className="text-[#0C447C]">ผู้จัดทำ/ส่งขออนุมัติ:</strong> {governance.config.makerPositionName} ({governance.config.makerPositionCode})
+              {governance.config.makerHolders.length > 0 && ` · ${governance.config.makerHolders.map(h => h.displayName).join(', ')}`}
+              {governance.config.makerAssistant && ` · ผู้ช่วย: ${governance.config.makerAssistant.displayName}`}
+            </span>
+            <span>
+              <strong className="text-emerald-800">ผู้อนุมัติ/ประกาศใช้:</strong> {governance.config.approverPositionName} ({governance.config.approverPositionCode})
+              {governance.config.approverHolders.length > 0 && ` · ${governance.config.approverHolders.map(h => h.displayName).join(', ')}`}
+              {governance.config.approverAssistant && ` · ผู้ช่วย: ${governance.config.approverAssistant.displayName}`}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 font-semibold">
+            {authority?.isAdmin && <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">สิทธิ์: ADMIN</span>}
+            {!authority?.isAdmin && authority?.canMake && <span className="px-2 py-0.5 rounded-full bg-blue-100 text-[#0C447C]">สิทธิ์ของคุณ: ผู้กำหนดราคา</span>}
+            {!authority?.isAdmin && authority?.canApprove && <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">สิทธิ์ของคุณ: ผู้อนุมัติ</span>}
+            {!authority?.canMake && !authority?.canApprove && <span className="px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">อ่านอย่างเดียว</span>}
+          </div>
+        </div>
+      )}
 
       {targetGood && (
         <div className="px-4 py-2 bg-blue-50 border-b border-blue-100 flex items-center justify-between text-xs text-[#0C447C]">
@@ -536,12 +613,13 @@ export function PriceBookManager({
       <div className={`${booksError ? 'hidden' : 'grid'} flex-1 overflow-hidden grid-cols-1 md:grid-cols-5 gap-0`}>
         {/* list */}
         <div className="md:col-span-2 border-r border-gray-200 overflow-y-auto p-4 space-y-2">
-          {creating && canManagePricing && (
+          {creating && canMakeHere && (
             <div className="bg-white rounded-xl border border-blue-200 shadow-sm p-3 space-y-2">
+              <div className="text-xs font-bold text-[#0C447C]">สร้างรอบราคาขายใหม่ (ฉบับร่าง · DRAFT)</div>
               <input
                 value={form.name}
                 onChange={e => setForm({ ...form, name: e.target.value })}
-                placeholder="ชื่อ Price Book เช่น ราคาประจำสัปดาห์ที่ 46 (11-17 พ.ย. 69)"
+                placeholder="ชื่อ Price Book เช่น ราคาประจำสัปดาห์ที่ 49 (1-7 ธ.ค. 69)"
                 className="w-full border border-gray-200 rounded-lg px-2 py-2 text-sm"
               />
               <div className="grid grid-cols-2 gap-2 text-xs text-gray-600">
@@ -563,7 +641,7 @@ export function PriceBookManager({
                 </div>
               </div>
               <p className="text-[11px] text-gray-500">
-                รองรับช่วงวงรอบถัดไป ล่วงหน้า หรือย้อนหลัง โดยต้องไม่ทับซ้อนวันและสินค้าเดียวกัน
+                บันทึกเป็นฉบับร่างเพื่อตรวจสอบ แล้วกด &quot;ส่งขออนุมัติ&quot; ให้ผู้อนุมัติประกาศใช้ (ระบบจะปรับวันสิ้นสุดรอบเดิมให้ไม่ทับซ้อนอัตโนมัติ)
               </p>
               <label className="flex items-center gap-1.5 text-xs text-gray-600 pt-1">
                 <input
@@ -573,60 +651,75 @@ export function PriceBookManager({
                 />
                 ดึงราคาปัจจุบันเป็นค่าตั้งต้น
               </label>
-              <div className="grid grid-cols-2 gap-2 pt-1">
+              <div className="pt-1">
                 <button
                   type="button"
                   onClick={() => doCreate('DRAFT')}
                   disabled={busy}
-                  className="px-3 py-2 rounded-lg text-xs font-semibold border border-gray-300 bg-white text-gray-700 hover:bg-gray-50 disabled:opacity-40"
+                  className="w-full px-3 py-2 rounded-lg text-xs font-semibold bg-[#0C447C] text-white hover:opacity-90 disabled:opacity-40"
                 >
-                  บันทึกแบบร่าง
-                </button>
-                <button
-                  type="button"
-                  onClick={() => doCreate('ACTIVE')}
-                  disabled={busy}
-                  className="px-3 py-2 rounded-lg text-xs font-semibold bg-[#0C447C] text-white hover:opacity-90 disabled:opacity-40"
-                >
-                  สร้างชุดราคา (ACTIVE)
+                  บันทึกฉบับร่าง (DRAFT)
                 </button>
               </div>
             </div>
           )}
 
-          {books.map(b => (
-            <button
-              key={b.Id}
-              onClick={() => open(b.Id)}
-              className={`w-full text-left bg-white rounded-xl border shadow-sm p-3 hover:border-[#0C447C] transition ${
-                sel?.Id === b.Id ? 'border-[#0C447C] ring-1 ring-[#0C447C]' : 'border-gray-100'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-gray-800 text-sm">{b.Name}</span>
-                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${STATUS_COLOR[b.Status]}`}>{b.Status}</span>
-              </div>
-              <div className="text-xs text-gray-500 mt-1">
-                {b.EffectiveFrom && b.EffectiveTo
-                  ? `${formatThaiDate(b.EffectiveFrom)} ถึง ${formatThaiDate(b.EffectiveTo)}`
-                  : b.EffectiveFrom
-                    ? `ตั้งแต่ ${formatThaiDate(b.EffectiveFrom)}`
-                    : `เดือน ${b.EffectiveMonth}`} · {b.LineCount ?? 0} รายการ
-              </div>
-            </button>
-          ))}
+          {books.map(b => {
+            const isSel = sel && (b.HistoryKey && sel.HistoryKey ? sel.HistoryKey === b.HistoryKey : sel.Id === b.Id);
+            const isCur = Boolean(b.IsCurrentActive);
+            return (
+              <button
+                key={b.HistoryKey || `pb-${b.Id}`}
+                onClick={() => openBook(b)}
+                className={`w-full text-left rounded-xl border shadow-sm p-3 transition ${
+                  isCur
+                    ? `bg-emerald-50/50 border-emerald-500 ${isSel ? 'ring-2 ring-emerald-500' : 'hover:border-emerald-600'}`
+                    : `bg-white ${isSel ? 'border-[#0C447C] ring-1 ring-[#0C447C]' : 'border-gray-100 hover:border-[#0C447C]'}`
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className={`font-semibold text-sm ${isCur ? 'text-emerald-950' : 'text-gray-800'}`}>
+                    {b.Name}
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {isCur && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-600 text-white shadow-2xs">
+                        ใช้งานปัจจุบัน
+                      </span>
+                    )}
+                    {!isCur && (
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${STATUS_COLOR[b.Status] || 'bg-gray-100 text-gray-600'}`}>
+                        {STATUS_LABEL[b.Status] || b.Status}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="text-xs text-gray-500 mt-1 flex flex-wrap items-center gap-x-1.5">
+                  <span>
+                    {b.EffectiveFrom && b.EffectiveTo
+                      ? `${formatThaiDate(b.EffectiveFrom)} ถึง ${formatThaiDate(b.EffectiveTo)}`
+                      : b.EffectiveFrom
+                        ? `ตั้งแต่ ${formatThaiDate(b.EffectiveFrom)}`
+                        : `เดือน ${formatYearMonthBe(b.EffectiveMonth)}`}
+                  </span>
+                  <span>·</span>
+                  <span>{b.LineCount ?? 0} รายการ</span>
+                </div>
+              </button>
+            );
+          })}
 
           {!loading && books.length === 0 && (
             <div className="rounded-xl border border-dashed border-gray-200 p-6 text-center space-y-3 bg-gray-50/50">
               <BookOpen size={32} className="mx-auto text-gray-400 opacity-60" />
               <div className="text-gray-600 text-sm font-semibold">ยังไม่มี Price Book ใน Sale-App</div>
               <p className="text-xs text-gray-400">ระบบจะซิงค์ข้อมูลจาก WinSpeed อัตโนมัติ หรือสร้างชุดราคาใหม่ได้ทันที</p>
-              {canManagePricing && (
+              {canMakeHere && (
                 <button
                   onClick={openCreatePanel}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold bg-[#0C447C] text-white hover:opacity-90 shadow-xs transition"
                 >
-                  <Plus size={14} /> สร้างชุดราคาใหม่
+                  <Plus size={14} /> สร้างฉบับร่างใหม่
                 </button>
               )}
             </div>
@@ -661,7 +754,7 @@ export function PriceBookManager({
                         <div className="text-xs text-gray-500 mt-0.5">
                           {sel.EffectiveFrom && sel.EffectiveTo
                             ? `ช่วงเวลา: ${formatThaiDate(sel.EffectiveFrom)} ถึง ${formatThaiDate(sel.EffectiveTo)}`
-                            : `เดือน ${sel.EffectiveMonth}`} · {editableLines.length} รายการสินค้า
+                            : `เดือน ${formatYearMonthBe(sel.EffectiveMonth)}`} · {editableLines.length} รายการสินค้า
                         </div>
                         {sel.WinSpeedSyncAt && (
                           <div className="text-[11px] text-emerald-700 mt-1 flex items-center gap-1">
@@ -708,26 +801,97 @@ export function PriceBookManager({
                       </div>
                     )}
                   </div>
-                  <span className={`px-3 py-1 rounded-full text-xs font-bold shrink-0 ${STATUS_COLOR[sel.Status]}`}>{sel.Status}</span>
+                  <span className={`px-3 py-1 rounded-full text-xs font-bold shrink-0 ${STATUS_COLOR[sel.Status] || 'bg-gray-100 text-gray-600'}`}>
+                    {STATUS_LABEL[sel.Status] || sel.Status}
+                  </span>
                 </div>
 
+                {(sel.SubmittedByName || sel.ApprovedByName || sel.ActivatedByName) && (
+                  <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-gray-500">
+                    {sel.CreatedByName && <span>จัดทำโดย: <strong className="text-gray-700">{sel.CreatedByName}</strong></span>}
+                    {sel.SubmittedByName && <span>ส่งขออนุมัติโดย: <strong className="text-amber-700">{sel.SubmittedByName}</strong></span>}
+                    {sel.ApprovedByName && <span>อนุมัติโดย: <strong className="text-emerald-700">{sel.ApprovedByName}</strong></span>}
+                    {sel.ActivatedByName && <span>ประกาศใช้โดย: <strong className="text-emerald-800">{sel.ActivatedByName}</strong></span>}
+                  </div>
+                )}
+
+                {sel.Status === 'WINSPEED_HISTORY' && (
+                  <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 flex items-center gap-2">
+                    <Lock size={14} className="text-slate-500 shrink-0" />
+                    <span>ข้อมูลราคาประกาศย้อนหลังจาก WinSpeed (แสดงผลอย่างเดียว · ไม่สามารถแก้ไขย้อนหลัง)</span>
+                  </div>
+                )}
+
+                {sel.Status === 'PENDING_APPROVAL' && (
+                  <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <strong>อยู่ระหว่างรออนุมัติ:</strong> ล็อกการแก้ไขชั่วคราวจนกว่าผู้อนุมัติจะประกาศใช้ หรือส่งกลับเป็นฉบับร่าง
+                  </div>
+                )}
+
                 <div className="flex flex-wrap gap-2 mt-3">
-                  {canManagePricing && sel.Status === 'DRAFT' && (
-                    <button onClick={() => act('approve')} disabled={busy} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-amber-500 text-white hover:opacity-90 disabled:opacity-40">
-                      <CheckCircle2 size={15} /> อนุมัติ
+                  {canMakeHere && sel.Status === 'DRAFT' && (
+                    <button onClick={() => act('submit')} disabled={busy} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40">
+                      <Send size={15} /> ส่งขออนุมัติ
                     </button>
                   )}
-                  {canManagePricing && (sel.Status === 'APPROVED' || sel.Status === 'DRAFT') && (
+                  {canApproveHere && sel.Status === 'PENDING_APPROVAL' && (
+                    <>
+                      <button onClick={() => act('activate')} disabled={busy} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40">
+                        <Rocket size={15} /> อนุมัติและประกาศใช้ (ACTIVE)
+                      </button>
+                      <button onClick={() => setRejecting(v => !v)} disabled={busy} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-40">
+                        <RotateCcw size={15} /> ส่งกลับแก้ไข
+                      </button>
+                    </>
+                  )}
+                  {!canApproveHere && canMakeHere && sel.Status === 'PENDING_APPROVAL' && (
+                    <button onClick={() => act('reject', 'ผู้จัดทำดึงกลับฉบับร่างเพื่อแก้ไข')} disabled={busy} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold border border-gray-300 bg-white text-gray-700 hover:bg-gray-50 disabled:opacity-40">
+                      <RotateCcw size={15} /> ดึงกลับเป็นฉบับร่าง
+                    </button>
+                  )}
+                  {canApproveHere && sel.Status === 'APPROVED' && (
+                    <button onClick={() => act('activate')} disabled={busy} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40">
+                      <Rocket size={15} /> ประกาศใช้ (ACTIVE)
+                    </button>
+                  )}
+                  {canApproveHere && authority?.isAdmin && sel.Status === 'DRAFT' && (
                     <button onClick={() => act('activate')} disabled={busy} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-green-600 text-white hover:opacity-90 disabled:opacity-40">
-                      <Rocket size={15} /> เปิดใช้งาน
+                      <Rocket size={15} /> เปิดใช้งานทันที (ADMIN)
                     </button>
                   )}
-                  {canManagePricing && sel.Status === 'ACTIVE' && (
+                  {canApproveHere && sel.Status === 'ACTIVE' && (
                     <button onClick={() => act('archive')} disabled={busy} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold border border-gray-300 text-gray-600 hover:bg-gray-50 disabled:opacity-40">
                       <Archive size={15} /> เก็บเข้าคลัง
                     </button>
                   )}
                 </div>
+
+                {rejecting && canApproveHere && sel.Status === 'PENDING_APPROVAL' && (
+                  <div className="mt-3 p-3 rounded-xl border border-amber-200 bg-amber-50/70 flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={rejectNote}
+                      onChange={e => setRejectNote(e.target.value)}
+                      placeholder="ระบุเหตุผลที่ส่งกลับแก้ไข..."
+                      className="flex-1 min-w-[200px] border border-amber-300 rounded-lg px-2.5 py-1.5 text-xs bg-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => act('reject', rejectNote.trim() || 'ผู้อนุมัติส่งกลับแก้ไข')}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-40"
+                    >
+                      ยืนยันส่งกลับฉบับร่าง
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setRejecting(false); setRejectNote(''); }}
+                      className="px-2.5 py-1.5 rounded-lg text-xs border border-gray-200 bg-white text-gray-600"
+                    >
+                      ยกเลิก
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Price Book Lines Table */}
@@ -788,12 +952,13 @@ export function PriceBookManager({
                       />
                     </div>
                     <div className="sm:col-span-2">
-                      <input
-                        type="number"
+                      <ThaiNumberInput
+                        decimals="auto"
+                        maxDecimals={2}
                         disabled={addForm.lineStatus === 'SUSPENDED'}
                         placeholder="ราคา (฿/ตัน)"
                         value={addForm.lineStatus === 'SUSPENDED' ? '' : addForm.price}
-                        onChange={e => setAddForm(prev => ({ ...prev, price: e.target.value }))}
+                        onChange={val => setAddForm(prev => ({ ...prev, price: val }))}
                         className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-xs bg-white disabled:bg-gray-100"
                       />
                     </div>
@@ -860,7 +1025,7 @@ export function PriceBookManager({
                             </td>
                             {canViewCost && (
                               <td className="px-3 py-2 text-right text-xs font-mono text-rose-700">
-                                {refCost != null ? `฿${Number(refCost).toLocaleString()}` : '—'}
+                                {refCost != null ? `฿${formatMoney(refCost)}` : '—'}
                               </td>
                             )}
                             <td className="px-3 py-2 text-right">
@@ -868,24 +1033,26 @@ export function PriceBookManager({
                                 statusKey === 'SUSPENDED' ? (
                                   <span className="text-xs text-red-500 font-semibold italic">งดขาย</span>
                                 ) : (
-                                  <input
-                                    type="number"
+                                  <ThaiNumberInput
+                                    decimals="auto"
+                                    maxDecimals={2}
                                     value={l.Price ?? ''}
-                                    onChange={e => {
+                                    onValueChange={val => {
                                       const updated = [...editableLines];
                                       if (actualIdx >= 0) {
-                                        updated[actualIdx] = { ...updated[actualIdx], Price: e.target.value ? Number(e.target.value) : 0 };
+                                        updated[actualIdx] = { ...updated[actualIdx], Price: val ?? 0 };
                                         setEditableLines(updated);
                                       }
                                     }}
-                                    className="w-28 text-right border border-gray-200 rounded px-2 py-1 text-xs font-semibold bg-white"
+                                    onChange={() => {}}
+                                    className="w-28 border border-gray-200 rounded px-2 py-1 text-xs font-semibold bg-white"
                                   />
                                 )
                               ) : (
                                 statusKey === 'SUSPENDED' ? (
                                   <span className="text-xs text-red-500 font-semibold">งดขาย</span>
                                 ) : (
-                                  <span className="font-semibold text-gray-800">฿{l.Price != null ? Number(l.Price).toLocaleString() : '—'}</span>
+                                  <span className="font-semibold text-gray-800 tabular-nums">{l.Price != null ? `฿${formatMoney(l.Price)}` : '—'}</span>
                                 )
                               )}
                             </td>
@@ -917,6 +1084,7 @@ export function PriceBookManager({
               </div>
 
               {/* Special Prices Section (ราคาพิเศษรายร้านค้า) */}
+              {sel.Id > 0 && sel.Status !== 'WINSPEED_HISTORY' && (
               <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 space-y-3">
                 <div className="flex items-center justify-between border-b border-gray-100 pb-2">
                   <div className="text-sm font-bold text-gray-800 flex items-center gap-1.5">
@@ -952,11 +1120,12 @@ export function PriceBookManager({
                       />
                     </div>
                     <div className="sm:col-span-2">
-                      <input
-                        type="number"
+                      <ThaiNumberInput
+                        decimals="auto"
+                        maxDecimals={2}
                         placeholder="ราคาที่ขอ (฿/ตัน)"
                         value={spForm.requestedPrice}
-                        onChange={e => setSpForm({ ...spForm, requestedPrice: e.target.value })}
+                        onChange={val => setSpForm({ ...spForm, requestedPrice: val })}
                         className="w-full border border-gray-300 rounded-lg px-2.5 py-1.5 text-xs bg-white"
                       />
                     </div>
@@ -997,20 +1166,21 @@ export function PriceBookManager({
                               <div className="text-[10px] text-gray-400">{s.CustId}</div>
                             </td>
                             <td className="px-3 py-2 text-gray-700">{s.GoodName || s.GoodId || 'ทุกสูตร'}</td>
-                            <td className="px-3 py-2 text-right font-semibold text-amber-600">
-                              {s.RequestedPrice != null ? `฿${Number(s.RequestedPrice).toLocaleString()}` : '—'}
+                            <td className="px-3 py-2 text-right font-semibold text-amber-600 tabular-nums">
+                              {s.RequestedPrice != null ? `฿${formatMoney(s.RequestedPrice)}` : '—'}
                             </td>
                             <td className="px-3 py-2 text-right">
                               {isManagerOrAbove && !isApproved ? (
-                                <input
-                                  type="number"
+                                <ThaiNumberInput
+                                  decimals="auto"
+                                  maxDecimals={2}
                                   value={spApprovedInput[s.Id] || ''}
-                                  onChange={e => setSpApprovedInput({ ...spApprovedInput, [s.Id]: e.target.value })}
-                                  className="w-24 text-right border border-gray-200 rounded px-1.5 py-1 text-xs font-bold text-green-700 bg-white"
+                                  onChange={val => setSpApprovedInput({ ...spApprovedInput, [s.Id]: val })}
+                                  className="w-24 border border-gray-200 rounded px-1.5 py-1 text-xs font-bold text-green-700 bg-white"
                                 />
                               ) : (
-                                <span className={`font-bold ${isApproved ? 'text-green-600' : 'text-gray-400'}`}>
-                                  {isApproved ? `฿${Number(s.ApprovedPrice).toLocaleString()}` : 'รออนุมัติ'}
+                                <span className={`font-bold tabular-nums ${isApproved ? 'text-green-600' : 'text-gray-400'}`}>
+                                  {isApproved ? `฿${formatMoney(s.ApprovedPrice)}` : 'รออนุมัติ'}
                                 </span>
                               )}
                             </td>
@@ -1049,6 +1219,7 @@ export function PriceBookManager({
                   </table>
                 </div>
               </div>
+              )}
 
               {/* Audit Log */}
               <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4">

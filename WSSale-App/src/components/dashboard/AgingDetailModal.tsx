@@ -7,8 +7,11 @@ import { DocStageChip } from '../sales/DocStageChip';
 import { exportToExcel, type ExportColumn } from '../../utils/exportUtils';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { appAlert } from '../ui/AppAlert';
-import { formatThaiDate } from '../../utils/date';
+import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { formatNumber, formatQty } from '../../utils/number';
 import { Pagination, usePageSize } from '../ui/Pagination';
+
+type RangePreset = '30' | '90' | '180' | 'all' | 'custom';
 
 interface Props {
   isOpen: boolean;
@@ -26,10 +29,24 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
 
   // Filters
   const [search, setSearch] = useState('');
-  const [dateFrom, setDateFrom] = useState('');
+  const [rangePreset, setRangePreset] = useState<RangePreset>('30');
+  const [dateFrom, setDateFrom] = useState(() => bangkokDate(30));
   const [dateTo, setDateTo] = useState('');
   const [minDays, setMinDays] = useState<number>(0);
-  const [allDates, setAllDates] = useState(true);
+  const [allDates, setAllDates] = useState(false);
+
+  const selectPreset = (preset: '30' | '90' | '180' | 'all') => {
+    setRangePreset(preset);
+    if (preset === 'all') {
+      setAllDates(true);
+      setDateFrom('');
+      setDateTo('');
+    } else {
+      setAllDates(false);
+      setDateFrom(bangkokDate(Number(preset)));
+      setDateTo('');
+    }
+  };
 
   const loadData = useCallback(async (targetPage = 1) => {
     setLoading(true);
@@ -86,14 +103,20 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
 
       const columns: ExportColumn[] = [
         { key: 'CreatedAt', label: 'วันที่สั่งจอง', formatter: (v: unknown) => formatThaiDate(v ? String(v) : null) },
+        { key: 'PickupDueDate', label: 'วันนัดรับสินค้า', formatter: (v: unknown) => v ? formatThaiDate(String(v)) : 'ยังไม่กำหนด' },
         { key: 'WfRef', label: 'เลขที่เอกสาร (WF Ref)' },
         { key: 'CustName', label: 'ชื่อลูกค้า' },
         { key: 'TruckPlate', label: 'ทะเบียนรถ' },
         { key: 'GoodCode', label: 'รหัสสินค้า' },
         { key: 'GoodName', label: 'ชื่อสินค้า' },
-        { key: 'QtyTon', label: 'ค้างส่ง (ตัน)', formatter: (v: any) => Number(v || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) },
-        { key: 'DaysOpen', label: 'จำนวนวันค้างส่ง (วัน)' },
-        { key: 'Status', label: 'สถานะ' },
+        { key: 'QtyTon', label: 'ค้างส่ง (ตัน)', formatter: (v: any) => Math.round(Number(v || 0) * 1000) / 1000, aggregation: 'sum', numFormat: '#,##0.000' },
+        { key: 'DaysOpen', label: 'จำนวนวันค้างส่ง (วัน)', formatter: (v: any) => Number(v || 0), aggregation: 'average', numFormat: '#,##0' },
+        {
+          key: 'Status',
+          label: 'สถานะ',
+          formula: ({ rowNumber, colLetter }) =>
+            `IF(${colLetter('DaysOpen')}${rowNumber}>45,"ค้างวิกฤต (>45 วัน)",IF(${colLetter('DaysOpen')}${rowNumber}>30,"ค้างนาน (>30 วัน)","ปกติ"))`,
+        },
       ];
 
       const formatted = exportRows.map(r => ({
@@ -171,7 +194,12 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
                 <button
                   key={t.val}
                   type="button"
-                  onClick={() => { setMinDays(t.val); }}
+                  onClick={() => {
+                    setMinDays(t.val);
+                    if (t.val > 0 && rangePreset === '30') {
+                      selectPreset('all');
+                    }
+                  }}
                   className={`px-2.5 py-1 rounded-full text-xs font-semibold transition-all ${
                     minDays === t.val
                       ? 'bg-[#0C447C] text-white shadow-xs'
@@ -208,14 +236,36 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
 
           {/* Date Range Row */}
           <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-gray-200/60 text-xs">
+            <div className="flex items-center gap-1.5">
+              {([
+                { key: '30', label: '30 วันล่าสุด' },
+                { key: '90', label: '90 วัน' },
+                { key: '180', label: '180 วัน' },
+                { key: 'all', label: 'ทั้งหมด' },
+              ] as const).map(p => (
+                <button
+                  key={p.key}
+                  type="button"
+                  onClick={() => selectPreset(p.key)}
+                  className={`px-2.5 py-1 rounded-full text-xs font-semibold transition-all ${
+                    rangePreset === p.key
+                      ? 'bg-[#0C447C] text-white shadow-xs'
+                      : 'bg-white text-gray-600 border border-gray-200 hover:bg-gray-100'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
             <label className="flex items-center gap-1.5 font-medium text-gray-700 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={allDates}
-                onChange={e => setAllDates(e.target.checked)}
+                onChange={e => (e.target.checked ? selectPreset('all') : selectPreset('30'))}
                 className="rounded accent-[#0C447C]"
               />
-              <span>ดูข้อมูลทุกช่วงเวลา (ไม่จำกัด 180 วัน)</span>
+              <span>ดูข้อมูลทุกช่วงเวลา</span>
             </label>
 
             {!allDates && (
@@ -224,7 +274,7 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
                 <div className="w-36">
                   <ThaiDatePicker
                     value={dateFrom}
-                    onChange={setDateFrom}
+                    onChange={v => { setRangePreset('custom'); setAllDates(false); setDateFrom(v); }}
                     max={dateTo || undefined}
                     className="w-full px-2 py-1 bg-white border border-gray-200 rounded-lg text-xs"
                     placeholder="วว/ดด/ปปปป"
@@ -234,7 +284,7 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
                 <div className="w-36">
                   <ThaiDatePicker
                     value={dateTo}
-                    onChange={setDateTo}
+                    onChange={v => { setRangePreset('custom'); setAllDates(false); setDateTo(v); }}
                     min={dateFrom || undefined}
                     className="w-full px-2 py-1 bg-white border border-gray-200 rounded-lg text-xs"
                     placeholder="วว/ดด/ปปปป"
@@ -255,9 +305,9 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
         {/* KPI Summary Bar */}
         <div className="px-6 py-2.5 bg-blue-50/60 border-b border-blue-100 flex items-center justify-between text-xs text-blue-950 font-medium shrink-0">
           <div className="flex items-center gap-6">
-            <span>บิลค้างส่ง: <strong className="text-[#0C447C] font-bold text-sm">{summary.bills.toLocaleString()}</strong> บิล ({total.toLocaleString()} รายการสินค้า)</span>
-            <span>ปริมาณที่ยังไม่ส่ง: <strong className="text-[#0C447C] font-bold text-sm">{summary.tons.toLocaleString('th-TH', { maximumFractionDigits: 2 })}</strong> ตัน</span>
-            <span>ค้างส่งนานสุด: <strong className="text-rose-600 font-bold text-sm">{summary.maxDays}</strong> วัน</span>
+            <span>บิลค้างส่ง: <strong className="text-[#0C447C] font-bold text-sm tabular-nums">{formatNumber(summary.bills, 0)}</strong> บิล (<span className="tabular-nums">{formatNumber(total, 0)}</span> รายการสินค้า)</span>
+            <span>ปริมาณที่ยังไม่ส่ง: <strong className="text-[#0C447C] font-bold text-sm tabular-nums">{formatQty(summary.tons, 2)}</strong> ตัน</span>
+            <span>ค้างส่งนานสุด: <strong className="text-rose-600 font-bold text-sm tabular-nums">{formatNumber(summary.maxDays, 0)}</strong> วัน</span>
           </div>
         </div>
 
@@ -267,6 +317,7 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
             <thead className="bg-gray-100/80 sticky top-0 z-10 border-b border-gray-200 text-gray-600 font-semibold">
               <tr>
                 <th className="px-4 py-2.5">วันที่จอง</th>
+                <th className="px-4 py-2.5">วันนัดรับ</th>
                 <th className="px-4 py-2.5">เลขที่บิล (WF Ref)</th>
                 <th className="px-4 py-2.5">ลูกค้า</th>
                 <th className="px-4 py-2.5">ทะเบียนรถ</th>
@@ -279,14 +330,14 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
             <tbody className="divide-y divide-gray-100">
               {loading && rows.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-gray-400">
+                  <td colSpan={9} className="py-12 text-center text-gray-400">
                     <RefreshCw size={20} className="animate-spin mx-auto mb-2 text-[#0C447C]" />
                     กำลังโหลดข้อมูลบิลค้างจัดส่ง…
                   </td>
                 </tr>
               ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-gray-400">
+                  <td colSpan={9} className="py-12 text-center text-gray-400">
                     ไม่พบรายการบิลค้างจัดส่งตามเงื่อนไขที่เลือก
                   </td>
                 </tr>
@@ -298,6 +349,15 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
                     <tr key={`${r.SoId}-${r.GoodCode}-${i}`} className="hover:bg-slate-50/80 transition-colors">
                       <td className="px-4 py-2.5 whitespace-nowrap text-gray-500 font-mono text-[11px]">
                         {formatThaiDate(r.CreatedAt)}
+                      </td>
+                      <td className="px-4 py-2.5 whitespace-nowrap text-[11px]">
+                        {r.PickupDueDate ? (
+                          <span className="font-semibold text-[#0C447C] bg-blue-50 px-1.5 py-0.5 rounded border border-blue-100">
+                            {formatThaiDate(r.PickupDueDate)}
+                          </span>
+                        ) : (
+                          <span className="text-gray-400">ยังไม่กำหนด</span>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap font-mono font-bold text-[#0C447C]">
                         {r.WfRef || '—'}
@@ -317,17 +377,17 @@ export function AgingDetailModal({ isOpen, onClose }: Props) {
                         <div className="text-[10px] text-gray-400 font-mono">{r.GoodCode}</div>
                       </td>
                       <td className="px-4 py-2.5 text-right font-bold text-gray-700 tabular-nums whitespace-nowrap">
-                        {Number(r.QtyTon || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {formatQty(r.QtyTon || 0, 2)}
                       </td>
                       <td className="px-4 py-2.5 text-center whitespace-nowrap">
-                        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${
+                        <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold tabular-nums ${
                           isCritical
                             ? 'bg-rose-100 text-rose-700'
                             : isWarning
                             ? 'bg-amber-100 text-amber-800'
                             : 'bg-slate-100 text-slate-700'
                         }`}>
-                          {r.DaysOpen} วัน
+                          {formatNumber(r.DaysOpen, 0)} วัน
                         </span>
                       </td>
                       <td className="px-4 py-2.5 text-center whitespace-nowrap">

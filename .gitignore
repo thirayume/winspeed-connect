@@ -140,6 +140,7 @@ docs/deploy/onprem/sql/*
 docs/deploy/r740/*
 !docs/deploy/r740/README.md
 !docs/deploy/r740/GO-LIVE-STATUS.md
+!docs/deploy/r740/RELEASE-3.0.0.md
 !docs/deploy/r740/TLS-DNS-PKI-ACME.md
 !docs/deploy/r740/DUCKDNS-PUBLIC-INGRESS.md
 !docs/deploy/r740/compose.edge-prod.yml

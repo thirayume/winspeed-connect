@@ -4,6 +4,8 @@ import { fetchStock, setStock, syncStockFromWinSpeed, fetchAtpStock, fetchGoods,
 import type { EMGood } from '../../types';
 import { appAlert } from '../ui/AppAlert';
 import { formatThaiDate } from '../../utils/date';
+import { formatQty } from '../../utils/number';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 const STATE_LABEL: Record<AtpStockRow['state'], { text: string; cls: string }> = {
   FULLY_READY: { text: 'พร้อมจ่าย', cls: 'bg-green-100 text-green-700' },
@@ -13,7 +15,7 @@ const STATE_LABEL: Record<AtpStockRow['state'], { text: string; cls: string }> =
   UNKNOWN: { text: 'ข้อมูลไม่ชัดเจน', cls: 'bg-gray-100 text-gray-600' },
 };
 
-const fmt = (n: number | undefined) => (n == null ? '—' : Number(n).toLocaleString(undefined, { maximumFractionDigits: 3 }));
+const fmt = (n: number | undefined) => (n == null ? '—' : formatQty(n, 3));
 
 /** DG-04: ยอดที่คลังป้อนเอง ระบบใช้แสดงป้ายและเตือนในหน้าสร้างบิลเท่านั้น ไม่ได้ห้ามออกบิล */
 export function StockTab() {
@@ -56,7 +58,7 @@ export function StockTab() {
             </select>
           </label>
           <label className="text-xs text-gray-500">คงเหลือ (ตัน)
-            <input data-testid="stock-qty" type="number" min="0" step="0.01" inputMode="decimal" value={f.qtyOnHand} onChange={e => setF({ ...f, qtyOnHand: e.target.value })} className="mt-1 w-full border border-gray-200 rounded-lg px-2 py-2 text-sm" />
+            <ThaiNumberInput data-testid="stock-qty" decimals="auto" maxDecimals={3} min={0} value={f.qtyOnHand} onChange={val => setF({ ...f, qtyOnHand: val })} className="mt-1 w-full border border-gray-200 rounded-lg px-2 py-2 text-sm text-right tabular-nums" />
           </label>
           <button data-testid="stock-save" onClick={save} disabled={busy} className="flex items-center justify-center gap-1 px-3 py-2 rounded-lg text-sm font-semibold bg-[#0C447C] text-white hover:opacity-90 disabled:opacity-40"><Save size={14} /> บันทึก</button>
         </div>

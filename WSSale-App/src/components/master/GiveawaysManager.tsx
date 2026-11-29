@@ -8,6 +8,8 @@ import type { GiveawayItem, GiveawayWithdrawal } from '../../types';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
 import { ImageLightboxModal } from '../ui/ImageLightboxModal';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { formatNumber, formatQty } from '../../utils/number';
 export const GiveawaysManager = () => {
   const [loading, setLoading] = useState(true);
   const [items, setItems] = useState<GiveawayItem[]>([]);
@@ -474,9 +476,9 @@ export const GiveawaysManager = () => {
                       </div>
                       <div className="text-[11px] text-gray-400">{item.Unit || 'ชิ้น'}</div>
                     </td>
-                    <td className="px-6 py-3 text-gray-600 whitespace-nowrap text-xs">
-                      <div>{item.BagPerTon ?? 20} กระสอบ/ตัน</div>
-                      <div className="text-gray-400">{item.WeightKgPerBag ?? 50} กก./กระสอบ</div>
+                    <td className="px-6 py-3 text-right text-gray-600 whitespace-nowrap text-xs tabular-nums">
+                      <div>{formatNumber(item.BagPerTon ?? 20, 0)} กระสอบ/ตัน</div>
+                      <div className="text-gray-400">{formatQty(item.WeightKgPerBag ?? 50, 2)} กก./กระสอบ</div>
                     </td>
                     <td className="px-6 py-3 text-right whitespace-nowrap">
                       <div className="flex items-center justify-end gap-1">
@@ -566,20 +568,22 @@ export const GiveawaysManager = () => {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">จำนวนบรรจุ (กระสอบ/ตัน)</label>
-                  <input
-                    type="number"
+                  <ThaiNumberInput
+                    decimals={0}
                     value={editForm.BagPerTon ?? 20}
-                    onChange={e => setEditForm(prev => ({ ...prev, BagPerTon: Number(e.target.value) || 20 }))}
+                    onValueChange={val => setEditForm(prev => ({ ...prev, BagPerTon: val || 20 }))}
+                    onChange={() => {}}
                     className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0C447C]"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">น้ำหนัก (กก./กระสอบ)</label>
-                  <input
-                    type="number"
-                    step="0.1"
+                  <ThaiNumberInput
+                    decimals="auto"
+                    maxDecimals={2}
                     value={editForm.WeightKgPerBag ?? 50.0}
-                    onChange={e => setEditForm(prev => ({ ...prev, WeightKgPerBag: Number(e.target.value) || 50.0 }))}
+                    onValueChange={val => setEditForm(prev => ({ ...prev, WeightKgPerBag: val || 50.0 }))}
+                    onChange={() => {}}
                     className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#0C447C]"
                   />
                 </div>
@@ -878,25 +882,27 @@ export const GiveawaysManager = () => {
                   <label className="block text-xs font-semibold text-gray-700 mb-1">
                     ชิ้น / ตัน (BagPerTon)
                   </label>
-                  <input
-                    type="number"
+                  <ThaiNumberInput
+                    decimals={0}
                     min={1}
                     value={newGiveawayForm.BagPerTon}
-                    onChange={e => setNewGiveawayForm(p => ({ ...p, BagPerTon: Number(e.target.value) }))}
-                    className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+                    onValueChange={val => setNewGiveawayForm(p => ({ ...p, BagPerTon: val || 1 }))}
+                    onChange={() => {}}
+                    className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">
                     น้ำหนัก กก. / ชิ้น
                   </label>
-                  <input
-                    type="number"
-                    step="0.01"
+                  <ThaiNumberInput
+                    decimals="auto"
+                    maxDecimals={2}
                     min={0.01}
                     value={newGiveawayForm.WeightKgPerBag}
-                    onChange={e => setNewGiveawayForm(p => ({ ...p, WeightKgPerBag: Number(e.target.value) }))}
-                    className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+                    onValueChange={val => setNewGiveawayForm(p => ({ ...p, WeightKgPerBag: val || 0.01 }))}
+                    onChange={() => {}}
+                    className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
                   />
                 </div>
               </div>

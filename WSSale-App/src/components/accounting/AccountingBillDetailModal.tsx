@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import { X, FileText, Truck, Scale, ShieldCheck, Clock, User, Package, Gift, RefreshCw, Printer } from 'lucide-react';
 import { fetchAccountingBillDetail } from '../../services/api';
 import { formatThaiDate } from '../../utils/date';
+import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import type { AccountingBillDetail } from '../../types';
+import { isControlTicketPlate } from '../../utils/plate';
 
 interface Props {
   billId: number | string;
@@ -74,8 +76,29 @@ export function AccountingBillDetailModal({ billId, onClose }: Props) {
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-lg font-bold">บิลใบสั่งจอง: {header.BookingNo}</h2>
                 <span className="text-xs px-2 py-0.5 rounded-full bg-white/20 text-white font-medium">
-                  {header.DocuStatus === 'C' ? 'ยกเลิก' : header.DocuStatus === 'Y' ? 'ปิดงานขายแล้ว' : 'กำลังดำเนินการ'}
+                  {header.DocuStatus === 'C' ? 'ยกเลิก' : trace.Doc107 ? 'ออก 107 แล้ว' : trace.Doc104 ? 'ออก 104 แล้ว' : 'ใบสั่งจอง (103)'}
                 </span>
+                {header.PaymentStatus && header.PaymentStatus !== 'C' && (
+                  <span
+                    className={`text-xs px-2 py-0.5 rounded-full border font-medium ${
+                      header.PaymentStatus === 'Y'
+                        ? 'bg-emerald-400/25 text-emerald-100 border-emerald-300/40'
+                        : header.PaymentStatus === 'P'
+                          ? 'bg-yellow-400/25 text-yellow-100 border-yellow-300/40'
+                          : header.PaymentStatus === 'N'
+                            ? 'bg-amber-400/25 text-amber-100 border-amber-300/40'
+                            : 'bg-white/10 text-blue-100 border-white/20'
+                    }`}
+                  >
+                    {header.PaymentStatus === 'Y'
+                      ? 'ชำระแล้ว'
+                      : header.PaymentStatus === 'P'
+                        ? 'ชำระบางส่วน'
+                        : header.PaymentStatus === 'N'
+                          ? `ค้างชำระ${header.FinanceRemaAmnt != null && Number(header.FinanceRemaAmnt) > 0 ? ` (฿${Number(header.FinanceRemaAmnt).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : ''}`
+                          : 'รอออก 104 / 202'}
+                  </span>
+                )}
                 {header.TripCode && (
                   <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/30 text-emerald-100 border border-emerald-400/30 font-mono">
                     Trip: {header.TripCode}
@@ -210,19 +233,19 @@ export function AccountingBillDetailModal({ billId, onClose }: Props) {
                           <td className="py-2 px-3 text-center text-gray-400">{it.ListNo || idx + 1}</td>
                           <td className="py-2 px-3 font-mono font-semibold text-[#0C447C]">{it.GoodCode}</td>
                           <td className="py-2 px-3 font-medium text-gray-800">{it.GoodName}</td>
-                          <td className="py-2 px-3 text-right tabular-nums text-gray-600">{Number(it.BagQty || 0).toLocaleString()}</td>
-                          <td className="py-2 px-3 text-right tabular-nums font-semibold text-gray-800">{Number(it.TonQty || 0).toFixed(2)}</td>
-                          <td className="py-2 px-3 text-right tabular-nums text-gray-600">฿{Number(it.PricePerTon || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
-                          <td className="py-2 px-3 text-right tabular-nums font-bold text-gray-800">฿{Number(it.NetAmnt || it.Amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                          <td className="py-2 px-3 text-right tabular-nums text-gray-600">{formatNumber(it.BagQty || 0, 0)}</td>
+                          <td className="py-2 px-3 text-right tabular-nums font-semibold text-gray-800">{formatQty(it.TonQty || 0, 2)}</td>
+                          <td className="py-2 px-3 text-right tabular-nums text-gray-600">฿{formatMoney(it.PricePerTon || 0)}</td>
+                          <td className="py-2 px-3 text-right tabular-nums font-bold text-gray-800">฿{formatMoney(it.NetAmnt || it.Amount || 0)}</td>
                         </tr>
                       ))}
                     </tbody>
                     <tfoot className="bg-gray-50 font-bold border-t border-gray-200">
                       <tr>
                         <td colSpan={4} className="py-2.5 px-3 text-right">รวมทั้งหมด</td>
-                        <td className="py-2.5 px-3 text-right tabular-nums text-[#0C447C]">{totalTons.toFixed(2)} ตัน</td>
+                        <td className="py-2.5 px-3 text-right tabular-nums text-[#0C447C]">{formatQty(totalTons, 2)} ตัน</td>
                         <td className="py-2.5 px-3"></td>
-                        <td className="py-2.5 px-3 text-right tabular-nums text-[#0C447C]">฿{totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                        <td className="py-2.5 px-3 text-right tabular-nums text-[#0C447C]">฿{formatMoney(totalAmount)}</td>
                       </tr>
                     </tfoot>
                   </table>
@@ -313,17 +336,17 @@ export function AccountingBillDetailModal({ billId, onClose }: Props) {
                     <div className="border-r border-gray-100 pr-4">
                       <span className="text-xs text-gray-400 block mb-1">น้ำหนักชั่งออก (Gross)</span>
                       <span className="text-xl font-bold text-gray-700 tabular-nums">
-                        {Number(scale.WeightOut || 0).toLocaleString()} <span className="text-xs font-normal">กก.</span>
+                        {formatNumber(scale.WeightOut || 0, 0)} <span className="text-xs font-normal">กก.</span>
                       </span>
                       <span className="text-[11px] text-gray-400 block mt-1">เวลาออก: {formatThaiDate(scale.DateOut)} {scale.TimeOut}</span>
                     </div>
                     <div>
                       <span className="text-xs text-gray-400 block mb-1">น้ำหนักสุทธิ (Net)</span>
                       <span className="text-2xl font-black text-emerald-700 tabular-nums">
-                        {Number(scale.WeightNet || 0).toLocaleString()} <span className="text-xs font-normal">กก.</span>
+                        {formatNumber(scale.WeightNet || 0, 0)} <span className="text-xs font-normal">กก.</span>
                       </span>
                       <span className="text-xs font-bold text-[#0C447C] block mt-1">
-                        = {(Number(scale.WeightNet || 0) / 1000).toFixed(2)} ตัน
+                        = {formatQty(Number(scale.WeightNet || 0) / 1000, 2)} ตัน
                       </span>
                     </div>
                   </div>
@@ -346,6 +369,16 @@ export function AccountingBillDetailModal({ billId, onClose }: Props) {
 
                 <div className="flex items-center justify-between pb-2 border-b border-gray-200">
                   <div className="flex items-center gap-2">
+                    <span className="w-6 h-6 rounded-full bg-indigo-100 text-indigo-800 font-bold text-[10px] flex items-center justify-center">AI</span>
+                    <span className="text-xs font-bold text-gray-700">อนุมัติใบสั่งจอง (AI)</span>
+                  </div>
+                  <span className="font-mono text-xs font-semibold text-indigo-800">
+                    {trace.DocAI || <span className="text-gray-400 font-normal">ยังไม่ได้ออก</span>}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between pb-2 border-b border-gray-200">
+                  <div className="flex items-center gap-2">
                     <span className="w-6 h-6 rounded-full bg-amber-100 text-amber-800 font-bold text-xs flex items-center justify-center">104</span>
                     <span className="text-xs font-bold text-gray-700">ใบสั่งขาย (SOHD Delivery)</span>
                   </div>
@@ -353,6 +386,29 @@ export function AccountingBillDetailModal({ billId, onClose }: Props) {
                     {trace.Doc104 || <span className="text-gray-400 font-normal">ยังไม่ได้ออก</span>}
                   </span>
                 </div>
+
+                {(trace.Tickets || trace.Doc202 || isControlTicketPlate(header.TruckPlate)) && (
+                  <>
+                    <div className="flex items-center justify-between pb-2 border-b border-gray-200 gap-3">
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="w-6 h-6 rounded-full bg-purple-100 text-purple-800 font-bold text-[10px] flex items-center justify-center">C/D</span>
+                        <span className="text-xs font-bold text-gray-700">ตั๋วปุ๋ย (WFCoupon)</span>
+                      </div>
+                      <span className="font-mono text-xs font-semibold text-purple-800 text-right">
+                        {trace.Tickets || <span className="text-gray-400 font-normal">ยังไม่ได้ออก</span>}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between pb-2 border-b border-gray-200">
+                      <div className="flex items-center gap-2">
+                        <span className="w-6 h-6 rounded-full bg-purple-100 text-purple-800 font-bold text-xs flex items-center justify-center">202</span>
+                        <span className="text-xs font-bold text-gray-700">ตั้งลูกหนี้ / ตั๋วปุ๋ย (202)</span>
+                      </div>
+                      <span className="font-mono text-xs font-semibold text-purple-800">
+                        {trace.Doc202 || <span className="text-gray-400 font-normal">ยังไม่ได้ออก</span>}
+                      </span>
+                    </div>
+                  </>
+                )}
 
                 <div className="flex items-center justify-between pb-2 border-b border-gray-200">
                   <div className="flex items-center gap-2">

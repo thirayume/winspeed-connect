@@ -9,6 +9,7 @@ import { DocHeaderSettingsModal } from '../common/DocHeaderSettingsModal';
 import { useAuthStore } from '../../store/auth-store';
 import { canManageDocHeaderSettings } from '../../utils/permissions';
 import { formatThaiDate } from '../../utils/date';
+import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 
 const COLOR_META: Record<string, { name: string; accent: string; bg: string }> = {
   WHITE:  { name: 'ขาว — ต้นฉบับ (บัญชี)', accent: '#475569', bg: '#FFFFFF' },
@@ -208,10 +209,10 @@ export function PaperDocModal({ soIds, onClose }: { soIds: (string | number)[]; 
                                       </div>
                                     )}
                                   </td>
-                                  <td className="px-2 py-1.5 text-right whitespace-nowrap">{l.IsGiveaway ? '-' : Number(l.QtyTon).toFixed(2)}</td>
-                                  <td className="px-2 py-1.5 text-right whitespace-nowrap">{l.IsGiveaway ? `${l.QtyBag} ชิ้น` : l.QtyBag}</td>
-                                  {showPrices && <td className="px-2 py-1.5 text-right whitespace-nowrap">{price > 0 ? price.toLocaleString(undefined, {minimumFractionDigits: 2}) : '-'}</td>}
-                                  {showPrices && <td className="px-2 py-1.5 text-right whitespace-nowrap font-medium">{total > 0 ? total.toLocaleString(undefined, {minimumFractionDigits: 2}) : '-'}</td>}
+                                  <td className="px-2 py-1.5 text-right tabular-nums whitespace-nowrap">{l.IsGiveaway ? '-' : formatQty(l.QtyTon, 2)}</td>
+                                  <td className="px-2 py-1.5 text-right tabular-nums whitespace-nowrap">{l.IsGiveaway ? `${formatNumber(l.QtyBag, 0)} ชิ้น` : formatNumber(l.QtyBag, 0)}</td>
+                                  {showPrices && <td className="px-2 py-1.5 text-right tabular-nums whitespace-nowrap">{price > 0 ? formatMoney(price) : '-'}</td>}
+                                  {showPrices && <td className="px-2 py-1.5 text-right tabular-nums whitespace-nowrap font-medium">{total > 0 ? formatMoney(total) : '-'}</td>}
                                   <td className="px-2 py-1.5 text-center whitespace-nowrap">{l.LoadSequence ?? '-'}</td>
                                 </tr>
                               );
@@ -220,10 +221,10 @@ export function PaperDocModal({ soIds, onClose }: { soIds: (string | number)[]; 
                           <tfoot>
                             <tr className="font-bold text-[11px] sm:text-xs" style={{ background: '#F8FAFC' }}>
                               <td className="px-2 py-2 whitespace-nowrap text-right" colSpan={2}>รวมทั้งหมด</td>
-                              <td className="px-2 py-2 text-right whitespace-nowrap">{job.doc.lines.reduce((s, l) => s + Number(l.QtyTon), 0).toFixed(2)}</td>
-                              <td className="px-2 py-2 text-right whitespace-nowrap">{job.doc.lines.reduce((s, l) => s + (l.IsGiveaway ? 0 : Number(l.QtyBag)), 0).toLocaleString()}</td>
+                              <td className="px-2 py-2 text-right tabular-nums whitespace-nowrap">{formatQty(job.doc.lines.reduce((s, l) => s + Number(l.QtyTon), 0), 2)}</td>
+                              <td className="px-2 py-2 text-right tabular-nums whitespace-nowrap">{formatNumber(job.doc.lines.reduce((s, l) => s + (l.IsGiveaway ? 0 : Number(l.QtyBag)), 0), 0)}</td>
                               {showPrices && <td className="px-2 py-2 text-right whitespace-nowrap"></td>}
-                              {showPrices && <td className="px-2 py-2 text-right whitespace-nowrap">{job.doc.lines.reduce((s, l) => s + (Number(l.QtyTon) * Number(l.PricePerTon || 0)), 0).toLocaleString(undefined, {minimumFractionDigits: 2})}</td>}
+                              {showPrices && <td className="px-2 py-2 text-right tabular-nums whitespace-nowrap">{formatMoney(job.doc.lines.reduce((s, l) => s + (Number(l.QtyTon) * Number(l.PricePerTon || 0)), 0))}</td>}
                               <td className="px-2 py-2 whitespace-nowrap"></td>
                             </tr>
                           </tfoot>

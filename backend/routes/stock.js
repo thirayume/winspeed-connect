@@ -117,7 +117,7 @@ router.get('/atp', requireRole('SALES', 'COUNTER_SALES', 'WAREHOUSE', 'MANAGER',
         AND ISNULL(hd.ClearFlag, 'N') <> 'Y'
         AND dt.RemaQty > 0
         AND ext.WeighOutWeight IS NULL
-        AND (RTRIM(hd.TransRegistration) = N'ตั๋วคุม' OR NOT EXISTS (
+        AND (LTRIM(RTRIM(ISNULL(hd.TransRegistration, N''))) LIKE N'ตั๋วคุม%' OR NOT EXISTS (
           SELECT 1 FROM dbo.WGHD wg WITH (NOLOCK)
           WHERE wg.SPID = hd.SOID AND wg.WGType = 'SO' AND RTRIM(wg.Status) = '3'))
         AND ${legacyCutoffSql('hd')}
@@ -225,16 +225,18 @@ router.get('/atp', requireRole('SALES', 'COUNTER_SALES', 'WAREHOUSE', 'MANAGER',
           ? 'ไม่พบวันที่ระบุความสดใหม่ของข้อมูลสต๊อกหรือเวลาในอนาคต (AsOf INVALID/UNKNOWN)'
           : `ข้อมูลสต๊อกไม่อัปเดต (ข้อมูลเกิน ${freshnessDays} วัน ตาม ${freshnessProvenance})`;
       } else if (reqQtyNum != null && reqQtyNum > 0) {
+        const { formatThaiNumber } = require('../services/thai-format');
         if (totalAvailable >= reqQtyNum) {
           state = 'FULLY_READY';
         } else if (totalAvailable > 0) {
           state = 'PARTIALLY_READY';
-          stateReason = `ต้องการ ${reqQtyNum} ตัน แต่พร้อมจ่าย ${totalAvailable.toFixed(3)} ตัน (ขาด ${(reqQtyNum - totalAvailable).toFixed(3)} ตัน)`;
+          stateReason = `ต้องการ ${formatThaiNumber(reqQtyNum, 3)} ตัน แต่พร้อมจ่าย ${formatThaiNumber(totalAvailable, 3)} ตัน (ขาด ${formatThaiNumber(reqQtyNum - totalAvailable, 3)} ตัน)`;
         } else {
           state = 'SHORTAGE';
-          stateReason = `สต๊อกไม่พอจ่าย (ต้องการ ${reqQtyNum} ตัน ขาดดุล ${Math.abs(totalAvailable).toFixed(3)} ตัน)`;
+          stateReason = `สต๊อกไม่พอจ่าย (ต้องการ ${formatThaiNumber(reqQtyNum, 3)} ตัน ขาดดุล ${formatThaiNumber(Math.abs(totalAvailable), 3)} ตัน)`;
         }
       } else {
+        const { formatThaiNumber } = require('../services/thai-format');
         if (g.totalOnHand === 0) {
           state = 'OUT_OF_STOCK';
           stateReason = 'ไม่มีสินค้าในคลังปฏิบัติการ';
@@ -242,7 +244,7 @@ router.get('/atp', requireRole('SALES', 'COUNTER_SALES', 'WAREHOUSE', 'MANAGER',
           state = 'FULLY_READY';
         } else {
           state = 'SHORTAGE';
-          stateReason = `สินค้าถูกจองเต็มแล้ว (พร้อมจ่าย 0 / ยอดจอง ${totalCommitted.toFixed(3)} ตัน)`;
+          stateReason = `สินค้าถูกจองเต็มแล้ว (พร้อมจ่าย 0 / ยอดจอง ${formatThaiNumber(totalCommitted, 3)} ตัน)`;
         }
       }
 

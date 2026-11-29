@@ -191,11 +191,11 @@ export function BudgetDisbursementWorkspace({
     try {
       const periodBe = beYear(Number(plan?.PeriodYear || new Date().getFullYear()));
       const qs = new URLSearchParams();
-      if (lens === 'customer' && selectedRegion && selectedRegion !== 'ALL') {
-        qs.set('mode', 'customer');
+      qs.set('mode', lens);
+      if (selectedRegion && lens !== 'annual') {
         qs.set('exportRegion', selectedRegion);
       }
-      const queryStr = qs.toString() ? `?${qs.toString()}` : '';
+      const queryStr = `?${qs.toString()}`;
       await exportBudget(
         `plans/${plan.PlanId}/disbursements/export${queryStr}`,
         `budget-disbursement-${periodBe}.xlsx`,
@@ -336,7 +336,10 @@ export function BudgetDisbursementWorkspace({
               onClick={openNewWithLensPreset}
               className="px-3.5 py-1.5 rounded-lg bg-[#0C447C] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:opacity-95 disabled:opacity-50"
             >
-              <Plus size={14} /> บันทึกตัดงบ / PV
+              <span className="inline-flex">
+                <Plus size={14} />
+              </span>
+              <span>บันทึกตัดงบ / PV</span>
             </button>
           )}
           <button
@@ -417,9 +420,22 @@ export function BudgetDisbursementWorkspace({
           <div className="bg-white border border-slate-300 rounded-xl overflow-hidden shadow-xs">
             <div className="px-4 py-2.5 bg-slate-50 border-b flex items-center justify-between gap-2">
               <div className="font-bold text-sm text-slate-800">{matrixModel.title}</div>
-              <span className="text-xs font-bold text-[#0C447C] bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-full shrink-0">
-                {matrixModel.badgeText}
-              </span>
+              {editable ? (
+                <button
+                  type="button"
+                  disabled={!tableReady}
+                  onClick={openNewWithLensPreset}
+                  title="คลิกเพื่อเปิดฟอร์มบันทึกตัดคุมงบ / ตัดใช้ (PV)"
+                  className="text-xs font-bold text-[#0C447C] bg-blue-50 border border-blue-300 hover:bg-[#0C447C] hover:text-white hover:border-[#0C447C] px-3 py-1 rounded-full shrink-0 inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Receipt size={13} />
+                  <span>{matrixModel.badgeText}</span>
+                </button>
+              ) : (
+                <span className="text-xs font-semibold text-slate-500 shrink-0">
+                  {matrixModel.badgeText}
+                </span>
+              )}
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs border-collapse min-w-[780px]">
@@ -457,11 +473,11 @@ export function BudgetDisbursementWorkspace({
                   <tr className="bg-orange-50/70 font-bold text-slate-900">
                     <td className="border border-slate-300 p-2 bg-amber-100/80">{matrixModel.budgetRowLabel}</td>
                     <td className="border border-slate-300 p-2 text-right tabular-nums text-[#0C447C]">
-                      {formatReportNumber(matrixModel.totalBudget, '0')}
+                      {formatThaiMoney(matrixModel.totalBudget)}
                     </td>
                     {matrixModel.columns.map(col => (
                       <td key={col.key} className="border border-slate-300 p-2 text-right tabular-nums">
-                        {col.hasColumnBudget ? formatReportNumber(col.budget, '0') : '-'}
+                        {col.hasColumnBudget ? formatThaiMoney(col.budget) : '-'}
                       </td>
                     ))}
                     <td className="border border-slate-300 p-2 text-center text-slate-400">งบตั้งต้น</td>
@@ -472,9 +488,24 @@ export function BudgetDisbursementWorkspace({
                     <tr>
                       <td
                         colSpan={3 + matrixModel.columns.length}
-                        className="border border-slate-300 p-8 text-center text-slate-400"
+                        className="border border-slate-300 p-8 text-center text-slate-500"
                       >
-                        ยังไม่มีรายการตัดคุมงบในมุมมองนี้ · กดปุ่ม &quot;+ บันทึกตัดงบ / PV&quot; เพื่อบันทึกใบเบิกจ่ายรายเดือน
+                        <div>
+                          ยังไม่มีรายการตัดคุมงบในมุมมองนี้ · กดปุ่ม &quot;+ บันทึกตัดงบ / PV&quot; เพื่อบันทึกใบเบิกจ่ายรายเดือน
+                        </div>
+                        {editable && (
+                          <div className="mt-3">
+                            <button
+                              type="button"
+                              disabled={!tableReady}
+                              onClick={openNewWithLensPreset}
+                              className="px-3.5 py-1.5 rounded-lg bg-[#0C447C] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:opacity-95 disabled:opacity-50"
+                            >
+                              <Receipt size={13} />
+                              <span>บันทึกตัดคุมงบ / ตัดใช้</span>
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ) : (
@@ -523,7 +554,7 @@ export function BudgetDisbursementWorkspace({
                                 </div>
                               </td>
                               <td className="border border-slate-300 p-1.5 text-right tabular-nums font-medium text-slate-700">
-                                {r.totalAmount > 0 ? formatReportNumber(r.totalAmount, '-') : '-'}
+                                {r.totalAmount > 0 ? formatThaiMoney(r.totalAmount) : '-'}
                               </td>
                               {matrixModel.columns.map(c => {
                                 const val = r.amountsByCol[c.key] || 0;
@@ -532,7 +563,7 @@ export function BudgetDisbursementWorkspace({
                                   <td key={c.key} className="border border-slate-300 p-1.5 text-right tabular-nums">
                                     {val > 0 ? (
                                       <div>
-                                        <span>{formatReportNumber(val, '-')}</span>
+                                        <span>{formatThaiMoney(val)}</span>
                                         {qty > 0 && (
                                           <div className="text-[10px] text-slate-500">
                                             ({formatReportNumber(qty)} ใบ)
@@ -559,11 +590,11 @@ export function BudgetDisbursementWorkspace({
                   <tr className="bg-slate-100 font-bold text-slate-900">
                     <td className="border border-slate-300 p-2 text-center">รวมค่าใช้จ่าย</td>
                     <td className="border border-slate-300 p-2 text-right tabular-nums underline">
-                      {formatReportNumber(matrixModel.totalSpent, '0')}
+                      {formatThaiMoney(matrixModel.totalSpent)}
                     </td>
                     {matrixModel.columns.map(c => (
                       <td key={c.key} className="border border-slate-300 p-2 text-right tabular-nums underline">
-                        {formatReportNumber(matrixModel.spentByCol[c.key] || 0, '0')}
+                        {formatThaiMoney(matrixModel.spentByCol[c.key] || 0)}
                       </td>
                     ))}
                     <td className="border border-slate-300 p-2"></td>
@@ -575,7 +606,7 @@ export function BudgetDisbursementWorkspace({
                         matrixModel.totalRemaining < 0 ? 'text-red-600' : 'text-emerald-700'
                       }`}
                     >
-                      {formatReportNumber(matrixModel.totalRemaining, '0')}
+                      {formatThaiMoney(matrixModel.totalRemaining)}
                     </td>
                     {matrixModel.columns.map(c => {
                       const rem = matrixModel.remainingByCol[c.key];
@@ -593,7 +624,7 @@ export function BudgetDisbursementWorkspace({
                             rem < 0 ? 'text-red-600' : 'text-emerald-700'
                           }`}
                         >
-                          {formatReportNumber(rem, '0')}
+                          {formatThaiMoney(rem)}
                         </td>
                       );
                     })}
@@ -704,7 +735,7 @@ export function BudgetDisbursementWorkspace({
                                 <span className="text-slate-500">({formatReportNumber(it.quantity)} ใบ)</span>
                               )}
                               <strong className="text-[#0C447C] tabular-nums">
-                                {formatReportNumber(it.amount)}
+                                {formatThaiMoney(it.amount)}
                               </strong>
                             </span>
                           ))}
@@ -870,9 +901,9 @@ export function BudgetDisbursementWorkspace({
                           return (
                             <td key={def.key} className="p-2.5 text-right tabular-nums text-[11px]">
                               <span className="font-bold text-blue-700">
-                                {formatReportNumber(catStat.spent, '0')}
+                                {formatThaiMoney(catStat.spent)}
                               </span>
-                              <span className="text-slate-400"> / {formatReportNumber(catStat.plannedBudget, '0')}</span>
+                              <span className="text-slate-400"> / {formatThaiMoney(catStat.plannedBudget)}</span>
                             </td>
                           );
                         })}

@@ -12,6 +12,7 @@ const { sql, wfQuery, wfTransaction } = require('../db');
 // dbo.WGHD มีครบทั้ง MoveBill · CarNo · WeightNet · DateOut จึงเทียบได้เหมือนเดิม
 // และดีกว่าเดิมตรงที่อยู่ฐานเดียวกัน ไม่ต้องข้ามเครื่อง
 const { requireAuth, requireRole } = require('../middleware/auth');
+const { nativeDedupSql } = require('../services/native-status');
 
 router.use(requireAuth);
 
@@ -34,7 +35,7 @@ function inBusinessWindow(value, startDate) {
  */
 async function lookupInvoices(rows) {
   const map = {};
-  const ids = [...new Set(rows.map(r => String(r.SoId)).filter(isNum))];
+  const ids = [...new Set(rows.flatMap(r => [r.SoId, r.Delivery104Id]).map(v => String(v ?? '')).filter(isNum))];
   if (!ids.length) return map;
 
   // 2a) ทางหลัก: SOInvDT.RefID -> SOHD.SOID (ครอบคลุมเกือบทั้งหมด)
@@ -49,9 +50,9 @@ async function lookupInvoices(rows) {
   for (const x of primary) map[String(x.SoId)] = x;
 
   // 2b) fallback เฉพาะที่ยังไม่เจอ: RefSOID / SONo (สแกน SOInvHD ครั้งเดียว)
-  const left = rows.filter(r => !map[String(r.SoId)]);
+  const left = rows.filter(r => !map[String(r.Delivery104Id || '')] && !map[String(r.SoId)]);
   if (left.length) {
-    const lIds = left.map(r => String(r.SoId)).filter(isNum);
+    const lIds = [...new Set(left.flatMap(r => [r.SoId, r.Delivery104Id]).map(v => String(v ?? '')).filter(isNum))];
     const lNos = [...new Set(left.map(r => r.WsDocuNo).filter(Boolean))];
     const idL = lIds.length ? lIds.join(',') : 'NULL';
     const noL = lNos.length ? lNos.map(quote).join(',') : `''`;
@@ -66,7 +67,11 @@ async function lookupInvoices(rows) {
       FROM dbo.SOInvHD h WITH (NOLOCK)
       WHERE h.DocuType IN (107, 202) AND h.SONo IN (${noL})`)).recordset || [];
     for (const r of left) {
-      const hit = alt.find(x => String(x.BySoId) === String(r.SoId) || (r.WsDocuNo && x.SONo === r.WsDocuNo));
+      const hit = alt.find(x =>
+        String(x.BySoId) === String(r.SoId)
+        || (r.Delivery104Id && String(x.BySoId) === String(r.Delivery104Id))
+        || (r.WsDocuNo && x.SONo === r.WsDocuNo)
+      );
       if (hit) map[String(r.SoId)] = hit;
     }
   }
@@ -96,21 +101,39 @@ async function loadWinSpeedSide(days, dataWindow) {
   //    (view filter บน Status/CreatedAt ที่เป็น computed column -> full scan -> timeout)
   const rows = (await wfQuery(`
     SELECT TOP 500 CAST(hd.SOID AS VARCHAR(50)) AS SoId, ISNULL(ext.WfRef, hd.DocuNo) AS WfRef,
+           d104.SOID AS Delivery104Id,
            hd.CustName, hd.TransRegistration AS TruckPlate,
            CONVERT(VARCHAR(10), hd.DocuDate, 120) AS ShipDate, hd.DocuNo AS WsDocuNo,
            wt.NetKg, wt.Movebill, wt.ScaleNo
     FROM dbo.SOHD hd WITH (NOLOCK)
-    LEFT JOIN wf.SalesOrderExt ext ON ext.SOID = hd.SOID
-    LEFT JOIN wf.WeighTicket wt ON wt.SoId = CAST(hd.SOID AS NVARCHAR(50))
-    WHERE hd.DocuStatus = 'Y' AND hd.DocuDate >= DATEADD(day, -@d, GETDATE())
+    LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
+    LEFT JOIN wf.SalesTrip tr WITH (NOLOCK) ON tr.TripId = ext.TripId
+    LEFT JOIN wf.WeighTicket wt WITH (NOLOCK) ON wt.SoId = CAST(hd.SOID AS NVARCHAR(50))
+    OUTER APPLY (
+      SELECT TOP 1 d.SOID
+      FROM dbo.SOHD d WITH (NOLOCK)
+      WHERE hd.DocuType = 103
+        AND d.DocuType = 104
+        AND ISNULL(d.DocuStatus, '') <> 'C'
+        AND d.RefNo = COALESCE(NULLIF(RTRIM(hd.AppvDocuNo), ''), hd.DocuNo)
+        AND d.CustID = hd.CustID
+        AND d.BrchID = hd.BrchID
+      ORDER BY d.SOID DESC
+    ) d104
+    WHERE hd.DocuType IN (103, 104)
+      AND hd.DocuStatus = 'Y'
+      AND hd.DocuDate >= DATEADD(day, -@d, GETDATE())
       AND hd.DocuDate >= @globalStartDate
+      AND ${nativeDedupSql('hd', { boundedByStartDate: true })}
+      AND LTRIM(RTRIM(ISNULL(hd.TransRegistration, N''))) NOT LIKE N'ตั๋วคุม%'
+      AND LTRIM(RTRIM(ISNULL(tr.TransRegistration, N''))) NOT LIKE N'ตั๋วคุม%'
     ORDER BY hd.DocuDate DESC
   `, { d: { type: sql.Int, value: Number(days) || 7 }, globalStartDate: { type: sql.Date, value: dataWindow.businessDate } })).recordset || [];
 
   // 2) แนบข้อมูลใบกำกับ (batched)
   const invMap = await lookupInvoices(rows);
   for (const r of rows) {
-    const i = invMap[String(r.SoId)];
+    const i = invMap[String(r.Delivery104Id || '')] || invMap[String(r.SoId)];
     const visible = i && inBusinessWindow(i.DocuDate, dataWindow.businessDate);
     // An older invoice still changes the state of the newer SO. Keep that
     // evidence for calculation, but do not expose its historical identifiers.

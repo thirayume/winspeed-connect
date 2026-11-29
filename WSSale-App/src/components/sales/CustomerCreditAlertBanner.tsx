@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { AlertCircle, AlertTriangle, ChevronDown, ChevronUp, Clock, CreditCard, ShieldAlert } from 'lucide-react';
 import type { CustomerCreditStatus } from '../../types';
+import { formatMoney } from '../../utils/number';
 
 export function CustomerCreditAlertBanner({
   creditStatus,
@@ -54,15 +55,15 @@ export function CustomerCreditAlertBanner({
             วงเงิน:{' '}
             <strong>
               {creditStatus.creditLimit != null && creditStatus.creditLimit > 0
-                ? `฿${creditStatus.creditLimit.toLocaleString()}`
+                ? `฿${formatMoney(creditStatus.creditLimit)}`
                 : 'ไม่จำกัด'}
             </strong>
           </span>
           <span className="text-gray-300">|</span>
           <span>
             ค้าง:{' '}
-            <strong className={isOverCredit ? 'text-red-600 font-bold' : 'text-gray-800'}>
-              ฿{(creditStatus.totalOutstanding || 0).toLocaleString()}
+            <strong className={isOverCredit ? 'text-red-600 font-bold tabular-nums' : 'text-gray-800 tabular-nums'}>
+              ฿{formatMoney(creditStatus.totalOutstanding || 0)}
             </strong>
           </span>
         </div>
@@ -135,8 +136,8 @@ export function CustomerCreditAlertBanner({
             <div className="mt-1 pt-1 border-t border-red-200/80 text-[10px] text-red-800 flex flex-wrap gap-1">
               <span className="font-bold">บิลค้าง:</span>
               {overdueList.slice(0, 3).map((inv, idx) => (
-                <span key={idx} className="font-mono bg-white/80 px-1 py-0.2 rounded border border-red-200">
-                  {inv.docuNo} ({inv.ageDays}d · ฿{inv.unpaidAmnt.toLocaleString()})
+                <span key={idx} className="font-mono bg-white/80 px-1 py-0.2 rounded border border-red-200 tabular-nums">
+                  {inv.docuNo} ({inv.ageDays}d · ฿{formatMoney(inv.unpaidAmnt)})
                 </span>
               ))}
               {totalOverdueCount > 3 && <span className="font-semibold">+{totalOverdueCount - 3} ใบ</span>}
@@ -162,8 +163,8 @@ export function CustomerCreditAlertBanner({
             <div className="mt-1 pt-1 border-t border-amber-200/80 text-[10px] text-amber-900 flex flex-wrap gap-1">
               <span className="font-bold">บิลค้าง:</span>
               {overdueList.slice(0, 3).map((inv, idx) => (
-                <span key={idx} className="font-mono bg-white/80 px-1 py-0.2 rounded border border-amber-200">
-                  {inv.docuNo} ({inv.ageDays}d · ฿{inv.unpaidAmnt.toLocaleString()})
+                <span key={idx} className="font-mono bg-white/80 px-1 py-0.2 rounded border border-amber-200 tabular-nums">
+                  {inv.docuNo} ({inv.ageDays}d · ฿{formatMoney(inv.unpaidAmnt)})
                 </span>
               ))}
               {totalOverdueCount > 3 && <span className="font-semibold">+{totalOverdueCount - 3} ใบ</span>}

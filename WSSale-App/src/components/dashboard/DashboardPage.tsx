@@ -13,6 +13,7 @@ import { exportToExcel, type ExportColumn } from '../../utils/exportUtils';
 import type { AgingRow, RebateSummary, SalesOrder } from '../../types';
 import { DocStageChip } from '../sales/DocStageChip';
 import { SO_STATUS_META, SO_STATUS_ORDER } from '../../constants/soStatus';
+import { normalizePlateForGroup } from '../../utils/plate';
 
 
 function agingColor(days: number) {
@@ -59,41 +60,69 @@ export function DashboardPage() {
     return load();
   });
 
-  const warnAging = aging.filter(a => a.DaysOpen > 30);
+  const warnAgingBillCount = useMemo(
+    () => new Set(aging.filter(a => a.DaysOpen > 30).map(a => `${String(a.SoId)}-${a.WfRef || ''}`)).size,
+    [aging],
+  );
   const groupedAging = useMemo(() => {
+    type BillEntry = {
+      soId: string;
+      wfRef: string;
+      custName: string;
+      daysOpen: number;
+      pickupDueDate: string | null;
+      docStage: AgingRow['docStage'];
+      items: { code: string; name?: string; qty: number }[];
+    };
     const groups: Record<string, {
       truckPlate: string;
       custName: string;
+      custNames: string[];
+      pickupDueDate: string | null;
       maxDays: number;
-      wfRefs: Set<string>;
-      items: { code: string; name?: string; qty: number; wfRef: string }[];
+      wfRefs: string[];
+      billsMap: Map<string, BillEntry>;
+      items: { code: string; name?: string; qty: number; wfRef: string; custName?: string; pickupDueDate?: string | null }[];
       totalQty: number;
     }> = {};
     for (const a of aging) {
       const truck = a.TruckPlate || 'ไม่ระบุรถ';
-      let key = `${truck}-${a.CustName}`;
-      if (truck === 'ไม่ระบุรถ') {
-        key = `NO_TRUCK-${a.WfRef}-${a.CustName}`;
-      }
-      
+      const key = truck === 'ไม่ระบุรถ'
+        ? `NO_TRUCK-${a.WfRef}-${a.CustName}`
+        : (normalizePlateForGroup(truck) || truck);
+      const due = a.PickupDueDate ? String(a.PickupDueDate).slice(0, 10) : null;
+
       if (!groups[key]) {
         groups[key] = {
           truckPlate: truck,
           custName: a.CustName,
+          custNames: a.CustName ? [a.CustName] : [],
+          pickupDueDate: due,
           maxDays: a.DaysOpen,
-          wfRefs: new Set<string>(),
+          wfRefs: [],
+          billsMap: new Map<string, BillEntry>(),
           items: [],
           totalQty: 0
         };
+      } else {
+        if (!groups[key].truckPlate.includes('ตัดตั๋ว') && truck.includes('ตัดตั๋ว')) {
+          groups[key].truckPlate = truck;
+        }
+        if (a.CustName && !groups[key].custNames.includes(a.CustName)) {
+          groups[key].custNames.push(a.CustName);
+        }
+        if (due && (!groups[key].pickupDueDate || due < groups[key].pickupDueDate)) {
+          groups[key].pickupDueDate = due;
+        }
       }
       if (a.DaysOpen > groups[key].maxDays) {
         groups[key].maxDays = a.DaysOpen;
       }
-      if (a.WfRef) groups[key].wfRefs.add(a.WfRef);
-      
+      if (a.WfRef && !groups[key].wfRefs.includes(a.WfRef)) groups[key].wfRefs.push(a.WfRef);
+
       const qty = Number(a.QtyTon || 0);
       groups[key].totalQty += qty;
-      
+
       const existingItem = groups[key].items.find(i => i.code === a.GoodCode && i.wfRef === a.WfRef);
       if (existingItem) {
         existingItem.qty += qty;
@@ -102,13 +131,36 @@ export function DashboardPage() {
           code: a.GoodCode,
           name: a.GoodName,
           qty: qty,
-          wfRef: a.WfRef
+          wfRef: a.WfRef,
+          custName: a.CustName,
+          pickupDueDate: due
         });
       }
+
+      const billKey = `${String(a.SoId)}-${a.WfRef || ''}`;
+      if (!groups[key].billsMap.has(billKey)) {
+        groups[key].billsMap.set(billKey, {
+          soId: String(a.SoId),
+          wfRef: a.WfRef || `#${a.SoId}`,
+          custName: a.CustName || 'ไม่ระบุลูกค้า',
+          daysOpen: Number(a.DaysOpen || 0),
+          pickupDueDate: due,
+          docStage: a.docStage || null,
+          items: []
+        });
+      }
+      const bill = groups[key].billsMap.get(billKey)!;
+      if (!bill.docStage && a.docStage) bill.docStage = a.docStage;
+      const existingBillItem = bill.items.find(i => i.code === a.GoodCode);
+      if (existingBillItem) {
+        existingBillItem.qty += qty;
+      } else {
+        bill.items.push({ code: a.GoodCode, name: a.GoodName, qty });
+      }
     }
-    return Object.values(groups).map(g => ({
+    return Object.values(groups).map(({ billsMap, ...g }) => ({
       ...g,
-      wfRefs: Array.from(g.wfRefs)
+      bills: Array.from(billsMap.values()).sort((a, b) => b.daysOpen - a.daysOpen)
     })).sort((a, b) => b.maxDays - a.maxDays);
   }, [aging]);
   const totalRebateAvailable = rebate.reduce((s, r) => s + Number(r.TotalAvailable || 0), 0);
@@ -125,7 +177,8 @@ export function DashboardPage() {
         g.items.forEach(item => {
           rows.push({
             truckPlate: g.truckPlate,
-            custName: g.custName,
+            pickupDueDate: item.pickupDueDate || g.pickupDueDate || null,
+            custName: item.custName || g.custName,
             wfRef: item.wfRef || g.wfRefs.join(', '),
             productCode: item.code || '-',
             productName: item.name || '-',
@@ -137,7 +190,8 @@ export function DashboardPage() {
       } else {
         rows.push({
           truckPlate: g.truckPlate,
-          custName: g.custName,
+          pickupDueDate: g.pickupDueDate || null,
+          custName: g.custNames.join(', ') || g.custName,
           wfRef: g.wfRefs.join(', '),
           productCode: '-',
           productName: '-',
@@ -150,13 +204,19 @@ export function DashboardPage() {
 
     const columns: ExportColumn[] = [
       { key: 'truckPlate', label: 'ทะเบียนรถ' },
+      { key: 'pickupDueDate', label: 'วันนัดรับสินค้า', formatter: (v) => v ? formatThaiDate(String(v)) : 'ยังไม่กำหนด' },
       { key: 'custName', label: 'ชื่อลูกค้า' },
       { key: 'wfRef', label: 'เลขที่เอกสาร (WF Ref)' },
       { key: 'productCode', label: 'รหัสสินค้า' },
       { key: 'productName', label: 'ชื่อสินค้า' },
-      { key: 'qty', label: 'จำนวน (ตัน)', formatter: (v) => Number(v || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) },
-      { key: 'daysOpen', label: 'จำนวนวันค้างส่ง (วัน)' },
-      { key: 'status', label: 'สถานะการค้าง' }
+      { key: 'qty', label: 'จำนวน (ตัน)', formatter: (v) => Math.round(Number(v || 0) * 1000) / 1000, aggregation: 'sum', numFormat: '#,##0.000' },
+      { key: 'daysOpen', label: 'จำนวนวันค้างส่ง (วัน)', formatter: (v) => Number(v || 0), aggregation: 'average', numFormat: '#,##0' },
+      {
+        key: 'status',
+        label: 'สถานะการค้าง',
+        formula: ({ rowNumber, colLetter }) =>
+          `IF(${colLetter('daysOpen')}${rowNumber}>45,"ค้างวิกฤต (>45 วัน)",IF(${colLetter('daysOpen')}${rowNumber}>30,"ค้างนาน (>30 วัน)","ปกติ"))`,
+      },
     ];
 
     exportToExcel('บิลค้างจัดส่งนาน', 'บิลค้างจัดส่งนาน', columns, rows);
@@ -219,7 +279,7 @@ export function DashboardPage() {
             value={statsState === 'ready' ? (stats.byStatus.PENDING_APPROVAL || 0).toLocaleString() : '—'} color="#F59E0B" />
           <KpiCard icon={<Truck size={20} />} label="รอจัดส่ง/รับสินค้า" value={statsState === 'ready' ? ((stats.byStatus.CONFIRMED || 0) + (stats.byStatus.PICKING || 0) + (stats.byStatus.LOADED || 0)).toLocaleString() : '—'} color="#059669" />
           <KpiCard icon={<Database size={20} />} label="ชั่งออก/104 · รอ 116/107" value={statsState === 'ready' ? ((stats.byStatus.SHIPPED || 0) + (stats.byStatus.IMPORTED || 0)).toLocaleString() : '—'} color="#10B981" />
-          <KpiCard icon={<AlertTriangle size={20} />} label="บิลค้างเกิน 30 วัน" value={agingState === 'ready' ? warnAging.length.toLocaleString() : '—'} color="#EF4444" />
+          <KpiCard icon={<AlertTriangle size={20} />} label="บิลค้างเกิน 30 วัน" value={agingState === 'ready' ? warnAgingBillCount.toLocaleString() : '—'} color="#EF4444" />
           {canSeeRebate && (
             <KpiCard icon={<TrendingUp size={20} />} label="รีเบท (฿)"
               value={rebateState === 'ready' ? totalRebateAvailable.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—'} color="#059669" />
@@ -375,29 +435,57 @@ export function DashboardPage() {
                 {groupedAging.slice(0, 30).map((g, i) => {
                   const c = agingColor(g.maxDays);
                   return (
-                    <div key={i} className={`flex flex-col gap-1.5 p-3 rounded-xl border ${c.bg.replace('bg-', 'border-').replace('50', '200')} ${c.bg}`}>
-                      <div className="flex items-center gap-2">
-                        <span className="h-2.5 w-2.5 rounded-full shrink-0 shadow-sm" style={{ background: c.dot }} />
-                        <span className="font-mono text-xs font-bold text-[#0C447C] w-24 shrink-0 truncate flex items-center gap-1"><Truck size={12}/> {g.truckPlate}</span>
-                        <span className="flex-1 text-xs font-semibold text-gray-700 truncate">{g.custName}</span>
-                        <span className="text-xs font-bold text-gray-500 w-16 text-right shrink-0">{g.totalQty.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน</span>
-                        <span className={`text-xs font-bold ${c.text} w-16 text-right shrink-0`}>{g.maxDays} วัน</span>
-                      </div>
-                      {g.wfRefs.length > 0 && (
-                        <div className="mt-0.5 ml-4 text-[10px] text-gray-400 font-mono flex gap-1 flex-wrap">
-                          {g.wfRefs.map(ref => <span key={ref} className="inline-flex flex-col gap-1"><span className="bg-gray-100 px-1 rounded">{ref}</span><DocStageChip stage={aging.find(row => row.WfRef === ref)?.docStage} /></span>)}
+                    <div key={i} className={`flex flex-col gap-2 p-3 rounded-xl border ${c.bg.replace('bg-', 'border-').replace('50', '200')} ${c.bg}`}>
+                      <div className="flex items-start justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                          <span className="h-2.5 w-2.5 rounded-full shrink-0 shadow-sm" style={{ background: c.dot }} />
+                          <span className="font-mono text-xs font-bold text-[#0C447C] break-words flex items-center gap-1">
+                            <Truck size={12} className="shrink-0" />
+                            <span>{g.truckPlate}</span>
+                          </span>
+                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                            g.pickupDueDate
+                              ? 'bg-blue-50 text-[#0C447C] border-blue-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200/70'
+                          }`}>
+                            <Clock size={10} />
+                            {g.pickupDueDate ? `นัดรับ ${formatThaiDate(g.pickupDueDate)}` : 'ยังไม่กำหนดวันนัดรับ'}
+                          </span>
                         </div>
-                      )}
-                      <div className="mt-1 ml-4 pl-3 border-l-2 border-gray-200/60 space-y-1">
-                        {g.items.map((item, idx) => (
-                           <div key={idx} className="flex justify-between items-center text-[11px] text-gray-600 gap-2">
-                             <div className="flex flex-1 items-center gap-2 min-w-0">
-                               <span className="truncate font-medium flex-1" title={item.name}>{item.name || 'ไม่ระบุชื่อสินค้า'}</span>
-                             </div>
-                             <span className="w-16 text-right tabular-nums font-medium shrink-0">
-                               {Number(item.qty || 0).toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน
-                             </span>
-                           </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-xs font-bold text-gray-600 tabular-nums">{g.totalQty.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน</span>
+                          <span className={`text-xs font-bold tabular-nums ${c.text}`}>{g.maxDays} วัน</span>
+                        </div>
+                      </div>
+                      <div className="ml-3 pl-2.5 border-l-2 border-gray-200/70 space-y-2">
+                        {g.bills.map((bill) => (
+                          <div key={`${bill.soId}-${bill.wfRef}`} className="bg-white/80 rounded-lg border border-gray-200/80 px-2.5 py-2 space-y-1">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => navigate('sales', { soId: bill.soId, action: 'view' })}
+                                className="font-mono text-[11px] font-bold text-[#0C447C] hover:underline bg-gray-100 px-1.5 py-0.5 rounded cursor-pointer"
+                                title="เปิดบิลใน Sales Portal"
+                              >
+                                {bill.wfRef}
+                              </button>
+                              <span className="text-[11px] font-bold text-gray-500 tabular-nums">{bill.daysOpen} วัน</span>
+                            </div>
+                            <div className="text-xs font-semibold text-gray-800 break-words" title={bill.custName}>
+                              {bill.custName}
+                            </div>
+                            {bill.docStage && <DocStageChip stage={bill.docStage} />}
+                            <div className="space-y-0.5 pt-0.5">
+                              {bill.items.map((item, idx) => (
+                                <div key={idx} className="flex justify-between items-center text-[11px] text-gray-600 gap-2">
+                                  <span className="truncate font-medium flex-1" title={item.name}>{item.name || 'ไม่ระบุชื่อสินค้า'}</span>
+                                  <span className="w-16 text-right tabular-nums font-medium shrink-0">
+                                    {Number(item.qty || 0).toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
                         ))}
                       </div>
                     </div>

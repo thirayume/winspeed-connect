@@ -124,6 +124,20 @@ require.cache[authPath] = {
 };
 
 // Clear routers and services from cache to ensure they pick up stubbed db & auth
+const fencePath = require.resolve('../services/rebate-route-fence');
+const originalFence = require(fencePath);
+require.cache[fencePath] = {
+  id: fencePath,
+  filename: fencePath,
+  loaded: true,
+  exports: {
+    ...originalFence,
+    withRebateRouteFence: fn => fn({ environment: 'uat', generation: 1, resetId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' }),
+    routeParticipantFence: async () => {},
+    isShipmentEpoch: e => Number(e?.generation || 0) > 0,
+  }
+};
+
 const windowPath = require.resolve('../services/global-data-window-store');
 require.cache[windowPath] = { id: windowPath, filename: windowPath, loaded: true, exports: {
   readGlobalDataWindow: async () => require('../services/data-window').boundaries('2026-01-01'),
@@ -132,6 +146,7 @@ delete require.cache[require.resolve('../routes/trips')];
 delete require.cache[require.resolve('../routes/so')];
 delete require.cache[require.resolve('../services/draft-confirmation')];
 delete require.cache[require.resolve('../services/price-authority')];
+delete require.cache[require.resolve('../services/so-rebate-transaction')];
 
 const tripsRouter = require('../routes/trips');
 const soRouter = require('../routes/so');
@@ -159,12 +174,18 @@ test.after(async () => {
   if (server) {
     await new Promise(resolve => server.close(resolve));
   }
-  // Restore original db in cache
+  // Restore original db & fence in cache
   require.cache[dbPath] = {
     id: dbPath,
     filename: dbPath,
     loaded: true,
     exports: originalDb
+  };
+  require.cache[fencePath] = {
+    id: fencePath,
+    filename: fencePath,
+    loaded: true,
+    exports: originalFence
   };
   // Hermetic guard: the stub must never have made db.js open a real pool
   const { closedPools } = await originalDb.closeAll();
@@ -581,15 +602,31 @@ test('6. R10-5: No-truck trip ignores client transRegistration="ตั๋วค�
   };
 
   // Client inadvertently passes transRegistration: 'ตั๋วคุม' for a no-truck trip
-  const res = await fetch(`${baseUrl}/api/trips/99909/confirm`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      confirmedOrderIds: [99908],
-      transRegistration: 'ตั๋วคุม',
-      pickupDueDate: '2026-10-05'
-    })
-  });
+  const priceModulePath = require.resolve('../services/rebate-booking-transaction');
+  const previousPriceModule = require.cache[priceModulePath];
+  require.cache[priceModulePath] = {
+    id: priceModulePath,
+    filename: priceModulePath,
+    loaded: true,
+    exports: {
+      stageBookingInvoicePrices: async (_query, input) => { executedQueries.push({ text: 'STAGE_REBATE_PRICE', inputs: input }); return [{ fixture: true }]; },
+      finalizeBookingPriceSnapshots: async (_query, input) => { executedQueries.push({ text: 'FINALIZE_REBATE_SNAPSHOT', inputs: input }); },
+    }
+  };
+  let res;
+  try {
+    res = await fetch(`${baseUrl}/api/trips/99909/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        confirmedOrderIds: [99908],
+        transRegistration: 'ตั๋วคุม',
+        pickupDueDate: '2026-10-05'
+      })
+    });
+  } finally {
+    if (previousPriceModule) require.cache[priceModulePath] = previousPriceModule; else delete require.cache[priceModulePath];
+  }
 
   const body = await res.json();
   assert.equal(res.status, 200);
@@ -604,5 +641,137 @@ test('6. R10-5: No-truck trip ignores client transRegistration="ตั๋วค�
   const draftPlateUpdate = executedQueries.find(q => q.text.includes('UPDATE wf.SalesOrder SET') && q.text.includes('TruckPlate = @plate'));
   assert.ok(draftPlateUpdate);
   assert.equal(draftPlateUpdate.inputs.plate?.value, null, 'No-truck draft TruckPlate must remain null');
+});
+
+test('7. Cut-ticket trip confirmation appends " (ตัดตั๋ว)" to truck plate automatically', async () => {
+  executedQueries.length = 0;
+  queryHandler = (text) => {
+    if (text.includes('FROM wf.IdempotencyKey')) return { recordset: [] };
+    if (text.includes('sp_getapplock')) return { recordset: [{ LockResult: 0 }] };
+    if (text.includes('FROM wf.SalesOrder WHERE Id IN')) {
+      return {
+        recordset: [{
+          Id: 99911,
+          NoTruckRequired: 0,
+          TruckPlate: 'นข-1234',
+          SoPrefix: 'I'
+        }]
+      };
+    }
+    if (text.includes('FROM wf.SalesTrip WITH (UPDLOCK, ROWLOCK) WHERE TripId = @id')) {
+      return {
+        recordset: [{
+          TripId: 99910,
+          TripCode: 'TRIP-99910',
+          Status: 'DRAFT',
+          CreatedBy: 43,
+          DocumentRevision: 1,
+          TransRegistration: 'นข-1234',
+        }]
+      };
+    }
+    if (text.includes('v_TripMember')) {
+      return {
+        recordset: [{
+          TripId: 99910,
+          MemberKind: 'DRAFT',
+          MemberId: 99911,
+          DocuNo: 'I69099911',
+          SoPrefix: 'I',
+          CustId: '0342001',
+          CustName: 'ลูกค้าทดสอบ',
+          Status: 'DRAFT',
+          SalesUserId: 43
+        }]
+      };
+    }
+    if (text.includes('SELECT TOP 1 1 AS HasCut')) {
+      return { recordset: [{ HasCut: 1 }] };
+    }
+    if (text.includes('SalesOrder') && text.includes('WHERE Id')) {
+      return {
+        recordset: [{
+          Id: 99911,
+          TripId: 99910,
+          Status: 'DRAFT',
+          DocumentRevision: 1,
+          SalesUserId: 43,
+          VerifiedAt: new Date(),
+          TruckPlate: 'นข-1234',
+          SoPrefix: 'I',
+          NoTruckRequired: 0,
+          RequiresPriceApproval: 0,
+          PriceApprovalStatus: null,
+          CustId: '0342001',
+          WfRef: 'I69-99911',
+          PickupDueType: 'DEFAULT'
+        }]
+      };
+    }
+    if (text.includes('FROM wf.SalesOrderLine')) {
+      return {
+        recordset: [{
+          Id: 1,
+          SoId: 99911,
+          LineNum: 1,
+          GoodId: 101,
+          GoodCode: '18-4-5',
+          GoodName: 'ปุ๋ย 18-4-5',
+          QtyTon: 5.0,
+          PricePerTon: 15000,
+          NetPricePerTon: 15000,
+          IsGiveaway: 0,
+          IsCouponDrawn: 1,
+          GiveawayApprovalStatus: null,
+        }]
+      };
+    }
+    if (text.includes('FROM wf.PriceApproval')) return { recordset: [] };
+    if (text.includes('FROM wf.QuotationSourceSO')) return { recordset: [] };
+    if (text.includes('FROM wf.CreditMaster')) return { recordset: [{ CreditHold: 0 }] };
+    if (text.includes('FROM dbo.SOHD WHERE DocuType=103')) return { recordset: [] };
+    if (text.includes('FROM wf.SalesTrip WHERE ParentTripId = @pid AND IsResidual = 1')) return { recordset: [] };
+    if (text.includes('UPDATE wf.SalesOrder')) return { recordset: [] };
+    if (text.includes('UPDATE wf.SalesOrderExt')) return { recordset: [] };
+    if (text.includes('UPDATE wf.SalesTrip')) return { recordset: [] };
+    return { recordset: [] };
+  };
+
+  const priceModulePath = require.resolve('../services/rebate-booking-transaction');
+  const previousPriceModule = require.cache[priceModulePath];
+  require.cache[priceModulePath] = {
+    id: priceModulePath,
+    filename: priceModulePath,
+    loaded: true,
+    exports: {
+      stageBookingInvoicePrices: async (_query, input) => { executedQueries.push({ text: 'STAGE_REBATE_PRICE', inputs: input }); return [{ fixture: true }]; },
+      finalizeBookingPriceSnapshots: async (_query, input) => { executedQueries.push({ text: 'FINALIZE_REBATE_SNAPSHOT', inputs: input }); },
+    }
+  };
+  let res;
+  try {
+    res = await fetch(`${baseUrl}/api/trips/99910/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        confirmedOrderIds: [99911],
+        transRegistration: 'นข-1234',
+        pickupDueDate: '2026-10-05'
+      })
+    });
+  } finally {
+    if (previousPriceModule) require.cache[priceModulePath] = previousPriceModule; else delete require.cache[priceModulePath];
+  }
+
+  const body = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(body));
+
+  const tripUpdateQuery = executedQueries.find(q => q.text.includes('UPDATE wf.SalesTrip') && q.text.includes("Status = 'CONFIRMED'"));
+  assert.ok(tripUpdateQuery, 'Must update wf.SalesTrip to CONFIRMED');
+  assert.equal(tripUpdateQuery.inputs.plate?.value, 'นข-1234 (ตัดตั๋ว)');
+
+  const draftPlateUpdate = executedQueries.find(q => q.text.includes('UPDATE wf.SalesOrder SET') && q.text.includes('TruckPlate = @plate'));
+  assert.ok(draftPlateUpdate, 'Must update draft TruckPlate with cut-ticket suffix');
+  assert.equal(draftPlateUpdate.inputs.plate?.value, 'นข-1234 (ตัดตั๋ว)');
 });
 

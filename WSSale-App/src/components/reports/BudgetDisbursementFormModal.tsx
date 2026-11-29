@@ -3,6 +3,7 @@ import { AlertTriangle, Plus, Receipt, Trash2, X } from 'lucide-react';
 import { req } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { ThaiMoneyInput } from '../ui/ThaiMoneyInput';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import {
   ANNUAL_BUDGET_SECTION_DEFS,
   formatReportNumber,
@@ -655,13 +656,12 @@ export function BudgetDisbursementFormModal({
                           </td>
                           {scopeType === 'PROMO_BAG_ITEM' && (
                             <td className="p-1.5">
-                              <input
-                                type="number"
-                                min="0"
-                                step="1"
+                              <ThaiNumberInput
+                                decimals="auto"
+                                maxDecimals={2}
+                                min={0}
                                 value={l.quantity}
-                                onChange={e => {
-                                  const v = e.target.value;
+                                onChange={v => {
                                   setLines(prev =>
                                     prev.map((row, i) => (i === idx ? { ...row, quantity: v } : row)),
                                   );

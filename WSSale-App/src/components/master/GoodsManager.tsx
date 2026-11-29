@@ -8,6 +8,8 @@ import type { EMGood, EMGoodGroup, CurrentPrice } from '../../types';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
 import { ImageLightboxModal } from '../ui/ImageLightboxModal';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 export const GoodsManager = ({ onViewPrices }: { onViewPrices?: (target: { goodId: string; goodCode?: string; goodName?: string }) => void }) => {
   const [goods, setGoods] = useState<EMGood[]>([]);
   const [prices, setPrices] = useState<CurrentPrice[]>([]);
@@ -597,8 +599,8 @@ export const GoodsManager = ({ onViewPrices }: { onViewPrices?: (target: { goodI
                             const isExpired = pObj.IsExpired === 1;
                             return (
                               <div>
-                                <div className={`font-bold text-sm ${isExpired ? 'text-red-600' : 'text-[#0C447C]'}`}>
-                                  ฿{pObj.GoodPriceNet.toLocaleString()}
+                                <div className={`font-bold text-sm tabular-nums ${isExpired ? 'text-red-600' : 'text-[#0C447C]'}`}>
+                                  ฿{formatMoney(pObj.GoodPriceNet)}
                                 </div>
                               </div>
                             );
@@ -607,23 +609,26 @@ export const GoodsManager = ({ onViewPrices }: { onViewPrices?: (target: { goodI
                         <td className="px-6 py-3 text-gray-600 whitespace-nowrap">
                           {isEditing ? (
                             <div className="flex items-center gap-2">
-                              <input 
-                                type="number" 
-                                value={editForm.BagPerTon || ''} 
-                                onChange={e => setEditForm({ ...editForm, BagPerTon: Number(e.target.value) })}
-                                className="w-16 border border-gray-300 rounded px-2 py-1 text-sm focus:outline-none focus:border-[#0C447C]"
+                              <ThaiNumberInput
+                                decimals={0}
+                                value={editForm.BagPerTon || ''}
+                                onValueChange={val => setEditForm({ ...editForm, BagPerTon: val ?? 0 })}
+                                onChange={() => {}}
+                                className="w-20 border border-gray-300 rounded px-2 py-1 text-sm focus:outline-none focus:border-[#0C447C]"
                               /> กระสอบ/ตัน
-                              <input 
-                                type="number" 
-                                value={editForm.WeightKgPerBag || ''} 
-                                onChange={e => setEditForm({ ...editForm, WeightKgPerBag: Number(e.target.value) })}
-                                className="w-16 border border-gray-300 rounded px-2 py-1 text-sm focus:outline-none focus:border-[#0C447C]"
+                              <ThaiNumberInput
+                                decimals="auto"
+                                maxDecimals={2}
+                                value={editForm.WeightKgPerBag || ''}
+                                onValueChange={val => setEditForm({ ...editForm, WeightKgPerBag: val ?? 0 })}
+                                onChange={() => {}}
+                                className="w-20 border border-gray-300 rounded px-2 py-1 text-sm focus:outline-none focus:border-[#0C447C]"
                               /> กก.
                             </div>
                           ) : (
-                            <div className="text-xs">
-                              {good.BagPerTon} กระสอบ/ตัน <br/>
-                              <span className="text-gray-400">{good.WeightKgPerBag} กก./กระสอบ</span>
+                            <div className="text-xs text-right tabular-nums">
+                              {formatNumber(good.BagPerTon, 0)} กระสอบ/ตัน <br/>
+                              <span className="text-gray-400">{formatQty(good.WeightKgPerBag, 2)} กก./กระสอบ</span>
                             </div>
                           )}
                         </td>
@@ -897,25 +902,27 @@ export const GoodsManager = ({ onViewPrices }: { onViewPrices?: (target: { goodI
                   <label className="block text-xs font-semibold text-gray-700 mb-1">
                     กระสอบ / ตัน (BagPerTon)
                   </label>
-                  <input
-                    type="number"
+                  <ThaiNumberInput
+                    decimals={0}
                     min={1}
                     value={newGoodForm.BagPerTon}
-                    onChange={e => setNewGoodForm(p => ({ ...p, BagPerTon: Number(e.target.value) }))}
-                    className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+                    onValueChange={val => setNewGoodForm(p => ({ ...p, BagPerTon: val || 1 }))}
+                    onChange={() => {}}
+                    className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">
                     น้ำหนัก กก. / กระสอบ
                   </label>
-                  <input
-                    type="number"
-                    step="0.01"
+                  <ThaiNumberInput
+                    decimals="auto"
+                    maxDecimals={2}
                     min={0.1}
                     value={newGoodForm.WeightKgPerBag}
-                    onChange={e => setNewGoodForm(p => ({ ...p, WeightKgPerBag: Number(e.target.value) }))}
-                    className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+                    onValueChange={val => setNewGoodForm(p => ({ ...p, WeightKgPerBag: val || 0.1 }))}
+                    onChange={() => {}}
+                    className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
                   />
                 </div>
               </div>

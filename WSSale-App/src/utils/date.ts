@@ -172,5 +172,6 @@ export function parseThaiDateToGregorian(thaiDateStr: string): string | null {
 export function toThaiDateInputFormat(gregorianStr: string | undefined | null): string {
   const p = extractBangkokParts(gregorianStr);
   if (!p) return '';
-  return `${String(p.day).padStart(2, '0')}/${String(p.month).padStart(2, '0')}/${p.year + 543}`;
+  const beYear = p.year >= 2400 ? p.year : p.year + 543;
+  return `${String(p.day).padStart(2, '0')}/${String(p.month).padStart(2, '0')}/${beYear}`;
 }

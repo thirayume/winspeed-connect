@@ -9,7 +9,7 @@ test('receipt history preserves one amount across multiple invoices and cheques,
   if(text.includes('NATIVE_RECEIPT_REFERENCES'))return {recordset:[{ARReceID:1,RefNo:'J-QA',RefDate:'2026-10-01'},{ARReceID:1,RefNo:'J-QA',RefDate:'2026-10-01'},{ARReceID:1,RefState:'BEFORE_START'}]};
   return {recordset:[{FromID:88,CheqID:10,ChequeNo:'0007'},{FromID:88,CheqID:11,ChequeNo:'0007'},{FromID:88,CheqID:11,ChequeNo:'0007'}]};
  }});
- assert.equal(result.rows.length,1);assert.equal(result.rows[0].Amount,100);assert.equal(result.rows[0].RefDocNo,'J-QA (2026-10-01), อ้างอิงก่อนวันเริ่มข้อมูล');
+ assert.equal(result.rows.length,1);assert.equal(result.rows[0].Amount,100);assert.equal(result.rows[0].RefDocNo,'J-QA (01/10/2569), อ้างอิงก่อนวันเริ่มข้อมูล');
  assert.equal(result.rows[0].ChequeRefs,'0007, 0007');assert.equal(result.rows[0].ARReceID,undefined);
  assert.match(calls[0].text,/h.DocuType IN\(206,108\)/);assert.match(calls[0].text,/h.DocuDate>=@globalStartDate/);
  assert.equal(calls[0].p.custCode.value,'0001');assert.equal(calls[0].p.receiptType.value,'DEBT');

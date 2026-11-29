@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { X, Ticket } from 'lucide-react';
 import { fetchUsableRebateTickets, type UsableRebateTicket } from '../../services/api';
 import { formatThaiDate } from '../../utils/date';
+import { formatNumber, formatQty } from '../../utils/number';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 // Owner, 22 Nov 2026: a Rebate ticket is used as a price-0 line of the ticket's goods inside a normal bill. The tickets
 // are deducted when the 103 is issued and the deduction becomes final when the line's 116 is cut.
@@ -55,18 +57,18 @@ export function RebateTicketPickerModal({ isOpen, onClose, customerId, customerN
           return (
             <div key={g.goodId} className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 space-y-2">
               <div className="text-sm font-bold text-gray-800">{g.goodCode} · {g.goodName}</div>
-              <div className="text-xs text-gray-600">
-                ใช้ได้ {left} กระสอบ ({(left / 20).toFixed(2)} ตัน)
-                {g.bags !== left && <span> · อยู่ในบิลนี้แล้ว {g.bags - left} กระสอบ</span>}
+              <div className="text-xs text-gray-600 tabular-nums">
+                ใช้ได้ {formatNumber(left, 0)} กระสอบ ({formatQty(left / 20, 2)} ตัน)
+                {g.bags !== left && <span> · อยู่ในบิลนี้แล้ว {formatNumber(g.bags - left, 0)} กระสอบ</span>}
               </div>
               <ul className="text-[11px] text-gray-500">
-                {g.tickets.map(t => <li key={t.id}>{t.ticketNo} · เหลือ {Number(t.remainingTon).toFixed(2)} ตัน · หมดอายุ {formatThaiDate(t.expiryDate)}</li>)}
+                {g.tickets.map(t => <li key={t.id}>{t.ticketNo} · เหลือ {formatQty(t.remainingTon, 2)} ตัน · หมดอายุ {formatThaiDate(t.expiryDate)}</li>)}
               </ul>
               <div className="flex items-center gap-2">
-                <label className="text-xs">จำนวนกระสอบ
-                  <input type="number" min={1} max={left} step={1} value={bags[g.goodId] || ''} disabled={left === 0}
-                    onChange={e => setBags(b => ({ ...b, [g.goodId]: e.target.value }))}
-                    className="ml-2 w-20 rounded border px-2 py-1 text-right font-mono" />
+                <label className="text-xs flex items-center gap-2">จำนวนกระสอบ
+                  <ThaiNumberInput decimals={0} min={1} max={left} value={bags[g.goodId] || ''} disabled={left === 0}
+                    onChange={val => setBags(b => ({ ...b, [g.goodId]: val }))}
+                    className="w-24 rounded border px-2 py-1 font-mono bg-white" />
                 </label>
                 <button type="button" disabled={!valid}
                   onClick={() => { onAdd({ goodId: g.goodId, goodCode: g.goodCode, goodName: g.goodName, bags: want }); onClose(); }}

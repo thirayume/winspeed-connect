@@ -36,7 +36,7 @@ export const SO_STATUS_META: Record<SOStatus, {
     badgeClass: 'bg-blue-50 text-blue-700 border-blue-200',
   },
   PICKING: {
-    label: 'กำลังรับสินค้า (104 ออกแล้ว)',
+    label: 'กำลังรับสินค้า (104 + 202 ออกแล้ว)',
     color: '#D97706',
     bg: '#FFFBEB',
     badgeClass: 'bg-amber-50 text-amber-700 border-amber-200',

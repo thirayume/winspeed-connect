@@ -10,6 +10,8 @@ import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { appAlert, appPrompt } from '../ui/AppAlert';
 import { giveawayPieces } from '../../utils/giveaway';
 import { formatThaiDate } from '../../utils/date';
+import { formatQty } from '../../utils/number';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 export const PickingQueue = ({
   orders,
@@ -413,13 +415,13 @@ export const PickingQueue = ({
                     <div className="grid grid-cols-2 gap-3">
                       <div className="space-y-1">
                         <label className="text-xs font-medium text-gray-600">ชั่งเข้า / รถเปล่า (กก.)</label>
-                        <input data-testid="weigh-tare" type="number" step="1" value={weighTare} onChange={e => setWeighTare(e.target.value)} placeholder="0"
-                          className="w-full text-center text-lg font-bold p-2.5 rounded-xl border border-gray-300 focus:border-[#0C447C] outline-none" />
+                        <ThaiNumberInput data-testid="weigh-tare" decimals={0} min={0} value={weighTare} onChange={val => setWeighTare(val)} placeholder="0"
+                          className="w-full text-lg font-bold p-2.5 rounded-xl border border-gray-300 focus:border-[#0C447C] outline-none" />
                       </div>
                       <div className="space-y-1">
                         <label className="text-xs font-medium text-gray-600">ชั่งออก / รถ+สินค้า (กก.)</label>
-                        <input data-testid="weigh-gross" type="number" step="1" autoFocus value={weighWeight} onChange={e => setWeighWeight(e.target.value)} placeholder="0"
-                          className="w-full text-center text-lg font-bold p-2.5 rounded-xl border border-gray-300 focus:border-[#0C447C] outline-none" />
+                        <ThaiNumberInput data-testid="weigh-gross" decimals={0} min={0} autoFocus value={weighWeight} onChange={val => setWeighWeight(val)} placeholder="0"
+                          className="w-full text-lg font-bold p-2.5 rounded-xl border border-gray-300 focus:border-[#0C447C] outline-none" />
                       </div>
                     </div>
 
@@ -427,7 +429,7 @@ export const PickingQueue = ({
                     <div className="bg-blue-50/50 rounded-xl p-3 border border-blue-100 text-xs space-y-1.5">
                       <div className="flex justify-between text-gray-600">
                         <span>น้ำหนักคำนวณตามทฤษฎี (50 กก./กระสอบ):</span>
-                        <span className="font-bold text-gray-900 font-mono">{expNet.toLocaleString()} กก. ({totalTon} ตัน)</span>
+                        <span className="font-bold text-gray-900 font-mono tabular-nums">{expNet.toLocaleString('th-TH')} กก. ({formatQty(totalTon, 3)} ตัน)</span>
                       </div>
                       <div className="flex justify-between text-gray-600">
                         <span>ช่วงเกณฑ์ยอมรับ (+2% ถึง +5% Calibrate):</span>

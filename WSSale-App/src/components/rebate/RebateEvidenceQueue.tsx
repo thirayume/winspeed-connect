@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { fetchRebateShipmentEvidence, stageRebateShipmentEvidence, reviewRebateShipmentEvidence,
   type RebateShipmentEvidence } from '../../services/api';
 import { formatThaiDate } from '../../utils/date';
+import { ThaiDateTimePicker } from '../ui/ThaiDateTimePicker';
 
 export function RebateEvidenceQueue({ onChanged, defaultOpen = false }: { onChanged?: () => void; defaultOpen?: boolean } = {}) {
   const [rows,setRows]=useState<RebateShipmentEvidence[]>([]);
@@ -72,9 +73,10 @@ export function RebateEvidenceQueue({ onChanged, defaultOpen = false }: { onChan
       </div>)}
       {selected && <div className="space-y-2 rounded border border-amber-300 bg-amber-50 p-3">
         <p className="font-semibold">ตรวจ {selected.DocuNo ? `${selected.DocuNo} รายการ ${selected.RedemptionListNo}` : `รายการพัก #${selected.Id} จากเอกสารก่อนวันเริ่มข้อมูล`}</p>
-        <label className="block text-sm">เวลาขนส่งจริงตามหลักฐาน (เวลาไทย)
-          <input type="datetime-local" value={when} onChange={e=>setWhen(e.target.value)} className="ml-2 rounded border px-2 py-1" />
-        </label>
+        <div className="text-sm">
+          <label className="block mb-1">เวลาขนส่งจริงตามหลักฐาน (เวลาไทย)</label>
+          <ThaiDateTimePicker value={when} onChange={setWhen} />
+        </div>
         <label className="block text-sm">เหตุผลและเอกสารอ้างอิง
           <textarea value={reason} maxLength={1000} onChange={e=>setReason(e.target.value)} className="mt-1 block w-full rounded border p-2" />
         </label>

@@ -18,8 +18,10 @@ import { WeighingReportsPage } from '../reports/WeighingReportsPage';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { appAlert, appPrompt } from '../ui/AppAlert';
 import { AlertDialog } from '../ui/AlertDialog';
+import { isControlTicketPlate } from '../../utils/plate';
 import { DocumentDate } from '../common/DocumentDate';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { formatMoney } from '../../utils/number';
 import type { SalesOrder, SOPrefix } from '../../types';
 
 export type StorePortalTab = 'SCHEDULED' | 'UNSCHEDULED' | 'WEIGHING';
@@ -173,6 +175,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
   const [err, setErr] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [workflowFilter, setWorkflowFilter] = useState<'ALL' | 'PENDING_APPROVAL' | 'CONFIRMED' | 'PICKING' | 'LOADED'>('ALL');
+  const [rangeMode, setRangeMode] = useState<'30d' | 'all'>('30d');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [busySoid, setBusySoid] = useState<number | null>(null);
@@ -193,6 +196,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
           includeStandalone103: true,
           warehouseQueue: true,
           search: search.trim() || undefined,
+          docDateFrom: rangeMode === '30d' ? bangkokDate(30) : undefined,
           dateFrom: activeTab === 'SCHEDULED' && dateFrom ? dateFrom : undefined,
           dateTo: activeTab === 'SCHEDULED' && dateTo ? dateTo : undefined,
         }),
@@ -210,7 +214,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
       setLoading(false);
       setLoaded(true);
     }
-  }, [canViewQueue, activeTab, search, dateFrom, dateTo]);
+  }, [canViewQueue, activeTab, search, rangeMode, dateFrom, dateTo]);
 
   useEffect(() => {
     loadData();
@@ -249,6 +253,15 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
     () => rows.filter(r => !r.pickupDueDate && matchesWorkflow(r)),
     [rows, matchesWorkflow],
   );
+
+  const countBills = (list: TripBoardRow[]) =>
+    list.reduce((sum, r) => sum + r.customers.reduce((s, c) => s + c.bookings.length, 0), 0);
+  const formatBillTrip = (bills: number, trips: number) =>
+    bills > 0 || trips > 0 ? `${bills.toLocaleString('th-TH')} บิล / ${trips.toLocaleString('th-TH')} ทริป` : '0';
+
+  const scheduledBills = useMemo(() => countBills(scheduledRows), [scheduledRows]);
+  const unscheduledBills = useMemo(() => countBills(unscheduledRows), [unscheduledRows]);
+  const totalBills = useMemo(() => countBills(rows), [rows]);
 
   const displayedRows = activeTab === 'UNSCHEDULED' ? unscheduledRows : scheduledRows;
 
@@ -348,10 +361,10 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
           >
             <Truck className="w-4 h-4" />
             <span>โกดัง · คิวนัดรับ</span>
-            <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums ${
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums whitespace-nowrap ${
               activeTab === 'SCHEDULED' ? 'bg-blue-100 text-[#0C447C]' : 'bg-gray-100 text-gray-600'
             }`}>
-              {scheduledRows.length}
+              {formatBillTrip(scheduledBills, scheduledRows.length)}
             </span>
           </button>
         )}
@@ -364,14 +377,14 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
           >
             <Clock className="w-4 h-4" />
             <span>ยังไม่ระบุวันนัดรับ</span>
-            <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums ${
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold tabular-nums whitespace-nowrap ${
               activeTab === 'UNSCHEDULED'
                 ? 'bg-amber-100 text-amber-800'
                 : unscheduledRows.length > 0
                   ? 'bg-amber-50 text-amber-700'
                   : 'bg-gray-100 text-gray-600'
             }`}>
-              {unscheduledRows.length}
+              {formatBillTrip(unscheduledBills, unscheduledRows.length)}
             </span>
           </button>
         )}
@@ -414,13 +427,29 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                 )}
               </div>
 
+              <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setRangeMode('30d')}
+                  className={`px-2.5 py-1.5 rounded-lg transition-colors ${rangeMode === '30d' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+                >
+                  30 วันล่าสุด
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRangeMode('all')}
+                  className={`px-2.5 py-1.5 rounded-lg transition-colors ${rangeMode === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+                >
+                  ทั้งหมด
+                </button>
+              </div>
               <select
                 aria-label="สถานะงานคลัง"
                 value={workflowFilter}
                 onChange={e => setWorkflowFilter(e.target.value as any)}
                 className="h-9 rounded-xl border border-gray-200 bg-white px-3 text-xs font-semibold text-gray-700"
               >
-                <option value="ALL">ทุกขั้นตอน ({rows.length})</option>
+                <option value="ALL">ทุกขั้นตอน ({formatBillTrip(totalBills, rows.length)})</option>
                 <option value="PENDING_APPROVAL">103 · รออนุมัติ AI</option>
                 <option value="CONFIRMED">103 + AI · รอจัดส่ง / รอเริ่มรับสินค้า</option>
                 <option value="PICKING">กำลังรับสินค้า (ออก 104 แล้ว)</option>
@@ -434,7 +463,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                   {activeTab === 'SCHEDULED' ? 'เรียงตามวันนัดรับ: เก่า → ใหม่' : 'รายการที่ยังไม่ได้กำหนดวันนัดรับ'}
                 </span>
                 <span>
-                  แสดง <b>{tally.cards}</b> เที่ยว/กลุ่ม · <b>{tally.bills}</b> ใบสั่งจอง · <b>{ton(tally.totalTon)}</b> ตัน
+                  แสดง <b>{tally.bills}</b> บิล / <b>{tally.cards}</b> ทริป · <b>{ton(tally.totalTon)}</b> ตัน
                   {tally.picking > 0 && <span className="ml-1.5 text-amber-700 font-semibold">· กำลังรับสินค้า {tally.picking}</span>}
                   {tally.loadedCnt > 0 && <span className="ml-1.5 text-emerald-700 font-semibold">· รอชั่งออก {tally.loadedCnt}</span>}
                 </span>
@@ -586,10 +615,10 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                         : 'bg-[#0C447C]';
                   const flatBookings = t.customers.flatMap(c => c.bookings.map(b => ({ cust: c, b })));
                   const firstSoId = flatBookings[0]?.b.soid ?? flatBookings[0]?.b.memberId;
-                  const singleCust = t.customers.length === 1 ? t.customers[0] : null;
-                  const custSubtitle = singleCust
-                    ? `${singleCust.custCode ? `[${singleCust.custCode}] ` : ''}${singleCust.custName || '(ไม่ระบุชื่อ)'}`
-                    : `${t.customers.length} ลูกค้า · ${flatBookings.length} ใบจอง`;
+                  const distinctCustCount = new Set(
+                    flatBookings.map(({ cust, b }) => b.custName || cust.custName || '').filter(Boolean),
+                  ).size || t.customers.length;
+                  const custSubtitle = `${flatBookings.length} ใบจอง${distinctCustCount > 1 ? ` · ${distinctCustCount} ลูกค้า` : ''}`;
                   const cardHasHold = Boolean(t.hold?.held) || flatBookings.some(({ b }) => {
                     const reqs = [
                       ...(b.soid ? (editRequestsBySoid[String(b.soid)] || []) : []),
@@ -630,7 +659,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                             <div className="text-base font-black text-[#0C447C] tabular-nums">{ton(plannedTon)} ตัน</div>
                             {!hideAmount && Number(t.totalAmt || 0) > 0 && (
                               <div className="text-[11px] font-semibold text-gray-500 tabular-nums">
-                                ฿{Number(t.totalAmt).toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                                ฿{formatMoney(t.totalAmt)}
                               </div>
                             )}
                           </div>
@@ -679,7 +708,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                         </div>
 
                         {/* Capacity Progress Bar */}
-                        {t.transRegistration !== 'ตั๋วคุม' && (
+                        {!isControlTicketPlate(t.transRegistration) && (
                           <div className="space-y-1">
                             <div className="flex justify-between text-[10px] font-bold">
                               <span className="text-gray-500 flex items-center gap-1"><Activity size={10} /> น้ำหนักรวม</span>
@@ -759,9 +788,15 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                                 </div>
 
                                 <div className="pl-4 mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-gray-500">
-                                  {t.customers.length > 1 && cust.custName && (
-                                    <span className="font-semibold text-gray-700 truncate max-w-[200px]">{cust.custName}</span>
-                                  )}
+                                  {(() => {
+                                    const billCustCode = b.custCode || cust.custCode;
+                                    const billCustName = b.custName || cust.custName || '(ไม่ระบุชื่อลูกค้า)';
+                                    return (
+                                      <span className="font-semibold text-gray-800 truncate max-w-[260px]" title={billCustName}>
+                                        {billCustCode ? `[${billCustCode}] ` : ''}{billCustName}
+                                      </span>
+                                    );
+                                  })()}
                                   <DocumentDate date={b.docuDate} draftDate={b.createdAt} isDraft={b.memberKind === 'DRAFT'} />
                                   <span>{productLines.length || b.lines.length} รายการ</span>
                                   {giveawayLines.length > 0 && (

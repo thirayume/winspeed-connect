@@ -3,6 +3,8 @@ import {fetchGiveawayLoanOptions,fetchGiveawayQuotaLoans,createGiveawayQuotaLoan
   repayGiveawayQuotaLoan,type GiveawayLoanOption,type GiveawayQuotaLoan} from '../../services/api';
 import {useAuthStore} from '../../store/auth-store';
 import {appConfirm,appPrompt} from '../ui/AppAlert';
+import {ThaiNumberInput} from '../ui/ThaiNumberInput';
+import {formatNumber} from '../../utils/number';
 const labels:Record<string,string>={PENDING:'รอผู้ให้ยืมอนุมัติ',APPROVED:'มีโควต้าค้างคืน',REJECTED:'ไม่อนุมัติ',CANCELLED:'ยกเลิก',RETURNED:'คืนครบแล้ว'};
 export function GiveawayQuotaLoansPanel({onChanged,initialYear}:{onChanged?:()=>void;initialYear?:number}){
  const user=useAuthStore(s=>s.user);
@@ -97,14 +99,14 @@ export function GiveawayQuotaLoansPanel({onChanged,initialYear}:{onChanged?:()=>
    <label className="text-sm">ผู้ให้ยืม<select className="block w-full rounded border p-2" value={lender} onChange={e=>setLender(e.target.value)}>
     <option value="">เลือกผู้ให้ยืม</option>{lenders.map(r=><option key={r.Id} value={r.Id}>{r.DisplayName} · {r.Region} · เหลือ {r.RemainingQty}</option>)}
    </select></label>
-   <label className="text-sm">จำนวนที่ขอยืม<input type="number" min="0.01" step="0.01" className="block w-full rounded border p-2" value={quantity} onChange={e=>setQuantity(e.target.value)}/></label>
+   <label className="text-sm">จำนวนที่ขอยืม<ThaiNumberInput decimals="auto" maxDecimals={2} min={0.01} className="block w-full rounded border p-2 text-right tabular-nums" value={quantity} onChange={setQuantity}/></label>
    <label className="text-sm">เหตุผลการยืม<input maxLength={500} className="block w-full rounded border p-2" value={reason} onChange={e=>setReason(e.target.value)}/></label>
    <button onClick={submit} className="rounded bg-[#0C447C] p-2 text-white">ยื่นขอยืมโควต้า</button>
   </fieldset>
   {!loading&&!error&&!items.length&&<p className="text-sm text-gray-500">ไม่มีคำขอที่แสดงได้</p>}
   {items.map(row=><article key={row.id} className="space-y-2 rounded border p-3 text-sm">
    <p className="font-semibold">#{row.id} · {row.borrowerName} ยืมจาก {row.lenderName} · {row.goodName}</p>
-   <p>{labels[row.status]||row.status} · ยืม {row.quantity} · คืนแล้ว {row.returnedQty} · ค้าง {row.status==='APPROVED'?row.outstanding:0} ชิ้น</p>
+   <p>{labels[row.status]||row.status} · ยืม <span className="tabular-nums">{formatNumber(row.quantity, 0)}</span> · คืนแล้ว <span className="tabular-nums">{formatNumber(row.returnedQty, 0)}</span> · ค้าง <span className="tabular-nums">{formatNumber(row.status==='APPROVED'?row.outstanding:0, 0)}</span> ชิ้น</p>
    <p>{row.isOpening?'ยอดยืมยกมาจากก่อนวันเริ่มข้อมูล':row.reason}</p>
    <div className="flex gap-3">
     {row.canDecide&&<><button disabled={busy} onClick={()=>decide(row,'approve')} className="text-green-700 underline">อนุมัติยืม</button>

@@ -23,12 +23,15 @@ import { TripSetupModal, type TripSetupData } from './TripSetupModal';
 import { PaperDocModal } from '../papertrail/PaperDocModal';
 import { SOBookingDocModal } from './SOBookingDocModal';
 import { displayStatus, SO_STATUS_META, soStatusLabel } from '../../constants/soStatus';
+import { isControlTicketPlate, isRealTruckPlate } from '../../utils/plate';
 import { DocStageChip } from './DocStageChip';
 import { QuickShipModal } from './QuickShipModal';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
 import { giveawayPieces } from '../../utils/giveaway';
 import { isDirectEditable103 } from '../../utils/doc103';
+import { formatRebateConfirmError } from '../../utils/rebateBookingErrors';
 import { LoadSequencer, type SequencedLine } from './LoadSequencer';
 
 export function TripSummaryModal({
@@ -231,7 +234,7 @@ export function TripSummaryModal({
   const [savingPickupDate, setSavingPickupDate] = useState(false);
 
   const isControlTicketOrder = (o: SalesOrder) =>
-    Boolean((o as any).isControlTicket || String(o.truckPlate || '').trim() === 'ตั๋วคุม' || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
+    Boolean((o as any).isControlTicket || isControlTicketPlate(o.truckPlate) || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
 
   // Guard Hooks Rule (#310): keep all derived hook inputs and useEffect strictly above early return
   const hasMaePuiInTrip = Boolean(trip?.orders?.some(o =>
@@ -252,6 +255,7 @@ export function TripSummaryModal({
 
   const physicalOrders = trip.orders.filter(o => !isControlTicketOrder(o));
   const controlTicketOrders = trip.orders.filter(isControlTicketOrder);
+  const isControlTicketOnlyTrip = physicalOrders.length === 0 && controlTicketOrders.length > 0;
   const physicalCargoTon = physicalOrders.reduce(
     (s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0),
     0,
@@ -399,9 +403,7 @@ export function TripSummaryModal({
     if (!effectiveTripId || Number(effectiveTripId) <= 0 || (!allEditable103 && !isWarehouseOrElevated)) return;
     setSavingTruckType(true);
     try {
-      const cleanPlate = (!serverPlate || ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(serverPlate.trim()))
-        ? ''
-        : serverPlate.trim();
+      const cleanPlate = isRealTruckPlate(serverPlate) ? String(serverPlate).trim() : '';
       const loadInOrder = isLoadInOrderMode || trip.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0));
       const payload = {
         transRegistration: cleanPlate || null,
@@ -613,7 +615,7 @@ export function TripSummaryModal({
     }
 
     // F-06 UI: Control ticket trips confirm as a trip unit, no truck plate or pickup due date required
-    const isControlTicketTrip = serverPlate === 'ตั๋วคุม' || selectedOrders.every(o => o.truckPlate === 'ตั๋วคุม' || (o as any).noTruckRequired);
+    const isControlTicketTrip = isControlTicketPlate(serverPlate) || selectedOrders.every(o => isControlTicketPlate(o.truckPlate) || (o as any).noTruckRequired);
     let allowMissingPickupDate = false;
 
     if (!isControlTicketTrip) {
@@ -704,9 +706,9 @@ export function TripSummaryModal({
         setLoadSequenceDirty(false);
       }
 
-      const isControlTicketTrip = serverPlate === 'ตั๋วคุม' || selectedOrders.every(o => o.truckPlate === 'ตั๋วคุม' || o.soPrefix === 'AI');
+      const isControlTicketTrip = isControlTicketPlate(serverPlate) || selectedOrders.every(o => isControlTicketPlate(o.truckPlate) || o.soPrefix === 'AI');
       const isNoTruckTrip = !isControlTicketTrip && selectedOrders.every(o => (o as any).noTruckRequired);
-      const targetPlate = isControlTicketTrip ? 'ตั๋วคุม' : (isNoTruckTrip ? null : serverPlate);
+      const targetPlate = isControlTicketTrip ? (isControlTicketPlate(serverPlate) ? String(serverPlate).trim() : 'ตั๋วคุม') : (isNoTruckTrip ? null : serverPlate);
       const targetPickup = (isControlTicketTrip || isNoTruckTrip)
         ? (tripPickupDueDate || bangkokDate())
         : (tripPickupDueDate || null);
@@ -729,7 +731,7 @@ export function TripSummaryModal({
       if (onUpdate) onUpdate();
       onClose();
     } catch (e: any) {
-      appAlert('ยืนยันล้มเหลว: ' + e.message, 'error');
+      appAlert('ยืนยันล้มเหลว: ' + formatRebateConfirmError(e), 'error');
     } finally {
       setBusy(false);
     }
@@ -784,7 +786,7 @@ export function TripSummaryModal({
     setSavingPickupDate(true);
     try {
       const loadInOrder = isLoadInOrderMode || trip!.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0));
-      const cleanPlate = (!serverPlate || ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(serverPlate.trim())) ? null : serverPlate.trim();
+      const cleanPlate = isRealTruckPlate(serverPlate) ? String(serverPlate).trim() : null;
       const res = await updateTrip(Number(effectiveTripId), {
         transRegistration: cleanPlate,
         pickupDueDate: cleanDate || null,
@@ -811,7 +813,7 @@ export function TripSummaryModal({
     if (!trip || savingTruck) return;
     const trimmed = plateRaw.trim();
     if (!trimmed) return;
-    const cleanPlate = ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(trimmed) ? '' : trimmed;
+    const cleanPlate = isRealTruckPlate(trimmed) ? trimmed : '';
     const effectiveTripId = (trip as any)?.tripId || (trip.orders[0] as any)?.tripId;
     const resolvedTypeId = nextTruckTypeId !== undefined ? nextTruckTypeId : (warehouseTruckTypeId || capacityInfo?.truckTypeId || '');
     const loadInOrder = isLoadInOrderMode || trip.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0));
@@ -988,22 +990,22 @@ export function TripSummaryModal({
                 <div className="mt-1 p-3 bg-gray-50/80 rounded-xl border border-gray-200 space-y-2">
                   <div className="text-xs font-bold text-gray-700 flex items-center justify-between">
                     <span>รวมทั้งเที่ยว ({trip.orders.length} บิล):</span>
-                    <span className="text-[#0C447C]">฿{trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.qtyTon * l.pricePerTon), 0), 0).toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+                    <span className="text-[#0C447C] tabular-nums">฿{formatMoney(trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.qtyTon * l.pricePerTon), 0), 0))}</span>
                   </div>
                   <div className="text-[11px] text-gray-500 flex justify-between">
                     <span>น้ำหนักบรรทุกจริง (ไม่รวมตั๋วคุมล่วงหน้า):</span>
-                    <span className="font-semibold text-gray-700">{physicalCargoTon.toFixed(2)} ตัน</span>
+                    <span className="font-semibold text-gray-700 tabular-nums">{formatQty(physicalCargoTon, 2)} ตัน</span>
                   </div>
                   {controlTicketTon > 0 && (
                     <div className="text-[11px] text-purple-700 flex justify-between">
                       <span>ซื้อตั๋วคุมล่วงหน้า (ไม่นับน้ำหนักรถ):</span>
-                      <span className="font-semibold">{controlTicketTon.toFixed(2)} ตัน</span>
+                      <span className="font-semibold tabular-nums">{formatQty(controlTicketTon, 2)} ตัน</span>
                     </div>
                   )}
                   {trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? l.qtyTon : 0), 0), 0) > 0 && (
                     <div className="text-[11px] text-pink-600 flex justify-between">
                       <span>น้ำหนักของแถม:</span>
-                      <span className="font-semibold">{trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? l.qtyTon : 0), 0), 0).toFixed(2)} ตัน</span>
+                      <span className="font-semibold tabular-nums">{formatQty(trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? l.qtyTon : 0), 0), 0), 2)} ตัน</span>
                     </div>
                   )}
 
@@ -1011,11 +1013,11 @@ export function TripSummaryModal({
                     <div className="pt-2 border-t border-gray-200 mt-2">
                       <div className="text-xs font-bold text-emerald-700 flex items-center justify-between">
                         <span>ที่เลือกยืนยัน ({selectedSoIds.size} บิล):</span>
-                        <span>฿{trip.orders.filter(o => o.id != null && selectedSoIds.has(o.id)).reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.qtyTon * l.pricePerTon), 0), 0).toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+                        <span className="tabular-nums">฿{formatMoney(trip.orders.filter(o => o.id != null && selectedSoIds.has(o.id)).reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.qtyTon * l.pricePerTon), 0), 0))}</span>
                       </div>
                       <div className="text-[11px] text-emerald-600 flex justify-between">
                         <span>น้ำหนักบรรทุกจริงที่เลือก:</span>
-                        <span className="font-semibold">{trip.orders.filter(o => o.id != null && selectedSoIds.has(o.id) && !isControlTicketOrder(o)).reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0), 0).toFixed(2)} ตัน</span>
+                        <span className="font-semibold tabular-nums">{formatQty(trip.orders.filter(o => o.id != null && selectedSoIds.has(o.id) && !isControlTicketOrder(o)).reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0), 0), 2)} ตัน</span>
                       </div>
                     </div>
                   )}
@@ -1274,7 +1276,7 @@ export function TripSummaryModal({
                         <button
                           disabled={busy}
                           onClick={async () => {
-                            if (!await appConfirm(`เริ่มรับสินค้า / ออก 104 ทั้ง ${pickingCandidates.length} บิลในทริปใช่หรือไม่?`)) return;
+                            if (!await appConfirm(`เริ่มรับสินค้าทั้ง ${pickingCandidates.length} บิลในทริปใช่หรือไม่?`)) return;
                             setBusy(true);
                             try {
                               await Promise.all(pickingCandidates.map(o => moveToPicking(o.id!)));
@@ -1288,7 +1290,7 @@ export function TripSummaryModal({
                           className="w-full py-2.5 sm:py-3 rounded-xl text-white text-sm sm:text-base font-bold shadow-sm disabled:opacity-50 flex items-center justify-center gap-2 transition-colors"
                           style={{ background: '#F59E0B' }}
                         >
-                          <Package size={18} /> เริ่มรับสินค้า / ออก 104 ({pickingCandidates.length} บิล)
+                          <Package size={18} /> เริ่มรับสินค้า ({pickingCandidates.length} บิล)
                         </button>
                       )}
                       {loadingCandidates.length > 0 && ['WAREHOUSE', 'ADMIN', 'C_LEVEL'].includes(String(currentUser?.role || '')) && (
@@ -1381,6 +1383,27 @@ export function TripSummaryModal({
           <div className="flex-1 overflow-y-auto p-3 sm:p-5 bg-[#F1EFE8] space-y-4">
             
             {/* Unified Compact Load Plan, Item Summary & Warehouse Acknowledgement Section (SO-07) */}
+            {isControlTicketOnlyTrip ? (
+              <section className="bg-purple-50/70 p-3 sm:p-4 rounded-2xl border border-purple-200 shadow-sm space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FileText size={18} className="text-purple-700 shrink-0" />
+                    <h3 className="font-bold text-purple-900 text-sm sm:text-base">
+                      ทริปตั๋วคุม (ไม่ใช้รถบรรทุก)
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
+                    ตั๋วคุม {controlTicketTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน
+                  </span>
+                </div>
+                <p className="text-xs text-purple-900">
+                  ทริปนี้มีเฉพาะรายการตั๋วคุม ไม่ต้องระบุทะเบียนรถ ชนิดรถ วันนัดรับ หรือแผนการจัดของขึ้นรถ
+                </p>
+                <p className="text-[11px] text-purple-700">
+                  กดปุ่ม &quot;ยืนยัน&quot; ด้านซ้าย เพื่อออกใบสั่งจอง (103), อนุมัติ AI, ใบสั่งขาย (104), ตั๋วปุ๋ย และตั้งลูกหนี้ (202) อัตโนมัติ (จากนั้น Post Invoice 107 เมื่อมีการตัดตั๋วขนสินค้า 116)
+                </p>
+              </section>
+            ) : (
             <section className="bg-white p-3 sm:p-4 rounded-2xl border border-gray-200 shadow-sm space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-2">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -1622,25 +1645,25 @@ export function TripSummaryModal({
                               )}
                             </div>
                           </td>
-                          <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap">
-                            {row.split?.masterQty != null ? Number(row.split.masterQty).toFixed(2) : '-'}
+                          <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap tabular-nums">
+                            {row.split?.masterQty != null ? formatQty(row.split.masterQty, 2) : '-'}
                           </td>
-                          <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap">
-                            {row.split?.childQty != null ? Number(row.split.childQty).toFixed(2) : '-'}
+                          <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap tabular-nums">
+                            {row.split?.childQty != null ? formatQty(row.split.childQty, 2) : '-'}
                           </td>
                           <td className="py-1.5 px-2 text-right whitespace-nowrap">
                             {row.isGiveaway ? (
-                              <span className="font-mono font-bold text-amber-700">
-                                {Number(row.qtyPiece || row.qtyBag || 0).toLocaleString()} ชิ้น
+                              <span className="font-mono font-bold text-amber-700 tabular-nums">
+                                {formatNumber(row.qtyPiece || row.qtyBag || 0, 0)} ชิ้น
                               </span>
                             ) : (
                               <div className="inline-flex items-baseline gap-1.5">
-                                <span className="font-mono font-bold text-[#0C447C]">
-                                  {Number(row.qtyTon || 0).toFixed(2)}
+                                <span className="font-mono font-bold text-[#0C447C] tabular-nums">
+                                  {formatQty(row.qtyTon || 0, 2)}
                                 </span>
                                 {row.qtyBag > 0 && (
-                                  <span className="text-[10px] text-gray-500 font-medium">
-                                    ({Number(row.qtyBag).toLocaleString()} กระสอบ)
+                                  <span className="text-[10px] text-gray-500 font-medium tabular-nums">
+                                    ({formatNumber(row.qtyBag, 0)} กระสอบ)
                                   </span>
                                 )}
                               </div>
@@ -1698,6 +1721,7 @@ export function TripSummaryModal({
                 )}
               </div>
             </section>
+            )}
 
             {/* Individual Bills */}
             <section>
@@ -1719,10 +1743,10 @@ export function TripSummaryModal({
                   const totalNetPayable = totalGrossAmt;
                   
                   return (
-                    <div key={order.id} className={`border rounded-xl shadow-sm flex flex-col ${order.truckPlate === 'ตั๋วคุม' ? 'border-purple-200 bg-purple-50' : 'border-gray-200 bg-white'}`}>
+                    <div key={order.id} className={`border rounded-xl shadow-sm flex flex-col ${isControlTicketPlate(order.truckPlate) ? 'border-purple-200 bg-purple-50' : 'border-gray-200 bg-white'}`}>
                       <div className="p-3 sm:p-4 relative flex flex-col flex-1">
                         <div className="flex justify-between items-start mb-2">
-                          <div className={`font-bold text-sm font-mono flex items-center gap-1.5 ${order.truckPlate === 'ตั๋วคุม' ? 'text-purple-800' : 'text-[#0C447C]'}`}>
+                          <div className={`font-bold text-sm font-mono flex items-center gap-1.5 ${isControlTicketPlate(order.truckPlate) ? 'text-purple-800' : 'text-[#0C447C]'}`}>
                             {order.status === 'DRAFT' && !isQuoteLocked && (
                               <input
                                 type="checkbox"
@@ -1740,12 +1764,12 @@ export function TripSummaryModal({
                             )}
                             <FileText size={16} />
                             <span>{order.wfRef || (order as any).docuNo || (order as any).importedDocuNo || `#${order.id}`}<DocumentDate date={order.docuDate} draftDate={order.createdAt} isDraft={order.docuType === 0}/></span>
-                            {order.truckPlate === 'ตั๋วคุม' && <span className="text-[10px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">ตั๋วคุม</span>}
+                            {isControlTicketPlate(order.truckPlate) && <span className="text-[10px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">{order.truckPlate || 'ตั๋วคุม'}</span>}
                             {pendingReq && <ShieldAlert size={14} className="text-red-500" />}
                           </div>
                           <div className="flex flex-col items-end gap-1">
                             <div className="flex items-center gap-1.5">
-                              {order.custId && order.truckPlate !== 'ตั๋วคุม' && order.status !== 'CANCELLED' && (
+                              {order.custId && !isControlTicketPlate(order.truckPlate) && order.status !== 'CANCELLED' && (
                                 <button
                                   type="button"
                                   data-testid={`btn-bill-truck-picker-${order.id}`}
@@ -1810,10 +1834,10 @@ export function TripSummaryModal({
                           </div>
                           <div className="flex items-baseline gap-1">
                             <span className="text-[10px] text-gray-500">มูลค่า:</span>
-                            <span className="text-xs font-bold text-blue-700">฿{totalGrossAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+                            <span className="text-xs font-bold text-blue-700 tabular-nums">฿{formatMoney(totalGrossAmt)}</span>
                             {totalNetAmt > 0 && totalNetAmt !== totalGrossAmt && (
-                              <span className="text-[10px] text-gray-500 font-normal ml-0.5">
-                                (สุทธิ ฿{totalNetAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })})
+                              <span className="text-[10px] text-gray-500 font-normal ml-0.5 tabular-nums">
+                                (สุทธิ ฿{formatMoney(totalNetAmt)})
                               </span>
                             )}
                           </div>

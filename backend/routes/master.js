@@ -22,6 +22,7 @@ const { customerPredicate, customerVisible } = require('../services/secondary-cu
 const { withActorScope } = require('../services/secondary-read-scope');
 const { currentActorId, hasColumn } = require('../services/request-context');
 const { logChangeEvent } = require('../services/policy-contract');
+const { notControlTicketPlateSql } = require('../services/plate-utils');
 
 async function masterReadScopes(user) {
   const effective = await getVisibleScope(user);
@@ -2096,8 +2097,8 @@ router.get('/invoices', async (req, res) => {
 //   103 booking   open while no sales order has taken it (DocuStatus Y means a 104 carries it: 7,762 of 7,762 had
 //                 one) and while the scale has not weighed its truck out (dbo.WGHD Status 3, as the stock view does).
 //                 The quantity is the booking's remaining quantity (SODT.RemaQty).
-//   104 order     open while any fertilizer ticket still has quantity left (WFCoupon.RemaQty); the quantity is what
-//                 the tickets still hold for that product. An order without tickets keeps its ordered quantity.
+//   104 order     exclude control-ticket orders backed by WFCoupon (tracked on Voucher / Control Ticket pages,
+//                 not delivery aging), closed 104s (DocuStatus Y), and orders weighed out by the scale (WGHD Status 3).
 // A missing truck plate is normal in WinSpeed and plays no part. Bills are no longer de-duplicated by document
 // number: the 103 and 104 counters overlap, and that hid about 360 open bookings behind unrelated orders.
 const AGING_OPEN_EPSILON = 0.00005;
@@ -2115,11 +2116,14 @@ const agingBaseConditions = [
   `hd.DocuType IN (103, 104)`,
   `ISNULL(hd.DocuStatus, '') <> 'C'`,
   `ISNULL(hd.clearflag, 'N') <> 'Y'`,
-  `ISNULL(NULLIF(LTRIM(RTRIM(hd.TransRegistration)), ''), '') <> N'ตั๋วคุม'`,
+  notControlTicketPlateSql('hd.TransRegistration'),
   `NOT (hd.DocuType = 103 AND RTRIM(ISNULL(hd.DocuStatus, '')) = 'Y')`,
   `NOT (hd.DocuType = 103 AND EXISTS (SELECT 1 FROM dbo.WGHD wg WITH (NOLOCK)
      WHERE wg.SPID = hd.SOID AND wg.WGType = 'SO' AND RTRIM(wg.Status) = '3'))`,
-  `(hd.DocuType <> 104 OR tb.DocuID IS NULL OR tb.RemaQty > ${AGING_OPEN_EPSILON})`,
+  `NOT (hd.DocuType = 104 AND tb.DocuID IS NOT NULL)`,
+  `NOT (hd.DocuType = 104 AND RTRIM(ISNULL(hd.DocuStatus, '')) = 'Y')`,
+  `NOT (hd.DocuType = 104 AND EXISTS (SELECT 1 FROM dbo.WGHD wg WITH (NOLOCK)
+     WHERE wg.SPID = hd.SOID AND wg.WGType = 'SO' AND RTRIM(wg.Status) = '3'))`,
 ];
 const agingStatusSql = `CASE
     WHEN ext.WeighOutWeight IS NOT NULL THEN 'SHIPPED'
@@ -2144,22 +2148,24 @@ const agingItemsCte = (where) => `
            hd.DocuNo AS WfRef,
            CAST(hd.SOID AS VARCHAR(50)) AS SoId,
            CONVERT(VARCHAR(10), hd.DocuDate, 120) AS CreatedAt,
+           CONVERT(VARCHAR(10), st.PickupDueDate, 120) AS PickupDueDate,
            NULLIF(LTRIM(RTRIM(hd.TransRegistration)), '') AS TruckPlate
     FROM dbo.SOHD hd WITH (NOLOCK)
     JOIN dbo.SODT dt WITH (NOLOCK) ON dt.SOID = hd.SOID
     LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
+    LEFT JOIN wf.SalesTrip st WITH (NOLOCK) ON st.TripId = ext.TripId
     -- HASH: WFCoupon has no index on DocuID; a nested loop scans it once per line (9 s on UAT, 0.5 s hashed).
     LEFT HASH JOIN TicketBill tb ON tb.DocuID = hd.SOID
     LEFT HASH JOIN TicketLeft tl ON tl.DocuID = hd.SOID AND tl.GoodID = dt.GoodID
     WHERE ${[...agingBaseConditions, where].join(' AND ')}
     GROUP BY hd.CustName, dt.GoodID, hd.DocuDate, hd.DocuType, hd.PkgStatus, ext.IsLoaded, ext.WeighOutWeight,
-             hd.DocuNo, hd.SOID, hd.TransRegistration, tb.DocuID
+             hd.DocuNo, hd.SOID, hd.TransRegistration, tb.DocuID, st.PickupDueDate
   ),
   OpenItems AS (
     SELECT * FROM RawItems WHERE QtyTon > ${AGING_OPEN_EPSILON}
   )`;
 
-// GET /api/master/aging — dashboard: the 200 oldest open lines from the last 180 days
+// GET /api/master/aging — dashboard: the 200 oldest open lines from the last 180 days (shows yellow >30d & red >45d overdue)
 const { createReadCache, scopedReadKey } = require('../services/read-cache');
 const agingCache = createReadCache();
 const AGING_TTL = 5 * 60 * 1000;
@@ -2183,7 +2189,7 @@ router.get('/aging', async (req, res) => {
     ].join(' AND ');
     const result = await wq(`
       WITH ${agingItemsCte(where)}
-      SELECT TOP 200 CustName, GoodCode, GoodName, QtyTon, DaysOpen, Status, WfRef, SoId, CreatedAt,
+      SELECT TOP 200 CustName, GoodCode, GoodName, QtyTon, DaysOpen, Status, WfRef, SoId, CreatedAt, PickupDueDate,
              ISNULL(TruckPlate, 'ไม่ระบุรถ') AS TruckPlate
       FROM OpenItems
       ORDER BY DaysOpen DESC, SoId ASC, GoodCode ASC
@@ -2210,7 +2216,7 @@ router.get('/aging/search', async (req, res) => {
     const pageSize = isExport ? 5000 : Math.min(200, Math.max(10, parseInt(req.query.pageSize) || 50));
     const q        = (req.query.q || '').trim();
     const isAllDates = req.query.all === '1' || req.query.allDates === '1';
-    const dateFrom = req.query.dateFrom || (isAllDates ? '2000-01-01' : new Date(Date.now() - 180 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]);
+    const dateFrom = req.query.dateFrom || (isAllDates ? '2000-01-01' : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]);
     const dateTo   = req.query.dateTo || null;
     const minDays  = parseInt(req.query.minDays) || 0;
     const statusRaw = (req.query.status || '').trim();
@@ -2255,7 +2261,7 @@ router.get('/aging/search', async (req, res) => {
         SELECT *, ROW_NUMBER() OVER (ORDER BY DaysOpen DESC, SoId DESC, GoodCode DESC) AS RowNum
         FROM OpenItems
       )
-      SELECT CustName, GoodCode, GoodName, QtyTon, DaysOpen, Status, WfRef, SoId, CreatedAt,
+      SELECT CustName, GoodCode, GoodName, QtyTon, DaysOpen, Status, WfRef, SoId, CreatedAt, PickupDueDate,
              ISNULL(TruckPlate, 'ไม่ระบุรถ') AS TruckPlate
       FROM NumberedItems
       WHERE RowNum > @offset AND RowNum <= (@offset + @pageSize)

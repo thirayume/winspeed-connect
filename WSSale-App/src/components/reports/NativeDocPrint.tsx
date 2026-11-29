@@ -331,7 +331,7 @@ export function NativeDocPrint({ type, docuNo, onClose }: { type: NativeDocType;
           <span className="font-medium">{TITLES[type]} · {docuNo}</span>
           {printLog && printLog.count > 0 && (
             <span className="text-xs text-gray-500">
-              พิมพ์จาก Sale-App แล้ว {printLog.count} ครั้ง · ล่าสุด {shortDate(printLog.lastAt)} {printLog.lastAt?.slice(11, 16)}
+              พิมพ์จาก Sale-App แล้ว {printLog.count} ครั้ง · ล่าสุด {formatThaiDate(printLog.lastAt, true)}
             </span>
           )}
           {logFailed && <span className="text-xs text-amber-700">บันทึกประวัติการพิมพ์ไม่สำเร็จ</span>}

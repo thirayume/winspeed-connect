@@ -585,14 +585,14 @@ export const searchAgingOrders = (params: {
 export const fetchSalesOrders = (params?: {
   sortBy?:'docuDate'|'docuNo'|'docuType'|'status'|'deliveryDate';sortDirection?:'asc'|'desc';
   status?: string; custId?: string; search?: string; dateFrom?: string; dateTo?: string;
-  plateFilter?: 'assigned' | 'unassigned' | 'all'; includePlateCounts?: 1;
+  plateFilter?: 'assigned' | 'unassigned' | 'ticket' | 'all'; includePlateCounts?: 1; hideHandedOff?: 1;
   page?: number; limit?: number; silent?: boolean;
 }) => {
   const { silent, ...queryParams } = params || {};
   const qs = new URLSearchParams(
     Object.fromEntries(Object.entries(queryParams).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]))
   ).toString();
-  return req<PaginatedResult<SalesOrder> & { plateCounts?: { assigned: number; unassigned: number } }>(`/so${qs ? `?${qs}` : ''}`, { silent });
+  return req<PaginatedResult<SalesOrder> & { plateCounts?: { assigned: number; unassigned: number; ticket: number } }>(`/so${qs ? `?${qs}` : ''}`, { silent });
 };
 
 export const fetchSalesOrder = (id: number | string) => req<SalesOrder>(`/so/${id}`);
@@ -1623,10 +1623,43 @@ export const deletePolicy = (id: number) => req<{ ok: boolean }>(`/policy/${id}`
 
 // ── Price Book (FR-023) ───────────────────────────────────────
 export interface PriceBook {
-  Id: number; Name: string; EffectiveMonth: string; Status: 'DRAFT' | 'APPROVED' | 'ACTIVE' | 'ARCHIVED';
+  Id: number; Name: string; EffectiveMonth: string;
+  Status: 'DRAFT' | 'PENDING_APPROVAL' | 'APPROVED' | 'ACTIVE' | 'ARCHIVED' | 'WINSPEED_HISTORY';
   EffectiveFrom?: string | null; EffectiveTo?: string | null;
   SourceSetPriceIds?: string | null; WinSpeedSyncAt?: string | null; LastSyncedByName?: string | null;
-  Note?: string; LineCount?: number; CreatedByName?: string; ApprovedByName?: string; ActivatedByName?: string; CreatedAt?: string;
+  Note?: string; LineCount?: number;
+  CreatedByName?: string; SubmittedByName?: string | null; ApprovedByName?: string; ActivatedByName?: string;
+  CreatedAt?: string; SubmittedAt?: string | null; ApprovedAt?: string | null; ActivatedAt?: string | null;
+  IsCurrentActive?: boolean; ReadOnly?: boolean; Source?: string; HistoryKey?: string; DocuNos?: string[];
+}
+export interface PricingGovernanceHolder {
+  id: number;
+  username: string;
+  displayName: string;
+  role?: string | null;
+  positionCode?: string | null;
+  positionName?: string | null;
+}
+export interface PricingGovernanceResponse {
+  authority: {
+    canMake: boolean;
+    canApprove: boolean;
+    isAdmin: boolean;
+    makerReason?: string | null;
+    approverReason?: string | null;
+  };
+  config: {
+    makerPositionCode: string;
+    makerPositionName: string;
+    makerHolders: PricingGovernanceHolder[];
+    makerAssistantUserId: number | null;
+    makerAssistant: PricingGovernanceHolder | null;
+    approverPositionCode: string;
+    approverPositionName: string;
+    approverHolders: PricingGovernanceHolder[];
+    approverAssistantUserId: number | null;
+    approverAssistant: PricingGovernanceHolder | null;
+  };
 }
 export interface PriceBookLine {
   Id?: number; GoodId: string; GoodCode?: string | null; GoodName?: string; GoodGroupId?: number | null; GoodGroupName?: string | null;
@@ -1645,7 +1678,13 @@ export interface EffectivePriceRow {
   StandardPrice: number | null; SpecialPrice: number | null; EffectivePrice: number | null; Sellable: 0 | 1;
 }
 
-export const fetchPriceBooks = () => req<PriceBook[]>('/pricebook');
+export const fetchPricingGovernance = () => req<PricingGovernanceResponse>('/pricebook/governance');
+export const fetchPriceBooks = (opts?: { includeWinSpeedHistory?: boolean }) =>
+  req<PriceBook[]>(`/pricebook${opts?.includeWinSpeedHistory ? '?includeWinSpeedHistory=1' : ''}`);
+export const fetchWinSpeedPricePeriod = (setPriceIds: string) =>
+  req<PriceBook & { lines: PriceBookLine[]; audit: PriceBookAuditRow[] }>(
+    `/pricebook/winspeed-period?setPriceIds=${encodeURIComponent(setPriceIds)}`
+  );
 export const fetchPriceBook = (id: number) => req<PriceBook & { lines: PriceBookLine[]; audit: PriceBookAuditRow[] }>(`/pricebook/${id}`);
 export const createPriceBook = (b: {
   name: string;
@@ -1687,8 +1726,18 @@ export const syncPriceBookToWinSpeed = (bookId: number) =>
   req<{ ok: boolean; synced: boolean; upserted: number; removed: number; setIds: number[] }>(`/pricebook/${bookId}/sync-to-winspeed`, {
     method: 'POST',
   });
-export const priceBookAction = (id: number, action: 'approve' | 'activate' | 'archive', note?: string) =>
-  req<{ ok: boolean; status: string; winSpeedSynced?: boolean }>(`/pricebook/${id}/${action}`, { method: 'POST', body: JSON.stringify({ note }) });
+export const priceBookAction = (
+  id: number,
+  action: 'submit' | 'reject' | 'approve' | 'activate' | 'archive',
+  note?: string,
+) =>
+  req<{
+    ok: boolean;
+    status: string;
+    winSpeedSynced?: boolean;
+    docuNo?: string | null;
+    adjustedPreviousBooks?: Array<{ id: number; name: string; previousEnd: string; newEnd: string }>;
+  }>(`/pricebook/${id}/${action}`, { method: 'POST', body: JSON.stringify({ note }) });
 export const fetchPriceBookSpecial = (id: number) => req<PriceBookSpecialPrice[]>(`/pricebook/${id}/special`);
 export const requestPriceBookSpecial = (id: number, data: { custId: string; custName?: string; goodId?: string; goodName?: string; requestedPrice?: number; note?: string }) =>
   req<{ id: number }>(`/pricebook/${id}/special`, { method: 'POST', body: JSON.stringify(data) });
@@ -1703,11 +1752,13 @@ export const fetchEffectivePrices = (priceBookId: number, custId?: string) =>
 
 // ── Cost Book (Confidential Costlist) ─────────────────────────
 export interface CostBook {
-  Id: number; Name: string; EffectiveMonth: string; Status: 'DRAFT' | 'APPROVED' | 'ACTIVE' | 'ARCHIVED';
+  Id: number; Name: string; EffectiveMonth: string;
+  Status: 'DRAFT' | 'PENDING_APPROVAL' | 'APPROVED' | 'ACTIVE' | 'ARCHIVED';
   EffectiveFrom?: string | null; EffectiveTo?: string | null;
   Note?: string | null; LineCount?: number; PricedCount?: number;
-  CreatedByName?: string | null; ApprovedByName?: string | null; ActivatedByName?: string | null;
-  CreatedAt?: string; ApprovedAt?: string | null; ActivatedAt?: string | null; UpdatedAt?: string | null;
+  CreatedByName?: string | null; SubmittedByName?: string | null; ApprovedByName?: string | null; ActivatedByName?: string | null;
+  CreatedAt?: string; SubmittedAt?: string | null; ApprovedAt?: string | null; ActivatedAt?: string | null; UpdatedAt?: string | null;
+  IsCurrentActive?: boolean;
 }
 export interface CostBookLine {
   Id?: number; CostBookId?: number; GoodId: string; GoodCode?: string | null; GoodName?: string;
@@ -1739,7 +1790,7 @@ export const updateCostBookLine = (bookId: number, lineId: number, payload: { co
   req<{ ok: boolean; costPrice: number | null }>(`/costbook/${bookId}/lines/${lineId}`, { method: 'PATCH', body: JSON.stringify(payload) });
 export const upsertCostBookItem = (bookId: number, payload: { goodId: string; goodCode?: string | null; goodName?: string; unit?: string; costPrice: number | null; note?: string | null }) =>
   req<{ ok: boolean }>(`/costbook/${bookId}/lines/item`, { method: 'POST', body: JSON.stringify(payload) });
-export const costBookAction = (id: number, action: 'approve' | 'activate' | 'archive', note?: string) =>
+export const costBookAction = (id: number, action: 'submit' | 'reject' | 'approve' | 'activate' | 'archive', note?: string) =>
   req<{ ok: boolean; status: string }>(`/costbook/${id}/${action}`, { method: 'POST', body: JSON.stringify({ note }) });
 
 // ── WinSpeed Pricelist sets (dbo.EMSetPriceHD / DT) ────────────
@@ -2280,7 +2331,15 @@ export const fetchAdminReportAudit = (limit = 100) =>
 
 
 // ── Paper Trail ───────────────────────────────────────────────
-export const fetchPaperBoard = () => req<PaperBoard>('/papertrail/board');
+export const fetchPaperBoard = (params?: { pickupFrom?: string; pickupTo?: string; docDateFrom?: string; fresh?: boolean }) => {
+  const q = new URLSearchParams();
+  if (params?.pickupFrom) q.set('pickupFrom', params.pickupFrom);
+  if (params?.pickupTo) q.set('pickupTo', params.pickupTo);
+  if (params?.docDateFrom) q.set('docDateFrom', params.docDateFrom);
+  if (params?.fresh) q.set('fresh', '1');
+  const qs = q.toString();
+  return req<PaperBoard>(`/papertrail/board${qs ? `?${qs}` : ''}`);
+};
 
 // Paper Trail v2 — เอกสาร 4 สี + QR + scan
 export const fetchPaperDocument = (soId: string | number) =>
@@ -2604,6 +2663,9 @@ export type TripPendingRequest = {
 export type TripBooking = {
   memberKind: 'DRAFT' | 'CONFIRMED';
   memberId: string;
+  custId?: string | null;
+  custCode?: string | null;
+  custName?: string | null;
   docuNo: string | null;
   docuDate: string | null;
   docuType: number | null;
@@ -2738,12 +2800,13 @@ export const fetchIncident = (id: number) => req<IncidentDetail>(`/incidents/${i
 export const ackIncident = (id: number, note: string) =>
   req<{ id: number; status: string }>(`/incidents/${id}/ack`, { method: 'PATCH', body: JSON.stringify({ note }) });
 
-export const fetchTripBoard = (params?: { status?: string; search?: string; dateFrom?: string; dateTo?: string; includeStandalone103?: boolean; warehouseQueue?: boolean }) => {
+export const fetchTripBoard = (params?: { status?: string; search?: string; dateFrom?: string; dateTo?: string; docDateFrom?: string; includeStandalone103?: boolean; warehouseQueue?: boolean }) => {
   const q = new URLSearchParams();
   if (params?.status) q.set('status', params.status);
   if (params?.search) q.set('search', params.search);
   if (params?.dateFrom) q.set('dateFrom', params.dateFrom);
   if (params?.dateTo) q.set('dateTo', params.dateTo);
+  if (params?.docDateFrom) q.set('docDateFrom', params.docDateFrom);
   if (params?.includeStandalone103) q.set('includeStandalone103', '1');
   if (params?.warehouseQueue) q.set('warehouseQueue', '1');
   const qs = q.toString();

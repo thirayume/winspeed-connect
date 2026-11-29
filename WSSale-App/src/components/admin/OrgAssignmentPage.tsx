@@ -18,6 +18,7 @@ import {
 import { listUsers, listOrgPositions, updateUser, fetchOrgHints,
          type OrgPosition, type OrgHintUser } from '../../services/api';
 import type { AdminUser } from '../../types';
+import { bangkokDate, formatThaiDate } from '../../utils/date';
 
 const NAVY = '#0C447C';
 const UNASSIGNED = '__none__';
@@ -128,7 +129,7 @@ export function OrgAssignmentPage() {
     // BOM นำหน้าเพื่อให้ Excel อ่านภาษาไทยถูก
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' }));
-    a.download = `ผังตำแหน่ง-ผู้ใช้-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `ผังตำแหน่ง-ผู้ใช้-${formatThaiDate(bangkokDate()).replace(/\//g, '-')}.csv`;
     a.click();
     URL.revokeObjectURL(a.href);
   }

@@ -98,6 +98,9 @@ function evaluateTicketExpiry(expiryDate, asOfDate = null, alertDays = 7, strict
   const todayStr = getBangkokDateString(asOfDate || new Date());
   const daysRemaining = diffBangkokCalendarDays(normExpiry, todayStr);
 
+  const { formatThaiBeDate } = require('./thai-format');
+  const normExpiryBe = formatThaiBeDate(normExpiry, false) || normExpiry;
+
   if (daysRemaining < 0) {
     // Owner policy 17 Nov 2026: an expired ticket may still be used; the use is warned and recorded as an incident.
     return {
@@ -109,7 +112,7 @@ function evaluateTicketExpiry(expiryDate, asOfDate = null, alertDays = 7, strict
       blocked: false,
       strictOverride: Boolean(strictOverride),
       label: 'หมดอายุแล้ว',
-      warning: `ตั๋วคุมหมดอายุแล้วเมื่อ ${normExpiry} — ใช้ได้ตามนโยบาย แต่ระบบบันทึกเป็นเหตุการณ์ผิดปกติ`,
+      warning: `ตั๋วคุมหมดอายุแล้วเมื่อ ${normExpiryBe} — ใช้ได้ตามนโยบาย แต่ระบบบันทึกเป็นเหตุการณ์ผิดปกติ`,
       error: null,
       provenance: 'EXPLICIT_EXPIRED',
     };
@@ -126,8 +129,8 @@ function evaluateTicketExpiry(expiryDate, asOfDate = null, alertDays = 7, strict
       blocked: false,
       label: isToday ? 'หมดอายุวันนี้' : `ใกล้หมดอายุ (อีก ${daysRemaining} วัน)`,
       warning: isToday
-        ? `ตั๋วคุมจะหมดอายุวันนี้ (${normExpiry})`
-        : `ตั๋วคุมกำลังจะหมดอายุในอีก ${daysRemaining} วัน (${normExpiry})`,
+        ? `ตั๋วคุมจะหมดอายุวันนี้ (${normExpiryBe})`
+        : `ตั๋วคุมกำลังจะหมดอายุในอีก ${daysRemaining} วัน (${normExpiryBe})`,
       provenance: 'EXPLICIT_NEAR_EXPIRY',
     };
   }
@@ -263,12 +266,15 @@ function evaluateTicketEligibility({
   }
 
   // 3. Expiry checks (avail > 0)
+  const { formatThaiBeDate } = require('./thai-format');
   const isExpired = expiryEval?.status === 'EXPIRED';
   if (isExpired) {
+    const expBe = formatThaiBeDate(expiryEval.expiryDate, false) || expiryEval.expiryDate;
     // Owner policy 17 Nov 2026: usable, with a warning; the caller records the incident.
-    warnings.push(`ตั๋วคุมหมดอายุแล้วเมื่อ ${expiryEval.expiryDate} — ใช้ได้ตามนโยบาย แต่ระบบบันทึกเป็นเหตุการณ์ผิดปกติ`);
+    warnings.push(`ตั๋วคุมหมดอายุแล้วเมื่อ ${expBe} — ใช้ได้ตามนโยบาย แต่ระบบบันทึกเป็นเหตุการณ์ผิดปกติ`);
   } else if (expiryEval?.status === 'NEAR_EXPIRY') {
-    warnings.push(`ตั๋วคุมใกล้หมดอายุในอีก ${expiryEval.daysRemaining} วัน (${expiryEval.expiryDate})`);
+    const expBe = formatThaiBeDate(expiryEval.expiryDate, false) || expiryEval.expiryDate;
+    warnings.push(`ตั๋วคุมใกล้หมดอายุในอีก ${expiryEval.daysRemaining} วัน (${expBe})`);
   }
 
   return {

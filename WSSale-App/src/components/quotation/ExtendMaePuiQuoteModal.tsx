@@ -8,6 +8,8 @@ import {
 } from '../../services/api';
 import type { Quotation } from '../../types';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { formatMoney, formatQty } from '../../utils/number';
 import { formatThaiShortDate, getLocalDateStr, MAE_PUI_GOOD_GROUP_ID } from '../../utils/quotation-policy';
 
 interface Props {
@@ -296,10 +298,10 @@ export function ExtendMaePuiQuoteModal({ quote, onClose, onDone }: Props) {
                               </div>
                             </td>
                             <td className="px-3 py-2.5 text-right font-mono font-semibold text-gray-700">
-                              {Number(l.QtyTon || 0).toLocaleString('th-TH', { maximumFractionDigits: 3 })}
+                              {formatQty(l.QtyTon || 0, 3)}
                             </td>
                             <td className="px-3 py-2.5 text-right font-mono text-gray-500">
-                              {l.IsGiveaway ? '-' : `฿${Number(l.PricePerTon || 0).toLocaleString('th-TH', { maximumFractionDigits: 2 })}`}
+                              {l.IsGiveaway ? '-' : `฿${formatMoney(l.PricePerTon || 0)}`}
                             </td>
                             <td className="px-3 py-2.5 text-right font-mono">
                               {l.IsGiveaway ? (
@@ -307,11 +309,11 @@ export function ExtendMaePuiQuoteModal({ quote, onClose, onDone }: Props) {
                               ) : announced != null ? (
                                 <div className="space-y-0.5">
                                   <div className="font-bold text-[#0C447C]">
-                                    ฿{announced.toLocaleString('th-TH', { maximumFractionDigits: 2 })}
+                                    ฿{formatMoney(announced)}
                                   </div>
                                   {diffVsAnnounced !== null && diffVsAnnounced !== 0 && (
                                     <div className={`text-[10px] font-bold ${diffVsAnnounced < 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                                      {diffVsAnnounced > 0 ? `+${diffVsAnnounced.toLocaleString()}` : diffVsAnnounced.toLocaleString()} จากราคากลาง
+                                      {diffVsAnnounced > 0 ? `+${formatMoney(diffVsAnnounced)}` : formatMoney(diffVsAnnounced)} จากราคากลาง
                                     </div>
                                   )}
                                 </div>
@@ -323,13 +325,13 @@ export function ExtendMaePuiQuoteModal({ quote, onClose, onDone }: Props) {
                               {l.IsGiveaway ? (
                                 <span className="text-gray-400">0</span>
                               ) : (
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="any"
+                                <ThaiNumberInput
+                                  decimals="auto"
+                                  maxDecimals={2}
+                                  min={0}
                                   value={editedPrices[key] ?? ''}
-                                  onChange={e => setEditedPrices(prev => ({ ...prev, [key]: e.target.value }))}
-                                  className="w-full text-right px-2.5 py-1.5 rounded-lg border border-gray-300 font-mono font-bold text-gray-900 focus:border-[#0C447C] focus:ring-1 focus:ring-[#0C447C] outline-none"
+                                  onChange={val => setEditedPrices(prev => ({ ...prev, [key]: val }))}
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-gray-300 font-mono font-bold text-gray-900 focus:border-[#0C447C] focus:ring-1 focus:ring-[#0C447C] outline-none"
                                 />
                               )}
                             </td>
@@ -344,18 +346,18 @@ export function ExtendMaePuiQuoteModal({ quote, onClose, onDone }: Props) {
                 <div className="flex flex-wrap items-center justify-between gap-2 bg-gray-50 border border-gray-200 rounded-xl px-4 py-2.5 text-xs">
                   <div className="text-gray-600">
                     ยอดรวมเดิม:{' '}
-                    <span className="font-bold text-gray-800">
-                      ฿{oldTotal.toLocaleString('th-TH', { maximumFractionDigits: 2 })}
+                    <span className="font-bold text-gray-800 tabular-nums">
+                      ฿{formatMoney(oldTotal)}
                     </span>
                   </div>
                   <div className="text-gray-800">
                     ยอดรวมหลังทบทวน:{' '}
-                    <span className="font-bold text-sm text-[#0C447C]">
-                      ฿{newTotal.toLocaleString('th-TH', { maximumFractionDigits: 2 })}
+                    <span className="font-bold text-sm text-[#0C447C] tabular-nums">
+                      ฿{formatMoney(newTotal)}
                     </span>
                     {Math.abs(newTotal - oldTotal) > 0.01 && (
-                      <span className={`ml-2 font-bold ${newTotal >= oldTotal ? 'text-emerald-700' : 'text-rose-600'}`}>
-                        ({newTotal > oldTotal ? '+' : ''}{(newTotal - oldTotal).toLocaleString('th-TH', { maximumFractionDigits: 2 })})
+                      <span className={`ml-2 font-bold tabular-nums ${newTotal >= oldTotal ? 'text-emerald-700' : 'text-rose-600'}`}>
+                        ({newTotal > oldTotal ? '+' : ''}{formatMoney(newTotal - oldTotal)})
                       </span>
                     )}
                   </div>

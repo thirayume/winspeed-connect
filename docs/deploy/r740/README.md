@@ -6,9 +6,7 @@ Docker engine and Docker Desktop on that server are not used.
 
 > **Current status for all agents (Claude · Codex · Antigravity):**
 > [GO-LIVE-STATUS.md](GO-LIVE-STATUS.md) — what is live vs pending, and the constraints to respect
-> when working on deploy or the databases. Runbook refreshed 2026-11-27 (organization scope, direct116 and reports, migrations through 291;
-> older release 2.0.0 notes cover migrations through 253 on UAT,
-> PROD and `dbwins_worldfert2`; see [RELEASE-2.0.0.md](RELEASE-2.0.0.md)). Database care: [sql/maintenance](sql/maintenance/README.md).
+> when working on deploy or the databases. Runbook refreshed **v3.0.0** (2026-11-29: organization scope, direct116, Budget Plan 1–3, Pricelist/Costlist approval workflow, system-wide Thai formatting & Excel formulas, unified 4-page operations & aging sync; migrations through **299**, ledger **295**; see [RELEASE-3.0.0.md](RELEASE-3.0.0.md); prior notes in [RELEASE-2.0.0.md](RELEASE-2.0.0.md)). Database care: [sql/maintenance](sql/maintenance/README.md).
 
 | | UAT | PROD |
 |---|---|---|

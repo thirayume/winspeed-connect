@@ -23,6 +23,7 @@ import { useCan } from '../../utils/capabilities';
 import { useSocketEvent } from '../../hooks/useSocket';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { formatMoney } from '../../utils/number';
 import { DocumentDate } from '../common/DocumentDate';
 import { SOStatusBadge } from './SOStatusBadge';
 import { displayStatus } from '../../constants/soStatus';
@@ -140,7 +141,7 @@ function BookingCard({
           </div>
           <span className="text-xs font-bold text-[#0C447C] shrink-0 tabular-nums">
             {!hideAmount && bookingAmt > 0
-              ? `฿${bookingAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })}`
+              ? `฿${formatMoney(bookingAmt)}`
               : `${ton(b.totalTon)} ตัน`}
           </span>
         </div>
@@ -463,7 +464,7 @@ function TripCard({
           </div>
           <div className="text-sm font-black text-[#0C447C] shrink-0 tabular-nums">
             {!hideAmount && totalAmt > 0
-              ? `฿${totalAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })}`
+              ? `฿${formatMoney(totalAmt)}`
               : `${ton(plannedTon)} ตัน`}
           </div>
         </div>

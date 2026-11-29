@@ -15,6 +15,7 @@ import {
   type OrgPosition, type OrgHintUser
 } from '../../services/api';
 import type { AdminUser } from '../../types';
+import { bangkokDate, formatThaiDate } from '../../utils/date';
 
 const UNASSIGNED = '__none__';
 
@@ -599,7 +600,7 @@ export function OrgHierarchyView() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `worldfert-org-assignment-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `worldfert-org-assignment-${formatThaiDate(bangkokDate()).replace(/\//g, '-')}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   }

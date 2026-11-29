@@ -17,6 +17,8 @@ import { useSocketEvent } from '../../hooks/useSocket';
 import { appAlert, appPrompt } from '../ui/AppAlert';
 import { useAuthStore } from '../../store/auth-store';
 import { formatThaiDate } from '../../utils/date';
+import { formatMoney, formatQty } from '../../utils/number';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 const UNMATCHED_REASON_LABEL: Record<string, { label: string; badgeClass: string }> = {
   CUT_BEFORE_CONFIRM: {
@@ -453,7 +455,7 @@ export function ReconciliationPage() {
                                   {cut.docuDate ? formatThaiDate(cut.docuDate) : '-'}
                                 </td>
                                 <td className="px-4 py-2.5 text-right font-bold text-gray-800 tabular-nums whitespace-nowrap">
-                                  {cut.goodQty != null ? `${Number(cut.goodQty).toFixed(3)}` : '-'}
+                                  {cut.goodQty != null ? formatQty(cut.goodQty, 3) : '-'}
                                 </td>
                                 <td className="px-4 py-2.5 text-xs text-gray-700 max-w-[140px] truncate" title={cut.receiver || ''}>
                                   {cut.receiver || '-'}
@@ -543,7 +545,7 @@ export function ReconciliationPage() {
                                 {amb.docuNo ?? '-'}
                               </td>
                               <td className="px-4 py-2.5 text-right font-bold text-gray-800 tabular-nums whitespace-nowrap">
-                                {amb.qty != null ? `${Number(amb.qty).toFixed(3)} ตัน` : '-'}
+                                {amb.qty != null ? `${formatQty(amb.qty, 3)} ตัน` : '-'}
                               </td>
                               <td className="px-4 py-2.5 text-xs text-amber-800 font-medium">
                                 {amb.reason === 'MULTIPLE_CANDIDATE_RESERVATIONS'
@@ -596,7 +598,7 @@ export function ReconciliationPage() {
                               </td>
                               <td className="px-4 py-2.5 text-right font-bold text-gray-800 tabular-nums whitespace-nowrap">
                                 {(st.matchedQty ?? st.settledQty ?? st.qty) != null
-                                  ? `${Number(st.matchedQty ?? st.settledQty ?? st.qty).toFixed(3)} ตัน`
+                                  ? `${formatQty(st.matchedQty ?? st.settledQty ?? st.qty, 3)} ตัน`
                                   : '-'}
                               </td>
                               <td className="px-4 py-2.5 text-center whitespace-nowrap">
@@ -723,12 +725,13 @@ export function ReconciliationPage() {
                       <label className="block text-xs font-bold text-gray-700 mb-1">
                         จำนวนตัดที่บันทึก (ตัน)
                       </label>
-                      <input
-                        type="number"
-                        step="0.001"
+                      <ThaiNumberInput
+                        decimals="auto"
+                        maxDecimals={3}
+                        min={0}
                         value={manualQty}
-                        onChange={e => setManualQty(e.target.value)}
-                        className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+                        onChange={setManualQty}
+                        className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm text-right tabular-nums focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
                       />
                     </div>
 
@@ -878,8 +881,8 @@ export function ReconciliationPage() {
                                 {inv.provenance === 'HEADER_SO_REF_UNALLOCATED' && (
                                   <span className="text-[10px] px-1 py-0.2 rounded bg-gray-100 text-gray-600 font-sans">ยอดไม่ระบุบรรทัด</span>
                                 )}
-                                {inv.lineQty != null ? ` · ${inv.lineQty} ตัน` : ''}
-                                {inv.lineAmnt != null ? ` · ฿${inv.lineAmnt.toLocaleString()}` : ''}
+                                {inv.lineQty != null ? ` · ${formatQty(inv.lineQty, 3)} ตัน` : ''}
+                                {inv.lineAmnt != null ? ` · ฿${formatMoney(inv.lineAmnt)}` : ''}
                                 {inv.postGL ? ` · GL:${inv.postGL}` : ''}
                               </div>
                             ))}

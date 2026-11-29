@@ -3,6 +3,8 @@ import { fetchTruckTypes, createTruckType, updateTruckType, deleteTruckType } fr
 import { Truck, Plus, RefreshCw, X, Save, Edit2, Trash2, Settings } from 'lucide-react';
 import type { TruckType } from '../../types';
 import { appAlert, appConfirm } from '../ui/AppAlert';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { formatQty } from '../../utils/number';
 
 export const TruckTypesManager = () => {
   const [loading, setLoading] = useState(true);
@@ -128,14 +130,14 @@ export const TruckTypesManager = () => {
                 <h3 className="font-bold text-gray-800 text-lg mb-4">{t.Name}</h3>
                 
                 <div className="grid grid-cols-2 gap-3 text-sm">
-                  <div className="bg-gray-50 p-2 rounded-lg border border-gray-100 col-span-2">
-                    <div className="text-xs text-gray-500 mb-0.5">ลิมิตน้ำหนัก ตัวแม่ (ตัน)</div>
-                    <div className="font-semibold text-gray-800">{t.MaxWeightMain?.toFixed(2) || '0.00'} ตัน</div>
+                  <div className="bg-gray-50 p-2 rounded-lg border border-gray-100 col-span-2 flex items-center justify-between">
+                    <div className="text-xs text-gray-500">ลิมิตน้ำหนัก ตัวแม่ (ตัน)</div>
+                    <div className="font-semibold text-gray-800 text-right tabular-nums">{formatQty(t.MaxWeightMain ?? 0, 2)} ตัน</div>
                   </div>
                   {t.MaxWeightTrailer != null && t.MaxWeightTrailer > 0 && (
-                    <div className="bg-amber-50 p-2 rounded-lg border border-amber-100 col-span-2">
-                      <div className="text-xs text-amber-700 mb-0.5">ลิมิตน้ำหนัก ตัวลูก (ตัน)</div>
-                      <div className="font-semibold text-amber-900">{t.MaxWeightTrailer.toFixed(2)} ตัน</div>
+                    <div className="bg-amber-50 p-2 rounded-lg border border-amber-100 col-span-2 flex items-center justify-between">
+                      <div className="text-xs text-amber-700">ลิมิตน้ำหนัก ตัวลูก (ตัน)</div>
+                      <div className="font-semibold text-amber-900 text-right tabular-nums">{formatQty(t.MaxWeightTrailer, 2)} ตัน</div>
                     </div>
                   )}
                 </div>
@@ -192,10 +194,14 @@ export const TruckTypesManager = () => {
               <div className="grid grid-cols-1 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-gray-500 mb-1">ลิมิตน้ำหนักรวม ตัวแม่ (ตัน)*</label>
-                  <input
-                    type="number" step="0.1" min={1} max={100}
+                  <ThaiNumberInput
+                    decimals="auto"
+                    maxDecimals={2}
+                    min={1}
+                    max={100}
                     value={editingItem.MaxWeightMain}
-                    onChange={e => setEditingItem({ ...editingItem, MaxWeightMain: parseFloat(e.target.value) || 0 })}
+                    onValueChange={val => setEditingItem({ ...editingItem, MaxWeightMain: val || 0 })}
+                    onChange={() => {}}
                     className="w-full border border-gray-200 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none font-bold text-[#0C447C]"
                   />
                 </div>
@@ -203,13 +209,16 @@ export const TruckTypesManager = () => {
 
               <div>
                 <label className="block text-xs font-semibold text-gray-500 mb-1">ลิมิตน้ำหนักรวม ตัวลูก (ตัน) - ถ้าไม่มีพ่วงให้ใส่ 0</label>
-                <input
-                  type="number" step="0.1" min={0} max={100}
+                <ThaiNumberInput
+                  decimals="auto"
+                  maxDecimals={2}
+                  min={0}
+                  max={100}
                   value={editingItem.MaxWeightTrailer || 0}
-                  onChange={e => {
-                    const val = parseFloat(e.target.value);
-                    setEditingItem({ ...editingItem, MaxWeightTrailer: val > 0 ? val : null });
+                  onValueChange={val => {
+                    setEditingItem({ ...editingItem, MaxWeightTrailer: val && val > 0 ? val : null });
                   }}
+                  onChange={() => {}}
                   className="w-full border border-amber-200 bg-amber-50 rounded-lg px-3 py-2 focus:ring-2 focus:ring-amber-500 focus:border-amber-500 outline-none"
                 />
               </div>

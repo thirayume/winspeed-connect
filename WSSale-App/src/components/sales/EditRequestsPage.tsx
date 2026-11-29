@@ -24,6 +24,7 @@ import {
   fetchTripApprovals, approveTripApproval, rejectTripApproval, cancelTripMultiCustApproval,
   type EditRequestRow, type PriceApprovalRow, type TripMultiCustApprovalRow,
 } from '../../services/api';
+import { formatMoney, formatQty } from '../../utils/number';
 import { appAlert, appConfirm } from '../ui/AppAlert';
 import { formatThaiDate } from '../../utils/date';
 import { useAuthStore } from '../../store/auth-store';
@@ -272,17 +273,17 @@ function PriceApprovalCard({ pa, onDone }: { pa: PriceApprovalRow; onDone: () =>
         </div>
         <div>
           <span className="text-gray-500 block text-[10px]">จำนวน:</span>
-          <span className="font-bold text-gray-800">{Number(pa.qtyTon).toLocaleString('th-TH', { maximumFractionDigits: 3 })} ตัน</span>
+          <span className="font-bold text-gray-800 tabular-nums">{formatQty(pa.qtyTon, 3)} ตัน</span>
         </div>
         <div>
           <span className="text-gray-500 block text-[10px]">ราคาเสนอ / ราคาประกาศ:</span>
-          <span className="font-bold text-red-600">฿{Number(pa.requestedPrice).toLocaleString()}</span>
-          <span className="text-gray-400 text-[10px]"> / ฿{Number(pa.announcedPrice).toLocaleString()}</span>
+          <span className="font-bold text-red-600 tabular-nums">฿{formatMoney(pa.requestedPrice)}</span>
+          <span className="text-gray-400 text-[10px] tabular-nums"> / ฿{formatMoney(pa.announcedPrice)}</span>
         </div>
         <div>
           <span className="text-gray-500 block text-[10px]">ส่วนต่างรวม:</span>
-          <span className="font-bold text-amber-700">฿{Number(pa.totalDeviationAmt).toLocaleString()}</span>
-          <span className="text-gray-500 text-[10px] block">(-฿{Number(pa.priceDeviationPerTon).toLocaleString()}/ตัน)</span>
+          <span className="font-bold text-amber-700 tabular-nums">฿{formatMoney(pa.totalDeviationAmt)}</span>
+          <span className="text-gray-500 text-[10px] block tabular-nums">(-฿{formatMoney(pa.priceDeviationPerTon)}/ตัน)</span>
         </div>
       </div>
 
@@ -440,13 +441,13 @@ function TripApprovalCard({ ta, canApproveRole, onDone }: { ta: TripMultiCustApp
         </div>
         <div>
           <span className="text-gray-500 block text-[10px]">จำนวนบิล / น้ำหนัก:</span>
-          <span className="font-bold text-gray-800">
-            {ta.orderCount} บิล · {Number(ta.totalTon || 0).toLocaleString('th-TH', { maximumFractionDigits: 3 })} ตัน
+          <span className="font-bold text-gray-800 tabular-nums">
+            {ta.orderCount} บิล · {formatQty(ta.totalTon || 0, 3)} ตัน
           </span>
         </div>
         <div>
           <span className="text-gray-500 block text-[10px]">มูลค่ารวมทริป:</span>
-          <span className="font-bold text-[#0C447C]">฿{Number(ta.totalAmount || 0).toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+          <span className="font-bold text-[#0C447C] tabular-nums">฿{formatMoney(ta.totalAmount || 0)}</span>
         </div>
       </div>
 

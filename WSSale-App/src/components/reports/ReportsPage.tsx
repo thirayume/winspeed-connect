@@ -38,7 +38,7 @@ const CATEGORY_MAP: Record<string, string> = {
 
 function formatSheetMoney(val: number): string {
   return Number(val || 0).toLocaleString('th-TH', {
-    minimumFractionDigits: Number.isInteger(val) ? 0 : 2,
+    minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
 }

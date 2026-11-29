@@ -144,7 +144,7 @@ test('board: merges 103 into CONFIRMED and limits drawn-tons scan to control tic
   assert.match(sqlText, /hd\.DocuDate >= @globalStartDate/);
   assert.equal(boardCall.inputs.globalStartDate,'2026-01-01');
   assert.equal(boardCall.inputs.globalStartUtc.toISOString(),'2025-12-31T17:00:00.000Z');
-  assert.match(sqlText, /CASE WHEN so\.ImportedDocuNo IS NOT NULL\s+AND \(so\.SoPrefix = 'AI' OR so\.TruckPlate = N'ตั๋วคุม' OR so\.NoTruckRequired = 1\) THEN \(/);
+  assert.match(sqlText, /CASE WHEN so\.ImportedDocuNo IS NOT NULL\s+AND \(so\.SoPrefix = 'AI' OR LTRIM\(RTRIM\(ISNULL\(so\.TruckPlate, N''\)\)\) LIKE N'ตั๋วคุม%' OR so\.NoTruckRequired = 1\) THEN \(/);
 });
 
 test('board attaches stages only after the existing scoped, cutoff-filtered board query',async()=>{
@@ -189,4 +189,19 @@ test('identical board requests share one read for a few seconds; fresh=1 reads a
   assert.equal(reads(), after, 'second identical request is served from the shared read');
   await app.call('GET', '/api/papertrail/board?fresh=1', { user });
   assert.equal(reads(), after + 1);
+});
+
+test('board classifies WGHD Status=3 in SQL before RN<=100 and validates docDateFrom', async () => {
+  const user = { sub: 12, role: 'ACCOUNTING' };
+  const bad = await app.call('GET', '/api/papertrail/board?docDateFrom=invalid', { user });
+  assert.equal(bad.status, 400);
+
+  const before = db.calls.length;
+  const res = await app.call('GET', '/api/papertrail/board?docDateFrom=2026-10-30&fresh=1', { user });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const boardQ = db.calls.slice(before).find(c => /WITH Orders AS/.test(c.text));
+  assert.ok(boardQ);
+  assert.equal(boardQ.inputs.docDateFrom, '2026-10-30');
+  assert.match(boardQ.text, /ISNULL\(ws\.IsOut, 0\) = 1[\s\S]*FROM dbo\.WGHD w WITH \(NOLOCK\)[\s\S]*w\.Status = '3'/);
+  assert.match(boardQ.text, /hd\.DocuDate >= @docDateFrom/);
 });

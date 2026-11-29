@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Award, RefreshCw, DollarSign, PieChart, ShieldCheck } from 'lucide-react';
 import { fetchRebateClaims } from '../../services/api';
 import type { RebateClaim } from '../../types';
+import { formatMoney } from '../../utils/number';
 
 export function IncentiveReport() {
   const [claims, setClaims] = useState<RebateClaim[]>([]);
@@ -141,12 +142,12 @@ export function IncentiveReport() {
                     <tr key={c.Id} className="hover:bg-slate-50 transition-colors">
                       <td className="p-3.5 font-mono font-bold text-gray-800">{c.CnDocuNo || `#${c.Id}`}</td>
                       <td className="p-3.5 text-gray-700 font-medium">{c.CustName || c.CustId}</td>
-                      <td className="p-3.5 text-right font-bold tabular-nums">฿{claimAmt.toLocaleString('th-TH', { minimumFractionDigits: 2 })}</td>
+                      <td className="p-3.5 text-right font-bold tabular-nums">฿{formatMoney(claimAmt)}</td>
                       <td className="p-3.5 text-center font-semibold text-xs">
                         <span className="text-blue-700">{custRatio}%</span> / <span className="text-emerald-700">{compRatio}%</span>
                       </td>
-                      <td className="p-3.5 text-right font-bold text-blue-700 tabular-nums">฿{custAmt.toLocaleString('th-TH', { minimumFractionDigits: 2 })}</td>
-                      <td className="p-3.5 text-right font-bold text-emerald-700 tabular-nums">฿{retAmt.toLocaleString('th-TH', { minimumFractionDigits: 2 })}</td>
+                      <td className="p-3.5 text-right font-bold text-blue-700 tabular-nums">฿{formatMoney(custAmt)}</td>
+                      <td className="p-3.5 text-right font-bold text-emerald-700 tabular-nums">฿{formatMoney(retAmt)}</td>
                       <td className="p-3.5 text-center">
                         {isSelf ? (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">

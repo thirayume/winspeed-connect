@@ -13,6 +13,27 @@ const WGHD_STATUS_TEXT = Object.freeze({
   3: 'ชั่งออกแล้ว',
 });
 
+function wghdStatusBySoSql(dateParam = '@globalStartDate') {
+  return `(
+    SELECT SPID, MAX(IsOut) AS IsOut, MAX(IsIn) AS IsIn
+    FROM (
+      SELECT w.SPID,
+             CASE WHEN w.Status = '3' THEN 1 ELSE 0 END AS IsOut,
+             CASE WHEN w.Status = '2' THEN 1 ELSE 0 END AS IsIn
+      FROM dbo.WGHD w WITH (NOLOCK)
+      WHERE w.WGType = 'SO' AND w.DateReg >= ${dateParam} AND w.SPID IS NOT NULL
+      UNION ALL
+      SELECT wd.SPID,
+             CASE WHEN w.Status = '3' THEN 1 ELSE 0 END AS IsOut,
+             CASE WHEN w.Status = '2' THEN 1 ELSE 0 END AS IsIn
+      FROM dbo.WGDT wd WITH (NOLOCK)
+      JOIN dbo.WGHD w WITH (NOLOCK) ON w.Id = wd.WGHDId
+      WHERE w.WGType = 'SO' AND w.DateReg >= ${dateParam} AND wd.SPID IS NOT NULL
+    ) wg_u
+    GROUP BY SPID
+  )`;
+}
+
 function isRealPlate(value) {
   const s = String(value == null ? '' : value).trim();
   return Boolean(s && !PLACEHOLDER_PLATES.has(s));
@@ -243,6 +264,7 @@ module.exports = {
   PLACEHOLDER_PLATES,
   WGHD_STATUS_TEXT,
   isRealPlate,
+  wghdStatusBySoSql,
   enrichNativeOrdersWithBookingPlateAndWghd,
   reconcileStatusWithWghd,
 };

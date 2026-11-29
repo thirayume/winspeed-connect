@@ -1,5 +1,14 @@
-# เอกสารตรวจสอบและคู่มือนโยบายการอนุมัติ (Approval Policies — FR-028)
+# เอกสารตรวจสอบและคู่มือนโยบายการอนุมัติ (Approval Policies — FR-028 · v3.0.0)
 <!-- เอกสารส่งมอบและผลการตรวจสอบระบบจริง: Sale-App World Fertilizer -->
+
+## อัปเดตเวอร์ชัน v3.0.0 — 29 พฤศจิกายน 2569 (Deploy จริง UAT + PROD + Migration 299)
+
+- **การอนุมัติ Pricelist & Costlist ตามตำแหน่งองค์กร (Migration 299 — Deployed):**
+  - กำหนดผู้จัดทำ/ส่งขออนุมัติ (`PRICING_MAKER_POSITION`, ค่าเริ่มต้น `EXEC-SALE` — กรรมการบริหาร ฝ่ายขายและการตลาด + ผู้ช่วยที่แต่งตั้งได้ 1 คน) และผู้อนุมัติ/ประกาศใช้ (`PRICING_APPROVER_POSITION`, ค่าเริ่มต้น `EXEC-PUR` — กรรมการบริหาร จัดซื้อ/ต่างประเทศ + ผู้ช่วยที่แต่งตั้งได้ 1 คน) โดยตั้งค่าเปลี่ยนได้ใน **App Settings › ขาย · ราคา · เครดิต** (`backend/services/price-cost-governance.js`)
+  - ลำดับสถานะเป็น **`DRAFT → PENDING_APPROVAL → ACTIVE`** (`POST /:id/submit`, `POST /:id/activate`, `POST /:id/reject`) ทั้ง `/api/pricebook` และ `/api/costbook`; เมื่อประกาศใช้ฉบับทับซ้อนกลางงวด ระบบปรับวันสิ้นสุดฉบับ `ACTIVE` เดิมและ sync WinSpeed อัตโนมัติ พร้อมแจ้ง `pricebook_updated` แบบ realtime ไปหน้าขาย
+- **ค่าเริ่มต้นนโยบาย 2569 & Budget Plan ส่วนที่ 1–3 (Migrations 292–298 — Deployed):**
+  - เปิดใช้ **Budget Plan ส่วนที่ 1–3** ครบทั้งฐานหลักและบริษัทที่ 2 (`dbwins_worldfert2`) โดยยึดตำแหน่งผู้ลงนาม 3 ท่าน (`AMD-MKT`, `EXEC-SALE`, `EXEC`/`EXEC-FIN-HR`) และสายบังคับบัญชา `wf.AppUser`
+  - รวมศูนย์วันเริ่มข้อมูล `2026-01-01`, Aging เครดิต `120` วัน, และค่าเริ่มต้นรูปแบบรีเบทบิลขาย `REBATE_DEFAULT_PRICING_MODE = 'POOL'` ใน App Settings
 
 ## ยืนยันเพิ่มเติมจากเจ้าของ — 25 พฤศจิกายน 2569: ยืนยันบิลตั้งแต่ SALES ขึ้นไปโดยไม่ต้องผ่าน Counter-Sales (FR-022)
 

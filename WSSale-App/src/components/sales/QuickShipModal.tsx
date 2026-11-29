@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Scale, AlertTriangle, Truck } from 'lucide-react';
 import { shipSO } from '../../services/api';
 import { Modal } from '../ui/Modal';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 interface QuickShipModalProps {
   isOpen: boolean;
@@ -106,31 +107,29 @@ export function QuickShipModal({ isOpen, onClose, soIds, onSuccess }: QuickShipM
         <div className="grid grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-semibold text-gray-700 mb-1">น้ำหนักชั่งออก (กก.) *</label>
-            <input
+            <ThaiNumberInput
               data-testid="input-ship-gross"
-              type="number"
-              step="1"
-              min="1"
+              decimals={0}
+              min={1}
               value={gross}
-              onChange={e => setGross(e.target.value)}
+              onChange={val => setGross(val)}
               disabled={busy}
               required
-              placeholder="e.g. 45000"
+              placeholder="เช่น 45,000"
               className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0C447C]/50"
             />
           </div>
           <div>
             <label className="block text-xs font-semibold text-gray-700 mb-1">น้ำหนักรถเปล่า (กก.) *</label>
-            <input
+            <ThaiNumberInput
               data-testid="input-ship-tare"
-              type="number"
-              step="1"
-              min="0"
+              decimals={0}
+              min={0}
               value={tare}
-              onChange={e => setTare(e.target.value)}
+              onChange={val => setTare(val)}
               disabled={busy}
               required
-              placeholder="e.g. 15000"
+              placeholder="เช่น 15,000"
               className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0C447C]/50"
             />
           </div>

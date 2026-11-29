@@ -14,6 +14,11 @@ const { requireAuth, requireCapability } = require('../middleware/auth');
 const { hasPermission } = require('../services/role-capabilities');
 const { getBangkokDateString } = require('../services/so-pickup-policy');
 const { businessIds } = require('../services/business-identity');
+const {
+  resolveUserPricingAuthority,
+  requirePricingMaker,
+  requirePricingApprover,
+} = require('../services/price-cost-governance');
 const { randomUUID } = require('node:crypto');
 
 router.use(requireAuth);
@@ -34,6 +39,40 @@ function requireCostView(req, res, next) {
 }
 
 const requireCostManage = requireCapability('cost.manage');
+
+async function hasCostSubmittedColumns(queryFn = wfQuery) {
+  try {
+    const r = await queryFn(`SELECT COL_LENGTH('wf.CostBook', 'SubmittedBy') AS HasSub`);
+    return Boolean(r?.recordset?.[0]?.HasSub);
+  } catch {
+    return false;
+  }
+}
+
+function assertCostBookEditable(book, authority) {
+  if (!book) return { statusCode: 404, message: 'ไม่พบ Costlist' };
+  if (book.Status === 'ARCHIVED') return { statusCode: 400, message: 'ไม่สามารถแก้ไข Costlist ที่เก็บเข้าคลังแล้ว' };
+  if (book.Status === 'PENDING_APPROVAL') {
+    return { statusCode: 409, message: 'Costlist นี้อยู่ระหว่างรออนุมัติ กรุณาดึงกลับเป็นฉบับร่างก่อนแก้ไข' };
+  }
+  if (book.Status === 'ACTIVE' && !authority?.canApprove) {
+    return { statusCode: 403, message: 'Costlist ประกาศใช้งานแล้ว กรุณาสร้างรอบใหม่เป็นฉบับร่างเพื่อส่งขออนุมัติ' };
+  }
+  return null;
+}
+
+function markCurrentActiveCostBook(list, todayStr) {
+  const active = list.filter(b => b.Status === 'ACTIVE');
+  if (active.length === 0) return;
+  const startOf = b => String(b.EffectiveFrom || `${b.EffectiveMonth}-01`).slice(0, 10);
+  const endOf = b => String(b.EffectiveTo || b.EffectiveFrom || '9999-12-31').slice(0, 10);
+  const exact = active.find(b => startOf(b) <= todayStr && endOf(b) >= todayStr);
+  const latestStarted = active
+    .filter(b => startOf(b) <= todayStr)
+    .sort((a, b) => startOf(b).localeCompare(startOf(a)) || Number(b.Id) - Number(a.Id))[0];
+  const chosen = exact || latestStarted || active[0];
+  if (chosen) chosen.IsCurrentActive = true;
+}
 
 async function logAudit(queryFn, costBookId, action, fromStatus, toStatus, user, note, batchId = null) {
   const ids = businessIds(user);
@@ -88,11 +127,14 @@ async function snapshotPrices(queryFn, costBookId, user, batchId, phase, selecto
 // GET /api/costbook — list CostBooks
 router.get('/', requireCostView, async (_req, res) => {
   try {
+    const subCols = await hasCostSubmittedColumns();
+    const subSql = subCols ? ', c.SubmittedAt, su.DisplayName AS SubmittedByName' : '';
+    const subJoin = subCols ? 'LEFT JOIN wf.AppUser su ON su.Id = c.SubmittedBy' : '';
     const r = await wfQuery(`
       SELECT c.Id, c.Name, c.EffectiveMonth,
              CONVERT(VARCHAR(10), c.EffectiveFrom, 23) AS EffectiveFrom,
              CONVERT(VARCHAR(10), c.EffectiveTo, 23) AS EffectiveTo,
-             c.Status, c.Note, c.CreatedAt, c.ApprovedAt, c.ActivatedAt, c.UpdatedAt,
+             c.Status, c.Note, c.CreatedAt, c.ApprovedAt, c.ActivatedAt, c.UpdatedAt${subSql},
              cu.DisplayName AS CreatedByName,
              au.DisplayName AS ApprovedByName,
              act.DisplayName AS ActivatedByName,
@@ -102,9 +144,12 @@ router.get('/', requireCostView, async (_req, res) => {
       LEFT JOIN wf.AppUser cu ON cu.Id = c.CreatedBy
       LEFT JOIN wf.AppUser au ON au.Id = c.ApprovedBy
       LEFT JOIN wf.AppUser act ON act.Id = c.ActivatedBy
+      ${subJoin}
       ORDER BY COALESCE(c.EffectiveFrom, CAST(c.EffectiveMonth + '-01' AS DATE)) DESC, c.Id DESC
     `);
-    res.json(r.recordset || []);
+    const list = (r.recordset || []).map(row => ({ ...row, IsCurrentActive: false }));
+    markCurrentActiveCostBook(list, getBangkokDateString());
+    res.json(list);
   } catch (e) {
     console.error('[costbook/list]', e);
     res.status(500).json({ message: e.message });
@@ -160,12 +205,21 @@ router.get('/:id', requireCostView, async (req, res) => {
     try { window = await require('../services/global-data-window-store').readGlobalDataWindow(); }
     catch { return res.status(503).json({ code:'DATA_WINDOW_UNAVAILABLE', message:'ไม่สามารถตรวจวันเริ่มข้อมูลได้' }); }
 
+    const subCols = await hasCostSubmittedColumns();
+    const subSql = subCols ? ', cb.SubmittedBy, cb.SubmittedAt, su.DisplayName AS SubmittedByName' : '';
+    const subJoin = subCols ? 'LEFT JOIN wf.AppUser su ON su.Id = cb.SubmittedBy' : '';
     const book = (await wfQuery(`
-      SELECT Id, Name, EffectiveMonth,
-             CONVERT(VARCHAR(10), EffectiveFrom, 23) AS EffectiveFrom,
-             CONVERT(VARCHAR(10), EffectiveTo, 23) AS EffectiveTo,
-             Status, Note, CreatedBy, CreatedAt, ApprovedBy, ApprovedAt, ActivatedBy, ActivatedAt, UpdatedAt
-      FROM wf.CostBook WHERE Id = @id
+      SELECT cb.Id, cb.Name, cb.EffectiveMonth,
+             CONVERT(VARCHAR(10), cb.EffectiveFrom, 23) AS EffectiveFrom,
+             CONVERT(VARCHAR(10), cb.EffectiveTo, 23) AS EffectiveTo,
+             cb.Status, cb.Note, cb.CreatedBy, cb.CreatedAt, cb.ApprovedBy, cb.ApprovedAt, cb.ActivatedBy, cb.ActivatedAt, cb.UpdatedAt${subSql},
+             cu.DisplayName AS CreatedByName, au.DisplayName AS ApprovedByName, act.DisplayName AS ActivatedByName
+      FROM wf.CostBook cb
+      LEFT JOIN wf.AppUser cu ON cu.Id = cb.CreatedBy
+      LEFT JOIN wf.AppUser au ON au.Id = cb.ApprovedBy
+      LEFT JOIN wf.AppUser act ON act.Id = cb.ActivatedBy
+      ${subJoin}
+      WHERE cb.Id = @id
     `, { id: { type: sql.Int, value: id } })).recordset[0];
     if (!book) return res.status(404).json({ message: 'ไม่พบ Costlist' });
 
@@ -199,7 +253,7 @@ router.get('/:id', requireCostView, async (req, res) => {
 });
 
 // POST /api/costbook — create new Costlist DRAFT (optionally seed from current active CostBook or active sellable goods)
-router.post('/', requireCostManage, async (req, res) => {
+router.post('/', requireCostManage, requirePricingMaker, async (req, res) => {
   try {
     const {
       name,
@@ -298,7 +352,7 @@ router.post('/', requireCostManage, async (req, res) => {
 });
 
 // PUT /api/costbook/:id — update Costlist header (Name, EffectiveFrom, EffectiveTo, Note)
-router.put('/:id', requireCostManage, async (req, res) => {
+router.put('/:id', requireCostManage, requirePricingMaker, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { name, effectiveFrom, effectiveTo, note } = req.body || {};
@@ -315,8 +369,8 @@ router.put('/:id', requireCostManage, async (req, res) => {
       };
       const book = (await tq(`SELECT Id, Status, Name FROM wf.CostBook WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id`,
         { id: { type: sql.Int, value: id } })).recordset[0];
-      if (!book) return { statusCode: 404, message: 'ไม่พบ Costlist' };
-      if (book.Status === 'ARCHIVED') return { statusCode: 400, message: 'ไม่สามารถแก้ไข Costlist ที่เก็บเข้าคลังแล้ว' };
+      const errState = assertCostBookEditable(book, req.pricingAuthority);
+      if (errState) return errState;
       const cleanName = name != null && String(name).trim() ? String(name).trim() : book.Name;
       await tq(`UPDATE wf.CostBook
         SET Name = @name, EffectiveMonth = COALESCE(@em, EffectiveMonth),
@@ -341,8 +395,8 @@ router.put('/:id', requireCostManage, async (req, res) => {
   }
 });
 
-// POST /api/costbook/:id/lines — bulk replace lines (DRAFT, APPROVED, or ACTIVE)
-router.post('/:id/lines', requireCostManage, async (req, res) => {
+// POST /api/costbook/:id/lines — bulk replace lines
+router.post('/:id/lines', requireCostManage, requirePricingMaker, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { lines } = req.body || {};
@@ -366,8 +420,8 @@ router.post('/:id/lines', requireCostManage, async (req, res) => {
       };
 
       const book = (await tq(`SELECT Id, Status FROM wf.CostBook WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id`, { id: { type: sql.Int, value: id } })).recordset[0];
-      if (!book) return { statusCode: 404, message: 'ไม่พบ Costlist' };
-      if (book.Status === 'ARCHIVED') return { statusCode: 400, message: 'ไม่สามารถแก้ไข Costlist ที่เก็บเข้าคลังแล้ว' };
+      const errState = assertCostBookEditable(book, req.pricingAuthority);
+      if (errState) return errState;
 
       const batchId = randomUUID();
       await snapshotPrices(tq, id, req.user, batchId, 'before');
@@ -414,7 +468,7 @@ router.post('/:id/lines', requireCostManage, async (req, res) => {
 });
 
 // PATCH /api/costbook/:id/lines/:lineId — inline single-line cost update
-router.patch('/:id/lines/:lineId', requireCostManage, async (req, res) => {
+router.patch('/:id/lines/:lineId', requireCostManage, requirePricingMaker, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const lineId = Number(req.params.lineId);
@@ -432,8 +486,8 @@ router.patch('/:id/lines/:lineId', requireCostManage, async (req, res) => {
         return r.query(text);
       };
       const book = (await tq(`SELECT Id, Status FROM wf.CostBook WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id`, { id: { type: sql.Int, value: id } })).recordset[0];
-      if (!book) return { statusCode: 404, message: 'ไม่พบ Costlist' };
-      if (book.Status === 'ARCHIVED') return { statusCode: 400, message: 'ไม่สามารถแก้ไข Costlist ที่เก็บเข้าคลังแล้ว' };
+      const errState = assertCostBookEditable(book, req.pricingAuthority);
+      if (errState) return errState;
       const batchId = randomUUID();
       await snapshotPrices(tq, id, req.user, batchId, 'before', { lineId });
       const r = await tq(`
@@ -462,7 +516,7 @@ router.patch('/:id/lines/:lineId', requireCostManage, async (req, res) => {
 });
 
 // POST /api/costbook/:id/lines/item — upsert single formula line into Costlist
-router.post('/:id/lines/item', requireCostManage, async (req, res) => {
+router.post('/:id/lines/item', requireCostManage, requirePricingMaker, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { goodId, goodCode, goodName, unit = 'ตัน', costPrice, note } = req.body || {};
@@ -480,8 +534,8 @@ router.post('/:id/lines/item', requireCostManage, async (req, res) => {
         return r.query(text);
       };
       const book = (await tq(`SELECT Id, Status FROM wf.CostBook WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id`, { id: { type: sql.Int, value: id } })).recordset[0];
-      if (!book) return { statusCode: 404, message: 'ไม่พบ Costlist' };
-      if (book.Status === 'ARCHIVED') return { statusCode: 400, message: 'ไม่สามารถแก้ไข Costlist ที่เก็บเข้าคลังแล้ว' };
+      const errState = assertCostBookEditable(book, req.pricingAuthority);
+      if (errState) return errState;
       const batchId = randomUUID();
       await snapshotPrices(tq, id, req.user, batchId, 'before', { goodId: String(goodId) });
       const existing = (await tq(`SELECT Id FROM wf.CostBookLine WITH (UPDLOCK, HOLDLOCK) WHERE CostBookId = @cbId AND GoodId = @gid`, {
@@ -534,15 +588,95 @@ router.post('/:id/lines/item', requireCostManage, async (req, res) => {
   }
 });
 
+// POST /api/costbook/:id/submit — ส่งฉบับร่าง Costlist ขออนุมัติ (DRAFT -> PENDING_APPROVAL)
+router.post('/:id/submit', requireCostManage, requirePricingMaker, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const result = await wfTransaction(async tx => {
+      const tq = async (text, inputs = {}) => {
+        const request = tx.request();
+        for (const [key, { type, value }] of Object.entries(inputs)) request.input(key, type, value);
+        return request.query(text);
+      };
+      const book = (await tq(`SELECT Id, Status, EffectiveMonth FROM wf.CostBook WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id`,
+        { id: { type: sql.Int, value: id } })).recordset[0];
+      if (!book) return { statusCode: 404, message: 'ไม่พบ Costlist' };
+      if (book.Status !== 'DRAFT') {
+        return { statusCode: 409, message: `ต้องเป็นสถานะฉบับร่าง (DRAFT) ก่อนส่งขออนุมัติ (ปัจจุบัน: ${book.Status})` };
+      }
+      const lineCnt = (await tq(`SELECT COUNT(*) AS cnt FROM wf.CostBookLine WITH (UPDLOCK, HOLDLOCK) WHERE CostBookId = @id AND CostPrice IS NOT NULL AND CostPrice > 0`,
+        { id: { type: sql.Int, value: id } })).recordset[0]?.cnt || 0;
+      if (lineCnt === 0) return { statusCode: 400, message: 'ต้องกรอกราคาทุนอย่างน้อย 1 รายการก่อนส่งขออนุมัติ' };
+
+      const subCols = await hasCostSubmittedColumns(tq);
+      const subSql = subCols ? ', SubmittedBy = @uid, SubmittedAt = GETUTCDATE()' : '';
+      await tq(`UPDATE wf.CostBook SET Status = 'PENDING_APPROVAL', UpdatedAt = GETUTCDATE() ${subSql} WHERE Id = @id`, {
+        id: { type: sql.Int, value: id },
+        uid: { type: sql.Int, value: businessIds(req.user).effective },
+      });
+      await logAudit(tq, id, 'SUBMIT', book.Status, 'PENDING_APPROVAL', req.user, req.body?.note || 'ส่งขออนุมัติประกาศใช้ Costlist');
+      return {};
+    });
+    if (result.statusCode) return res.status(result.statusCode).json({ message: result.message });
+    res.json({ ok: true, status: 'PENDING_APPROVAL' });
+  } catch (e) {
+    console.error('[costbook/submit]', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// POST /api/costbook/:id/reject — ส่งกลับแก้ไข / ดึงกลับเป็นฉบับร่าง (PENDING_APPROVAL -> DRAFT)
+router.post('/:id/reject', requireCostManage, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const authority = await resolveUserPricingAuthority(req.user);
+    if (!authority.canApprove && !authority.canMake) {
+      return res.status(403).json({
+        code: 'FORBIDDEN_PRICING_APPROVER',
+        message: 'ไม่มีสิทธิ์ส่งกลับแก้ไขหรือดึงกลับฉบับร่าง Costlist',
+      });
+    }
+    const actionLabel = authority.canApprove ? 'REJECT' : 'WITHDRAW';
+    const noteText = req.body?.note ? String(req.body.note).trim() : (authority.canApprove ? 'ผู้อนุมัติส่งกลับแก้ไข' : 'ผู้จัดทำดึงกลับฉบับร่าง');
+
+    const result = await wfTransaction(async tx => {
+      const tq = async (text, inputs = {}) => {
+        const request = tx.request();
+        for (const [key, { type, value }] of Object.entries(inputs)) request.input(key, type, value);
+        return request.query(text);
+      };
+      const book = (await tq(`SELECT Id, Status, EffectiveMonth FROM wf.CostBook WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id`,
+        { id: { type: sql.Int, value: id } })).recordset[0];
+      if (!book) return { statusCode: 404, message: 'ไม่พบ Costlist' };
+      if (book.Status !== 'PENDING_APPROVAL') {
+        return { statusCode: 409, message: `ต้องเป็นสถานะรออนุมัติ (PENDING_APPROVAL) (ปัจจุบัน: ${book.Status})` };
+      }
+      await tq(`UPDATE wf.CostBook SET Status = 'DRAFT', UpdatedAt = GETUTCDATE() WHERE Id = @id`, {
+        id: { type: sql.Int, value: id },
+      });
+      await logAudit(tq, id, actionLabel, book.Status, 'DRAFT', req.user, noteText);
+      return {};
+    });
+    if (result.statusCode) return res.status(result.statusCode).json({ message: result.message });
+    res.json({ ok: true, status: 'DRAFT' });
+  } catch (e) {
+    console.error('[costbook/reject]', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
 // Workflow: approve | activate | archive
-for (const [action, fromStatuses, toStatus, col] of [
-  ['approve', ['DRAFT'], 'APPROVED', 'ApprovedBy'],
-  ['activate', ['APPROVED', 'DRAFT'], 'ACTIVE', 'ActivatedBy'],
-  ['archive', ['ACTIVE', 'APPROVED', 'DRAFT'], 'ARCHIVED', null],
+for (const [action, baseFromStatuses, toStatus, col] of [
+  ['approve', ['PENDING_APPROVAL', 'DRAFT'], 'APPROVED', 'ApprovedBy'],
+  ['activate', ['PENDING_APPROVAL', 'APPROVED'], 'ACTIVE', 'ActivatedBy'],
+  ['archive', ['ACTIVE', 'PENDING_APPROVAL', 'APPROVED', 'DRAFT'], 'ARCHIVED', null],
 ]) {
-  router.post(`/:id/${action}`, requireCostManage, async (req, res) => {
+  router.post(`/:id/${action}`, requireCostManage, requirePricingApprover, async (req, res) => {
     try {
       const id = Number(req.params.id);
+      const allowedFrom = (action === 'activate' && req.pricingAuthority?.isAdmin)
+        ? [...baseFromStatuses, 'DRAFT']
+        : baseFromStatuses;
       const result = await wfTransaction(async tx => {
         const tq = async (text, inputs = {}) => {
           const request = tx.request();
@@ -552,23 +686,36 @@ for (const [action, fromStatuses, toStatus, col] of [
         const book = (await tq(`SELECT Id, Status, EffectiveMonth FROM wf.CostBook WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id`,
           { id: { type: sql.Int, value: id } })).recordset[0];
         if (!book) return { statusCode: 404, message: 'ไม่พบ Costlist' };
-        if (!fromStatuses.includes(book.Status)) {
-          return { statusCode: 409, message: `ต้องเป็น ${fromStatuses.join(' หรือ ')} (ปัจจุบัน: ${book.Status})` };
+        if (!allowedFrom.includes(book.Status)) {
+          return { statusCode: 409, message: `ต้องเป็น ${allowedFrom.join(' หรือ ')} (ปัจจุบัน: ${book.Status})` };
         }
         if (toStatus === 'ACTIVE') {
           const lineCnt = (await tq(`SELECT COUNT(*) AS cnt FROM wf.CostBookLine WITH (UPDLOCK, HOLDLOCK) WHERE CostBookId = @id AND CostPrice IS NOT NULL AND CostPrice > 0`,
             { id: { type: sql.Int, value: id } })).recordset[0]?.cnt || 0;
           if (lineCnt === 0) return { statusCode: 400, message: 'ต้องกรอกราคาทุนอย่างน้อย 1 รายการก่อนเปิดใช้งาน' };
           const oldBooks = (await tq(`SELECT Id FROM wf.CostBook WITH (UPDLOCK, HOLDLOCK)
-            WHERE Status = 'ACTIVE' AND EffectiveMonth = @em AND Id <> @id`,
-            { em: { type: sql.Char(7), value: book.EffectiveMonth }, id: { type: sql.Int, value: id } })).recordset;
+            WHERE Status = 'ACTIVE' AND Id <> @id
+              AND (EffectiveMonth = @em
+                OR EXISTS (
+                  SELECT 1 FROM wf.CostBook cur WITH (NOLOCK)
+                  WHERE cur.Id = @id AND cur.EffectiveFrom IS NOT NULL AND wf.CostBook.EffectiveFrom IS NOT NULL
+                    AND wf.CostBook.EffectiveFrom <= COALESCE(cur.EffectiveTo, cur.EffectiveFrom)
+                    AND COALESCE(wf.CostBook.EffectiveTo, wf.CostBook.EffectiveFrom) >= cur.EffectiveFrom
+                ))`,
+            {
+              em: { type: sql.Char(7), value: book.EffectiveMonth },
+              id: { type: sql.Int, value: id },
+            })).recordset;
           for (const oldBook of oldBooks) {
             await tq(`UPDATE wf.CostBook SET Status = 'ARCHIVED', UpdatedAt = GETUTCDATE() WHERE Id = @oldId`,
               { oldId: { type: sql.Int, value: oldBook.Id } });
             await logAudit(tq, oldBook.Id, 'ARCHIVE', 'ACTIVE', 'ARCHIVED', req.user, 'Replaced by another active Costlist');
           }
         }
-        const setCol = col ? `, ${col} = @uid, ${col.replace('By', 'At')} = GETUTCDATE()` : '';
+        const approveBackfill = toStatus === 'ACTIVE'
+          ? ', ApprovedBy = COALESCE(ApprovedBy, @uid), ApprovedAt = COALESCE(ApprovedAt, GETUTCDATE())'
+          : '';
+        const setCol = col ? `, ${col} = @uid, ${col.replace('By', 'At')} = GETUTCDATE()${approveBackfill}` : '';
         await tq(`UPDATE wf.CostBook SET Status = @s, UpdatedAt = GETUTCDATE() ${setCol} WHERE Id = @id`, {
           s: { type: sql.VarChar(20), value: toStatus },
           uid: { type: sql.Int, value: businessIds(req.user).effective },

@@ -5,10 +5,13 @@ const h = require('./helpers/route-harness.cjs');
 
 let currentTarget = false;
 let historicalInvoiceFixture = false;
+let delivery104Fixture = false;
 const db = h.installDbStub(({ text }) => {
   if (/SELECT SOID FROM dbo\.SOHD WHERE SOID = @soId/.test(text)) return currentTarget ? [{ SOID: 2 }] : [];
   if (historicalInvoiceFixture && /SELECT TOP 500 CAST\(hd\.SOID/.test(text)) return [{ SoId: '2', WfRef: 'NEW-SO', ShipDate: '2026-01-01' }];
   if (historicalInvoiceFixture && /FROM dbo\.SOInvDT d/.test(text)) return [{ SoId: '2', SOInvID: 7, DocuNo: 'OLD-INVOICE', DocuDate: new Date('2025-12-31T00:00:00Z'), DocuType: 107, PostID: 77 }];
+  if (delivery104Fixture && /SELECT TOP 500 CAST\(hd\.SOID/.test(text)) return [{ SoId: '10', Delivery104Id: 20, WfRef: 'I69-05515', ShipDate: '2026-11-29' }];
+  if (delivery104Fixture && /FROM dbo\.SOInvDT d/.test(text)) return [{ SoId: '20', SOInvID: 30, DocuNo: 'J69-0001', DocuDate: new Date('2026-11-29T00:00:00Z'), DocuType: 107, PostID: 99 }];
   return [];
 }, { activeUserIds: h.TEST_USERS });
 let app;
@@ -77,4 +80,21 @@ test('the WinSpeed side of the cases is shared for a minute; fresh=1 reads it ag
   assert.equal(count(res), res0 + 2, 'resolutions read on every request');
   await app.call('GET', '/api/recon/cases?days=31&fresh=1', { user });
   assert.equal(count(so), so0 + 1);
+});
+
+test('recon deduplicates 103/104, excludes control tickets, and resolves invoice via Delivery104Id', async () => {
+  delivery104Fixture = true;
+  try {
+    const user = { sub: 12, role: 'ACCOUNTING' };
+    const before = db.calls.length;
+    const cases = await app.call('GET', '/api/recon/cases?days=14&fresh=1', { user });
+    assert.equal(cases.status, 200, JSON.stringify(cases.body));
+    const soQuery = db.calls.slice(before).find(c => /SELECT TOP 500 CAST\(hd\.SOID/.test(c.text));
+    assert.ok(soQuery);
+    assert.match(soQuery.text, /hd\.DocuType IN \(103, 104\)/);
+    assert.match(soQuery.text, /hd\.SOID NOT IN \(/);
+    assert.match(soQuery.text, /NOT LIKE N'ตั๋วคุม%'/);
+    assert.equal(cases.body[0].postInvoiceStatus, 'POSTED');
+    assert.equal(cases.body[0].wsInvoiceNo, 'J69-0001');
+  } finally { delivery104Fixture = false; }
 });

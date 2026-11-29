@@ -13,6 +13,7 @@ import { fetchQuotation } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { canManageDocHeaderSettings } from '../../utils/permissions';
 import { thaiBahtText } from '../../utils/thaiBahtText';
+import { formatThaiDate } from '../../utils/date';
 import type { Quotation } from '../../types';
 
 const PRINT_CSS = `
@@ -34,12 +35,7 @@ type PrintableQuote = Quotation & { CustDocName?: string | null; CustCode?: stri
 
 const money = (n: unknown) => Number(n ?? 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const tons = (n: unknown) => Number(n ?? 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 3 });
-const thaiDate = (d?: string | null) => {
-  if (!d) return '-';
-  const x = new Date(d);
-  if (isNaN(x.getTime())) return String(d);
-  return `${String(x.getDate()).padStart(2, '0')}/${String(x.getMonth() + 1).padStart(2, '0')}/${x.getFullYear() + 543}`;
-};
+const thaiDate = (d?: string | null) => formatThaiDate(d);
 
 export function QuotationPrintModal({ quoteId, onClose }: { quoteId: number; onClose: () => void }) {
   const currentUser = useAuthStore(s => s.user);

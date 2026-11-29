@@ -8,13 +8,14 @@ import { useExport } from '../../hooks/useExport';
 import { SOCancelDeleteModal } from '../common/SOCancelDeleteModal';
 import type { SalesOrder, TruckType } from '../../types';
 import { displayStatus, soStatusLabel } from '../../constants/soStatus';
+import { formatMoney } from '../../utils/number';
+import { isControlTicketPlate, isRealTruckPlate, stripCutTicketSuffix } from '../../utils/plate';
 
 const PLATE_TRUCK_TYPE_STORAGE_KEY = 'wf_plate_truck_type_v1';
 
 const normalizePlateKey = (plate?: string | null) => {
-  const raw = String(plate || '').trim();
-  if (!raw || ['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม', 'ไม่ต้องระบุรถ'].includes(raw)) return '';
-  return raw.replace(/\s+/g, '').toUpperCase();
+  if (!isRealTruckPlate(plate)) return '';
+  return stripCutTicketSuffix(plate).replace(/\s+/g, '').toUpperCase();
 };
 
 const truckTypeTotalTon = (t: TruckType) =>
@@ -197,11 +198,11 @@ export function SaleTripManager({
       { key: 'date', label: 'วันที่จัดส่ง' },
       { key: 'status', label: 'สถานะ' },
       { key: 'truck', label: 'ทะเบียนรถ' },
-      { key: 'destinationCount', label: 'จำนวนจุดหมาย' },
+      { key: 'destinationCount', label: 'จำนวนจุดหมาย', aggregation: 'sum', numFormat: '#,##0' },
       { key: 'customers', label: 'ชื่อลูกค้า / จุดหมาย' },
-      { key: 'orderCount', label: 'จำนวนบิล' },
-      { key: 'totalTon', label: 'น้ำหนักรวม (ตัน)' },
-      { key: 'totalAmount', label: 'ยอดรวม (บาท)' },
+      { key: 'orderCount', label: 'จำนวนบิล', aggregation: 'sum', numFormat: '#,##0' },
+      { key: 'totalTon', label: 'น้ำหนักรวม (ตัน)', aggregation: 'sum', numFormat: '#,##0.000' },
+      { key: 'totalAmount', label: 'ยอดรวม (บาท)', aggregation: 'sum', numFormat: '#,##0.00' },
     ], rows, 'SaleTrips');
   };
 
@@ -259,8 +260,8 @@ export function SaleTripManager({
                   </div>
                 </div>
                 <div className="flex items-center gap-3">
-                  <div className="text-sm font-black text-[#0C447C]">
-                    ฿{g.totalAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                  <div className="text-sm font-black text-[#0C447C] tabular-nums">
+                    ฿{formatMoney(g.totalAmt)}
                   </div>
                   <button
                     disabled={isQuoteLocked}
@@ -292,7 +293,7 @@ export function SaleTripManager({
                   <Truck size={18} />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="font-bold text-sm text-gray-900 truncate flex items-center gap-2">
+                  <div className="font-bold text-sm text-gray-900 break-words flex items-center gap-2">
                     {g.tripCode ? `[${g.tripCode}] ` : ''}{g.truck}
                     {hasValidPlate && (
                       <button
@@ -305,8 +306,8 @@ export function SaleTripManager({
                       </button>
                     )}
                   </div>
-                  <div className="text-xs text-gray-500 truncate mt-0.5" title={g.custCount > 1 ? g.orders.map(o => customersMap[o.custId] || o.custName || o.custId).join(' · ') : g.cust}>
-                    {g.custCount > 1 ? <span className="font-semibold text-blue-700">{g.custCount} จุดหมาย</span> : g.cust}
+                  <div className="text-xs text-gray-500 mt-0.5">
+                    {g.orders.length.toLocaleString('th-TH')} บิล{g.custCount > 1 ? <span className="ml-1 font-semibold text-blue-700">· {g.custCount} ลูกค้า</span> : ''}
                   </div>
                 </div>
                 <button 
@@ -340,7 +341,7 @@ export function SaleTripManager({
                     </div>
                   )}
                 </div>
-              ) : g.truck !== 'ตั๋วคุม' && (
+              ) : !isControlTicketPlate(g.truck) && (
                 <div className="mt-2 flex items-center justify-between text-[11px] font-semibold text-amber-700 bg-amber-50/70 border border-amber-200/70 rounded-lg px-2.5 py-1.5">
                   <span>ยังไม่ระบุทะเบียนรถ</span>
                   <span className="tabular-nums font-bold">รวม {g.totalTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน</span>
@@ -376,7 +377,7 @@ export function SaleTripManager({
                   .filter(l => !l.isGiveaway)
                   .reduce((s, l) => s + Number(l.qtyTon || 0), 0) || Number((order as any).totalQtyTon || 0);
                 const hasGiveaway = (order.lines || []).some(l => l.isGiveaway);
-                const isControlTicket = Boolean((order as any).isControlTicket || order.truckPlate === 'ตั๋วคุม' || order.soPrefix === 'AI');
+                const isControlTicket = Boolean((order as any).isControlTicket || isControlTicketPlate(order.truckPlate) || order.soPrefix === 'AI');
 
                 return (
                   <div
@@ -393,8 +394,14 @@ export function SaleTripManager({
                         {isControlTicket && <span className="text-[9px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">ตั๋วคุม</span>}
                       </div>
                       <span className={`text-xs font-bold shrink-0 tabular-nums ${isControlTicket ? 'text-purple-700' : 'text-[#0C447C]'}`}>
-                        ฿{totalAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                        ฿{formatMoney(totalAmt)}
                       </span>
+                    </div>
+                    <div
+                      className="text-[11px] font-semibold text-gray-700 truncate mb-1"
+                      title={customersMap[order.custId] || order.custName || order.custId || 'ไม่ระบุลูกค้า'}
+                    >
+                      {order.custCode ? `[${order.custCode}] ` : ''}{customersMap[order.custId] || order.custName || order.custId || 'ไม่ระบุลูกค้า'}
                     </div>
                     <div className="flex items-center justify-between text-xs text-gray-500">
                       <div className="flex items-center gap-2">
@@ -411,7 +418,18 @@ export function SaleTripManager({
                         )}
                       </div>
                     </div>
-                    {order.weighingLink && (
+                    {isControlTicket ? (
+                      (order.status === 'PICKING' ||
+                        order.status === 'LOADED' ||
+                        order.status === 'SHIPPED' ||
+                        order.status === 'IMPORTED' ||
+                        ['BOOKING_ORDERED', 'ORDER_ISSUED', 'TICKET_ISSUED', 'TICKET_CLOSED_WITHOUT_CUT', 'CUT_PARTLY', 'CUT_WAITING_INVOICE', 'INVOICED_PARTLY', 'INVOICED'].includes(order.docStage?.code || '')) && (
+                        <div className="mt-1.5 flex items-center gap-1.5 rounded-md border border-purple-200 bg-purple-50 px-2 py-1 text-[10px] font-semibold text-purple-800">
+                          <FileText size={11} className="shrink-0" />
+                          <span>ออกตั๋วและตั้งลูกหนี้ (202) แล้ว · ส่งต่องานบัญชี</span>
+                        </div>
+                      )
+                    ) : order.weighingLink && (
                       <div className={`mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md px-2 py-1 text-[10px] font-semibold ${
                         order.weighingLink.linkStatus === 'AMBIGUOUS'
                           ? 'border border-amber-200 bg-amber-50 text-amber-800'

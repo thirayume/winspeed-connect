@@ -8,8 +8,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { matchCutsToReservations, normalizePlate } = require('../services/coupon-settlement-matcher');
 
-test('1. Normalization: plate string is trimmed, space-stripped, and lower-cased', () => {
+test('1. Normalization: plate string is trimmed, strips (ตัดตั๋ว) suffix, space-stripped, and lower-cased', () => {
   assert.equal(normalizePlate(' กพ 70 - 9203 / 9204 '), 'กพ70-9203/9204');
+  assert.equal(normalizePlate('นม71-2050  (ตัดตั๋ว)'), 'นม71-2050');
   assert.equal(normalizePlate('  70-9999  '), '70-9999');
   assert.equal(normalizePlate(null), '');
   assert.equal(normalizePlate(undefined), '');

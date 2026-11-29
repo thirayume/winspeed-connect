@@ -24,6 +24,7 @@ import { useCan, useFeature } from '../../utils/capabilities';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableSelect';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { appAlert, appConfirm, appPrompt } from '../ui/AppAlert';
 import { RebateEvidenceQueue } from './RebateEvidenceQueue';
 import { RebateCustomersOverview } from './RebateCustomersOverview';
@@ -127,6 +128,7 @@ function EnabledRebatePoolPanel({ activeTab, onTabChange, refreshSignal = 0 }: R
 
   // Shipment-backed balances and conversions
   const [standingYear, setStandingYear] = useState<number>(new Date().getFullYear());
+  const [standingYearInput, setStandingYearInput] = useState<string>(() => String(new Date().getFullYear() + 543));
   const [oct31Items, setOct31Items] = useState<Oct31StandingPriceItem[]>([]);
   const [conversions, setConversions] = useState<RebateConversionRecord[]>([]);
   const [expandedConvId, setExpandedConvId] = useState<number | null>(null);
@@ -542,33 +544,33 @@ function EnabledRebatePoolPanel({ activeTab, onTabChange, refreshSignal = 0 }: R
             <div className="grid grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-gray-600 mb-1">ราคากลาง (บ./ตัน) *</label>
-                <input
-                  type="number"
+                <ThaiNumberInput
+                  decimals={2}
                   min={0}
                   value={basePriceStr}
-                  onChange={e => setBasePriceStr(e.target.value)}
-                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums"
+                  onChange={setBasePriceStr}
+                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums text-right"
                 />
               </div>
               <div>
                 <label className="block text-xs font-semibold text-gray-600 mb-1">ราคาเสนอขาย (บ./ตัน) *</label>
-                <input
-                  type="number"
+                <ThaiNumberInput
+                  decimals={2}
                   min={0}
                   value={sellingPriceStr}
-                  onChange={e => setSellingPriceStr(e.target.value)}
-                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums"
+                  onChange={setSellingPriceStr}
+                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums text-right"
                 />
               </div>
               <div>
                 <label className="block text-xs font-semibold text-gray-600 mb-1">จำนวน (ตัน) *</label>
-                <input
-                  type="number"
+                <ThaiNumberInput
+                  decimals="auto"
+                  maxDecimals={3}
                   min={0.01}
-                  step="0.5"
                   value={qtyTonsStr}
-                  onChange={e => setQtyTonsStr(e.target.value)}
-                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums"
+                  onChange={setQtyTonsStr}
+                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums text-right"
                 />
               </div>
             </div>
@@ -810,12 +812,21 @@ function EnabledRebatePoolPanel({ activeTab, onTabChange, refreshSignal = 0 }: R
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-gray-600 mb-1">ปีราคา 31 ต.ค.</label>
+                  <label className="block text-xs font-semibold text-gray-600 mb-1">ปีราคา 31 ต.ค. (พ.ศ.)</label>
                   <input
                     type="number"
-                    value={standingYear}
-                    onChange={e => setStandingYear(parseInt(e.target.value, 10) || new Date().getFullYear())}
-                    className="w-full border border-gray-200 rounded-lg px-2.5 py-2 text-sm tabular-nums"
+                    value={standingYearInput}
+                    onChange={e => {
+                      const val = e.target.value;
+                      setStandingYearInput(val);
+                      const parsed = parseInt(val, 10);
+                      if (Number.isInteger(parsed)) {
+                        const ce = parsed >= 2400 ? parsed - 543 : parsed;
+                        if (ce >= 2000 && ce <= 2100) setStandingYear(ce);
+                      }
+                    }}
+                    onBlur={() => setStandingYearInput(String(standingYear + 543))}
+                    className="w-full border border-gray-200 rounded-lg px-2.5 py-2 text-sm text-right tabular-nums"
                   />
                 </div>
               </div>
@@ -869,27 +880,27 @@ function EnabledRebatePoolPanel({ activeTab, onTabChange, refreshSignal = 0 }: R
               {convMode === 'BAHT' && (
                 <div>
                   <label className="block text-xs font-semibold text-gray-600 mb-1">จำนวนเงินที่แปลง (บาท) *</label>
-                  <input
-                    type="number"
+                  <ThaiNumberInput
+                    decimals={2}
                     min={0}
                     disabled={!canConvert}
                     value={convBahtStr}
-                    onChange={e => setConvBahtStr(e.target.value)}
-                    className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums disabled:bg-gray-50"
+                    onChange={setConvBahtStr}
+                    className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums text-right disabled:bg-gray-50"
                   />
                 </div>
               )}
               {convMode === 'TONS' && (
                 <div>
                   <label className="block text-xs font-semibold text-gray-600 mb-1">จำนวนปุ๋ย (ตัน) *</label>
-                  <input
-                    type="number"
+                  <ThaiNumberInput
+                    decimals="auto"
+                    maxDecimals={3}
                     min={0}
-                    step="0.01"
                     disabled={!canConvert}
                     value={convTonsStr}
-                    onChange={e => setConvTonsStr(e.target.value)}
-                    className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums disabled:bg-gray-50"
+                    onChange={setConvTonsStr}
+                    className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm tabular-nums text-right disabled:bg-gray-50"
                   />
                 </div>
               )}
@@ -1151,17 +1162,17 @@ function EnabledRebatePoolPanel({ activeTab, onTabChange, refreshSignal = 0 }: R
                     />
                   </div>
                   <div className="col-span-3">
-                    <input
-                      type="number"
+                    <ThaiNumberInput
+                      decimals={2}
                       min={0}
                       placeholder="ราคา/ตัน"
                       value={row.price}
-                      onChange={e =>
+                      onChange={val =>
                         setSnapEntries(prev =>
-                          prev.map((item, i) => (i === idx ? { ...item, price: e.target.value } : item))
+                          prev.map((item, i) => (i === idx ? { ...item, price: val } : item))
                         )
                       }
-                      className="w-full border border-gray-200 rounded-lg px-2.5 py-2 text-xs tabular-nums"
+                      className="w-full border border-gray-200 rounded-lg px-2.5 py-2 text-xs tabular-nums text-right"
                     />
                   </div>
                   <div className="col-span-2">

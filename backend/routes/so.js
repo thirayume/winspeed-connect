@@ -8,6 +8,7 @@ const { checkCustomerCreditAndAging, parseNullableAgingInput } = require('../ser
  */
 const router = require('express').Router();
 const { sql, wfQuery, wfTransaction, getTarget } = require('../db');
+const { wghdStatusBySoSql } = require('../services/native-plate-and-wghd');
 const { toHttpError } = require('../services/error-adapter');
 const { requireAuth, requireRole, requireCapability, requireRebateAmountAccess, canViewAllRebateAmounts } = require('../middleware/auth');
 const { hasPermission, canConfirmWithoutCounterVerify } = require('../services/role-capabilities');
@@ -27,6 +28,7 @@ const {initialBookingAi,aiHttpError,assertInitialAiShipmentReady}=require('../se
 const {initialDelivery,deliveryHttpError}=require('../services/initial-delivery');
 const { supersedeStaleTripApprovalsOnMembershipChange } = require('../services/trip-multi-cust-approval');
 const {initialManualRedemption,manualRedemptionHttpError}=require('../services/initial-manual-redemption');
+const { isControlTicketPlate, isPlaceholderPlate, formatCutTicketPlate, hasCutTicketLines, isControlTicketPlateSql, notControlTicketPlateSql } = require('../services/plate-utils');
 const {initialInvoice,invoiceHttpError}=require('../services/initial-invoice');
 
 const _has141Cache = new Set();
@@ -114,7 +116,7 @@ const camelizeRow = (row) => {
   const out = {};
   for (const [k, v] of Object.entries(row)) out[camel(k)] = v;
   if ('truckPlate' in out) {
-    out.isControlTicket = Boolean(out.truckPlate === 'ตั๋วคุม');
+    out.isControlTicket = Boolean(isControlTicketPlate(out.truckPlate));
   }
   return out;
 };
@@ -720,7 +722,7 @@ const UNASSIGNED_PLATE_SQL = "LTRIM(RTRIM(ISNULL(q.TruckPlate, N''))) IN (N'', N
 router.get('/', async (req, res) => {
   try {
     const documentOrder=require('../services/document-list-order').documentOrder(req.query);
-    const { status, custId, search, dateFrom, dateTo, plateFilter, includePlateCounts, page = 1, limit = 50 } = req.query;
+    const { status, custId, search, dateFrom, dateTo, plateFilter, includePlateCounts, hideHandedOff, page = 1, limit = 50 } = req.query;
     const baseConditions = [];
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
     const inputs = { globalStartDate: { type: sql.Date, value: dataWindow.businessDate },
@@ -761,14 +763,38 @@ router.get('/', async (req, res) => {
       }
     }
     const plateCondition = plateFilter === 'assigned'
-      ? `NOT (${UNASSIGNED_PLATE_SQL})`
+      ? `(NOT (${UNASSIGNED_PLATE_SQL}) AND ${notControlTicketPlateSql('q.TruckPlate')})`
       : plateFilter === 'unassigned'
         ? `(${UNASSIGNED_PLATE_SQL})`
-        : '';
+        : plateFilter === 'ticket'
+          ? `(${isControlTicketPlateSql('q.TruckPlate')})`
+          : '';
     const baseWhere = baseConditions.length ? `WHERE ${baseConditions.join(' AND ')}` : '';
     const allConditions = plateCondition ? [...baseConditions, plateCondition] : baseConditions;
     const where = allConditions.length ? `WHERE ${allConditions.join(' AND ')}` : '';
     const wantPlateCounts = String(includePlateCounts || '') === '1';
+    const shouldHideHandedOff = String(hideHandedOff || '') === '1'
+      && !['SHIPPED', 'IMPORTED'].includes(String(status || '').toUpperCase());
+    const unassignedHdPlateSql = UNASSIGNED_PLATE_SQL.replace(/q\.TruckPlate/g, 'hd.TransRegistration');
+    const nativeHandoffJoinSql = shouldHideHandedOff
+      ? `\n        LEFT JOIN ${wghdStatusBySoSql('@globalStartDate')} ws ON ws.SPID = hd.SOID`
+      : '';
+    const nativeHandoffFilterSql = shouldHideHandedOff ? `
+      AND NOT (
+        hd.DocuType = 104
+        OR (
+          ${nativeStatusSql('hd', 'ext')} IN ('SHIPPED', 'IMPORTED')
+          AND NOT (${unassignedHdPlateSql})
+        )
+        OR (
+          LTRIM(RTRIM(ISNULL(hd.TransRegistration, N''))) LIKE N'ตั๋วคุม%'
+          AND (ISNULL(hd.DocuStatus, '') = 'Y' OR ISNULL(hd.PkgStatus, '') = 'Y')
+        )
+        OR (
+          NOT (${unassignedHdPlateSql})
+          AND ISNULL(ws.IsOut, 0) = 1
+        )
+      )` : '';
     Object.assign(inputs, await legacyCutoffInput());
     const pageNumber = Math.max(1, Number.parseInt(String(page), 10) || 1);
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(String(limit), 10) || 50));
@@ -815,8 +841,8 @@ router.get('/', async (req, res) => {
           CAST(CASE WHEN hd.DocuType = 103 AND hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 1 ELSE 0 END AS BIT) AS AwaitingAi,CAST(hd.DocuDate AS datetime2) AS DocuDate,hd.DocuType
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
-          ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
-        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql}
+          ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)${nativeHandoffJoinSql}
+        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql}${nativeHandoffFilterSql}
       )`;
 
     // The first non-empty page carries its filtered count. Keep this count-only
@@ -838,8 +864,9 @@ router.get('/', async (req, res) => {
       const plateCountResult = await wfQuery(`
       ${lightOrdersCteSql}
       SELECT
-        ISNULL(SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 0 ELSE 1 END), 0) AS AssignedTotal,
-        ISNULL(SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 1 ELSE 0 END), 0) AS UnassignedTotal
+        ISNULL(SUM(CASE WHEN NOT (${UNASSIGNED_PLATE_SQL}) AND ${notControlTicketPlateSql('q.TruckPlate')} THEN 1 ELSE 0 END), 0) AS AssignedTotal,
+        ISNULL(SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 1 ELSE 0 END), 0) AS UnassignedTotal,
+        ISNULL(SUM(CASE WHEN ${isControlTicketPlateSql('q.TruckPlate')} THEN 1 ELSE 0 END), 0) AS TicketTotal
       FROM Orders q
       ${baseWhere}
       OPTION (RECOMPILE)
@@ -848,6 +875,7 @@ router.get('/', async (req, res) => {
       return {
         assigned: Number(row?.AssignedTotal || 0),
         unassigned: Number(row?.UnassignedTotal || 0),
+        ticket: Number(row?.TicketTotal || 0),
       };
     };
 
@@ -946,7 +974,7 @@ router.get('/', async (req, res) => {
           CAST(CASE WHEN hd.DocuType = 103 AND hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 1 ELSE 0 END AS BIT) AS AwaitingAi,CAST(hd.DocuDate AS datetime2) AS DocuDate,hd.DocuType
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
-          ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
+          ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)${nativeHandoffJoinSql}
         OUTER APPLY (
           SELECT TOP 1 q.Id, q.QuoteNo, q.Status, q.Remark, q.ValidUntil, q.CreatedAt
           FROM wf.QuotationSourceSO src WITH (NOLOCK)
@@ -965,12 +993,13 @@ router.get('/', async (req, res) => {
             AND q.Status IN ('DRAFT', 'SENT', 'EXPIRED')
           ORDER BY q.Id DESC
         ) pq
-        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql}
+        WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql}${nativeHandoffFilterSql}
       ),
       ${wantPlateCounts ? `BaseOrders AS (
         SELECT q.*,
-          SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 0 ELSE 1 END) OVER() AS AssignedTotal,
-          SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 1 ELSE 0 END) OVER() AS UnassignedTotal
+          SUM(CASE WHEN NOT (${UNASSIGNED_PLATE_SQL}) AND ${notControlTicketPlateSql('q.TruckPlate')} THEN 1 ELSE 0 END) OVER() AS AssignedTotal,
+          SUM(CASE WHEN ${UNASSIGNED_PLATE_SQL} THEN 1 ELSE 0 END) OVER() AS UnassignedTotal,
+          SUM(CASE WHEN ${isControlTicketPlateSql('q.TruckPlate')} THEN 1 ELSE 0 END) OVER() AS TicketTotal
         FROM Orders q
         ${baseWhere}
       ),` : ''}
@@ -1004,6 +1033,7 @@ router.get('/', async (req, res) => {
         plateCounts = {
           assigned: Number(rawRecords[0].AssignedTotal || 0),
           unassigned: Number(rawRecords[0].UnassignedTotal || 0),
+          ticket: Number(rawRecords[0].TicketTotal || 0),
         };
       } else {
         plateCounts = await loadPlateCountsOnly();
@@ -1012,7 +1042,7 @@ router.get('/', async (req, res) => {
     const { rows: pagedRows, total } = await require('../services/paged-orders').readPageTotal(
       rawRecords, offset, loadEmptyPageTotal);
     const rows = wantPlateCounts
-      ? pagedRows.map(({ AssignedTotal, UnassignedTotal, ...rest }) => rest)
+      ? pagedRows.map(({ AssignedTotal, UnassignedTotal, TicketTotal, ...rest }) => rest)
       : pagedRows;
 
     // attach lines for each order on this page
@@ -1767,7 +1797,7 @@ router.assertQuoteConvertibleForTest = assertQuoteConvertible;
 async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeId, excludeSoId, user }) {
   const tid = Number(tripId);
   if (!Number.isInteger(tid) || tid <= 0) return;
-  const cleanPlate = truckPlate && !['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(String(truckPlate).trim())
+  const cleanPlate = !isPlaceholderPlate(truckPlate)
     ? String(truckPlate).trim() || null
     : null;
   const cleanTypeId = truckTypeId ? String(truckTypeId).trim() : null;
@@ -1824,7 +1854,7 @@ async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeI
       FROM wf.SalesOrder WITH (UPDLOCK, HOLDLOCK)
       WHERE TripId = @tid AND Id <> @excl AND Status = 'DRAFT'
         AND ISNULL(NoTruckRequired, 0) = 0 AND SoPrefix <> 'AI'
-        AND ISNULL(TruckPlate, N'') <> N'ตั๋วคุม'
+        AND ${notControlTicketPlateSql('TruckPlate')}
         AND ISNULL(TruckPlate, N'') <> @plate
     `)).recordset || [];
 
@@ -1969,14 +1999,15 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         soReq.input('soPrefix',         sql.NVarChar(5),   String(soPrefix));
         soReq.input('custId',           sql.NVarChar(20),  String(custId));
         soReq.input('custName',         sql.NVarChar(200), custName ? String(custName) : '');
-        const isControlTicket = Boolean(order.isControlTicket || String(truckPlate || '').trim() === 'ตั๋วคุม' || soPrefix === 'AI');
+        const rawTruckInput = String(truckPlate || '').trim();
+        const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI');
         if (isControlTicket && !hasPermission(req.user, 'so.control-ticket')) {
           await tx.rollback();
           return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
         }
         let effectiveTruckPlate = isControlTicket
-          ? 'ตั๋วคุม'
-          : (truckPlate && !['ยังไม่ระบุรถ','ตั๋วคุม','ไม่ระบุทะเบียนรถ'].includes(String(truckPlate).trim()) ? String(truckPlate).trim() || null : null);
+          ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput : 'ตั๋วคุม')
+          : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
         const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
         if (!isControlTicket && !effectiveNoTruckRequired && !effectiveTruckPlate && order.tripId) {
           const tripPlateRow = (await tx.request().input('tid', sql.Int, Number(order.tripId)).query(`
@@ -1985,6 +2016,9 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
           if (tripPlateRow?.TransRegistration) {
             effectiveTruckPlate = String(tripPlateRow.TransRegistration).trim() || null;
           }
+        }
+        if (!isControlTicket && effectiveTruckPlate && hasCutTicketLines(lines)) {
+          effectiveTruckPlate = formatCutTicketPlate(effectiveTruckPlate, true, 30);
         }
 
         soReq.input('truckPlate',       sql.NVarChar(30),  effectiveTruckPlate);
@@ -2489,14 +2523,15 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         soReq.input('soPrefix', sql.NVarChar(5), String(soPrefix));
         soReq.input('custId', sql.NVarChar(20), String(custId));
         soReq.input('custName', sql.NVarChar(200), custName ? String(custName) : '');
-        const isControlTicket = Boolean(order.isControlTicket || String(truckPlate || '').trim() === 'ตั๋วคุม' || soPrefix === 'AI');
+        const rawTruckInput = String(truckPlate || '').trim();
+        const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI');
         if (isControlTicket && !hasPermission(req.user, 'so.control-ticket')) {
           await tx.rollback();
           return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
         }
         let effectiveTruckPlate = isControlTicket
-          ? 'ตั๋วคุม'
-          : (truckPlate && !['ยังไม่ระบุรถ','ตั๋วคุม','ไม่ระบุทะเบียนรถ'].includes(String(truckPlate).trim()) ? String(truckPlate).trim() || null : null);
+          ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput : 'ตั๋วคุม')
+          : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
         const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
         const targetTripId = order.tripId ? Number(order.tripId) : (so.TripId ? Number(so.TripId) : null);
         if (!isControlTicket && !effectiveNoTruckRequired && !effectiveTruckPlate && targetTripId) {
@@ -2506,6 +2541,9 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           if (tripPlateRow?.TransRegistration) {
             effectiveTruckPlate = String(tripPlateRow.TransRegistration).trim() || null;
           }
+        }
+        if (!isControlTicket && effectiveTruckPlate && hasCutTicketLines(lines)) {
+          effectiveTruckPlate = formatCutTicketPlate(effectiveTruckPlate, true, 30);
         }
 
         soReq.input('truckPlate', sql.NVarChar(30), effectiveTruckPlate);
@@ -2575,7 +2613,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
                   AND h.DocuType = 103 AND ISNULL(h.DocuStatus, 'N') <> 'C'
                   AND ISNULL(e.IsDeleted, 0) = 0 AND ISNULL(e.NoTruckRequired, 0) = 0
                   AND ISNULL(e.SoPrefix, '') <> 'AI'
-                  AND ISNULL(h.TransRegistration, N'') <> N'ตั๋วคุม'
+                  AND ${notControlTicketPlateSql('h.TransRegistration')}
                   AND ISNULL(h.TransRegistration, N'') <> @plate
               `)).recordset || [];
             for (const sib of sibExts) {
@@ -2743,10 +2781,14 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       soReq.input('wfRef',             sql.NVarChar(30),  String(newWfRef));
       soReq.input('custId',            sql.NVarChar(20),  String(custId));
       soReq.input('custName',          sql.NVarChar(200), custName ? String(custName) : '');
-      const isControlTicket = Boolean(order.isControlTicket || String(truckPlate || '').trim() === 'ตั๋วคุม' || soPrefix === 'AI');
-      const effectiveTruckPlate = isControlTicket
-        ? 'ตั๋วคุม'
-        : (truckPlate && !['ยังไม่ระบุรถ','ตั๋วคุม','ไม่ระบุทะเบียนรถ'].includes(String(truckPlate).trim()) ? String(truckPlate).trim() || null : null);
+      const rawTruckInput = String(truckPlate || '').trim();
+      const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI');
+      let effectiveTruckPlate = isControlTicket
+        ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput : 'ตั๋วคุม')
+        : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
+      if (!isControlTicket && effectiveTruckPlate && hasCutTicketLines(lines)) {
+        effectiveTruckPlate = formatCutTicketPlate(effectiveTruckPlate, true, 30);
+      }
       const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
 
       // R11 U-7/U-8: แก้จำนวนของแถมต้องตรวจโควต้าใหม่ (ไม่นับบรรทัดเดิมของบิลนี้)
@@ -3063,7 +3105,7 @@ router.patch('/:id/confirm', requireCapability('so.confirm'), requireSoInScope, 
     // All-scope roles skip the scope lookup middleware. Validate the actual
     // order's data window here before any native replay or mutation path.
     const currentForConfirmation=await getSoOrThrow(req.params.id);
-    if(currentForConfirmation.IsControlTicket||currentForConfirmation.SoPrefix==='AI'||currentForConfirmation.TruckPlate==='ตั๋วคุม'){
+    if(currentForConfirmation.IsControlTicket||currentForConfirmation.SoPrefix==='AI'||isControlTicketPlate(currentForConfirmation.TruckPlate)){
       if(!hasPermission(req.user,'so.control-ticket')||!hasPermission(actorPerspective(req.user),'so.control-ticket'))return res.status(403).json({code:'CONTROL_TICKET_PERMISSION_REQUIRED',message:'เฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้นที่จำหน่ายตั๋วปุ๋ยได้'});
     }
     const pendingQuote = await getPendingQuoteForSo(req.params.id);
@@ -3189,6 +3231,31 @@ router.patch('/:id/confirm', requireCapability('so.confirm'), requireSoInScope, 
       return confirmDraft({tx,draftId:so.Id,user:req.user,ip:req.ip,expectedTripId:so.TripId,
         expectedRevision:so.DocumentRevision,explicitPickup:req.body?.pickupDueDate || req.body?.deliveryDate});
     });
+    if (result && !result.replayed && result.isControlTicket && Number.isSafeInteger(Number(result.id)) && Number(result.id) > 0) {
+      const { startPickingAndIssue104, pickingErrorToHttp } = require('../services/warehouse-picking-104');
+      try {
+        const issued = await startPickingAndIssue104({
+          soid: Number(result.id),
+          wfRef: result.wfRef || so.WfRef,
+          createdAt: new Date(),
+          user: req.user,
+          ip: req.ip,
+        });
+        result.status = 'PICKING';
+        result.deliveryNo = issued.deliveryNo;
+        result.deliverySoid = issued.deliverySoid;
+        result.financeSoInvId = issued.financeSoInvId;
+        broadcast('so_updated', {
+          id: result.id,
+          action: 'picking_issued_104',
+          aiNo: issued.aiNo,
+          deliveryNo: issued.deliveryNo,
+          deliverySoid: issued.deliverySoid,
+        });
+      } catch (pickingErr) {
+        result.warning = `ออก 103 + AI สำเร็จ แต่ออกใบสั่งขาย (104) อัตโนมัติไม่สำเร็จ: ${pickingErrorToHttp(pickingErr).message}`;
+      }
+    }
     return res.json(result);
 
   } catch (e) {
@@ -3204,9 +3271,17 @@ router.patch('/:id/confirm', requireCapability('so.confirm'), requireSoInScope, 
 });
 
 // ── PATCH /api/so/:id/picking ────────────────────────────────
-router.patch('/:id/picking', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async (req, res) => {
+router.patch('/:id/picking', requireRole('WAREHOUSE', 'COUNTER_SALES', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'), async (req, res) => {
   try {
     const so = await getSoOrThrow(req.params.id);
+    const isControlTicketSo = Boolean(
+      so.IsControlTicket ||
+      String(so.TruckPlate || '').trim().length > 0 && isControlTicketPlate(so.TruckPlate) ||
+      String(so.SoPrefix || '').trim().toUpperCase() === 'AI'
+    );
+    if (!isControlTicketSo && !require('../services/role-capabilities').hasRole(req.user, 'WAREHOUSE', 'ADMIN', 'C_LEVEL')) {
+      return res.status(403).json({ message: 'เริ่มรับสินค้าได้เฉพาะฝ่ายคลังสินค้า ผู้บริหาร หรือผู้ดูแลระบบ' });
+    }
     if (!['CONFIRMED', 'PENDING_APPROVAL'].includes(so.Status)) {
       return res.status(409).json({
         code: 'PICKING_BOOKING_UNAVAILABLE',
@@ -3214,10 +3289,10 @@ router.patch('/:id/picking', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async
       });
     }
 
-    // Strict Mode: Block picking if past due date
+    // Strict Mode: Block picking if past due date (physical deliveries only)
     const { resolvePickupPolicy, diffBangkokCalendarDays, getBangkokDateString } = require('../services/so-pickup-policy');
     const policy = await resolvePickupPolicy();
-    if (policy.strictMode && so.PickupDueDate) {
+    if (!isControlTicketSo && policy.strictMode && so.PickupDueDate) {
       const todayBkk = getBangkokDateString();
       const dueBkk = typeof so.PickupDueDate === 'string' ? so.PickupDueDate.slice(0, 10) : getBangkokDateString(so.PickupDueDate);
       if (dueBkk && diffBangkokCalendarDays(todayBkk, dueBkk) > 0) {
@@ -3354,7 +3429,7 @@ const BLANK_OR_PLACEHOLDER_PLATE_SQL = `(NULLIF(LTRIM(RTRIM(ISNULL(TransRegistra
 router.post('/:id/confirm-wghd-plate', requireRole('SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'MANAGER', 'C_LEVEL', 'ADMIN'), requireSoInScope, async (req, res) => {
   try {
     const plate = String(req.body?.actualPlate || '').trim();
-    if (!plate || plate.length > 50 || WGHD_PLACEHOLDER_PLATES.has(plate)) {
+    if (!plate || plate.length > 50 || isPlaceholderPlate(plate)) {
       return res.status(400).json({ message: 'กรุณาระบุทะเบียนรถจริงให้ถูกต้อง (ไม่เกิน 50 ตัวอักษร)' });
     }
     const so = await getSoOrThrow(req.params.id);

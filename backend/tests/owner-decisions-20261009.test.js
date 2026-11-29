@@ -81,7 +81,7 @@ test('4. the board, the bill list and the backlog report carry the legacy cut-of
   const calls = db.calls.slice(before).filter(c => /@legacyCut/.test(c.text));
   assert.ok(calls.length >= 5, `cut-off in board, both list pages, fallback count and backlog (got ${calls.length})`);
   for (const c of calls) assert.equal(String(c.inputs.legacyCut).slice(0, 10), '2022-01-01');
-  assert.ok(calls.some(c => /RTRIM\(hd\.TransRegistration\) = N'ตั๋วคุม'/.test(c.text)), 'open control tickets stay visible');
+  assert.ok(calls.some(c => /LTRIM\(RTRIM\(ISNULL\(hd\.TransRegistration, N''\)\)\) LIKE N'ตั๋วคุม%'/.test(c.text)), 'open control tickets stay visible');
 });
 
 test('1b. NET prices are redacted from a bill for a role that does not see rebate amounts', () => {

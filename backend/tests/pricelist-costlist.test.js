@@ -125,6 +125,13 @@ const db = h.installDbStub((call) => {
 
   if (kind === 'proc') {
     procCalls.push({ proc, inputs: { ...inputs } });
+    if (proc === 'wf.sp_PriceBookSyncHeaderDatesToWinSpeed') {
+      const ws = mockWinSpeedSets.find(s => Number(s.SetPriceID) === Number(inputs.SetPriceID));
+      if (ws) {
+        if (inputs.BeginDate) ws.BeginDate = toIsoDateOnly(inputs.BeginDate);
+        if (inputs.EndDate) ws.EndDate = toIsoDateOnly(inputs.EndDate);
+      }
+    }
     if (proc === 'wf.sp_PriceBookUpsertWinSpeedLine') {
       return { recordset: [], rowsAffected: [1], output: { ListNo: inputs.ListNo || 1 } };
     }
@@ -309,6 +316,17 @@ const db = h.installDbStub((call) => {
   }
   if (/FROM wf\.PriceBook\b/i.test(text)) {
     if (inputs.id) return priceBooks.filter(b => b.Id === Number(inputs.id));
+    if (/WHERE Status = 'ACTIVE'/i.test(text) && inputs.from && inputs.to) {
+      const exId = inputs.exId != null ? Number(inputs.exId) : null;
+      const fromStr = toIsoDateOnly(inputs.from);
+      const toStr = toIsoDateOnly(inputs.to);
+      return [...priceBooks]
+        .filter(b => b.Status === 'ACTIVE')
+        .filter(b => exId == null || b.Id !== exId)
+        .filter(b => !fromStr || !toStr || (b.EffectiveFrom <= toStr && b.EffectiveTo >= fromStr))
+        .sort((a, b) => String(a.EffectiveFrom).localeCompare(String(b.EffectiveFrom)) || a.Id - b.Id)
+        .map(b => ({ ...b, StartDate: b.EffectiveFrom, EndDate: b.EffectiveTo }));
+    }
     if (/WHERE Status = 'ACTIVE'/i.test(text) && /ORDER BY/i.test(text)) {
       return [...priceBooks]
         .filter(b => b.Status === 'ACTIVE')
@@ -327,12 +345,15 @@ const db = h.installDbStub((call) => {
     return priceBooks;
   }
   if (/UPDATE wf\.PriceBook\b/i.test(text)) {
-    const target = inputs.id ? priceBooks.find(b => b.Id === Number(inputs.id)) : null;
+    const targetId = inputs.id ?? inputs.oldId;
+    const target = targetId ? priceBooks.find(b => b.Id === Number(targetId)) : null;
     if (target) {
       if ('s' in inputs && /SET SourceSetPriceIds/i.test(text)) target.SourceSetPriceIds = inputs.s;
       else if ('s' in inputs && /SET Status=@s/i.test(text)) target.Status = inputs.s;
+      else if (/Status\s*=\s*'ARCHIVED'/i.test(text)) target.Status = 'ARCHIVED';
       if ('ef' in inputs && inputs.ef) target.EffectiveFrom = toIsoDateOnly(inputs.ef);
       if ('et' in inputs && inputs.et) target.EffectiveTo = toIsoDateOnly(inputs.et);
+      if ('prevDay' in inputs && inputs.prevDay) target.EffectiveTo = toIsoDateOnly(inputs.prevDay);
       if ('em' in inputs && inputs.em) target.EffectiveMonth = inputs.em;
     }
     return { recordset: [], rowsAffected: [1] };
@@ -564,10 +585,18 @@ test('Costlist API: non-cost roles get 403; ACCOUNTING/MANAGER can inspect costb
 test('PriceBook: editing ACTIVE line below Cost returns 422 neutral; above Cost syncs to WinSpeed SPs', async () => {
   procCalls.length = 0;
 
+  // Non-Maker / non-ADMIN role (ACCOUNTING) is blocked by governance guard (403)
+  const forbiddenPatch = await app.call('PATCH', '/api/pricebook/3/lines/13', {
+    body: { price: 17400, lineStatus: 'ACTIVE' },
+    user: { sub: 12, role: 'ACCOUNTING' },
+  });
+  assert.equal(forbiddenPatch.status, 403);
+  assert.equal(forbiddenPatch.body.code, 'FORBIDDEN_PRICING_MAKER');
+
   // Below CostPrice (14,900 < 15,000) -> 422 neutral without leaking "ราคาทุน" / 15000
   const lowPatch = await app.call('PATCH', '/api/pricebook/3/lines/13', {
     body: { price: 14900, lineStatus: 'ACTIVE' },
-    user: { sub: 12, role: 'ACCOUNTING' },
+    user: { sub: 1, role: 'ADMIN' },
   });
   assert.equal(lowPatch.status, 422);
   assert.equal(lowPatch.body.code, NEUTRAL_PRICE_THRESHOLD_CODE);
@@ -577,7 +606,7 @@ test('PriceBook: editing ACTIVE line below Cost returns 422 neutral; above Cost 
   // Above CostPrice -> updates DB & runs WinSpeed sync SPs
   const okPatch = await app.call('PATCH', '/api/pricebook/3/lines/13', {
     body: { price: 17400, lineStatus: 'ACTIVE', note: 'ปรับราคาตลาด' },
-    user: { sub: 12, role: 'ACCOUNTING' },
+    user: { sub: 1, role: 'ADMIN' },
   });
   assert.equal(okPatch.status, 200);
   assert.equal(okPatch.body.winSpeedSynced, true);
@@ -588,7 +617,7 @@ test('PriceBook: editing ACTIVE line below Cost returns 422 neutral; above Cost 
   procCalls.length = 0;
   const suspPatch = await app.call('PATCH', '/api/pricebook/3/lines/14', {
     body: { lineStatus: 'SUSPENDED' },
-    user: { sub: 12, role: 'ACCOUNTING' },
+    user: { sub: 1, role: 'ADMIN' },
   });
   assert.equal(suspPatch.status, 200);
   assert.ok(procCalls.some(c => c.proc === 'wf.sp_PriceBookDeleteWinSpeedLine' && Number(c.inputs.GoodID) === 2001));
@@ -756,28 +785,34 @@ test('Reports: -2..+2 contiguous window validation, BE dd/mm/yyyy format, Sheet 
 
 // ── 7. Non-Overlapping Cycles (Future & Backdated) + WinSpeed Two-Way Auto-Sync ──
 test('PriceBook: blocks overlapping date+product (409), allows non-overlapping future & backdated cycles, preserves existing ACTIVE, and auto-reconciles from WinSpeed', async () => {
-  const { reconcileFromWinSpeed, invalidateReconcileCache } = require('../services/pricebook-winspeed-sync');
+  const { reconcileFromWinSpeed, invalidateReconcileCache, assertNoPriceOverlap } = require('../services/pricebook-winspeed-sync');
   const origBooks = priceBooks.map(b => ({ ...b }));
   const origLines = mutableBookLines.map(l => ({ ...l }));
 
   try {
-    // 1. Overlapping existing wf.PriceBook (2026-11-10..2026-11-20 shares 2026-11-01..15 GoodId 1094) -> 409 PRICE_PERIOD_OVERLAP
-    const overlapPb = await app.call('POST', '/api/pricebook', {
+    // 0. Non-Maker / non-ADMIN role (ACCOUNTING) is blocked on POST /api/pricebook (403)
+    const forbiddenCreate = await app.call('POST', '/api/pricebook', {
       body: {
-        name: 'ราคาทับซ้อน',
+        name: 'สิทธิ์ไม่ผ่าน',
         effectiveFrom: '2026-11-10',
         effectiveTo: '2026-11-20',
         seedFromCurrent: true,
-        status: 'ACTIVE',
+        status: 'DRAFT',
       },
       user: { sub: 12, role: 'ACCOUNTING' },
     });
-    assert.equal(overlapPb.status, 409);
-    assert.equal(overlapPb.body.code, 'PRICE_PERIOD_OVERLAP');
+    assert.equal(forbiddenCreate.status, 403);
+    assert.equal(forbiddenCreate.body.code, 'FORBIDDEN_PRICING_MAKER');
 
-    // 2. Overlapping external WinSpeed general set (2027-02-01..2027-02-10 in dbo.EMSetPriceHD) -> 409 PRICE_PERIOD_OVERLAP
+    // 1. Overlapping existing wf.PriceBook (2026-11-10..2026-11-20 shares 2026-11-01..15 GoodId 1094) -> PRICE_PERIOD_OVERLAP
+    await assert.rejects(
+      assertNoPriceOverlap({ effectiveFrom: '2026-11-10', effectiveTo: '2026-11-20', goodIds: ['1094'] }),
+      { code: 'PRICE_PERIOD_OVERLAP' }
+    );
+
+    // 2. Overlapping external WinSpeed general set starting >= newFrom (2027-02-06..2027-02-10 in dbo.EMSetPriceHD) -> 409 PRICE_PERIOD_OVERLAP
     mockWinSpeedSets = [
-      { SetPriceID: 950, DocuNo: 'SPL7002-00001', DocuDate: '2027-02-01', BeginDate: '2027-02-01', EndDate: '2027-02-10', CustID: null, Remark1: 'WinSpeed External' },
+      { SetPriceID: 950, DocuNo: 'SPL7002-00001', DocuDate: '2027-02-06', BeginDate: '2027-02-06', EndDate: '2027-02-10', CustID: null, Remark1: 'WinSpeed External' },
     ];
     mockWinSpeedLines = [
       { SetPriceID: 950, ListNo: 1, GoodId: '1094', GoodCode: '7-12044000BB', GoodName: '12-4-40 เชิงผสม ตรารถเกษตร', GoodGroupId: 1001, GoodGroupName: 'ปุ๋ยสูตร', Unit: 'ตัน', Price: 17600, Remark: null },
@@ -790,7 +825,7 @@ test('PriceBook: blocks overlapping date+product (409), allows non-overlapping f
         seedFromCurrent: true,
         status: 'ACTIVE',
       },
-      user: { sub: 12, role: 'ACCOUNTING' },
+      user: { sub: 1, role: 'ADMIN' },
     });
     assert.equal(overlapWs.status, 409);
     assert.equal(overlapWs.body.code, 'PRICE_PERIOD_OVERLAP');
@@ -806,7 +841,7 @@ test('PriceBook: blocks overlapping date+product (409), allows non-overlapping f
         seedFromCurrent: true,
         status: 'ACTIVE',
       },
-      user: { sub: 12, role: 'ACCOUNTING' },
+      user: { sub: 1, role: 'ADMIN' },
     });
     assert.equal(futureRes.status, 200);
     assert.equal(futureRes.body.status, 'ACTIVE');
@@ -825,7 +860,7 @@ test('PriceBook: blocks overlapping date+product (409), allows non-overlapping f
         seedFromCurrent: true,
         status: 'ACTIVE',
       },
-      user: { sub: 12, role: 'ACCOUNTING' },
+      user: { sub: 1, role: 'ADMIN' },
     });
     assert.equal(backdatedRes.status, 200);
     assert.equal(backdatedRes.body.status, 'ACTIVE');
@@ -834,7 +869,7 @@ test('PriceBook: blocks overlapping date+product (409), allows non-overlapping f
     // 5. Activating non-overlapping Id=4 (2026-11-16..30, same month as Id=3) preserves Id=3 ACTIVE too
     const act4 = await app.call('POST', '/api/pricebook/4/activate', {
       body: {},
-      user: { sub: 12, role: 'ACCOUNTING' },
+      user: { sub: 1, role: 'ADMIN' },
     });
     assert.equal(act4.status, 200);
     assert.equal(priceBooks.find(b => b.Id === 4).Status, 'ACTIVE');
@@ -854,6 +889,20 @@ test('PriceBook: blocks overlapping date+product (409), allows non-overlapping f
     assert.equal(recRes.updatedBooks, 1);
     const updated1094 = mutableBookLines.find(l => l.PriceBookId === 3 && l.GoodId === '1094');
     assert.equal(Number(updated1094.Price), 17950);
+
+    // 7. Decision A3: Mid-cycle ACTIVE publish (2026-11-10..2026-11-15) clamps prior ACTIVE Id=3 EffectiveTo to 2026-11-09
+    const midCycleRes = await app.call('POST', '/api/pricebook', {
+      body: {
+        name: 'ราคากลางงวด พ.ย. 2569',
+        effectiveFrom: '2026-11-10',
+        effectiveTo: '2026-11-15',
+        seedFromCurrent: true,
+        status: 'ACTIVE',
+      },
+      user: { sub: 1, role: 'ADMIN' },
+    });
+    assert.equal(midCycleRes.status, 200);
+    assert.equal(priceBooks.find(b => b.Id === 3).EffectiveTo, '2026-11-09');
   } finally {
     mockWinSpeedSets = [];
     mockWinSpeedLines = [];

@@ -2,6 +2,8 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { X, Search, Ticket, AlertCircle, CheckCircle, RefreshCw, Shield, ArrowRight, UserCheck, Clock, Ban } from 'lucide-react';
 import { apiFetch } from '../../services/api';
 import { formatThaiDate } from '../../utils/date';
+import { formatQty } from '../../utils/number';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 export interface CouponItem {
   couponId: number;
@@ -384,23 +386,23 @@ export const CouponPickerModal: React.FC<CouponPickerModalProps> = ({
                 <div className="flex items-center gap-2">
                   <span className="font-bold text-slate-900">{selectedCoupon.sourceDocuNo || (selectedCoupon.sourceHiddenByAccess ? 'ตั๋วร่วม' : 'ยอดยกมา')}</span>
                   <span className="text-xs text-slate-500">({selectedCoupon.couponNo})</span>
-                  <span className="text-xs text-emerald-700 font-bold bg-emerald-100 px-2 py-0.5 rounded">
-                    พร้อมใช้ {selectedCoupon.availableQty.toLocaleString()} ตัน
+                  <span className="text-xs text-emerald-700 font-bold bg-emerald-100 px-2 py-0.5 rounded tabular-nums">
+                    พร้อมใช้ {formatQty(selectedCoupon.availableQty, 3)} ตัน
                   </span>
                 </div>
               </div>
 
               <div className="flex items-center gap-3 w-full sm:w-auto">
                 <div className="flex items-center flex-1 sm:w-52 rounded-lg border border-slate-300 bg-white focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-200 overflow-hidden">
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
+                  <ThaiNumberInput
+                    decimals="auto"
+                    maxDecimals={3}
+                    min={0.001}
                     max={selectedCoupon.availableQty}
-                    placeholder={`สูงสุด ${selectedCoupon.availableQty}`}
+                    placeholder={`สูงสุด ${formatQty(selectedCoupon.availableQty, 3)}`}
                     value={reserveAmount}
-                    onChange={(e) => setReserveAmount(e.target.value)}
-                    className="w-full min-w-0 bg-transparent py-2 pl-3 pr-2 text-sm font-medium text-right focus:outline-none"
+                    onChange={val => setReserveAmount(val)}
+                    className="w-full min-w-0 bg-transparent py-2 pl-3 pr-2 text-sm font-medium focus:outline-none"
                     data-testid="input-reserve-amount"
                   />
                   <span className="shrink-0 bg-slate-50 border-l border-slate-200 px-2.5 py-2 text-xs font-semibold text-slate-500 select-none">ตัน</span>

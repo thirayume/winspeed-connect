@@ -51,6 +51,11 @@ test('aging searches and exports apply cutoff even when requesting all dates', a
     for (const call of statements) {
       assert.match(call.text, /hd\.DocuDate >= @globalStartDate/);
       assert.equal(call.inputs.globalStartDate, '2026-01-01');
+      assert.match(call.text, /LEFT JOIN wf\.SalesTrip st WITH \(NOLOCK\) ON st\.TripId = ext\.TripId/);
+      assert.match(call.text, /PickupDueDate/);
+    }
+    if (url.startsWith('/api/master/aging?')) {
+      assert.match(statements[0].text, /DATEADD\(DAY, -180, GETDATE\(\)\)/);
     }
   }
 });
@@ -80,8 +85,9 @@ test('aging counts a bill only while WinSpeed still has goods to ship (owner, 18
     // A booking taken by a sales order, or whose truck the scale weighed out, is no longer waiting.
     assert.match(text, /NOT \(hd\.DocuType = 103 AND RTRIM\(ISNULL\(hd\.DocuStatus, ''\)\) = 'Y'\)/);
     assert.match(text, /FROM dbo\.WGHD wg WITH \(NOLOCK\)\s+WHERE wg\.SPID = hd\.SOID AND wg\.WGType = 'SO' AND RTRIM\(wg\.Status\) = '3'/);
-    // A sales order whose tickets are all used (cut, invoiced by 107, or returned) is closed.
-    assert.match(text, /\(hd\.DocuType <> 104 OR tb\.DocuID IS NULL OR tb\.RemaQty > 0\.00005\)/);
+    // A sales order backed by WFCoupon (control ticket), closed (DocuStatus Y), or weighed out is excluded.
+    assert.match(text, /NOT \(hd\.DocuType = 104 AND tb\.DocuID IS NOT NULL\)/);
+    assert.match(text, /NOT \(hd\.DocuType = 104 AND RTRIM\(ISNULL\(hd\.DocuStatus, ''\)\) = 'Y'\)/);
     assert.match(text, /LEFT HASH JOIN TicketBill tb/);
     // The truck plate plays no part, and the 103/104 counters overlap, so no de-duplication by number.
     assert.doesNotMatch(text, /PARTITION BY hd\.DocuNo/);

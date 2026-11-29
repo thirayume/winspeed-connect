@@ -14,6 +14,7 @@ import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { formatThaiDate } from '../../utils/date';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
+import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 type Line = { ListNo: number; GoodCode: string; GoodName: string; QtyTon: number; PricePerTon: number };
 
 export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initialHierarchy=false}:{warningsOnly?:boolean;allowHierarchy?:boolean;initialHierarchy?:boolean}={}) {
@@ -203,7 +204,7 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
             </h1>
             <p className="text-xs sm:text-sm text-gray-500 mt-1 truncate">
               {sel
-                ? `${sel.CustName} · พร้อมใช้ ${rem(sel).toFixed(2)} ${sel.GoodUnitName || 'ไม่ระบุ'} · ติดตามอายุและการเบิกใช้ตามสายเอกสารแท้`
+                ? `${sel.CustName} · พร้อมใช้ ${formatQty(rem(sel), 2)} ${sel.GoodUnitName || 'ไม่ระบุ'} · ติดตามอายุและการเบิกใช้ตามสายเอกสารแท้`
                 : 'ใบสั่งจอง (103) → ใบอนุมัติ (AI) → ใบสั่งขาย (104) → ตั๋ว → ใบตัดตั๋วปุ๋ย (116) → ใบส่งของ (107)'}
             </p>
           </div>
@@ -371,21 +372,21 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
                             <ExpiryBadge status={expStatus} daysRemaining={t.daysRemaining} expiryDate={t.expiryDate} />
                             <div className="text-[10px] text-gray-500 mt-1">{t.expirySource==='DEFAULT'?`อายุมาตรฐาน ${t.ticketLifeDays} วัน`:t.expirySource==='CONTROL_TICKET'?'วันที่กำหนดบนตั๋วคุม':t.expirySource==='TICKET'?'วันที่กำหนดบนตั๋ว':''}</div>
                           </td>
-                          <td className="px-4 py-2.5 text-right text-gray-600 whitespace-nowrap font-medium">
-                            {total.toFixed(2)} <span className="text-[10px] text-gray-400">{unit}</span>
+                          <td className="px-4 py-2.5 text-right text-gray-600 whitespace-nowrap font-medium tabular-nums">
+                            {formatQty(total, 2)} <span className="text-[10px] text-gray-400">{unit}</span>
                           </td>
-                          <td className="px-4 py-2.5 text-right text-gray-700 whitespace-nowrap font-medium">
-                            {t.NativeRemainingQtyTon != null ? `${nativeRem.toFixed(2)} ` : '-'}
+                          <td className="px-4 py-2.5 text-right text-gray-700 whitespace-nowrap font-medium tabular-nums">
+                            {t.NativeRemainingQtyTon != null ? `${formatQty(nativeRem, 2)} ` : '-'}
                             {t.NativeRemainingQtyTon != null && <span className="text-[10px] text-gray-400">{unit}</span>}
                           </td>
-                          <td className="px-4 py-2.5 text-right text-amber-600 whitespace-nowrap font-medium">
-                            {reserved > 0 ? `${reserved.toFixed(2)} ` : '-'}
+                          <td className="px-4 py-2.5 text-right text-amber-600 whitespace-nowrap font-medium tabular-nums">
+                            {reserved > 0 ? `${formatQty(reserved, 2)} ` : '-'}
                             {reserved > 0 && <span className="text-[10px] text-amber-500">{unit}</span>}
                           </td>
-                          <td className="px-4 py-2.5 text-right whitespace-nowrap font-bold">
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap font-bold tabular-nums">
                             {t.AvailableQtyTon != null ? (
                               <span className={available > 0 ? 'text-green-600' : 'text-gray-400'}>
-                                {available.toFixed(2)} <span className="text-[10px] text-gray-400">{unit}</span>
+                                {formatQty(available, 2)} <span className="text-[10px] text-gray-400">{unit}</span>
                               </span>
                             ) : (
                               <span className="text-gray-400 text-xs font-normal">รอออกตั๋ว</span>
@@ -436,10 +437,10 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
           <div className="space-y-5">
             {/* Top Stat Cards */}
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-              <Stat label={`ออกตั๋วทั้งหมด (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={Number(sel.IssuedQtyTon || sel.TotalQtyTon || 0).toFixed(2)} color="#0C447C" />
-              <Stat label={`คงเหลือในคลัง (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={Number(sel.NativeRemainingQtyTon != null ? sel.NativeRemainingQtyTon : rem(sel)).toFixed(2)} color="#3B82F6" />
-              <Stat label={`จองค้าง (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={Number(sel.ReservedQtyTon || 0).toFixed(2)} color="#D97706" />
-              <Stat label={`พร้อมใช้ (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={Number(sel.AvailableQtyTon != null ? sel.AvailableQtyTon : rem(sel)).toFixed(2)} color="#059669" />
+              <Stat label={`ออกตั๋วทั้งหมด (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={formatQty(Number(sel.IssuedQtyTon || sel.TotalQtyTon || 0), 2)} color="#0C447C" />
+              <Stat label={`คงเหลือในคลัง (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={formatQty(Number(sel.NativeRemainingQtyTon != null ? sel.NativeRemainingQtyTon : rem(sel)), 2)} color="#3B82F6" />
+              <Stat label={`จองค้าง (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={formatQty(Number(sel.ReservedQtyTon || 0), 2)} color="#D97706" />
+              <Stat label={`พร้อมใช้ (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={formatQty(Number(sel.AvailableQtyTon != null ? sel.AvailableQtyTon : rem(sel)), 2)} color="#059669" />
             </div>
             <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 flex flex-col justify-between">
               <div className="text-xs text-gray-400">สถานะอายุตั๋ว</div>
@@ -499,14 +500,14 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
                       <td className="px-4 py-2 whitespace-nowrap font-medium text-gray-800">
                         {l.GoodName || l.GoodCode}
                       </td>
-                      <td className="px-4 py-2 text-right font-bold text-[#0C447C] whitespace-nowrap">
-                        {Number(l.QtyTon || 0).toFixed(2)}
+                      <td className="px-4 py-2 text-right font-bold text-[#0C447C] whitespace-nowrap tabular-nums">
+                        {formatQty(l.QtyTon || 0, 2)}
                       </td>
-                      <td className="px-4 py-2 text-right text-gray-500 whitespace-nowrap">
-                        {(l as any).BagPerTon || 20}
+                      <td className="px-4 py-2 text-right text-gray-500 whitespace-nowrap tabular-nums">
+                        {formatNumber((l as any).BagPerTon || 20, 0)}
                       </td>
-                      <td className="px-4 py-2 text-right text-gray-600 whitespace-nowrap">
-                        {Number(l.PricePerTon || 0).toLocaleString()}
+                      <td className="px-4 py-2 text-right text-gray-600 whitespace-nowrap tabular-nums">
+                        {formatMoney(l.PricePerTon || 0)}
                       </td>
                     </tr>
                   ))}
@@ -552,9 +553,9 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
                         )}
                       </td>
                       <td className="px-4 py-2 text-right font-semibold whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1 text-amber-700">
+                        <span className="inline-flex items-center gap-1 text-amber-700 tabular-nums">
                           <ArrowDownToLine size={12} className="text-amber-500" />
-                          {Number(d.DrawnQtyTon).toFixed(2)}
+                          {formatQty(d.DrawnQtyTon, 2)}
                         </span>
                       </td>
                     </tr>

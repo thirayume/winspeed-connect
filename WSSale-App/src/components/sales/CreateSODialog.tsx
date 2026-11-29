@@ -6,6 +6,7 @@ import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, Shoppin
 import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, type CustomerTopGood, type PriceBook } from '../../services/api';
 import type { EffectivePriceRow, AtpStockRow, PriceLevel } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
+import { socketService } from '../../services/socket';
 import { GiveawayBorrowModal } from './GiveawayBorrowModal';
 import { CouponPickerModal, type CouponItem } from './CouponPickerModal';
 import { RebateTicketPickerModal } from './RebateTicketPickerModal';
@@ -16,6 +17,8 @@ import { canViewRebateAmounts } from '../../utils/permissions';
 import { useCan, useFeature } from '../../utils/capabilities';
 import { appAlert, appConfirm } from '../ui/AppAlert';
 import { formatThaiDate, bangkokDate } from '../../utils/date';
+import { formatMoney, formatQty } from '../../utils/number';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
 import type { EMCust, EMGood, CurrentPrice, SalesOrderLine, SOPrefix, AdminUser, GiveawayQuota, CustomerCreditStatus, TruckType } from '../../types';
 
@@ -156,6 +159,7 @@ export function CreateSODialog({
   const can = useCan();
   // The discount-mode choice belongs to the Rebate Pool; it stays off the form until the Pool is switched on.
   const rebatePoolOn = useFeature()('rebate-pool-103');
+  const [defaultRebatePricingMode, setDefaultRebatePricingMode] = useState<'POOL' | 'CASH'>('POOL');
   const userRole = currentUser?.role;
   const canSeeRebate = canViewRebateAmounts(currentUser);
 
@@ -353,7 +357,10 @@ export function CreateSODialog({
             pricePerTon: Number(l.pricePerTon || l.PricePerTon) || 0,
             netPricePerTon: Number(l.netPricePerTon || l.NetPricePerTon) || 0,
             rebatePricingMode: ['POOL', 'CASH'].includes(l.rebatePricingMode || l.RebatePricingMode)
-              ? (l.rebatePricingMode || l.RebatePricingMode) : null,
+              ? (l.rebatePricingMode || l.RebatePricingMode)
+              : (rebatePoolOn && !(l.isGiveaway || l.IsGiveaway) && !(l.isRebateTicket || l.IsRebateTicket) && !(l.isCouponDrawn || l.IsCouponDrawn) && !(l.isControlTicketDrawn || l.IsControlTicketDrawn)
+                  ? defaultRebatePricingMode
+                  : null),
             lineNo: i + 1,
             isGiveaway: !!(l.isGiveaway || l.IsGiveaway),
             isControlTicketDrawn: !!(l.isControlTicketDrawn || l.IsControlTicketDrawn),
@@ -397,6 +404,8 @@ export function CreateSODialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, editSoId, convertFromQuoteId]);
 
+  const [priceRevision, setPriceRevision] = useState(0);
+
   const activePriceBookId = useMemo(() => {
     const activeBooks = priceBooks.filter(b => b.Status === 'ACTIVE');
     if (activeBooks.length === 0) return null;
@@ -406,8 +415,21 @@ export function CreateSODialog({
       const to = (b.EffectiveTo || from).slice(0, 10);
       return from <= targetDate && to >= targetDate;
     });
-    return (matching || activeBooks[0]).Id;
+    return (matching || activeBooks.find(b => b.IsCurrentActive) || activeBooks[0]).Id;
   }, [priceBooks, deliveryDate]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const sock = socketService.connect();
+    const handlePriceBookUpdate = () => {
+      fetchPriceBooks().then(setPriceBooks).catch(console.error);
+      setPriceRevision(r => r + 1);
+    };
+    sock.on('pricebook_updated', handlePriceBookUpdate);
+    return () => {
+      sock.off('pricebook_updated', handlePriceBookUpdate);
+    };
+  }, [isOpen]);
 
   // Load PriceBooks, policy settings, and existing trip customers (for multi-customer detection) once on open
   useEffect(() => {
@@ -423,6 +445,19 @@ export function CreateSODialog({
         const rawMin = res?.raw?.TRIP_MULTI_CUST_APPROVAL_MIN_CUSTOMERS ?? res?.settings?.TRIP_MULTI_CUST_APPROVAL_MIN_CUSTOMERS;
         const parsedMin = parseInt(String(rawMin ?? '2'), 10);
         if (Number.isInteger(parsedMin) && parsedMin >= 2) setMinCustThreshold(parsedMin);
+        const rawRebateMode = String(res?.raw?.REBATE_DEFAULT_PRICING_MODE ?? res?.settings?.REBATE_DEFAULT_PRICING_MODE ?? 'POOL').toUpperCase();
+        const resolvedMode: 'POOL' | 'CASH' = rawRebateMode === 'CASH' ? 'CASH' : 'POOL';
+        setDefaultRebatePricingMode(resolvedMode);
+        if (rebatePoolOn) {
+          setBills(prev => prev.map(b => ({
+            ...b,
+            lines: b.lines.map(l =>
+              !l.rebatePricingMode && !l.isGiveaway && !l.isRebateTicket && !l.isCouponDrawn && !l.isControlTicketDrawn
+                ? { ...l, rebatePricingMode: resolvedMode }
+                : l
+            ),
+          })));
+        }
       })
       .catch(() => {});
     const tripIdForLoad = (activeTrip as any)?.tripId;
@@ -618,7 +653,7 @@ export function CreateSODialog({
     } else {
       setTruckPlates([]); setControlTickets([]);
     }
-  }, [currentBillCustId, deliveryDate, activePriceBookId]);
+  }, [currentBillCustId, deliveryDate, activePriceBookId, priceRevision]);
 
   useEffect(() => {
     if (!currentBillCustId || !canSeeRebate) { setRebateBalance(null); return; }
@@ -751,7 +786,8 @@ export function CreateSODialog({
         netPricePerTon: defaultPrice,
         isGiveaway,
         isControlTicketDrawn: false,
-        refControlTicketNo: undefined
+        refControlTicketNo: undefined,
+        rebatePricingMode: rebatePoolOn && !isGiveaway ? defaultRebatePricingMode : null
       };
       return { ...b, lines: [newLine, ...b.lines] };
     }));
@@ -1126,6 +1162,23 @@ export function CreateSODialog({
     }
     const emptyBills = bills.filter(b => b.lines.length === 0);
     if (emptyBills.length > 0) { setError(`มีบิลที่ยังไม่ได้เลือกสินค้า (${emptyBills.length} บิล)`); return; }
+
+    if (rebatePoolOn && !editingNative) {
+      const missingModeBill = bills.find(b =>
+        b.lines.some(l =>
+          !l.isGiveaway &&
+          !l.isRebateTicket &&
+          !l.isCouponDrawn &&
+          !l.isControlTicketDrawn &&
+          !['POOL', 'CASH'].includes(l.rebatePricingMode || '')
+        )
+      );
+      if (missingModeBill) {
+        setActiveBillId(missingModeBill.id);
+        setError('กรุณาเลือก "ประเภทส่วนลด" (สะสม Rebate หรือ ส่วนลดเงินสด) ให้ครบทุกรายการสินค้าก่อนบันทึก');
+        return;
+      }
+    }
 
     // Consolidated Credit & Aging confirmation popup (if enabled in System Settings)
     const alertLines: string[] = [];
@@ -1577,7 +1630,7 @@ export function CreateSODialog({
               <span>บิลที่ {i+1} ({b.soPrefix})</span>
               {b.isControlTicket && <span className="ml-1 text-[9px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">ตั๋วคุม</span>}
               {b.pSling && <span className="ml-1 text-[9px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold">Pre-Sling</span>}
-              <span className={`ml-1 text-[10px] px-1.5 py-0.5 rounded-full border ${billTotal > 0 ? 'bg-blue-100 text-blue-800 border-blue-200' : 'bg-amber-100 text-amber-800 border-amber-200'}`}>฿{billTotal.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+              <span className={`ml-1 text-[10px] px-1.5 py-0.5 rounded-full border tabular-nums ${billTotal > 0 ? 'bg-blue-100 text-blue-800 border-blue-200' : 'bg-amber-100 text-amber-800 border-amber-200'}`}>฿{formatMoney(billTotal)}</span>
               {!editSoId && (
                 <X size={14} className="ml-2 text-gray-400 hover:text-red-500" onClick={(e) => { e.stopPropagation(); removeBill(b.id); }} />
               )}
@@ -1615,7 +1668,7 @@ export function CreateSODialog({
                       <span>บิลที่ {i+1} {b.wfRef ? `(เลขที่: ${b.wfRef})` : `(${b.soPrefix})`}</span>
                       {b.isControlTicket && <span className="ml-0.5 text-[9px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">ตั๋วคุม</span>}
                       {b.pSling && <span className="ml-0.5 text-[9px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold">Pre-Sling</span>}
-                      <span className={`ml-0.5 text-[10px] px-1.5 py-0.5 rounded-full border ${billTotal > 0 ? 'bg-blue-100 text-blue-800 border-blue-200' : 'bg-amber-100 text-amber-800 border-amber-200'}`}>฿{billTotal.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+                      <span className={`ml-0.5 text-[10px] px-1.5 py-0.5 rounded-full border tabular-nums ${billTotal > 0 ? 'bg-blue-100 text-blue-800 border-blue-200' : 'bg-amber-100 text-amber-800 border-amber-200'}`}>฿{formatMoney(billTotal)}</span>
                       {!editSoId && bills.length > 1 && (
                         <X size={13} className="ml-1 text-gray-400 hover:text-red-500" onClick={(e) => { e.stopPropagation(); removeBill(b.id); }} />
                       )}
@@ -1787,16 +1840,16 @@ export function CreateSODialog({
                                 <div className="flex items-baseline gap-1.5 flex-wrap">
                                   {primaryPrice > 0 ? (
                                     <>
-                                      <span className="text-base sm:text-lg font-black text-[#0C447C] leading-none">
-                                        ฿{primaryPrice.toLocaleString()}
+                                      <span className="text-base sm:text-lg font-black text-[#0C447C] leading-none tabular-nums">
+                                        ฿{formatMoney(primaryPrice)}
                                       </span>
                                       <span className="text-[10px] text-gray-500 font-semibold">/ตัน</span>
                                       {bestP.source === 'special' && effectiveNet > 0 && (
                                         <span className="text-[9px] px-1.5 py-0.2 rounded bg-purple-100 text-purple-700 font-bold">พิเศษ</span>
                                       )}
                                       {announcedPrice > 0 && effectiveNet > 0 && announcedPrice !== effectiveNet && (
-                                        <span className="text-[10px] text-gray-400 line-through">
-                                          ฿{announcedPrice.toLocaleString()}
+                                        <span className="text-[10px] text-gray-400 line-through tabular-nums">
+                                          ฿{formatMoney(announcedPrice)}
                                         </span>
                                       )}
                                     </>
@@ -2185,14 +2238,14 @@ export function CreateSODialog({
 
                           <div className="flex items-center gap-1.5 shrink-0">
                             {!l.isControlTicketDrawn && !l.isGiveaway && (
-                              <div className="flex items-center gap-1 text-[10px]">
+                              <div className="flex items-center gap-1 text-[10px] tabular-nums">
                                 {!l.rebatePricingMode && canSeeRebate && l.netPricePerTon > 0 && l.pricePerTon > l.netPricePerTon && (
                                   <span className="text-orange-600 font-semibold hidden xl:inline" title="รีเบทสะสม">
-                                    รีเบท ฿{((l.pricePerTon - l.netPricePerTon) * l.qtyTon).toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                                    รีเบท ฿{formatMoney((l.pricePerTon - l.netPricePerTon) * l.qtyTon)}
                                   </span>
                                 )}
                                 <span className="text-sm font-black text-[#0C447C]">
-                                  ฿{(l.pricePerTon * l.qtyTon).toLocaleString('th-TH', { maximumFractionDigits: 0 })}
+                                  ฿{formatMoney(l.pricePerTon * l.qtyTon)}
                                 </span>
                               </div>
                             )}
@@ -2236,14 +2289,14 @@ export function CreateSODialog({
                                 >
                                   <Minus size={14} strokeWidth={2.5} />
                                 </button>
-                                <input
-                                  type="number"
-                                  step="0.001"
+                                <ThaiNumberInput
+                                  decimals="auto"
+                                  maxDecimals={3}
                                   max={l.maxQtyTon}
                                   value={l.qtyTon || ''}
-                                  onChange={e => updateActiveLine(l.tempId, { qtyTon: Number(e.target.value) })}
-                                  onBlur={e => e.target.value = parseFloat(e.target.value || '0').toFixed(3)}
-                                  className="h-8 w-14 text-center text-xs sm:text-sm font-mono font-extrabold text-[#0C447C] bg-white focus:outline-none focus:bg-blue-50/30"
+                                  onValueChange={val => updateActiveLine(l.tempId, { qtyTon: val ?? 0 })}
+                                  onChange={() => {}}
+                                  className="h-8 w-20 px-1.5 text-xs sm:text-sm font-mono font-extrabold text-[#0C447C] bg-white focus:outline-none focus:bg-blue-50/30"
                                 />
                                 <button
                                   type="button"
@@ -2262,19 +2315,37 @@ export function CreateSODialog({
                             <div className="inline-flex items-center gap-1">
                               <div className="flex items-center h-7 border border-blue-200 rounded-md px-1.5 bg-blue-50/60" title="ปริมาณขึ้นตัวแม่ (ตัน)">
                                 <span className="text-[10px] text-blue-600 font-bold mr-0.5">แม่</span>
-                                <input type="number" step="0.001" min="0" max={l.qtyTon} value={l.masterQty !== undefined && l.masterQty !== null ? l.masterQty : l.qtyTon} onChange={e => {
-                                  let val = e.target.value === '' ? undefined : Number(e.target.value);
-                                  if (val !== undefined && val > l.qtyTon) val = l.qtyTon;
-                                  updateActiveLine(l.tempId, { masterQty: val, childQty: val !== undefined ? Number((l.qtyTon - val).toFixed(3)) : undefined });
-                                }} onBlur={e => e.target.value = parseFloat(e.target.value || '0').toFixed(3)} className="w-9 text-right text-xs font-mono focus:outline-none bg-transparent text-blue-900 font-extrabold" />
+                                <ThaiNumberInput
+                                  decimals="auto"
+                                  maxDecimals={3}
+                                  min={0}
+                                  max={l.qtyTon}
+                                  value={l.masterQty !== undefined && l.masterQty !== null ? l.masterQty : l.qtyTon}
+                                  onValueChange={val => {
+                                    let nextVal = val === null ? undefined : val;
+                                    if (nextVal !== undefined && nextVal > l.qtyTon) nextVal = l.qtyTon;
+                                    updateActiveLine(l.tempId, { masterQty: nextVal, childQty: nextVal !== undefined ? Number((l.qtyTon - nextVal).toFixed(3)) : undefined });
+                                  }}
+                                  onChange={() => {}}
+                                  className="w-14 text-xs font-mono focus:outline-none bg-transparent text-blue-900 font-extrabold"
+                                />
                               </div>
                               <div className="flex items-center h-7 border border-purple-200 rounded-md px-1.5 bg-purple-50/60" title="ปริมาณขึ้นตัวลูก (ตัน)">
                                 <span className="text-[10px] text-purple-600 font-bold mr-0.5">ลูก</span>
-                                <input type="number" step="0.001" min="0" max={l.qtyTon} value={l.childQty !== undefined && l.childQty !== null ? l.childQty : 0} onChange={e => {
-                                  let val = e.target.value === '' ? undefined : Number(e.target.value);
-                                  if (val !== undefined && val > l.qtyTon) val = l.qtyTon;
-                                  updateActiveLine(l.tempId, { childQty: val, masterQty: val !== undefined ? Number((l.qtyTon - val).toFixed(3)) : undefined });
-                                }} onBlur={e => e.target.value = parseFloat(e.target.value || '0').toFixed(3)} className="w-9 text-right text-xs font-mono focus:outline-none bg-transparent text-purple-900 font-extrabold" />
+                                <ThaiNumberInput
+                                  decimals="auto"
+                                  maxDecimals={3}
+                                  min={0}
+                                  max={l.qtyTon}
+                                  value={l.childQty !== undefined && l.childQty !== null ? l.childQty : 0}
+                                  onValueChange={val => {
+                                    let nextVal = val === null ? undefined : val;
+                                    if (nextVal !== undefined && nextVal > l.qtyTon) nextVal = l.qtyTon;
+                                    updateActiveLine(l.tempId, { childQty: nextVal, masterQty: nextVal !== undefined ? Number((l.qtyTon - nextVal).toFixed(3)) : undefined });
+                                  }}
+                                  onChange={() => {}}
+                                  className="w-14 text-xs font-mono focus:outline-none bg-transparent text-purple-900 font-extrabold"
+                                />
                               </div>
                               {loadInOrder && (
                                 <div className="flex items-center h-7 border border-amber-200 rounded-md px-1.5 bg-amber-50" title="ลำดับการขึ้นของ">
@@ -2312,14 +2383,15 @@ export function CreateSODialog({
                                   >
                                     −
                                   </button>
-                                  <input
-                                    type="number"
-                                    step={priceStep}
-                                    min="0"
-                                    aria-label="ราคาต่อตัน"
+                                  <ThaiNumberInput
+                                    decimals="auto"
+                                    maxDecimals={2}
+                                    min={0}
+                                    ariaLabel="ราคาต่อตัน"
                                     value={l.pricePerTon || ''}
-                                    onChange={e => updateActiveLine(l.tempId, { pricePerTon: Number(e.target.value) })}
-                                    className={`h-8 w-[76px] text-center px-1 text-xs sm:text-sm font-mono font-extrabold focus:outline-none ${
+                                    onValueChange={val => updateActiveLine(l.tempId, { pricePerTon: val ?? 0 })}
+                                    onChange={() => {}}
+                                    className={`h-8 w-[88px] px-1.5 text-xs sm:text-sm font-mono font-extrabold focus:outline-none ${
                                       isBelowThreshold
                                         ? 'bg-red-50 text-red-700'
                                         : priceBand.className
@@ -2342,16 +2414,25 @@ export function CreateSODialog({
                         </div>
 
                         {rebatePoolOn && !editingNative && !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && (
-                          <label className="mt-1 flex items-center gap-1.5 text-[10px] font-medium text-gray-700">
-                            ประเภทส่วนลด
-                            <select aria-label={`ประเภทส่วนลด ${l.goodName}`} value={l.rebatePricingMode || ''}
-                              onChange={e => updateActiveLine(l.tempId, { rebatePricingMode: (e.target.value || null) as 'POOL' | 'CASH' | null })}
-                              className="rounded border border-gray-300 bg-white px-1.5 py-0.5 text-[10px]">
-                              <option value="">เลือกประเภทส่วนลด</option>
-                              <option value="POOL">สะสม Rebate</option>
-                              <option value="CASH">ส่วนลดเงินสด</option>
-                            </select>
-                          </label>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                            <label className={`flex items-center gap-1.5 font-medium ${!l.rebatePricingMode ? 'text-red-700 font-bold' : 'text-gray-700'}`}>
+                              {!l.rebatePricingMode ? 'รูปแบบรีเบท *' : 'รูปแบบรีเบท'}
+                              <select aria-label={`รูปแบบรีเบท ${l.goodName}`} value={l.rebatePricingMode || ''}
+                                onChange={e => updateActiveLine(l.tempId, { rebatePricingMode: (e.target.value || null) as 'POOL' | 'CASH' | null })}
+                                className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                                  !l.rebatePricingMode
+                                    ? 'border-red-400 bg-red-50 text-red-700 font-bold'
+                                    : 'border-gray-300 bg-white'
+                                }`}>
+                                <option value="">เลือกรูปแบบรีเบท</option>
+                                <option value="POOL">สะสมรีเบท</option>
+                                <option value="CASH">ส่วนลดเงินสด</option>
+                              </select>
+                            </label>
+                            {l.netPricePerTon > 0 && Number(l.pricePerTon) === Number(l.netPricePerTon) && l.rebatePricingMode && (
+                              <span className="text-gray-400">(เท่าราคาประกาศ · รีเบท 0 บ.)</span>
+                            )}
+                          </div>
                         )}
                       </div>
                       );
@@ -2369,7 +2450,7 @@ export function CreateSODialog({
                       return (
                         <div className="flex items-baseline gap-1.5 shrink-0">
                           <span className="text-[11px] text-gray-500">{activeBill.lines.some(l => l.rebatePricingMode) ? 'ยอดตามราคาขายที่ระบุ:' : 'ยอดรวมบิลนี้:'}</span>
-                          <span className="text-sm font-extrabold text-[#0C447C]">฿{totalAmt.toLocaleString('th-TH', { maximumFractionDigits: 0 })}</span>
+                          <span className="text-sm font-extrabold text-[#0C447C] tabular-nums">฿{formatMoney(totalAmt)}</span>
                         </div>
                       );
                     })()}
@@ -2385,11 +2466,11 @@ export function CreateSODialog({
           <div className="flex flex-wrap sm:flex-nowrap items-center justify-between w-full sm:w-auto gap-3 sm:gap-5">
             <div className="flex items-baseline gap-1.5">
               <span className="text-[11px] text-gray-500 font-bold">น้ำหนักรวม</span>
-              <span className="text-sm sm:text-base font-black text-[#0C447C]">{totalTons.toLocaleString()} <span className="text-[10px] font-normal">ตัน</span></span>
+              <span className="text-sm sm:text-base font-black text-[#0C447C] tabular-nums">{formatQty(totalTons, 3)} <span className="text-[10px] font-normal">ตัน</span></span>
             </div>
             <div className="flex items-baseline gap-1.5 border-l border-gray-200 pl-3">
               <span className="text-[11px] text-green-600 font-bold">ยอดสุทธิ</span>
-              <span className="text-base sm:text-lg font-black text-green-600">฿{totalPayable.toLocaleString()}</span>
+              <span className="text-base sm:text-lg font-black text-green-600 tabular-nums">฿{formatMoney(totalPayable)}</span>
             </div>
           </div>
 

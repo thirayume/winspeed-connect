@@ -119,7 +119,8 @@ async function run(kind,params={},options={}){
   }
   const refsByLine=new Map();
   for(const ref of refs){const key=`${ref.SOInvID}:${ref.SOListNo}`;if(!refsByLine.has(key))refsByLine.set(key,[]);refsByLine.get(key).push(ref);}
-  const unique=a=>[...new Set(a.filter(Boolean))].join(', '),dated=(r,n,d)=>r[n]?`${r[n]} (${r[d]||''})`:null;
+  const { formatThaiBeDate } = require('./thai-format');
+  const unique=a=>[...new Set(a.filter(Boolean))].join(', '),dated=(r,n,d)=>r[n]?`${r[n]} (${formatThaiBeDate(r[d],false)||''})`:null;
   rows=rows.map(r=>{
    const lines=refsByLine.get(`${r.SOInvID}:${r.ListNo}`)||[];
    const source=lines.flatMap(x=>coupons.get(Number(x.CouponID))||[]),ambiguous=lines.some(x=>(coupons.get(Number(x.CouponID))||[]).length>1);

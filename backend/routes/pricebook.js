@@ -14,11 +14,18 @@ const { broadcast } = require('../services/socket');
 const { businessIds } = require('../services/business-identity');
 const { approvalIdentity, isSubmitter, managerApprovesOwn } = require('../services/approval-identity');
 const {
+  resolveUserPricingAuthority,
+  loadPricingGovernance,
+  requirePricingMaker,
+  requirePricingApprover,
+} = require('../services/price-cost-governance');
+const {
   parseDateOnly,
   parseSetIds,
   hasSyncColumns,
   resolveBookWinSpeedSetIds,
   assertNoPriceOverlap,
+  supersedeOverlappingActiveBooks,
   syncBookToWinSpeed,
   syncSpecialPriceToWinSpeed,
   reconcileFromWinSpeed,
@@ -108,31 +115,284 @@ async function withPriceBookRead(bookId, read) {
   }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
 }
 
-// GET /api/pricebook — รายการ (used by CreateSODialog + PriceBookManager)
-router.get('/', async (_req, res) => {
+async function hasSubmittedColumns(queryFn) {
   try {
+    const r = await queryFn(`SELECT COL_LENGTH('wf.PriceBook', 'SubmittedBy') AS HasSub`);
+    return Boolean(r?.recordset?.[0]?.HasSub);
+  } catch {
+    return false;
+  }
+}
+
+function effectivePeriodStart(b) {
+  return String(b.EffectiveFrom || (b.EffectiveMonth ? `${b.EffectiveMonth}-01` : '')).slice(0, 10);
+}
+
+function effectivePeriodEnd(b) {
+  return String(b.EffectiveTo || b.EffectiveFrom || (b.EffectiveMonth ? `${b.EffectiveMonth}-28` : '9999-12-31')).slice(0, 10);
+}
+
+function markCurrentActiveBook(list, todayStr) {
+  const activeBooks = list.filter(b => b.Status === 'ACTIVE');
+  if (activeBooks.length === 0) return;
+  const coveringToday = activeBooks.find(b => effectivePeriodStart(b) <= todayStr && effectivePeriodEnd(b) >= todayStr);
+  const startedBeforeToday = activeBooks
+    .filter(b => effectivePeriodStart(b) <= todayStr)
+    .sort((a, b) => effectivePeriodStart(b).localeCompare(effectivePeriodStart(a)) || Number(b.Id) - Number(a.Id))[0];
+  const chosen = coveringToday || startedBeforeToday || activeBooks[0];
+  if (chosen) chosen.IsCurrentActive = true;
+}
+
+// GET /api/pricebook/governance — สิทธิ์ผู้จัดทำ & ผู้อนุมัติ PriceBook/CostBook ปัจจุบัน
+router.get('/governance', async (req, res) => {
+  try {
+    const [authority, config] = await Promise.all([
+      resolveUserPricingAuthority(req.user),
+      loadPricingGovernance(),
+    ]);
+    res.json({ authority, config });
+  } catch (e) {
+    console.error('[pricebook/governance]', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// GET /api/pricebook — รายการ (used by CreateSODialog + PriceBookManager)
+router.get('/', async (req, res) => {
+  try {
+    const includeWinSpeedHistory = String(req.query.includeWinSpeedHistory || '') === '1';
+    let globalStartDate = '2026-01-01';
+    if (includeWinSpeedHistory) {
+      try {
+        const win = await require('../services/global-data-window-store').readGlobalDataWindow();
+        if (win?.businessDate) globalStartDate = win.businessDate;
+      } catch {
+        // Fallback to 2026-01-01 if settings table unavailable
+      }
+    }
+
     const rows = await withPriceBookRead(null, async query => {
-    const syncCols = await hasSyncColumns(query);
-    const extraCols = syncCols ? ', b.SourceSetPriceIds, b.WinSpeedSyncAt, sb.DisplayName AS LastSyncedByName' : '';
-    const extraJoin = syncCols ? 'LEFT JOIN wf.AppUser sb ON sb.Id = b.LastSyncedBy' : '';
-    const r = await query(`
-      SELECT b.Id, b.Name, b.EffectiveMonth,
-             CONVERT(VARCHAR(10), b.EffectiveFrom, 23) AS EffectiveFrom,
-             CONVERT(VARCHAR(10), b.EffectiveTo, 23) AS EffectiveTo,
-             b.Status, b.Note, b.CreatedAt,
-             b.ApprovedAt, b.ActivatedAt${extraCols},
-             u.DisplayName AS CreatedByName, au.DisplayName AS ApprovedByName, act.DisplayName AS ActivatedByName,
-             (SELECT COUNT(*) FROM wf.PriceBookLine l WHERE l.PriceBookId=b.Id) AS LineCount
-      FROM wf.PriceBook b
-      LEFT JOIN wf.AppUser u   ON u.Id   = b.CreatedBy
-      LEFT JOIN wf.AppUser au  ON au.Id  = b.ApprovedBy
-      LEFT JOIN wf.AppUser act ON act.Id = b.ActivatedBy
-      ${extraJoin}
-      ORDER BY COALESCE(b.EffectiveFrom, CAST(b.EffectiveMonth + '-01' AS DATE)) DESC, b.Id DESC`);
-    return r.recordset;
+      const [syncCols, subCols] = await Promise.all([hasSyncColumns(query), hasSubmittedColumns(query)]);
+      const extraCols = syncCols ? ', b.SourceSetPriceIds, b.WinSpeedSyncAt, sb.DisplayName AS LastSyncedByName' : '';
+      const extraJoin = syncCols ? 'LEFT JOIN wf.AppUser sb ON sb.Id = b.LastSyncedBy' : '';
+      const subColsSql = subCols ? ', b.SubmittedAt, subu.DisplayName AS SubmittedByName' : '';
+      const subJoinSql = subCols ? 'LEFT JOIN wf.AppUser subu ON subu.Id = b.SubmittedBy' : '';
+      const r = await query(`
+        SELECT b.Id, b.Name, b.EffectiveMonth,
+               CONVERT(VARCHAR(10), b.EffectiveFrom, 23) AS EffectiveFrom,
+               CONVERT(VARCHAR(10), b.EffectiveTo, 23) AS EffectiveTo,
+               b.Status, b.Note, b.CreatedAt,
+               b.ApprovedAt, b.ActivatedAt${extraCols}${subColsSql},
+               u.DisplayName AS CreatedByName, au.DisplayName AS ApprovedByName, act.DisplayName AS ActivatedByName,
+               (SELECT COUNT(*) FROM wf.PriceBookLine l WHERE l.PriceBookId=b.Id) AS LineCount
+        FROM wf.PriceBook b
+        LEFT JOIN wf.AppUser u   ON u.Id   = b.CreatedBy
+        LEFT JOIN wf.AppUser au  ON au.Id  = b.ApprovedBy
+        LEFT JOIN wf.AppUser act ON act.Id = b.ActivatedBy
+        ${extraJoin}
+        ${subJoinSql}
+        ORDER BY COALESCE(b.EffectiveFrom, CAST(b.EffectiveMonth + '-01' AS DATE)) DESC, b.Id DESC`);
+      const list = (r.recordset || []).map(row => ({
+        ...row,
+        Source: row.SourceSetPriceIds ? 'WINSPEED_SYNCED' : 'SALE_APP',
+        IsCurrentActive: false,
+        ReadOnly: false,
+      }));
+
+      if (includeWinSpeedHistory) {
+        const linkedSetIds = new Set();
+        const existingPeriods = new Set();
+        for (const item of list) {
+          for (const sid of parseSetIds(item.SourceSetPriceIds)) linkedSetIds.add(sid);
+          const ef = item.EffectiveFrom ? String(item.EffectiveFrom).slice(0, 10) : '';
+          const et = item.EffectiveTo ? String(item.EffectiveTo).slice(0, 10) : ef;
+          if (ef && item.Status !== 'ARCHIVED') existingPeriods.add(`${ef}|${et}`);
+        }
+
+        const wsHeaders = (await query(`
+          SELECT hd.SetPriceID, RTRIM(hd.DocuNo) AS DocuNo,
+                 CONVERT(VARCHAR(10), hd.DocuDate, 23) AS DocuDate,
+                 CONVERT(VARCHAR(10), hd.BeginDate, 23) AS BeginDate,
+                 CONVERT(VARCHAR(10), COALESCE(hd.EndDate, hd.BeginDate), 23) AS EndDate,
+                 RTRIM(hd.Remark1) AS Remark1
+          FROM dbo.EMSetPriceHD hd WITH (NOLOCK)
+          WHERE hd.CustID IS NULL
+            AND hd.DocuDate >= @globalStartDate
+            AND hd.BeginDate IS NOT NULL
+            AND EXISTS (SELECT 1 FROM dbo.EMSetPriceDT dt WITH (NOLOCK) WHERE dt.SetPriceID = hd.SetPriceID AND dt.GoodPriceNet > 0)
+          ORDER BY hd.BeginDate DESC, hd.SetPriceID DESC
+        `, { globalStartDate: { type: sql.Date, value: globalStartDate } })).recordset || [];
+
+        const unlinkedHeaders = wsHeaders.filter(h => {
+          const sid = Number(h.SetPriceID);
+          if (linkedSetIds.has(sid)) return false;
+          const periodKey = `${String(h.BeginDate || '').slice(0, 10)}|${String(h.EndDate || h.BeginDate || '').slice(0, 10)}`;
+          return !existingPeriods.has(periodKey);
+        });
+
+        if (unlinkedHeaders.length > 0) {
+          const unlinkedIds = unlinkedHeaders.map(h => Number(h.SetPriceID)).filter(n => Number.isInteger(n) && n > 0);
+          const goodsBySet = new Map();
+          if (unlinkedIds.length > 0) {
+            const dtRows = (await query(`
+              SELECT dt.SetPriceID, dt.ListID
+              FROM dbo.EMSetPriceDT dt WITH (NOLOCK)
+              WHERE dt.SetPriceID IN (${unlinkedIds.join(',')})
+                AND dt.GoodPriceNet > 0
+            `)).recordset || [];
+            for (const d of dtRows) {
+              const sid = Number(d.SetPriceID);
+              if (!goodsBySet.has(sid)) goodsBySet.set(sid, new Set());
+              goodsBySet.get(sid).add(String(d.ListID));
+            }
+          }
+
+          const byPeriod = new Map();
+          for (const h of unlinkedHeaders) {
+            const ef = String(h.BeginDate || '').slice(0, 10);
+            const et = String(h.EndDate || ef).slice(0, 10);
+            const pKey = `${ef}|${et}`;
+            if (!byPeriod.has(pKey)) byPeriod.set(pKey, { ef, et, headers: [] });
+            byPeriod.get(pKey).headers.push(h);
+          }
+
+          for (const [, grp] of byPeriod.entries()) {
+            const sortedHeaders = [...grp.headers].sort((a, b) => Number(a.SetPriceID) - Number(b.SetPriceID));
+            const sids = sortedHeaders.map(h => Number(h.SetPriceID));
+            const docNos = sortedHeaders.map(h => h.DocuNo).filter(Boolean);
+            const distinctGoods = new Set();
+            for (const sid of sids) {
+              const s = goodsBySet.get(sid);
+              if (s) for (const gid of s) distinctGoods.add(gid);
+            }
+            const remarks = [...new Set(sortedHeaders.map(h => h.Remark1).filter(Boolean))].join(' · ');
+            list.push({
+              Id: -Math.max(...sids),
+              HistoryKey: `ws:${sids.join(',')}`,
+              Name: `ตารางราคา WinSpeed (${docNos.join(', ')})`,
+              EffectiveMonth: grp.ef.slice(0, 7),
+              EffectiveFrom: grp.ef,
+              EffectiveTo: grp.et,
+              Status: 'WINSPEED_HISTORY',
+              Note: remarks || `นำแสดงจาก WinSpeed ตั้งแต่วันเริ่มระบบ (${docNos.join(', ')})`,
+              CreatedAt: sortedHeaders[0]?.DocuDate || grp.ef,
+              SourceSetPriceIds: sids.join(','),
+              DocuNos: docNos,
+              LineCount: distinctGoods.size,
+              Source: 'WINSPEED',
+              IsCurrentActive: false,
+              ReadOnly: true,
+            });
+          }
+        }
+      }
+
+      markCurrentActiveBook(list, getBangkokDateString());
+      list.sort((a, b) => {
+        const startCmp = effectivePeriodStart(b).localeCompare(effectivePeriodStart(a));
+        if (startCmp !== 0) return startCmp;
+        const endCmp = effectivePeriodEnd(b).localeCompare(effectivePeriodEnd(a));
+        if (endCmp !== 0) return endCmp;
+        const activeCmp = Number(Boolean(b.IsCurrentActive)) - Number(Boolean(a.IsCurrentActive));
+        if (activeCmp !== 0) return activeCmp;
+        return Math.abs(Number(b.Id)) - Math.abs(Number(a.Id));
+      });
+      return list;
     });
     res.json(rows);
   } catch (e) { return priceBookReadError(res, e); }
+});
+
+// GET /api/pricebook/winspeed-period?setPriceIds=2074,2075 — ดูรายละเอียดตารางราคาประวัติจาก WinSpeed (Read-only)
+router.get('/winspeed-period', async (req, res) => {
+  try {
+    const rawIds = String(req.query.setPriceIds || '');
+    const setIds = [...new Set(
+      rawIds.split(',').map(s => Number(String(s).trim())).filter(n => Number.isInteger(n) && n > 0)
+    )];
+    if (setIds.length === 0) {
+      return res.status(400).json({ message: 'กรุณาระบุ setPriceIds ที่ถูกต้อง' });
+    }
+    const headers = (await wfQuery(`
+      SELECT hd.SetPriceID, RTRIM(hd.DocuNo) AS DocuNo,
+             CONVERT(VARCHAR(10), hd.DocuDate, 23) AS DocuDate,
+             CONVERT(VARCHAR(10), hd.BeginDate, 23) AS BeginDate,
+             CONVERT(VARCHAR(10), COALESCE(hd.EndDate, hd.BeginDate), 23) AS EndDate,
+             RTRIM(hd.Remark1) AS Remark1
+      FROM dbo.EMSetPriceHD hd WITH (NOLOCK)
+      WHERE hd.CustID IS NULL AND hd.SetPriceID IN (${setIds.join(',')})
+      ORDER BY hd.SetPriceID ASC
+    `)).recordset || [];
+    if (headers.length === 0) {
+      return res.status(404).json({ message: 'ไม่พบชุดราคา WinSpeed ที่ระบุ' });
+    }
+
+    const dtRows = (await wfQuery(`
+      SELECT dt.SetPriceID, dt.ListNo, CAST(dt.ListID AS NVARCHAR(20)) AS GoodId,
+             RTRIM(g.GoodCode) AS GoodCode, RTRIM(g.GoodName1) AS GoodName,
+             g.GoodGroupID AS GoodGroupId, RTRIM(gg.GoodGroupName) AS GoodGroupName,
+             ISNULL(RTRIM(u.GoodUnitName), N'ตัน') AS Unit,
+             dt.GoodPriceNet AS Price, RTRIM(dt.Remark) AS Remark
+      FROM dbo.EMSetPriceDT dt WITH (NOLOCK)
+      LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = dt.ListID
+      LEFT JOIN dbo.EMGoodGroup gg WITH (NOLOCK) ON gg.GoodGroupID = g.GoodGroupID
+      LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = ISNULL(dt.GoodUnitID, g.MainGoodUnitID)
+      WHERE dt.SetPriceID IN (${setIds.join(',')})
+        AND dt.GoodPriceNet > 0
+      ORDER BY dt.SetPriceID DESC, dt.ListNo ASC
+    `)).recordset || [];
+
+    const dedup = new Map();
+    for (const row of dtRows) {
+      const gid = String(row.GoodId);
+      if (!dedup.has(gid)) {
+        const remark = row.Remark ? String(row.Remark).trim() : null;
+        dedup.set(gid, {
+          Id: row.ListNo,
+          GoodId: gid,
+          GoodCode: row.GoodCode || null,
+          GoodName: row.GoodName || gid,
+          GoodGroupId: row.GoodGroupId != null ? Number(row.GoodGroupId) : null,
+          GoodGroupName: row.GoodGroupName || null,
+          Unit: row.Unit || 'ตัน',
+          Price: Number(row.Price),
+          LineStatus: remark && remark.includes('***') ? 'DISCONTINUING' : 'ACTIVE',
+          Note: remark,
+          WinSpeedSetPriceId: Number(row.SetPriceID),
+          WinSpeedListNo: Number(row.ListNo),
+        });
+      }
+    }
+
+    const docNos = headers.map(h => h.DocuNo).filter(Boolean);
+    const ef = headers.map(h => h.BeginDate).filter(Boolean).sort()[0] || null;
+    const et = headers.map(h => h.EndDate).filter(Boolean).sort().pop() || ef;
+    const lines = [...dedup.values()].sort((a, b) =>
+      Number(a.GoodGroupId ?? 9999) - Number(b.GoodGroupId ?? 9999) ||
+      String(a.GoodName || '').localeCompare(String(b.GoodName || ''), 'th')
+    );
+
+    res.json({
+      Id: -Math.max(...setIds),
+      HistoryKey: `ws:${setIds.join(',')}`,
+      Name: `ตารางราคา WinSpeed (${docNos.join(', ')})`,
+      EffectiveMonth: ef ? ef.slice(0, 7) : '',
+      EffectiveFrom: ef,
+      EffectiveTo: et,
+      Status: 'WINSPEED_HISTORY',
+      Source: 'WINSPEED',
+      SourceSetPriceIds: setIds.join(','),
+      DocuNos: docNos,
+      Note: headers.map(h => h.Remark1).filter(Boolean).join(' · ') || `ข้อมูลประวัติ WinSpeed (${docNos.join(', ')})`,
+      ReadOnly: true,
+      IsCurrentActive: false,
+      lines,
+      audit: [],
+    });
+  } catch (e) {
+    console.error('[pricebook/winspeed-period]', e);
+    res.status(500).json({ message: e.message });
+  }
 });
 
 // GET /api/pricebook/winspeed-sets — รายการประกาศราคาจาก WinSpeed (dbo.EMSetPriceHD)
@@ -177,10 +437,17 @@ router.get('/winspeed-sets/:id/lines', async (req, res) => {
 });
 
 // POST /api/pricebook/sync-from-winspeed — ซิงค์/นำเข้าตารางราคาจาก WinSpeed เข้าสู่ wf.PriceBook
-router.post('/sync-from-winspeed', requirePricingManage, async (req, res) => {
+router.post('/sync-from-winspeed', requirePricingManage, requirePricingMaker, async (req, res) => {
   try {
     const { setPriceIds, name, status = 'DRAFT', effectiveFrom, effectiveTo, note } = req.body || {};
     const targetIds = Array.isArray(setPriceIds) ? setPriceIds.map(Number).filter(n => Number.isInteger(n) && n > 0) : [];
+    const requestedStatus = String(status || 'DRAFT').toUpperCase();
+    if (requestedStatus === 'ACTIVE' && !req.pricingAuthority?.canApprove) {
+      return res.status(403).json({
+        code: 'FORBIDDEN_PRICING_APPROVER',
+        message: 'เฉพาะผู้อนุมัติที่กำหนดเท่านั้นที่สามารถนำเข้าพร้อมประกาศใช้ทันทีได้',
+      });
+    }
 
     const result = await wfTransaction(async tx => {
     const query = txQuery(tx);
@@ -329,14 +596,22 @@ router.get('/:id', async (req, res) => {
     try { window = await require('../services/global-data-window-store').readGlobalDataWindow(); }
     catch { return res.status(503).json({ code:'DATA_WINDOW_UNAVAILABLE', message:'ไม่สามารถตรวจวันเริ่มข้อมูลได้' }); }
     const result = await withPriceBookRead(id, async query => {
-    const syncCols = await hasSyncColumns(query);
-    const pbCols = syncCols ? ', SourceSetPriceIds, WinSpeedSyncAt' : '';
+    const [syncCols, subCols] = await Promise.all([hasSyncColumns(query), hasSubmittedColumns(query)]);
+    const pbCols = syncCols ? ', b.SourceSetPriceIds, b.WinSpeedSyncAt' : '';
+    const subColsSql = subCols ? ', b.SubmittedBy, b.SubmittedAt, subu.DisplayName AS SubmittedByName' : '';
+    const subJoinSql = subCols ? 'LEFT JOIN wf.AppUser subu ON subu.Id = b.SubmittedBy' : '';
     const book = (await query(`
-      SELECT Id, Name, EffectiveMonth,
-             CONVERT(VARCHAR(10), EffectiveFrom, 23) AS EffectiveFrom,
-             CONVERT(VARCHAR(10), EffectiveTo, 23) AS EffectiveTo,
-             Status, Note, CreatedBy, ApprovedBy, ActivatedBy, CreatedAt, ApprovedAt, ActivatedAt${pbCols}
-      FROM wf.PriceBook WHERE Id=@id
+      SELECT b.Id, b.Name, b.EffectiveMonth,
+             CONVERT(VARCHAR(10), b.EffectiveFrom, 23) AS EffectiveFrom,
+             CONVERT(VARCHAR(10), b.EffectiveTo, 23) AS EffectiveTo,
+             b.Status, b.Note, b.CreatedBy, b.ApprovedBy, b.ActivatedBy, b.CreatedAt, b.ApprovedAt, b.ActivatedAt${pbCols}${subColsSql},
+             cu.DisplayName AS CreatedByName, au.DisplayName AS ApprovedByName, act.DisplayName AS ActivatedByName
+      FROM wf.PriceBook b
+      LEFT JOIN wf.AppUser cu ON cu.Id = b.CreatedBy
+      LEFT JOIN wf.AppUser au ON au.Id = b.ApprovedBy
+      LEFT JOIN wf.AppUser act ON act.Id = b.ActivatedBy
+      ${subJoinSql}
+      WHERE b.Id=@id
     `, { id: { type: sql.Int, value: id } })).recordset[0];
     if (!book) return null;
 
@@ -367,8 +642,27 @@ router.get('/:id', async (req, res) => {
   } catch (e) { return priceBookReadError(res, e); }
 });
 
-// POST /api/pricebook — สร้างชุดราคาใหม่ (DRAFT หรือ ACTIVE + Auto-Sync WinSpeed + ห้ามช่วงวันและสินค้าทับซ้อน)
-router.post('/', requirePricingManage, async (req, res) => {
+function assertBookEditable(book, authority) {
+  if (!book) throw Object.assign(new Error('ไม่พบ Price Book'), { status: 404 });
+  if (book.Status === 'ARCHIVED') {
+    throw Object.assign(new Error('ไม่สามารถแก้ไข Price Book ที่เก็บเข้าคลังแล้ว'), { status: 409 });
+  }
+  if (book.Status === 'PENDING_APPROVAL') {
+    throw Object.assign(new Error('ตารางราคานี้อยู่ระหว่างรออนุมัติ กรุณาดึงกลับเป็นฉบับร่างก่อนแก้ไข'), {
+      status: 409,
+      code: 'PRICEBOOK_PENDING_APPROVAL_LOCKED',
+    });
+  }
+  if (book.Status === 'ACTIVE' && !authority?.canApprove) {
+    throw Object.assign(new Error('ตารางราคาประกาศใช้งานแล้ว กรุณาสร้างรอบใหม่เป็นฉบับร่างเพื่อส่งขออนุมัติ'), {
+      status: 403,
+      code: 'FORBIDDEN_PRICING_APPROVER',
+    });
+  }
+}
+
+// POST /api/pricebook — สร้างชุดราคาใหม่ (DRAFT โดยค่าเริ่มต้น; ต้องใช้สิทธิ์ผู้อนุมัติหากระบุ status=ACTIVE)
+router.post('/', requirePricingManage, requirePricingMaker, async (req, res) => {
   try {
     const {
       name,
@@ -389,6 +683,12 @@ router.post('/', requirePricingManage, async (req, res) => {
       return res.status(400).json({ message: 'วันที่เริ่มต้นต้องไม่เกินวันที่สิ้นสุด' });
     }
     const initialStatus = String(status || 'DRAFT').toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'DRAFT';
+    if (initialStatus === 'ACTIVE' && !req.pricingAuthority?.canApprove) {
+      return res.status(403).json({
+        code: 'FORBIDDEN_PRICING_APPROVER',
+        message: 'เฉพาะผู้อนุมัติที่กำหนดเท่านั้นที่สามารถประกาศใช้ตารางราคาได้ กรุณาบันทึกเป็นฉบับร่างแล้วส่งขออนุมัติ',
+      });
+    }
     const monthStr = effectiveMonth || cleanFrom.slice(0, 7);
     const result = await wfTransaction(async tx => {
     const query = txQuery(tx);
@@ -413,12 +713,21 @@ router.post('/', requirePricingManage, async (req, res) => {
     }
 
     const activeSeedLines = seedLines.filter(l => String(l.LineStatus || 'ACTIVE').toUpperCase() !== 'SUSPENDED');
-    await assertNoPriceOverlap({
-      effectiveFrom: cleanFrom,
-      effectiveTo: cleanTo,
-      goodIds: activeSeedLines.map(l => l.GoodId),
-      queryFn: query,
-    });
+    if (initialStatus === 'ACTIVE') {
+      await supersedeOverlappingActiveBooks({
+        effectiveFrom: cleanFrom,
+        effectiveTo: cleanTo,
+        userId: businessIds(req.user).effective,
+        queryFn: query,
+        tx,
+      });
+      await assertNoPriceOverlap({
+        effectiveFrom: cleanFrom,
+        effectiveTo: cleanTo,
+        goodIds: activeSeedLines.map(l => l.GoodId),
+        queryFn: query,
+      });
+    }
 
     if (initialStatus === 'ACTIVE' && activeSeedLines.length > 0) {
       await assertPricesAboveCost({
@@ -500,8 +809,8 @@ router.post('/', requirePricingManage, async (req, res) => {
   }
 });
 
-// PUT /api/pricebook/:id — แก้ไขหัวตารางราคา (DRAFT/APPROVED/ACTIVE) + ตรวจไม่ทับซ้อน + sync WinSpeed dates if ACTIVE
-router.put('/:id', requirePricingManage, async (req, res) => {
+// PUT /api/pricebook/:id — แก้ไขหัวตารางราคา (DRAFT/APPROVED/ACTIVE) + ตรวจไม่ทับซ้อนเมื่อ ACTIVE
+router.put('/:id', requirePricingManage, requirePricingMaker, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { name, effectiveFrom, effectiveTo, note } = req.body || {};
@@ -513,8 +822,7 @@ router.put('/:id', requirePricingManage, async (req, res) => {
              CONVERT(VARCHAR(10), EffectiveTo, 23) AS EffectiveTo
       FROM wf.PriceBook WITH (UPDLOCK,HOLDLOCK) WHERE Id=@id
     `, { id: { type: sql.Int, value: id } })).recordset[0];
-    if (!book) throw Object.assign(new Error('ไม่พบ Price Book'), { status: 404 });
-    if (book.Status === 'ARCHIVED') throw Object.assign(new Error('ไม่สามารถแก้ไข Price Book ที่เก็บเข้าคลังแล้ว'), { status: 400 });
+    assertBookEditable(book, req.pricingAuthority);
 
     const cleanFrom = effectiveFrom ? parseDateOnly(effectiveFrom) : book.EffectiveFrom;
     const cleanTo = effectiveTo ? parseDateOnly(effectiveTo) : (book.EffectiveTo || cleanFrom);
@@ -524,7 +832,7 @@ router.put('/:id', requirePricingManage, async (req, res) => {
     const cleanName = name != null && String(name).trim() ? String(name).trim() : book.Name;
     const nextMonth = cleanFrom ? cleanFrom.slice(0, 7) : book.EffectiveMonth;
 
-    if (cleanFrom && cleanTo) {
+    if (book.Status === 'ACTIVE' && cleanFrom && cleanTo) {
       const activeLines = (await query(`
         SELECT GoodId FROM wf.PriceBookLine
         WHERE PriceBookId = @id AND ISNULL(LineStatus, 'ACTIVE') <> 'SUSPENDED'
@@ -571,8 +879,8 @@ router.put('/:id', requirePricingManage, async (req, res) => {
   }
 });
 
-// POST /api/pricebook/:id/lines — แทนที่รายการทั้งเล่ม (อนุญาต DRAFT, APPROVED, ACTIVE + Sync กลับ WinSpeed!)
-router.post('/:id/lines', requirePricingManage, async (req, res) => {
+// POST /api/pricebook/:id/lines — แทนที่รายการทั้งเล่ม
+router.post('/:id/lines', requirePricingManage, requirePricingMaker, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { lines } = req.body || {};
@@ -588,8 +896,7 @@ router.post('/:id/lines', requirePricingManage, async (req, res) => {
              ${syncReady ? ', SourceSetPriceIds' : ''}
       FROM wf.PriceBook WITH (UPDLOCK,HOLDLOCK) WHERE Id=@id
     `, { id: { type: sql.Int, value: id } })).recordset[0];
-    if (!book) throw Object.assign(new Error('ไม่พบ Price Book'), { status: 404 });
-    if (book.Status === 'ARCHIVED') throw Object.assign(new Error('ไม่สามารถแก้ไข Price Book ที่เก็บเข้าคลังแล้ว'), { status: 409 });
+    assertBookEditable(book, req.pricingAuthority);
 
     const validatedLines = [];
     for (const l of lines) {
@@ -625,7 +932,7 @@ router.post('/:id/lines', requirePricingManage, async (req, res) => {
       queryFn: query,
     });
 
-    if (book.EffectiveFrom || book.EffectiveTo) {
+    if (book.Status === 'ACTIVE' && (book.EffectiveFrom || book.EffectiveTo)) {
       await assertNoPriceOverlap({
         excludeBookId: id,
         excludeSetIds: await resolveBookWinSpeedSetIds(book, query, { strict: true }),
@@ -692,7 +999,7 @@ router.post('/:id/lines', requirePricingManage, async (req, res) => {
 });
 
 // PATCH /api/pricebook/:id/lines/:lineId — แก้ไขราคา/สถานะรายบรรทัด + Sync กลับ WinSpeed ทันที
-router.patch('/:id/lines/:lineId', requirePricingManage, async (req, res) => {
+router.patch('/:id/lines/:lineId', requirePricingManage, requirePricingMaker, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const lineId = Number(req.params.lineId);
@@ -707,8 +1014,7 @@ router.patch('/:id/lines/:lineId', requirePricingManage, async (req, res) => {
              ${syncReady ? ', SourceSetPriceIds' : ''}
       FROM wf.PriceBook WITH (UPDLOCK,HOLDLOCK) WHERE Id=@id
     `, { id: { type: sql.Int, value: id } })).recordset[0];
-    if (!book) throw Object.assign(new Error('ไม่พบ Price Book'), { status: 404 });
-    if (book.Status === 'ARCHIVED') throw Object.assign(new Error('ไม่สามารถแก้ไข Price Book ที่เก็บเข้าคลังแล้ว'), { status: 409 });
+    assertBookEditable(book, req.pricingAuthority);
     if (book.Status === 'ACTIVE' && !syncToWinSpeed) throw Object.assign(new Error('ตารางราคาที่ใช้งานต้อง sync กับ WinSpeed'), { status: 409, code: 'PRICE_SYNC_REQUIRED' });
 
     const existingLine = (await query(`
@@ -735,7 +1041,7 @@ router.patch('/:id/lines/:lineId', requirePricingManage, async (req, res) => {
         asOfDate: book.EffectiveFrom || getBangkokDateString(),
         queryFn: query,
       });
-      if (book.EffectiveFrom || book.EffectiveTo) {
+      if (book.Status === 'ACTIVE' && (book.EffectiveFrom || book.EffectiveTo)) {
         await assertNoPriceOverlap({
           excludeBookId: id,
           excludeSetIds: await resolveBookWinSpeedSetIds(book, query, { strict: true }),
@@ -780,7 +1086,7 @@ router.patch('/:id/lines/:lineId', requirePricingManage, async (req, res) => {
 });
 
 // POST /api/pricebook/:id/lines/item — เพิ่มหรืออัปเดตสินค้า 1 สูตร + Sync กลับ WinSpeed
-router.post('/:id/lines/item', requirePricingManage, async (req, res) => {
+router.post('/:id/lines/item', requirePricingManage, requirePricingMaker, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { goodId, goodCode, goodName, unit = 'ตัน', price, lineStatus = 'ACTIVE', note } = req.body || {};
@@ -795,8 +1101,7 @@ router.post('/:id/lines/item', requirePricingManage, async (req, res) => {
              ${syncReady ? ', SourceSetPriceIds' : ''}
       FROM wf.PriceBook WITH (UPDLOCK,HOLDLOCK) WHERE Id=@id
     `, { id: { type: sql.Int, value: id } })).recordset[0];
-    if (!book) throw Object.assign(new Error('ไม่พบ Price Book'), { status: 404 });
-    if (book.Status === 'ARCHIVED') throw Object.assign(new Error('ไม่สามารถแก้ไข Price Book ที่เก็บเข้าคลังแล้ว'), { status: 409 });
+    assertBookEditable(book, req.pricingAuthority);
 
     const nextStatus = ['ACTIVE', 'DISCONTINUING', 'SUSPENDED'].includes(String(lineStatus).toUpperCase())
       ? String(lineStatus).toUpperCase()
@@ -812,7 +1117,7 @@ router.post('/:id/lines/item', requirePricingManage, async (req, res) => {
         asOfDate: book.EffectiveFrom || getBangkokDateString(),
         queryFn: query,
       });
-      if (book.EffectiveFrom || book.EffectiveTo) {
+      if (book.Status === 'ACTIVE' && (book.EffectiveFrom || book.EffectiveTo)) {
         await assertNoPriceOverlap({
           excludeBookId: id,
           excludeSetIds: await resolveBookWinSpeedSetIds(book, query, { strict: true }),
@@ -875,7 +1180,7 @@ router.post('/:id/lines/item', requirePricingManage, async (req, res) => {
 });
 
 // POST /api/pricebook/:id/sync-to-winspeed — บังคับ Sync ตารางราคาทั้งหมดจาก PriceBook ไปยัง WinSpeed
-router.post('/:id/sync-to-winspeed', requirePricingManage, async (req, res) => {
+router.post('/:id/sync-to-winspeed', requirePricingManage, requirePricingApprover, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const result = await wfTransaction(async tx => {
@@ -891,29 +1196,122 @@ router.post('/:id/sync-to-winspeed', requirePricingManage, async (req, res) => {
   }
 });
 
+// POST /api/pricebook/:id/submit — ส่งฉบับร่างขออนุมัติ (DRAFT -> PENDING_APPROVAL)
+router.post('/:id/submit', requirePricingManage, requirePricingMaker, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const result = await wfTransaction(async tx => {
+      const query = txQuery(tx);
+      const book = (await query(`
+        SELECT Id, Name, Status, EffectiveMonth,
+               CONVERT(VARCHAR(10), EffectiveFrom, 23) AS EffectiveFrom,
+               CONVERT(VARCHAR(10), EffectiveTo, 23) AS EffectiveTo
+        FROM wf.PriceBook WITH (UPDLOCK, HOLDLOCK) WHERE Id=@id
+      `, { id: { type: sql.Int, value: id } })).recordset[0];
+      if (!book) throw Object.assign(new Error('ไม่พบ Price Book'), { status: 404 });
+      if (book.Status !== 'DRAFT') {
+        throw Object.assign(new Error(`ต้องเป็นสถานะฉบับร่าง (DRAFT) ก่อนส่งขออนุมัติ (ปัจจุบัน: ${book.Status})`), { status: 409 });
+      }
+      const lines = (await query(`
+        SELECT GoodId, GoodCode, GoodName, Price, LineStatus
+        FROM wf.PriceBookLine WITH (UPDLOCK, HOLDLOCK) WHERE PriceBookId=@id
+      `, { id: { type: sql.Int, value: id } })).recordset || [];
+      const activePriced = lines.filter(l => String(l.LineStatus || 'ACTIVE').toUpperCase() !== 'SUSPENDED' && Number(l.Price) > 0);
+      if (activePriced.length === 0) {
+        throw Object.assign(new Error('ต้องมีรายการราคาขายอย่างน้อย 1 รายการก่อนส่งขออนุมัติ'), { status: 400 });
+      }
+      await assertPricesAboveCost({
+        lines: activePriced.map(l => ({ goodId: l.GoodId, goodCode: l.GoodCode, goodName: l.GoodName, pricePerTon: l.Price })),
+        asOfDate: book.EffectiveFrom || getBangkokDateString(),
+        queryFn: query,
+      });
+
+      const subCols = await hasSubmittedColumns(query);
+      const subSql = subCols ? ', SubmittedBy=@uid, SubmittedAt=GETUTCDATE()' : '';
+      try {
+        await query(`UPDATE wf.PriceBook SET Status='PENDING_APPROVAL' ${subSql} WHERE Id=@id`, {
+          id: { type: sql.Int, value: id },
+          uid: { type: sql.Int, value: businessIds(req.user).effective },
+        });
+      } catch (err) {
+        if (/chk_PriceBook_Status|CHECK constraint/i.test(String(err?.message || ''))) {
+          throw Object.assign(new Error('ฐานข้อมูลยังไม่ได้รัน Migration 299 เพื่อรองรับสถานะรออนุมัติ (PENDING_APPROVAL)'), { status: 503 });
+        }
+        throw err;
+      }
+      await audit(query, id, 'SUBMIT', book.Status, 'PENDING_APPROVAL', req.user, req.body?.note || 'ส่งขออนุมัติประกาศใช้ตารางราคา');
+      return { ok: true, status: 'PENDING_APPROVAL' };
+    });
+    notifyPriceBookUpdated({ bookId: id, action: 'submit', status: 'PENDING_APPROVAL' });
+    res.json(result);
+  } catch (e) {
+    console.error('[pricebook/submit]', e);
+    res.status(e.status || 500).json({ message: e.message, code: e.code, details: e.details });
+  }
+});
+
+// POST /api/pricebook/:id/reject — ส่งกลับแก้ไข / ดึงกลับเป็นฉบับร่าง (PENDING_APPROVAL -> DRAFT)
+router.post('/:id/reject', requirePricingManage, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const authority = await resolveUserPricingAuthority(req.user);
+    if (!authority.canApprove && !authority.canMake) {
+      return res.status(403).json({
+        code: 'FORBIDDEN_PRICING_APPROVER',
+        message: 'ไม่มีสิทธิ์ส่งกลับแก้ไขหรือดึงกลับฉบับร่างตารางราคา',
+      });
+    }
+    const actionLabel = authority.canApprove ? 'REJECT' : 'WITHDRAW';
+    const noteText = req.body?.note ? String(req.body.note).trim() : (authority.canApprove ? 'ผู้อนุมัติส่งกลับแก้ไข' : 'ผู้จัดทำดึงกลับฉบับร่าง');
+
+    const result = await wfTransaction(async tx => {
+      const query = txQuery(tx);
+      const book = (await query(`SELECT Id, Status FROM wf.PriceBook WITH (UPDLOCK, HOLDLOCK) WHERE Id=@id`, {
+        id: { type: sql.Int, value: id },
+      })).recordset[0];
+      if (!book) throw Object.assign(new Error('ไม่พบ Price Book'), { status: 404 });
+      if (book.Status !== 'PENDING_APPROVAL') {
+        throw Object.assign(new Error(`ต้องเป็นสถานะรออนุมัติ (PENDING_APPROVAL) (ปัจจุบัน: ${book.Status})`), { status: 409 });
+      }
+      await query(`UPDATE wf.PriceBook SET Status='DRAFT' WHERE Id=@id`, { id: { type: sql.Int, value: id } });
+      await audit(query, id, actionLabel, book.Status, 'DRAFT', req.user, noteText);
+      return { ok: true, status: 'DRAFT' };
+    });
+    notifyPriceBookUpdated({ bookId: id, action: 'reject', status: 'DRAFT' });
+    res.json(result);
+  } catch (e) {
+    console.error('[pricebook/reject]', e);
+    res.status(e.status || 500).json({ message: e.message, code: e.code });
+  }
+});
+
 // approve | activate | archive
-for (const [action, fromStatuses, toStatus, col] of [
-  ['approve',  ['DRAFT'],            'APPROVED', 'ApprovedBy'],
-  ['activate', ['APPROVED', 'DRAFT'],'ACTIVE',   'ActivatedBy'],
-  ['archive',  ['ACTIVE','APPROVED','DRAFT'], 'ARCHIVED', null],
+for (const [action, baseFromStatuses, toStatus, col] of [
+  ['approve',  ['PENDING_APPROVAL', 'DRAFT'],            'APPROVED', 'ApprovedBy'],
+  ['activate', ['PENDING_APPROVAL', 'APPROVED'],         'ACTIVE',   'ActivatedBy'],
+  ['archive',  ['ACTIVE','PENDING_APPROVAL','APPROVED','DRAFT'], 'ARCHIVED', null],
 ]) {
-  router.post(`/:id/${action}`, requirePricingManage, async (req, res) => {
+  router.post(`/:id/${action}`, requirePricingManage, requirePricingApprover, async (req, res) => {
     try {
       const id = Number(req.params.id);
+      const allowedFrom = (action === 'activate' && req.pricingAuthority?.isAdmin)
+        ? [...baseFromStatuses, 'DRAFT']
+        : baseFromStatuses;
       const result = await wfTransaction(async tx => {
       const query = txQuery(tx);
       const syncReady = await hasSyncColumns(query);
       const book = (await query(`
-        SELECT Id, Name, Status, EffectiveMonth, Note,
+        SELECT Id, Name, Status, EffectiveMonth, Note, ApprovedBy,
                CONVERT(VARCHAR(10), EffectiveFrom, 23) AS EffectiveFrom,
                CONVERT(VARCHAR(10), EffectiveTo, 23) AS EffectiveTo
                ${syncReady ? ', SourceSetPriceIds' : ''}
         FROM wf.PriceBook WITH (UPDLOCK,HOLDLOCK) WHERE Id=@id
       `, { id: { type: sql.Int, value: id } })).recordset[0];
       if (!book) throw Object.assign(new Error('ไม่พบ Price Book'), { status: 404 });
-      if (!fromStatuses.includes(book.Status)) {
-        throw Object.assign(new Error(`ต้องเป็น ${fromStatuses.join(' หรือ ')} (ปัจจุบัน: ${book.Status})`), { status: 409 });
+      if (!allowedFrom.includes(book.Status)) {
+        throw Object.assign(new Error(`ต้องเป็น ${allowedFrom.join(' หรือ ')} (ปัจจุบัน: ${book.Status})`), { status: 409 });
       }
+      let superseded = { adjustedBooks: [], archivedBooks: [], adjustedWinSpeedSetIds: [] };
       if (toStatus === 'ACTIVE') {
         const lines = (await query(`SELECT GoodId, GoodName, Price, LineStatus FROM wf.PriceBookLine WITH (UPDLOCK,HOLDLOCK) WHERE PriceBookId=@id`, { id: { type: sql.Int, value: id } })).recordset || [];
         const activeLines = lines.filter(l => l.LineStatus !== 'SUSPENDED');
@@ -922,16 +1320,31 @@ for (const [action, fromStatuses, toStatus, col] of [
           asOfDate: book.EffectiveFrom || getBangkokDateString(),
           queryFn: query,
         });
+        const ownSetIds = await resolveBookWinSpeedSetIds(book, query, { strict: true });
+        const efStart = book.EffectiveFrom || `${book.EffectiveMonth}-01`;
+        const efEnd = book.EffectiveTo || book.EffectiveFrom || `${book.EffectiveMonth}-01`;
+        superseded = await supersedeOverlappingActiveBooks({
+          excludeBookId: id,
+          excludeSetIds: ownSetIds,
+          effectiveFrom: efStart,
+          effectiveTo: efEnd,
+          userId: businessIds(req.user).effective,
+          queryFn: query,
+          tx,
+        });
         await assertNoPriceOverlap({
           excludeBookId: id,
-          excludeSetIds: await resolveBookWinSpeedSetIds(book, query, { strict: true }),
-          effectiveFrom: book.EffectiveFrom || `${book.EffectiveMonth}-01`,
-          effectiveTo: book.EffectiveTo || book.EffectiveFrom || `${book.EffectiveMonth}-01`,
+          excludeSetIds: [...ownSetIds, ...(superseded.adjustedWinSpeedSetIds || [])],
+          effectiveFrom: efStart,
+          effectiveTo: efEnd,
           goodIds: activeLines.map(l => l.GoodId),
           queryFn: query,
         });
       }
-      const setCol = col ? `, ${col}=@uid, ${col.replace('By','At')}=GETUTCDATE()` : '';
+      const approveBackfill = toStatus === 'ACTIVE' && !book.ApprovedBy
+        ? ', ApprovedBy=@uid, ApprovedAt=GETUTCDATE()'
+        : '';
+      const setCol = col ? `, ${col}=@uid, ${col.replace('By','At')}=GETUTCDATE()${approveBackfill}` : '';
       const __r = await query(`UPDATE wf.PriceBook SET Status=@s ${setCol} WHERE Id=@id`, {
         s: { type: sql.VarChar(20), value: toStatus },
         uid: { type: sql.Int, value: businessIds(req.user).effective },
@@ -945,7 +1358,14 @@ for (const [action, fromStatuses, toStatus, col] of [
       }
 
       await audit(query, id, action.toUpperCase(), book.Status, toStatus, req.user, req.body?.note || (syncResult.synced ? 'Auto-Synced WinSpeed' : null));
-      return { ok: true, status: toStatus, winSpeedSynced: Boolean(syncResult.synced), docuNo: syncResult.docuNo || null };
+      return {
+        ok: true,
+        status: toStatus,
+        winSpeedSynced: Boolean(syncResult.synced),
+        docuNo: syncResult.docuNo || null,
+        adjustedPreviousBooks: superseded.adjustedBooks,
+        archivedPreviousBooks: superseded.archivedBooks,
+      };
       });
       notifyPriceBookUpdated({ bookId: id, action, status: toStatus });
       res.json(result);

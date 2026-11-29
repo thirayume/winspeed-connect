@@ -15,10 +15,13 @@ import {
   CreditCard,
   ClipboardList,
   Tag,
+  UserCheck,
 } from 'lucide-react';
-import { req, fetchSystemSettings, updateSystemSettings, fetchEditReasons } from '../../services/api';
+import { req, fetchSystemSettings, updateSystemSettings, fetchEditReasons, listUsers } from '../../services/api';
+import type { AdminUser } from '../../types';
 import { ThaiDateTimePicker } from '../ui/ThaiDateTimePicker';
 import { ThaiMoneyInput } from '../ui/ThaiMoneyInput';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { OrgPositionApprovalSelect } from '../common/OrgPositionApprovalSelect';
 import { ANNUAL_BUDGET_SECTION_DEFS, formatThaiMoney, type BudgetOrgDirectory } from '../../utils/budgetPlan';
 import { formatThaiDate } from '../../utils/date';
@@ -89,6 +92,7 @@ export function SystemSettingsModal({
   const [discountStandard, setDiscountStandard] = useState<string>('200');
   const [discountMax, setDiscountMax] = useState<string>('300');
   const [priceStep, setPriceStep] = useState<string>('100');
+  const [defaultRebatePricingMode, setDefaultRebatePricingMode] = useState<'POOL' | 'CASH'>('POOL');
   const [legacyCutoff, setLegacyCutoff] = useState<string>('2026-01-01');
   const [maePuiMaxValidDays, setMaePuiMaxValidDays] = useState<string>('3');
 
@@ -113,6 +117,13 @@ export function SystemSettingsModal({
   const [budgetSignerAcknowledgerFallbackPos, setBudgetSignerAcknowledgerFallbackPos] = useState<string>('EXEC-FIN-HR');
   const [budgetSupervisors, setBudgetSupervisors] = useState<Record<string, string>>({});
   const [budgetOrgDirectory, setBudgetOrgDirectory] = useState<BudgetOrgDirectory | null>(null);
+
+  // Pricing & Cost Governance Policy
+  const [pricingMakerPos, setPricingMakerPos] = useState<string>('EXEC-SALE');
+  const [pricingMakerAssistantUserId, setPricingMakerAssistantUserId] = useState<string>('');
+  const [pricingApproverPos, setPricingApproverPos] = useState<string>('EXEC-PUR');
+  const [pricingApproverAssistantUserId, setPricingApproverAssistantUserId] = useState<string>('');
+  const [allActiveUsers, setAllActiveUsers] = useState<AdminUser[]>([]);
 
   // Concurrency & Original Settings Tracking
   const [loadedRevision, setLoadedRevision] = useState<number | undefined>(undefined);
@@ -153,6 +164,10 @@ export function SystemSettingsModal({
         .then(dir => setBudgetOrgDirectory(dir))
         .catch(() => {});
 
+      listUsers()
+        .then(users => setAllActiveUsers((users || []).filter(u => u.IsActive)))
+        .catch(() => setAllActiveUsers([]));
+
       fetchSystemSettings()
         .then(res => {
           if (res.raw || res.settings) {
@@ -186,6 +201,8 @@ export function SystemSettingsModal({
             setDiscountStandard(String(raw.REBATE_STANDARD_LIMIT_PER_TON ?? set.REBATE_STANDARD_LIMIT_PER_TON ?? '200'));
             setDiscountMax(String(raw.REBATE_MAX_LIMIT_PER_TON ?? set.REBATE_MAX_LIMIT_PER_TON ?? '300'));
             setPriceStep(String(raw.PRICE_STEP_PER_TON ?? set.PRICE_STEP_PER_TON ?? '100'));
+            const rawRebateMode = String(raw.REBATE_DEFAULT_PRICING_MODE ?? set.REBATE_DEFAULT_PRICING_MODE ?? 'POOL').toUpperCase();
+            setDefaultRebatePricingMode(rawRebateMode === 'CASH' ? 'CASH' : 'POOL');
             setLegacyCutoff(String(raw.GLOBAL_DATA_START_DATE ?? set.GLOBAL_DATA_START_DATE ?? raw.LEGACY_DOC_CUTOFF_DATE ?? set.LEGACY_DOC_CUTOFF_DATE ?? '2026-01-01'));
             setMaePuiMaxValidDays(String(raw.QUOTATION_MAE_PUI_MAX_VALID_DAYS ?? set.QUOTATION_MAE_PUI_MAX_VALID_DAYS ?? '3'));
 
@@ -206,6 +223,10 @@ export function SystemSettingsModal({
             setBudgetSignerApproverFallbackPos(String(raw.BUDGET_SIGNER_APPROVER_FALLBACK_POSITION ?? set.BUDGET_SIGNER_APPROVER_FALLBACK_POSITION ?? ''));
             setBudgetSignerAcknowledgerPos(String(raw.BUDGET_SIGNER_ACKNOWLEDGER_POSITION ?? set.BUDGET_SIGNER_ACKNOWLEDGER_POSITION ?? 'EXEC'));
             setBudgetSignerAcknowledgerFallbackPos(String(raw.BUDGET_SIGNER_ACKNOWLEDGER_FALLBACK_POSITION ?? set.BUDGET_SIGNER_ACKNOWLEDGER_FALLBACK_POSITION ?? 'EXEC-FIN-HR'));
+            setPricingMakerPos(String(raw.PRICING_MAKER_POSITION ?? set.PRICING_MAKER_POSITION ?? 'EXEC-SALE'));
+            setPricingMakerAssistantUserId(String(raw.PRICING_MAKER_ASSISTANT_USER_ID ?? set.PRICING_MAKER_ASSISTANT_USER_ID ?? ''));
+            setPricingApproverPos(String(raw.PRICING_APPROVER_POSITION ?? set.PRICING_APPROVER_POSITION ?? 'EXEC-PUR'));
+            setPricingApproverAssistantUserId(String(raw.PRICING_APPROVER_ASSISTANT_USER_ID ?? set.PRICING_APPROVER_ASSISTANT_USER_ID ?? ''));
             try {
               const supJson = JSON.parse(String(raw.BUDGET_SECTION_SUPERVISORS_JSON ?? set.BUDGET_SECTION_SUPERVISORS_JSON ?? '{}'));
               setBudgetSupervisors(supJson && typeof supJson === 'object' && !Array.isArray(supJson) ? supJson : {});
@@ -352,6 +373,7 @@ export function SystemSettingsModal({
         REBATE_STANDARD_LIMIT_PER_TON: stdDiscount,
         REBATE_MAX_LIMIT_PER_TON: maxDiscount,
         PRICE_STEP_PER_TON: step,
+        REBATE_DEFAULT_PRICING_MODE: defaultRebatePricingMode,
         QUOTATION_MAE_PUI_MAX_VALID_DAYS: maePuiDays,
         TRIP_MULTI_CUST_APPROVAL_MIN_CUSTOMERS: multiCustMin,
         CREDIT_LIMIT_STRICT_MODE: creditLimitStrict ? 'true' : 'false',
@@ -371,6 +393,10 @@ export function SystemSettingsModal({
         BUDGET_SIGNER_ACKNOWLEDGER_POSITION: budgetSignerAcknowledgerPos.trim() || 'EXEC',
         BUDGET_SIGNER_ACKNOWLEDGER_FALLBACK_POSITION: budgetSignerAcknowledgerFallbackPos.trim(),
         BUDGET_SECTION_SUPERVISORS_JSON: JSON.stringify(cleanedSupervisors),
+        PRICING_MAKER_POSITION: pricingMakerPos.trim() || 'EXEC-SALE',
+        PRICING_MAKER_ASSISTANT_USER_ID: pricingMakerAssistantUserId.trim(),
+        PRICING_APPROVER_POSITION: pricingApproverPos.trim() || 'EXEC-PUR',
+        PRICING_APPROVER_ASSISTANT_USER_ID: pricingApproverAssistantUserId.trim(),
       };
 
       // Only submit dirty (modified) keys
@@ -537,24 +563,41 @@ export function SystemSettingsModal({
 
                     <div>
                       <label className="block font-bold text-gray-700 mb-1">step การเพิ่มหรือลดราคา (บาท/ตัน)</label>
-                      <input type="number" min="1" max="1000" step="1" value={priceStep} onChange={e => setPriceStep(e.target.value)}
-                        className="w-full sm:w-1/2 p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none" />
+                      <ThaiNumberInput decimals={0} min={1} max={1000} value={priceStep} onChange={setPriceStep}
+                        className="w-full sm:w-1/2 p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 text-right tabular-nums focus:border-[#0C447C] outline-none" />
                       <p className="text-[11px] text-gray-500 mt-1">ราคาขึ้นหรือลงจากราคาประกาศได้ทีละค่านี้ ราคาที่ไม่ลง step บันทึกบิลไม่ได้ · เกณฑ์ลดราคาสองค่าด้านล่างต้องเป็นจำนวนเท่าของค่านี้ · ค่าเริ่มต้น 100</p>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div>
                         <label className="block font-bold text-gray-700 mb-1">ลดราคาได้โดยไม่ต้องขออนุมัติ (บาท/ตัน)</label>
-                        <input type="number" min="0" step={Math.max(1, Number(priceStep) || 100)} value={discountStandard} onChange={e => setDiscountStandard(e.target.value)}
-                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none" />
+                        <ThaiNumberInput decimals={0} min={0} value={discountStandard} onChange={setDiscountStandard}
+                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 text-right tabular-nums focus:border-[#0C447C] outline-none" />
                         <p className="text-[11px] text-gray-500 mt-1">ต่ำกว่าราคาประกาศไม่เกินค่านี้ บันทึกบิลได้ทันที (สีฟ้า) · ค่าเริ่มต้น 200</p>
                       </div>
                       <div>
                         <label className="block font-bold text-gray-700 mb-1">เพดานลดราคา เมื่อผู้จัดการอนุมัติ (บาท/ตัน)</label>
-                        <input type="number" min="0" step={Math.max(1, Number(priceStep) || 100)} value={discountMax} onChange={e => setDiscountMax(e.target.value)}
-                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none" />
+                        <ThaiNumberInput decimals={0} min={0} value={discountMax} onChange={setDiscountMax}
+                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 text-right tabular-nums focus:border-[#0C447C] outline-none" />
                         <p className="text-[11px] text-gray-500 mt-1">เกินค่าแรกแต่ไม่เกินค่านี้ ต้องขออนุมัติ (สีเหลือง) · เกินค่านี้บันทึกบิลไม่ได้ (สีแดง) · ค่าเริ่มต้น 300</p>
                       </div>
+                    </div>
+
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 space-y-1.5">
+                      <label className="block font-bold text-emerald-950">
+                        รูปแบบรีเบท / ส่วนลดเริ่มต้นของบิลขาย — <span className="font-normal text-emerald-800">REBATE_DEFAULT_PRICING_MODE</span>
+                      </label>
+                      <select
+                        value={defaultRebatePricingMode}
+                        onChange={e => setDefaultRebatePricingMode(e.target.value === 'CASH' ? 'CASH' : 'POOL')}
+                        className="w-full sm:w-72 p-2.5 rounded-xl border border-emerald-300 bg-white font-bold text-gray-800 focus:border-[#0C447C] outline-none"
+                      >
+                        <option value="POOL">สะสมรีเบท (ค่าเริ่มต้น)</option>
+                        <option value="CASH">ส่วนลดเงินสด</option>
+                      </select>
+                      <p className="text-[11px] text-emerald-900">
+                        กำหนดเป็นค่าเริ่มต้นอัตโนมัติในทุกรายการสินค้าเมื่อเปิดบิลใหม่ (กรณีขายเท่าราคาประกาศ ยอดรีเบทจะเป็น 0 บาทโดยอัตโนมัติ)
+                      </p>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -758,6 +801,129 @@ export function SystemSettingsModal({
                       </div>
                     </div>
                   </div>
+
+                  {/* Card 4: ผู้มีอำนาจกำหนดและอนุมัติ Pricelist & Costlist */}
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4 shadow-2xs">
+                    <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3 text-indigo-950 flex items-start gap-2">
+                      <UserCheck size={16} className="text-indigo-700 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold text-indigo-900 mb-0.5">ผู้มีอำนาจกำหนดและอนุมัติ Pricelist / Costlist (ตามตำแหน่ง)</div>
+                        กำหนดตำแหน่งหลักในผังองค์กร (ระดับผู้บริหาร) และผู้ช่วยได้ฝ่ายละ 1 ท่าน · เมื่อสร้างรอบใหม่จะต้องบันทึกเป็นฉบับร่าง ส่งขออนุมัติ และให้ผู้อนุมัติประกาศใช้ (ADMIN ดำเนินการแทนได้พร้อมบันทึก Audit)
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {/* Maker */}
+                      <div className="rounded-xl border border-blue-200 bg-blue-50/30 p-3.5 space-y-2.5">
+                        <div className="font-bold text-[#0C447C]">1. ผู้กำหนด Pricelist / Costlist (จัดทำ &amp; ส่งขออนุมัติ)</div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                            ตำแหน่งหลักตามผังองค์กร — <span className="font-normal">PRICING_MAKER_POSITION</span>
+                          </label>
+                          <select
+                            aria-label="ตำแหน่งผู้กำหนด Pricelist และ Costlist"
+                            value={pricingMakerPos}
+                            onChange={e => setPricingMakerPos(e.target.value)}
+                            className="w-full p-2 rounded-xl border border-gray-300 bg-white font-semibold text-gray-800 focus:border-[#0C447C] outline-none"
+                          >
+                            {(budgetOrgDirectory?.positions || []).map(p => (
+                              <option key={p.PositionCode} value={p.PositionCode}>
+                                {p.PositionName} ({p.PositionCode})
+                              </option>
+                            ))}
+                            {!(budgetOrgDirectory?.positions || []).some(p => p.PositionCode === pricingMakerPos) && (
+                              <option value={pricingMakerPos}>{pricingMakerPos}</option>
+                            )}
+                          </select>
+                          {(() => {
+                            const pos = (budgetOrgDirectory?.positions || []).find(p => p.PositionCode === pricingMakerPos);
+                            const holders = pos?.holders || [];
+                            return (
+                              <div className="text-[11px] text-blue-900 mt-1">
+                                ผู้ครองตำแหน่งปัจจุบัน:{' '}
+                                <span className="font-bold">
+                                  {holders.length > 0 ? holders.map(h => `${h.displayName} (@${h.username})`).join(', ') : 'ยังไม่มีผู้ครองตำแหน่ง'}
+                                </span>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                            ผู้ช่วยผู้กำหนดราคา (แต่งตั้งได้ 1 ท่าน · ไม่บังคับ)
+                          </label>
+                          <select
+                            aria-label="ผู้ช่วยผู้กำหนด Pricelist และ Costlist"
+                            value={pricingMakerAssistantUserId}
+                            onChange={e => setPricingMakerAssistantUserId(e.target.value)}
+                            className="w-full p-2 rounded-xl border border-gray-300 bg-white text-gray-800 focus:border-[#0C447C] outline-none"
+                          >
+                            <option value="">-- ไม่แต่งตั้งผู้ช่วย --</option>
+                            {allActiveUsers.map(u => (
+                              <option key={u.Id} value={String(u.Id)}>
+                                {u.DisplayName} (@{u.Username}{u.PositionName ? ` · ${u.PositionName}` : ''})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      {/* Approver */}
+                      <div className="rounded-xl border border-emerald-200 bg-emerald-50/30 p-3.5 space-y-2.5">
+                        <div className="font-bold text-emerald-900">2. ผู้อนุมัติและประกาศใช้ Pricelist / Costlist</div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                            ตำแหน่งหลักตามผังองค์กร — <span className="font-normal">PRICING_APPROVER_POSITION</span>
+                          </label>
+                          <select
+                            aria-label="ตำแหน่งผู้อนุมัติ Pricelist และ Costlist"
+                            value={pricingApproverPos}
+                            onChange={e => setPricingApproverPos(e.target.value)}
+                            className="w-full p-2 rounded-xl border border-gray-300 bg-white font-semibold text-gray-800 focus:border-[#0C447C] outline-none"
+                          >
+                            {(budgetOrgDirectory?.positions || []).map(p => (
+                              <option key={p.PositionCode} value={p.PositionCode}>
+                                {p.PositionName} ({p.PositionCode})
+                              </option>
+                            ))}
+                            {!(budgetOrgDirectory?.positions || []).some(p => p.PositionCode === pricingApproverPos) && (
+                              <option value={pricingApproverPos}>{pricingApproverPos}</option>
+                            )}
+                          </select>
+                          {(() => {
+                            const pos = (budgetOrgDirectory?.positions || []).find(p => p.PositionCode === pricingApproverPos);
+                            const holders = pos?.holders || [];
+                            return (
+                              <div className="text-[11px] text-emerald-900 mt-1">
+                                ผู้ครองตำแหน่งปัจจุบัน:{' '}
+                                <span className="font-bold">
+                                  {holders.length > 0 ? holders.map(h => `${h.displayName} (@${h.username})`).join(', ') : 'ยังไม่มีผู้ครองตำแหน่ง'}
+                                </span>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                            ผู้ช่วยผู้อนุมัติ (แต่งตั้งได้ 1 ท่าน · ไม่บังคับ)
+                          </label>
+                          <select
+                            aria-label="ผู้ช่วยผู้อนุมัติ Pricelist และ Costlist"
+                            value={pricingApproverAssistantUserId}
+                            onChange={e => setPricingApproverAssistantUserId(e.target.value)}
+                            className="w-full p-2 rounded-xl border border-gray-300 bg-white text-gray-800 focus:border-[#0C447C] outline-none"
+                          >
+                            <option value="">-- ไม่แต่งตั้งผู้ช่วย --</option>
+                            {allActiveUsers.map(u => (
+                              <option key={u.Id} value={String(u.Id)}>
+                                {u.DisplayName} (@{u.Username}{u.PositionName ? ` · ${u.PositionName}` : ''})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -856,12 +1022,12 @@ export function SystemSettingsModal({
                         <label className="block font-bold text-gray-700 mb-1">
                           พิกัดบรรทุกมาตรฐานต่อเที่ยว (ตัน)
                         </label>
-                        <input
-                          type="number"
-                          step="1"
+                        <ThaiNumberInput
+                          decimals={0}
+                          min={0}
                           value={tripCapacityTon}
-                          onChange={e => setTripCapacityTon(e.target.value)}
-                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none"
+                          onChange={setTripCapacityTon}
+                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 text-right tabular-nums focus:border-[#0C447C] outline-none"
                         />
                         <p className="text-[11px] text-gray-500 mt-1">ค่าเริ่มต้น 50 ตัน</p>
                       </div>
@@ -887,12 +1053,12 @@ export function SystemSettingsModal({
                         <label className="block font-bold text-gray-700 mb-1">
                           น้ำหนักกระสอบมาตรฐาน (กก.)
                         </label>
-                        <input
-                          type="number"
-                          step="0.1"
+                        <ThaiNumberInput
+                          decimals={1}
+                          min={0}
                           value={standardBagKg}
-                          onChange={e => setStandardBagKg(e.target.value)}
-                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none"
+                          onChange={setStandardBagKg}
+                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 text-right tabular-nums focus:border-[#0C447C] outline-none"
                         />
                         <p className="text-[11px] text-gray-500 mt-1">1 ตัน = 20 กระสอบ (50.0 กก.)</p>
                       </div>

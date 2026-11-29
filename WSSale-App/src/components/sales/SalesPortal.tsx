@@ -1,6 +1,6 @@
 import { useCan } from '../../utils/capabilities';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { Plus, Search, RefreshCw, ChevronRight, Filter, ChevronLeft, Package, X, Truck, Download, BookOpen } from 'lucide-react';
+import { Plus, Search, RefreshCw, ChevronRight, Filter, ChevronLeft, Package, X, Truck, Download, BookOpen, FileText } from 'lucide-react';
 import { DocStageGuide } from './DocStageGuide';
 import { cn } from '../ui/Base';
 import { useExport } from '../../hooks/useExport';
@@ -16,7 +16,7 @@ import { TripSummaryModal } from './TripSummaryModal';
 import { SaleTripManager } from './SaleTripManager';
 import { useTripStore } from '../../store/trip-store';
 import { useCompanyStore } from '../../store/company-store';
-import { formatThaiDate } from '../../utils/date';
+import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { getBaseCustCode, getCustomerGroupKey } from '../../utils/customer-identity';
 import { CheckCircle } from 'lucide-react';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
@@ -24,6 +24,7 @@ import type { SalesOrder, SOStatus } from '../../types';
 import { SO_STATUS_META, SO_STATUS_ORDER } from '../../constants/soStatus';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
+import { isControlTicketPlate, isRealTruckPlate } from '../../utils/plate';
 
 // /api/so returns at most 100 bills per page.
 const SALES_PAGE_SIZES = [10, 20, 50, 100];
@@ -33,16 +34,32 @@ const isUnassignedTruckPlate = (plate?: string | null) => {
   return !raw || ['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ไม่ต้องระบุรถ'].includes(raw);
 };
 
-const isRealTruckPlate = (plate?: string | null) => {
-  const raw = String(plate || '').trim();
-  return Boolean(raw && !['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม', 'ไม่ต้องระบุรถ'].includes(raw));
-};
-
 const isControlTicketOrder = (o: SalesOrder) =>
-  Boolean((o as any).isControlTicket || String(o.truckPlate || '').trim() === 'ตั๋วคุม' || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
+  Boolean((o as any).isControlTicket || isControlTicketPlate(o.truckPlate) || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
 
 const isCompleted107Order = (o: SalesOrder) =>
   o.docStage?.code === 'INVOICED' || o.status === 'IMPORTED';
+
+const CONTROL_TICKET_ISSUED_202_STAGES = new Set([
+  'BOOKING_ORDERED', 'ORDER_ISSUED', 'TICKET_ISSUED', 'TICKET_CLOSED_WITHOUT_CUT',
+  'CUT_PARTLY', 'CUT_WAITING_INVOICE', 'INVOICED_PARTLY', 'INVOICED',
+]);
+
+const isControlTicketIssued202Order = (o: SalesOrder) =>
+  isControlTicketOrder(o) && (
+    o.status === 'PICKING' ||
+    o.status === 'LOADED' ||
+    o.status === 'SHIPPED' ||
+    o.status === 'IMPORTED' ||
+    CONTROL_TICKET_ISSUED_202_STAGES.has(o.docStage?.code || '')
+  );
+
+const isHandedOffToAccountingOrder = (o: SalesOrder) =>
+  isCompleted107Order(o)
+  || isControlTicketIssued202Order(o)
+  || o.status === 'SHIPPED'
+  || ['CUT_PARTLY', 'CUT_WAITING_INVOICE', 'INVOICED_PARTLY'].includes(o.docStage?.code || '')
+  || Number(o.weighingLink?.weighedOutCount || 0) > 0;
 
 const canConfirmWghdPlate = (o: SalesOrder) =>
   isUnassignedTruckPlate(o.truckPlate) &&
@@ -94,9 +111,10 @@ export const SalesPortal = () => {
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [showFilters, setShowFilters] = useState(false);
   const [statusFilter, setStatusFilter] = useState<SOStatus | ''>('');
+  const [rangeMode, setRangeMode] = useState<'30d' | 'all'>('30d');
   const [hideCompleted107, setHideCompleted107] = useState(true);
-  const [plateTab, setPlateTab]       = useState<'assigned' | 'unassigned'>('assigned');
-  const [plateCounts, setPlateCounts] = useState<{ assigned: number; unassigned: number } | null>(null);
+  const [plateTab, setPlateTab]       = useState<'assigned' | 'unassigned' | 'ticket'>('assigned');
+  const [plateCounts, setPlateCounts] = useState<{ assigned: number; unassigned: number; ticket: number } | null>(null);
   const [sortBy,setSortBy]=useState<'docuDate'|'docuNo'|'docuType'|'status'|'deliveryDate'>('docuDate');
   const [sortDirection,setSortDirection]=useState<'asc'|'desc'>('desc');
 
@@ -118,7 +136,7 @@ export const SalesPortal = () => {
         status: SO_STATUS_META[o.status as SOStatus]?.label || o.status,
         totalTon,
         totalAmt,
-        deliveryDate: o.deliveryDate ? o.deliveryDate.split('T')[0] : '',
+        deliveryDate: o.deliveryDate ? formatThaiDate(o.deliveryDate) : '',
       };
     });
 
@@ -127,8 +145,8 @@ export const SalesPortal = () => {
       { key: 'custName', label: 'ชื่อลูกค้า' },
       { key: 'truckPlate', label: 'ทะเบียนรถ' },
       { key: 'status', label: 'สถานะ' },
-      { key: 'totalTon', label: 'น้ำหนัก (ตัน)' },
-      { key: 'totalAmt', label: 'ยอดเงิน (บาท)' },
+      { key: 'totalTon', label: 'น้ำหนัก (ตัน)', aggregation: 'sum', numFormat: '#,##0.000' },
+      { key: 'totalAmt', label: 'ยอดเงิน (บาท)', aggregation: 'sum', numFormat: '#,##0.00' },
       { key: 'deliveryDate', label: 'กำหนดส่ง' },
     ], rows, 'SalesOrders');
   };
@@ -141,14 +159,16 @@ export const SalesPortal = () => {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
+      const effectiveDateFrom = dateFrom || (rangeMode === '30d' ? bangkokDate(30) : undefined);
       const [res, boardRes] = await Promise.all([
         fetchSalesOrders({
           status: statusFilter || undefined,
           search: debouncedSearch || undefined,
-          dateFrom: dateFrom || undefined,
+          dateFrom: effectiveDateFrom,
           dateTo: dateTo || undefined,
           plateFilter: plateTab,
           includePlateCounts: 1,
+          hideHandedOff: (hideCompleted107 && statusFilter !== 'SHIPPED' && statusFilter !== 'IMPORTED') ? 1 : undefined,
           page,
           limit,
           sortBy,sortDirection,
@@ -230,7 +250,7 @@ export const SalesPortal = () => {
           : 'โหลดรายการขายหรือเที่ยวรถไม่สำเร็จ กรุณาลองใหม่');
     }
     setLoading(false);
-  }, [page, limit, debouncedSearch, statusFilter, dateFrom, dateTo, plateTab, sortBy, sortDirection, setUnlockRequests]);
+  }, [page, limit, debouncedSearch, statusFilter, hideCompleted107, rangeMode, dateFrom, dateTo, plateTab, sortBy, sortDirection, setUnlockRequests]);
 
   useEffect(() => { loadData(); }, [loadData]);
 
@@ -286,14 +306,16 @@ export const SalesPortal = () => {
     }
   }, [loadData]);
 
+  const bypassHideHandedOff = statusFilter === 'SHIPPED' || statusFilter === 'IMPORTED';
+
   const hidden107Count = useMemo(() => {
-    if (!hideCompleted107 || statusFilter === 'IMPORTED') return 0;
-    return orders.filter(o => isCompleted107Order(o) && !canConfirmWghdPlate(o)).length;
-  }, [orders, hideCompleted107, statusFilter]);
+    if (!hideCompleted107 || bypassHideHandedOff) return 0;
+    return orders.filter(o => isHandedOffToAccountingOrder(o) && !canConfirmWghdPlate(o)).length;
+  }, [orders, hideCompleted107, bypassHideHandedOff]);
 
   const groupedOrders = useMemo(() => {
-    const visibleOrders = (hideCompleted107 && statusFilter !== 'IMPORTED')
-      ? orders.filter(o => !isCompleted107Order(o) || canConfirmWghdPlate(o))
+    const visibleOrders = (hideCompleted107 && !bypassHideHandedOff)
+      ? orders.filter(o => !isHandedOffToAccountingOrder(o) || canConfirmWghdPlate(o))
       : orders;
     const map = new Map<string, { tripId?: number; tripCode?: string; truckTypeId?: string | null; dateDisplay: string; cust: string; custCount: number; truck: string; orders: SalesOrder[]; totalAmt: number; totalTon: number; ticketTon: number }>();
     for (const o of visibleOrders) {
@@ -556,6 +578,16 @@ export const SalesPortal = () => {
     }
   }, [groupedOrders, returnToTripFromSoId, returnToTripKey, isCreating, editingSoId, orders.length, loading]);
 
+  const formatSalesTabBadge = (tab: 'assigned' | 'unassigned' | 'ticket', billCount: number) => {
+    if (billCount <= 0) return '0';
+    const b = billCount.toLocaleString('th-TH');
+    if (plateTab !== tab || loading) return `${b} บิล`;
+    if (orders.length >= totalOrders && totalOrders === billCount) {
+      return `${b} บิล / ${groupedOrders.length.toLocaleString('th-TH')} ทริป`;
+    }
+    return `${b} บิล · หน้านี้ ${groupedOrders.length.toLocaleString('th-TH')} ทริป`;
+  };
+
   return (
     <div className="h-full w-full flex flex-col overflow-hidden" style={{ background: '#F1EFE8' }}>
       {/* Header - hide when creating/editing a bill or viewing details to maximize workspace height */}
@@ -637,10 +669,10 @@ export const SalesPortal = () => {
                 <span>ระบุทะเบียนรถ</span>
                 {plateCounts !== null && (
                   <span className={cn(
-                    'px-1.5 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums',
+                    'px-1.5 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums whitespace-nowrap',
                     plateTab === 'assigned' ? 'bg-white/20 text-white' : 'bg-gray-100 text-gray-700'
                   )}>
-                    {plateCounts.assigned}
+                    {formatSalesTabBadge('assigned', plateCounts.assigned)}
                   </span>
                 )}
               </button>
@@ -658,14 +690,39 @@ export const SalesPortal = () => {
                 <span>ไม่ระบุทะเบียนในเอกสาร</span>
                 {plateCounts !== null && (
                   <span className={cn(
-                    'px-1.5 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums',
+                    'px-1.5 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums whitespace-nowrap',
                     plateTab === 'unassigned'
                       ? 'bg-white/20 text-white'
                       : plateCounts.unassigned > 0
                         ? 'bg-amber-100 text-amber-800'
                         : 'bg-gray-100 text-gray-700'
                   )}>
-                    {plateCounts.unassigned}
+                    {formatSalesTabBadge('unassigned', plateCounts.unassigned)}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => { if (plateTab !== 'ticket') { setPlateTab('ticket'); setPage(1); } }}
+                className={cn(
+                  'flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold border transition-all',
+                  plateTab === 'ticket'
+                    ? 'bg-purple-700 text-white border-purple-700 shadow-sm'
+                    : 'bg-white text-purple-700 border-purple-200 hover:bg-purple-50'
+                )}
+              >
+                <FileText size={15} />
+                <span>ตั๋วคุม</span>
+                {plateCounts !== null && (
+                  <span className={cn(
+                    'px-1.5 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums whitespace-nowrap',
+                    plateTab === 'ticket'
+                      ? 'bg-white/20 text-white'
+                      : plateCounts.ticket > 0
+                        ? 'bg-purple-100 text-purple-800'
+                        : 'bg-gray-100 text-gray-600'
+                  )}>
+                    {formatSalesTabBadge('ticket', plateCounts.ticket)}
                   </span>
                 )}
               </button>
@@ -704,15 +761,15 @@ export const SalesPortal = () => {
                     {statusFilter ? SO_STATUS_META[statusFilter]?.label : ''} x
                   </button>
                 )}
-                {statusFilter !== 'IMPORTED' && (
+                {!bypassHideHandedOff && (
                   <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-gray-200 bg-white text-xs font-medium text-gray-700 cursor-pointer hover:bg-gray-50">
                     <input
                       type="checkbox"
                       checked={hideCompleted107}
-                      onChange={e => setHideCompleted107(e.target.checked)}
+                      onChange={e => { setHideCompleted107(e.target.checked); setPage(1); }}
                       className="rounded border-gray-300"
                     />
-                    <span>ซ่อนบิล 107 (ปิดงานขาย)</span>
+                    <span>ซ่อนงานส่งต่อบัญชี (ชั่งออก / 116 / 107 / ตั๋วคุม 202)</span>
                     {hidden107Count > 0 && (
                       <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold tabular-nums">
                         ซ่อน {hidden107Count}
@@ -720,6 +777,22 @@ export const SalesPortal = () => {
                     )}
                   </label>
                 )}
+                <div className="inline-flex items-center rounded-full border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => { setRangeMode('30d'); setDateFrom(''); setDateTo(''); setPage(1); }}
+                    className={`px-2.5 py-1 rounded-full transition-colors ${rangeMode === '30d' && !dateFrom && !dateTo ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+                  >
+                    30 วันล่าสุด
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setRangeMode('all'); setDateFrom(''); setDateTo(''); setPage(1); }}
+                    className={`px-2.5 py-1 rounded-full transition-colors ${rangeMode === 'all' && !dateFrom && !dateTo ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+                  >
+                    ทั้งหมด
+                  </button>
+                </div>
               </div>
               <button
                 onClick={handleExportOrders}

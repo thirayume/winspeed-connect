@@ -261,6 +261,13 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 12,
     description: 'ระยะเวลารอบสะสม Rebate Pool ก่อนเข้าคิวแปลงเป็นตั๋วปุ๋ย (เดือน)',
   },
+  REBATE_DEFAULT_PRICING_MODE: {
+    policyName: 'REBATE_POOL_POLICY',
+    type: 'ENUM',
+    allowedValues: ['POOL', 'CASH'],
+    default: 'POOL',
+    description: 'รูปแบบรีเบท/ส่วนลดเริ่มต้นของรายการสินค้าเมื่อเปิดบิลใหม่ (POOL = สะสมรีเบท, CASH = ส่วนลดเงินสด; ค่าเริ่มต้น POOL)',
+  },
   BUDGET_INSPECTOR_MONTHLY_LIMIT: {
     policyName: 'BUDGET_PLAN_POLICY',
     type: 'FLOAT',
@@ -357,6 +364,40 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 'EXEC-FIN-HR',
     description: 'รหัสตำแหน่งสำรองลำดับถัดมาของ ผู้รับทราบ กรณีตำแหน่งหลักไม่มีผู้ครองตำแหน่ง (ค่าเริ่มต้น EXEC-FIN-HR)',
   },
+  PRICING_MAKER_POSITION: {
+    policyName: 'PRICING_GOVERNANCE_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: 'EXEC-SALE',
+    description: 'รหัสตำแหน่งผังองค์กรผู้มีสิทธิ์จัดทำ/ส่งขออนุมัติ Pricelist และ Costlist (ค่าเริ่มต้น EXEC-SALE)',
+  },
+  PRICING_MAKER_ASSISTANT_USER_ID: {
+    policyName: 'PRICING_GOVERNANCE_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 20,
+    default: '',
+    description: 'รหัสผู้ใช้งานผู้ช่วยผู้กำหนดราคา (เลือกได้ 1 คน, เว้นว่างถ้าไม่แต่งตั้ง)',
+    validator: (v) => v === '' || /^\d+$/.test(v),
+  },
+  PRICING_APPROVER_POSITION: {
+    policyName: 'PRICING_GOVERNANCE_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: 'EXEC-PUR',
+    description: 'รหัสตำแหน่งผังองค์กรผู้อนุมัติ/ประกาศใช้ Pricelist และ Costlist (ค่าเริ่มต้น EXEC-PUR)',
+  },
+  PRICING_APPROVER_ASSISTANT_USER_ID: {
+    policyName: 'PRICING_GOVERNANCE_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 20,
+    default: '',
+    description: 'รหัสผู้ใช้งานผู้ช่วยผู้อนุมัติราคา/ต้นทุน (เลือกได้ 1 คน, เว้นว่างถ้าไม่แต่งตั้ง)',
+    validator: (v) => v === '' || /^\d+$/.test(v),
+  },
 }));
 
 // Read one setting with its default; cached briefly because bill and board queries call it per request
@@ -404,6 +445,9 @@ function validateSetting(key, val) {
     }
     if (def.maxLength !== undefined && s.length > def.maxLength) {
       return { valid: false, error: `${key} ยาวได้ไม่เกิน ${def.maxLength} ตัวอักษร` };
+    }
+    if (typeof def.validator === 'function' && !def.validator(s)) {
+      return { valid: false, error: `ค่าของการตั้งค่า ${key} ไม่ถูกต้องตามรูปแบบที่กำหนด` };
     }
     return { valid: true, formattedValue: s, policyName: def.policyName };
   }
@@ -506,6 +550,14 @@ function validateSetting(key, val) {
         return { valid: false, error: `${key} ต้องเป็นวันที่รูปแบบ YYYY-MM-DD` };
       }
       return { valid: true, formattedValue: strVal, policyName: def.policyName };
+    }
+
+    case 'ENUM': {
+      const upper = strVal.toUpperCase();
+      if (!Array.isArray(def.allowedValues) || !def.allowedValues.includes(upper)) {
+        return { valid: false, error: `${key} ต้องเป็นหนึ่งในค่า: ${(def.allowedValues || []).join(', ')}` };
+      }
+      return { valid: true, formattedValue: upper, policyName: def.policyName };
     }
 
     default:

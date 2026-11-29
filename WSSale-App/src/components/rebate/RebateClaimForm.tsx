@@ -22,6 +22,7 @@ import { useAuthStore } from '../../store/auth-store';
 import { canViewRebateAmounts } from '../../utils/permissions';
 import type { RebatePool, RebateAccrualLot, RebateOpeningBalance } from '../../types';
 import { formatThaiDate } from '../../utils/date';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 const NAVY = '#0C447C';
 const baht = (n: unknown) => Number(n ?? 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -422,11 +423,16 @@ function LineTable({ kind, rows, setRows, total, seeMoney }:
                         </td>
                         {(seeMoney ? (['qtyTon', 'pricePerTon', 'netPricePerTon'] as const) : (['qtyTon'] as const)).map(field => (
                           <td key={field} className="px-2 py-1.5">
-                            <input type="number" inputMode="decimal" value={l[field]}
+                            <ThaiNumberInput
+                              decimals="auto"
+                              maxDecimals={field === 'qtyTon' ? 3 : 2}
+                              min={0}
+                              value={l[field]}
                               disabled={l.openingBalance && field !== 'qtyTon'}
                               data-testid={`line-${field}-${i}`}
-                              onChange={e => setLine(i, { [field]: e.target.value } as Partial<Line>)}
-                              className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm text-right" />
+                              onChange={val => setLine(i, { [field]: val } as Partial<Line>)}
+                              className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm text-right tabular-nums"
+                            />
                           </td>
                         ))}
                         {seeMoney && <>
@@ -752,12 +758,13 @@ export function ClaimDetailDialog({ claimId, onClose, onChanged }:
                     </div>
                     <div>
                       <label className="text-[10px] font-bold text-emerald-900 block mb-1">ยอดส่วนลดที่ต้องการหัก (บาท):</label>
-                      <input
-                        type="number"
+                      <ThaiNumberInput
+                        decimals={2}
+                        min={0}
                         placeholder="ยอดเงิน (บาท)"
                         value={applyDiscount}
-                        onChange={e => setApplyDiscount(e.target.value)}
-                        className="w-full border border-emerald-300 rounded px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500 font-mono"
+                        onChange={setApplyDiscount}
+                        className="w-full border border-emerald-300 rounded px-2.5 py-1.5 text-xs bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500 font-mono text-right tabular-nums"
                       />
                     </div>
                   </div>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { BarChart3, RefreshCw, AlertCircle } from 'lucide-react';
 import { apiFetch } from '../../services/api';
+import { formatMoney } from '../../utils/number';
 
 export function BudgetExpenditureReport() {
   const [data, setData] = useState<any[]>([]);
@@ -51,7 +52,7 @@ export function BudgetExpenditureReport() {
             onChange={e => setYearFilter(Number(e.target.value))}
             className="px-3 py-2 bg-white border border-gray-200 rounded-xl text-sm font-bold text-[#0C447C]"
           >
-            {Array.from({length:12},(_,i)=>new Date().getFullYear()+2-i).map(year=><option key={year} value={year}>ปี {year+543} ({year})</option>)}
+            {Array.from({length:12},(_,i)=>new Date().getFullYear()+2-i).map(year=><option key={year} value={year}>ปี พ.ศ. {year+543}</option>)}
           </select>
           <button onClick={loadData} className="px-3 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-gray-700 text-sm font-semibold flex items-center gap-2">
             <RefreshCw size={16} className={loading ? 'animate-spin' : ''} /> โหลดข้อมูล
@@ -64,22 +65,22 @@ export function BudgetExpenditureReport() {
       <div className="p-6 pb-2 grid grid-cols-1 md:grid-cols-4 gap-4 shrink-0">
         <div className="bg-white p-5 rounded-2xl border border-gray-200 shadow-sm">
           <div className="text-xs font-semibold text-gray-500">งบประมาณจัดสรรรวม</div>
-          <div className="text-2xl font-black text-[#0C447C] mt-1">
-            ฿{totalAllocated.toLocaleString('th-TH')}
+          <div className="text-2xl font-black text-[#0C447C] mt-1 tabular-nums text-right">
+            ฿{formatMoney(totalAllocated)}
           </div>
         </div>
 
         <div className="bg-white p-5 rounded-2xl border border-blue-100 shadow-sm">
           <div className="text-xs font-semibold text-gray-500">ใช้จ่ายไปแล้ว (Spent)</div>
-          <div className="text-2xl font-black text-blue-700 mt-1">
-            ฿{totalSpent.toLocaleString('th-TH')}
+          <div className="text-2xl font-black text-blue-700 mt-1 tabular-nums text-right">
+            ฿{formatMoney(totalSpent)}
           </div>
         </div>
 
         <div className="bg-white p-5 rounded-2xl border border-emerald-100 shadow-sm">
           <div className="text-xs font-semibold text-gray-500">งบประมาณคงเหลือ (Remaining)</div>
-          <div className="text-2xl font-black text-emerald-700 mt-1">
-            ฿{totalRemaining.toLocaleString('th-TH')}
+          <div className="text-2xl font-black text-emerald-700 mt-1 tabular-nums text-right">
+            ฿{formatMoney(totalRemaining)}
           </div>
         </div>
 
@@ -122,7 +123,7 @@ export function BudgetExpenditureReport() {
                   </tr>
                 ) : data.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="p-8 text-center text-gray-400 font-medium">ไม่พบแผนงบประมาณสำหรับปี {yearFilter}</td>
+                    <td colSpan={6} className="p-8 text-center text-gray-400 font-medium">ไม่พบแผนงบประมาณสำหรับปี พ.ศ. {yearFilter + 543}</td>
                   </tr>
                 ) : data.map((item, idx) => {
                   const alloc = Number(item.allocatedAmount) || 0;
@@ -138,9 +139,9 @@ export function BudgetExpenditureReport() {
                     <tr key={idx} className="hover:bg-slate-50 transition-colors">
                       <td className="p-3.5 font-bold text-gray-800">{item.region || 'ส่วนกลาง'}</td>
                       <td className="p-3.5 text-gray-700">{item.planSection || 'ทั่วไป'}</td>
-                      <td className="p-3.5 text-right font-semibold tabular-nums">฿{alloc.toLocaleString('th-TH')}</td>
-                      <td className="p-3.5 text-right font-bold text-blue-700 tabular-nums">฿{spent.toLocaleString('th-TH')}</td>
-                      <td className="p-3.5 text-right font-bold text-emerald-700 tabular-nums">฿{rem.toLocaleString('th-TH')}</td>
+                      <td className="p-3.5 text-right font-semibold tabular-nums">฿{formatMoney(alloc)}</td>
+                      <td className="p-3.5 text-right font-bold text-blue-700 tabular-nums">฿{formatMoney(spent)}</td>
+                      <td className="p-3.5 text-right font-bold text-emerald-700 tabular-nums">฿{formatMoney(rem)}</td>
                       <td className="p-3.5">
                         <div className="space-y-1">
                           <div className="flex justify-between text-xs font-bold text-gray-600">

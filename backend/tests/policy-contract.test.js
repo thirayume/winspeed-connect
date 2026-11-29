@@ -209,6 +209,21 @@ test('policy-contract: validates TRIP_MULTI_CUST_APPROVAL_MIN_CUSTOMERS integer 
   assert.equal(invalidOver.valid, false);
 });
 
+test('policy-contract: validates REBATE_DEFAULT_PRICING_MODE enum (POOL / CASH)', () => {
+  assert.equal(POLICY_DEFINITIONS.REBATE_DEFAULT_PRICING_MODE.default, 'POOL');
+
+  const pool = validateSetting('REBATE_DEFAULT_PRICING_MODE', 'pool');
+  assert.equal(pool.valid, true);
+  assert.equal(pool.formattedValue, 'POOL');
+
+  const cash = validateSetting('REBATE_DEFAULT_PRICING_MODE', 'CASH');
+  assert.equal(cash.valid, true);
+  assert.equal(cash.formattedValue, 'CASH');
+
+  const bad = validateSetting('REBATE_DEFAULT_PRICING_MODE', 'DISCOUNT');
+  assert.equal(bad.valid, false);
+});
+
 function payloadHasError(errors, pattern) {
   return errors.some(e => pattern.test(e));
 }

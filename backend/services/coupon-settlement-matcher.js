@@ -14,13 +14,15 @@
  * 7. Ambiguous matches are listed and NOT settled
  */
 
+const { stripCutTicketSuffix } = require('./plate-utils');
+
 /**
  * Normalizes truck plate string for strict comparison.
- * Trims, removes internal and surrounding whitespace, and converts to lowercase.
+ * Strips legacy "(ตัดตั๋ว)" suffix, trims whitespace, and converts to lowercase.
  */
 function normalizePlate(plate) {
   if (!plate || typeof plate !== 'string') return '';
-  return plate.trim().replace(/\s+/g, '').toLowerCase();
+  return stripCutTicketSuffix(plate).replace(/\s+/g, '').toLowerCase();
 }
 
 /**

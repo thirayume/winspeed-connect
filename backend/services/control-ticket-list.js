@@ -203,7 +203,7 @@ async function readControlTickets(user,params={}) {
           ov.UpdatedAt DESC
       ) ov
       WHERE h.DocuType = 103 AND h.DocuStatus = 'Y' AND h.DocuDate >= @ctDataStart AND ${ctPending.sql}
-        AND (h.AppvDocuNo LIKE 'AI%' OR h.TransRegistration = N'ตั๋วคุม')
+        AND (h.AppvDocuNo LIKE 'AI%' OR LTRIM(RTRIM(ISNULL(h.TransRegistration, N''))) LIKE N'ตั๋วคุม%')
         AND NOT EXISTS (
           SELECT 1 FROM dbo.SODT d2 WITH (NOLOCK)
           JOIN dbo.SOHD h2 WITH (NOLOCK) ON h2.SOID = d2.SOID AND h2.DocuType = 104 AND h2.DocuStatus <> 'C'

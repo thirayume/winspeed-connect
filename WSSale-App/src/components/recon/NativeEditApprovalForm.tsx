@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { approveNativeEdit, type NativeEditTarget } from '../../services/api';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 export function NativeEditApprovalForm({ target }: { target: NativeEditTarget }) {
   const [operation, setOperation] = useState<'reduce' | 'cancel'>('reduce');
@@ -46,9 +47,9 @@ export function NativeEditApprovalForm({ target }: { target: NativeEditTarget })
     </label>
     {operation === 'reduce' && target.lines.map(line => <label key={line.couponId} className="block">
       ตั๋ว #{line.couponId} · เดิม {line.qtyBefore} · จำนวนใหม่
-      <input value={targets[line.couponId] ?? line.qtyBefore} maxLength={13} inputMode="decimal" disabled={busy}
-        onChange={e => setTargets(previous => ({ ...previous, [line.couponId]: e.target.value }))}
-        className="ml-2 rounded border px-2 py-1" />
+      <ThaiNumberInput value={targets[line.couponId] ?? line.qtyBefore} decimals="auto" maxDecimals={4} min={0} disabled={busy}
+        onChange={val => setTargets(previous => ({ ...previous, [line.couponId]: val }))}
+        className="ml-2 rounded border px-2 py-1 text-right tabular-nums" />
     </label>)}
     <label className="block">เหตุผล
       <textarea value={reason} maxLength={500} minLength={10} disabled={busy} required

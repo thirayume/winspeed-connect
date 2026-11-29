@@ -12,7 +12,8 @@ import { BarChart3, RefreshCw, Download, CalendarDays, Printer } from 'lucide-re
 import { fetchScaleReport } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { DeliveryNotePrint } from './DeliveryNotePrint';
-import { bangkokDate } from '../../utils/date';
+import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { exportToExcel, type ExportColumn } from '../../utils/exportUtils';
 
 const NAVY = '#0C447C';
 const num = (v: unknown, digits = 0) =>
@@ -21,7 +22,7 @@ const num = (v: unknown, digits = 0) =>
 type Col = { key: string; label: string; align?: 'right'; fmt?: (v: unknown, row: any) => string };
 
 const DETAIL_COLS: Col[] = [
-  { key: 'DateOut', label: 'วันที่' },
+  { key: 'DateOut', label: 'วันที่', fmt: v => (v ? formatThaiDate(String(v)) : '—') },
   { key: 'Movebill', label: 'เลขที่เที่ยว' },
   { key: 'Sequence', label: 'เลขใบชั่ง' },
   { key: 'Plate', label: 'ทะเบียนรถ' },
@@ -38,7 +39,7 @@ const TABS: Tab[] = [
   {
     key: 'by-date', label: 'ตามวัน', legacy: 'Report_ByDate',
     cols: [
-      { key: 'DateOut', label: 'วันที่ชั่งออก' },
+      { key: 'DateOut', label: 'วันที่ชั่งออก', fmt: v => (v ? formatThaiDate(String(v)) : '—') },
       { key: 'Trips', label: 'จำนวนเที่ยว', align: 'right', fmt: v => num(v) },
       { key: 'NetKg', label: 'น้ำหนักสุทธิ (ตัน)', align: 'right', fmt: v => num(Number(v) / 1000, 3) },
       { key: 'FromApp', label: 'มาจากแอป', align: 'right', fmt: v => num(v) },
@@ -56,7 +57,7 @@ const TABS: Tab[] = [
   {
     key: 'by-movebill', label: 'ตามเที่ยว', legacy: 'ReportByMoveBillGroup',
     cols: [
-      { key: 'DateOut', label: 'วันที่' },
+      { key: 'DateOut', label: 'วันที่', fmt: v => (v ? formatThaiDate(String(v)) : '—') },
       { key: 'Movebill', label: 'เลขที่เที่ยว' },
       { key: 'Sequence', label: 'เลขใบชั่ง' },
       { key: 'Plate', label: 'ทะเบียนรถ' },
@@ -122,18 +123,32 @@ export function ScaleReportsPage() {
 
   useEffect(() => { load(); }, [load]);
 
-  // ส่งออกเป็น CSV เพื่อให้บัญชีทำต่อใน Excel ได้เหมือนที่เคยทำจากโปรแกรมเดิม
-  function exportCsv() {
-    const head = active.cols.map(c => c.label).join(',');
-    const body = rows.map(r => active.cols
-      .map(c => `"${String(c.fmt ? c.fmt(r[c.key], r) : (r[c.key] ?? '')).replace(/"/g, '""')}"`)
-      .join(',')).join('\n');
-    const blob = new Blob(['﻿' + head + '\n' + body], { type: 'text/csv;charset=utf-8;' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${active.key}-${from}-ถึง-${to}.csv`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+  function exportExcel() {
+    const columns: ExportColumn<any>[] = active.cols.map(c => {
+      if (c.key === 'Tons' || c.key === 'NetKg') {
+        return { key: c.key, label: c.label, numFormat: '#,##0.000', aggregation: 'sum' as const };
+      }
+      if (c.align === 'right') {
+        return { key: c.key, label: c.label, numFormat: '#,##0', aggregation: 'sum' as const };
+      }
+      return { key: c.key, label: c.label };
+    });
+    const exportRows = rows.map(r => {
+      const out: Record<string, any> = {};
+      for (const c of active.cols) {
+        if (c.key === 'NetKg') out[c.key] = Number(r[c.key] || 0) / 1000;
+        else if (c.align === 'right') out[c.key] = Number(r[c.key] || 0);
+        else if (c.key === 'DateOut') out[c.key] = r[c.key] ? formatThaiDate(String(r[c.key])) : '';
+        else out[c.key] = r[c.key] ?? '';
+      }
+      return out;
+    });
+    exportToExcel(
+      `scale-${active.key}-${formatThaiDate(from).replace(/\//g, '-')}_to_${formatThaiDate(to).replace(/\//g, '-')}`,
+      active.label,
+      columns,
+      exportRows,
+    );
   }
 
   // ยอดรวมท้ายตาราง — ผู้ใช้เดิมคุ้นกับการเห็นยอดรวมในรายงานกระดาษ
@@ -178,10 +193,10 @@ export function ScaleReportsPage() {
                 placeholder={active.filterLabel}
                 className="h-10 border border-gray-200 rounded-xl px-3 text-sm w-44" />
             )}
-            <button onClick={exportCsv} disabled={!rows.length}
+            <button onClick={exportExcel} disabled={!rows.length}
               className="h-10 inline-flex items-center gap-1.5 px-3 rounded-xl border border-gray-200 bg-white text-sm font-semibold disabled:opacity-40"
               style={{ color: NAVY }}>
-              <Download size={15} /> CSV
+              <Download size={15} /> Excel
             </button>
             <button onClick={load} className="h-10 w-10 flex items-center justify-center rounded-xl border border-gray-200 bg-white"
               aria-label="โหลดใหม่">

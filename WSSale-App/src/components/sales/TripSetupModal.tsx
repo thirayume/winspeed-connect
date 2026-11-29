@@ -8,6 +8,7 @@ import { unsavedMessage } from '../../utils/unsaved-changes';
 import { appConfirm } from '../ui/AppAlert';
 import { bangkokDate } from '../../utils/date';
 import type { TruckType } from '../../types';
+import { isRealTruckPlate } from '../../utils/plate';
 
 export type TripSetupData = {
   tripId?: number;
@@ -64,7 +65,7 @@ export function TripSetupModal({
     wasOpen.current = isOpen;
     if (opening) {
       openedData.current = initialData;
-      const plate = ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(initialData?.truckPlate || '') ? '' : initialData?.truckPlate || '';
+      const plate = isRealTruckPlate(initialData?.truckPlate) ? String(initialData?.truckPlate || '').trim() : '';
       const date = (initialData?.pickupDueDate ?? initialData?.deliveryDate ?? '').slice(0, 10);
       const tTypeId = initialData?.truckTypeId || '';
       setTruckPlate(plate);
@@ -103,7 +104,7 @@ export function TripSetupModal({
     setSubmitting(true);
     setError('');
     try {
-      const plate = (!truckPlate.trim() || ['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(truckPlate.trim())) ? null : truckPlate.trim();
+      const plate = isRealTruckPlate(truckPlate) ? truckPlate.trim() : null;
       const original = openedData.current;
       const cleanDate = deliveryDate ? deliveryDate.slice(0, 10) : '';
       const res = original?.tripId

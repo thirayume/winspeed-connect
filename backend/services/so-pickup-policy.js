@@ -279,7 +279,8 @@ function evaluateTripLeadTime(scheduledDate, leadTimeDays = 1, strictMode = fals
   const isCompliant = delta >= 0;
 
   if (!isCompliant) {
-    const msg = `การนัดหมายรถต้องมี Lead Time อย่างน้อย ${leadTimeDays} วัน (เร็วที่สุดที่นัดได้: ${earliestAllowedBkk})`;
+    const { formatThaiBeDate } = require('./thai-format');
+    const msg = `การนัดหมายรถต้องมี Lead Time อย่างน้อย ${leadTimeDays} วัน (เร็วที่สุดที่นัดได้: ${formatThaiBeDate(earliestAllowedBkk, false) || earliestAllowedBkk})`;
     return {
       valid: false,
       blocked: strictMode,

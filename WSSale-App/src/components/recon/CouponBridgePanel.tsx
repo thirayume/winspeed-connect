@@ -4,6 +4,7 @@ import {useCan, useFeature} from '../../utils/capabilities';
 import {useAuthStore} from '../../store/auth-store';
 import {Native116RecoveryPanel} from './Native116RecoveryPanel';
 import {native116ErrorMessage} from '../../utils/native116Errors';
+import {ThaiNumberInput} from '../ui/ThaiNumberInput';
 type Line={couponId:number;couponNo?:string;before:string;after:string;nativeBefore:string};
 type Preview={fingerprint:string;registered:boolean;opening:boolean;plan:{lines:Line[]};data?:{docDate:string;receiver:string;plate:string}};
 type Item={PermitId:string;CustId:number;DocuNo:string|null;State:string;Operation:string;opening:boolean};
@@ -58,7 +59,7 @@ export function CouponBridgeEdit({custId,coupons,onDone}:{custId:number;coupons:
    <option value="E">แก้ไขจำนวน / เพิ่มหรือลบบรรทัด</option><option value="D">ยกเลิกทั้งใบ</option></select>
   {operation==='E'&&Object.entries(wanted).map(([cid,quantity])=><label className="block" key={cid}>
    {preview?.plan.lines.find(l=>l.couponId===Number(cid))?.couponNo||coupons.find(c=>c.id===Number(cid))?.couponNo||`ตั๋ว #${cid}`} · จำนวนใหม่ (ตัน)
-   <input disabled={busy} value={quantity} inputMode="decimal" onChange={e=>{setWanted({...wanted,[cid]:e.target.value});invalidate();}} className="ml-2 w-28 rounded border p-2"/>
+   <ThaiNumberInput disabled={busy} value={quantity} decimals="auto" maxDecimals={4} min={0} onChange={val=>{setWanted({...wanted,[cid]:val});invalidate();}} className="ml-2 w-28 rounded border p-2 text-right tabular-nums"/>
   </label>)}
   {operation==='E'&&<div><select disabled={busy} aria-label="เพิ่มตั๋วในใบขน" value={newCoupon} onChange={e=>setNewCoupon(e.target.value)} className="rounded border p-2">
    <option value="">เลือกตั๋วเพิ่ม</option>{coupons.filter(c=>wanted[c.id]===undefined).map(c=><option key={c.id} value={c.id}>{c.couponNo}</option>)}

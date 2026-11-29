@@ -969,10 +969,11 @@ router.post('/claims', requireRole('SALES', 'COUNTER_SALES', 'ACCOUNTING', 'ADMI
             // UAT batch 6 (APV-04): a lot sold at or below the NET carries no rebate. FIFO reached 2019 invoices at
             // ฿9,800 against a NET of ฿15,000, the amount went negative and the database refused it (HTTP 500)
             if (rebatePerTon <= 0) {
+              const { formatThaiMoney } = require('../services/thai-format');
               skippedNoRebate.push(priceFromLotOnly
                 ? `${lotLabel} ราคาขายไม่สูงกว่า NET`
                 : isOpeningLot ? `${lotLabel} ราคาขายไม่สูงกว่า NET`
-                  : `${lotLabel} ราคา ฿${pricePerTon.toLocaleString()} ≤ NET ฿${netPricePerTon.toLocaleString()}`);
+                  : `${lotLabel} ราคา ฿${formatThaiMoney(pricePerTon)} ≤ NET ฿${formatThaiMoney(netPricePerTon)}`);
               continue;
             }
 
@@ -1451,7 +1452,8 @@ router.post('/claims/:id/approve', async (req, res) => {
         if (!docuNo) warnings.push('ยังไม่ได้ระบุเลขที่ใบคืนรีเบท — ต้องกลับมาเติมเมื่อบัญชีออกใบแล้ว');
         else if (!rb) warnings.push(`ยังไม่พบใบ ${docuNo} ใน WINSpeed — จะขึ้นในรายงานกระทบยอดจนกว่าจะออกใบจริง`);
         else if (Math.abs(Number(rb.NetAmnt) - Number(claim.ClaimAmt)) > 0.01) {
-          warnings.push(`ยอดไม่ตรง: ใบขอเคลียร์ ฿${Number(claim.ClaimAmt).toFixed(2)} · ใบ ${docuNo} ใน WINSpeed ฿${Number(rb.NetAmnt).toFixed(2)}`);
+          const { formatThaiMoney } = require('../services/thai-format');
+          warnings.push(`ยอดไม่ตรง: ใบขอเคลียร์ ฿${formatThaiMoney(claim.ClaimAmt)} · ใบ ${docuNo} ใน WINSpeed ฿${formatThaiMoney(rb.NetAmnt)}`);
         }
       }
 
@@ -2864,9 +2866,10 @@ router.post('/claims/:id/apply-to-bill', requireRole('ACCOUNTING', 'ADMIN', 'C_L
       return await applyClaimToDraft(tx, { claimId, soId: soId ?? targetSoId, targetSoId, user: req.user });
     }));
 
+    const { formatThaiMoney } = require('../services/thai-format');
     res.json({
       success: true,
-      message: `นำยอดรีเบท ฿${result.discountApplied.toLocaleString()} จากเคลม ${result.claimNo} ไปหักลดใน SO #${result.soId} เรียบร้อยแล้ว`,
+      message: `นำยอดรีเบท ฿${formatThaiMoney(result.discountApplied)} จากเคลม ${result.claimNo} ไปหักลดใน SO #${result.soId} เรียบร้อยแล้ว`,
       data: result
     });
   } catch (err) {

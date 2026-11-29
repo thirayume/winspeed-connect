@@ -30,6 +30,23 @@ const ids = list => [...new Set((list || []).map(Number).filter(n => Number.isSa
 const later = (a, b) => (!a ? b : !b ? a : (String(b.date || '') > String(a.date || '') || (String(b.date || '') === String(a.date || '') && b.id > a.id)) ? b : a);
 const day = v => (v ? new Date(v).toISOString().slice(0, 10) : null);
 
+/**
+ * Derive AR payment status for Accounting UI from booking cancellation + WinSpeed DocuType 202 status.
+ * SOHD.DocuStatus = 'Y' on a 103 booking only means a 104 delivery order was issued, not customer payment.
+ * Returns: 'C' (cancelled), 'NONE' (no 202 AR doc yet), 'Y' (paid), 'P' (partial), 'N' (unpaid).
+ */
+function derivePaymentStatus(bookingDocStatus, finance) {
+  if (String(bookingDocStatus || '').trim().toUpperCase() === 'C') return 'C';
+  if (!finance) return 'NONE';
+  const s = String(finance.docStatus || '').trim().toUpperCase();
+  if (s === 'Y' || s === 'P' || s === 'N') return s;
+  if (finance.rema != null) {
+    if (finance.rema <= 0) return 'Y';
+    if (finance.net != null && finance.rema < finance.net) return 'P';
+  }
+  return 'N';
+}
+
 /** Map booking SOID → the documents that followed it. */
 async function loadDocumentChain(query, sql, bookingIds) {
   const result = new Map();
@@ -37,7 +54,7 @@ async function loadDocumentChain(query, sql, bookingIds) {
   if (!bookings.length) return result;
   const orderOwner = new Map();      // 104 SOID → booking SOID
   const chain = id => {
-    if (!result.has(id)) result.set(id, { delivery: null, deliveryCount: 0, cut: null, invoice: null });
+    if (!result.has(id)) result.set(id, { delivery: null, deliveryCount: 0, finance: null, cut: null, invoice: null, tickets: [] });
     return result.get(id);
   };
 
@@ -71,10 +88,35 @@ async function loadDocumentChain(query, sql, bookingIds) {
       const c = chain(orderOwner.get(Number(r.RefID)));
       c.invoice = later(c.invoice, { id: Number(r.SOInvID), no: r.DocuNo, date: day(r.DocuDate), postGL: r.PostGL || null, net: r.NetAmnt == null ? null : Number(r.NetAmnt) });
     }
+    const finances = (await query(`
+      SELECT f.RefID, fh.SOInvID, RTRIM(fh.DocuNo) AS DocuNo, fh.DocuDate,
+             RTRIM(ISNULL(fh.DocuStatus, '')) AS DocuStatus, fh.NetAmnt, fh.RemaAmnt
+      FROM dbo.SOInvDT f WITH (NOLOCK)
+      JOIN dbo.SOInvHD fh WITH (NOLOCK) ON fh.SOInvID = f.SOInvID
+      WHERE f.RefID IN (${o.names}) AND f.DocuType = 202 AND fh.DocuType = 202 AND ISNULL(fh.DocuStatus, '') <> 'C'`, o.inputs)).recordset || [];
+    for (const r of finances) {
+      const c = chain(orderOwner.get(Number(r.RefID)));
+      c.finance = later(c.finance, {
+        id: Number(r.SOInvID),
+        no: r.DocuNo,
+        date: day(r.DocuDate),
+        docStatus: r.DocuStatus || '',
+        net: r.NetAmnt == null ? null : Number(r.NetAmnt),
+        rema: r.RemaAmnt == null ? null : Number(r.RemaAmnt),
+      });
+    }
     const coupons = (await query(`
-      SELECT c.CouponID, c.DocuID FROM dbo.WFCoupon c WITH (NOLOCK)
+      SELECT c.CouponID, c.DocuID, RTRIM(ISNULL(c.CouponNo, '')) AS CouponNo FROM dbo.WFCoupon c WITH (NOLOCK)
       WHERE c.Docutype = 104 AND c.DocuID IN (${o.names})`, o.inputs)).recordset || [];
-    const couponOwner = new Map(coupons.map(r => [Number(r.CouponID), orderOwner.get(Number(r.DocuID))]));
+    const couponOwner = new Map();
+    for (const r of coupons) {
+      const owner = orderOwner.get(Number(r.DocuID));
+      couponOwner.set(Number(r.CouponID), owner);
+      if (owner && r.CouponNo) {
+        const ch = chain(owner);
+        if (!ch.tickets.includes(r.CouponNo)) ch.tickets.push(r.CouponNo);
+      }
+    }
     for (const cpart of chunks(ids([...couponOwner.keys()]), 500)) {
       const c = intList(sql, 'acC', cpart);
       const cuts = (await query(`
@@ -170,6 +212,10 @@ async function listBills(query, sql, { start, end, businessDate }) {
       MoveBill: s?.MoveBill || null, WeightIn: s?.WeightIn ?? null, WeightOut: s?.WeightOut ?? null, WeightNet: s?.WeightNet ?? null,
       ScaleStatus: s?.Status || null, ScaleDateOut: s?.DateOut ? `${stamp(s.DateOut).date} ${stamp(s.DateOut).time.slice(0, 5)}` : null,
       Delivery104No: c.delivery?.no || null, Delivery104Date: c.delivery?.date || null, Delivery104Count: c.deliveryCount || 0,
+      Finance202No: c.finance?.no || null,
+      PaymentStatus: derivePaymentStatus(r.DocuStatus, c.finance),
+      FinanceNetAmnt: c.finance?.net ?? null,
+      FinanceRemaAmnt: c.finance?.rema ?? null,
       Slip116No: c.cut?.no || null, Slip116Date: c.cut?.date || null,
       Invoice107No: c.invoice?.no || null, Invoice107Date: c.invoice?.date || null,
       PostGL: c.invoice?.postGL || null, InvoiceNetAmnt: c.invoice?.net ?? null,
@@ -182,7 +228,8 @@ async function listBills(query, sql, { start, end, businessDate }) {
 async function billDetail(query, sql, soid, businessDate) {
   const head = ((await query(`
     SELECT hd.SOID, RTRIM(hd.DocuNo) AS BookingNo, CONVERT(VARCHAR(10), hd.DocuDate, 120) AS BookingDate,
-           RTRIM(ISNULL(hd.DocuStatus, '')) AS DocuStatus, hd.CustID, RTRIM(cu.CustCode) AS CustCode, RTRIM(hd.CustName) AS CustName,
+           RTRIM(ISNULL(hd.DocuStatus, '')) AS DocuStatus, RTRIM(ISNULL(hd.AppvDocuNo, '')) AS AppvDocuNo,
+           hd.CustID, RTRIM(cu.CustCode) AS CustCode, RTRIM(hd.CustName) AS CustName,
            RTRIM(hd.TransRegistration) AS TruckPlate, RTRIM(hd.ContactName) AS ContactName, RTRIM(hd.Remark) AS Remark,
            RTRIM(emp.EmpCode) AS SalesEmpCode, RTRIM(emp.EmpName) AS SalesEmpName, su.DisplayName AS SalesUserName,
            t.TripId, RTRIM(t.TripCode) AS TripCode, RTRIM(t.TransRegistration) AS TripPlate, RTRIM(t.DriverName) AS DriverName,
@@ -228,14 +275,19 @@ async function billDetail(query, sql, soid, businessDate) {
   } : null;
 
   const c = (await loadDocumentChain(query, sql, [soid])).get(soid) || {};
+  head.PaymentStatus = derivePaymentStatus(head.DocuStatus, c.finance);
+  head.FinanceRemaAmnt = c.finance?.rema ?? null;
   const show = (d, extra = '') => (d ? `${d.no} (${d.date || '-'}${extra})` : undefined);
   const trace = {
+    DocAI: head.AppvDocuNo || undefined,
     Doc104: c.delivery ? show(c.delivery, c.deliveryCount > 1 ? ` · ทั้งหมด ${c.deliveryCount} ใบ` : '') : undefined,
+    Tickets: c.tickets?.length ? c.tickets.join(', ') : undefined,
+    Doc202: c.finance ? show(c.finance) : undefined,
     Doc116: show(c.cut),
     Doc107: c.invoice ? show(c.invoice, ` · เล่ม ${String(c.invoice.no || '').charAt(0)} · GL ${c.invoice.postGL || '-'}`) : undefined,
   };
 
-  const audit = head.SourceDraftId == null ? [] : ((await query(`
+  const audit = soKeys.length === 0 ? [] : ((await query(`
     SELECT a.Id, a.Action,
            -- SQL Server 2008: no CONCAT
            ISNULL(CONVERT(NVARCHAR(30), a.FromStatus), N'-') + N' → ' + ISNULL(CONVERT(NVARCHAR(30), a.ToStatus), N'-')
@@ -243,11 +295,11 @@ async function billDetail(query, sql, soid, businessDate) {
            u.DisplayName AS ActorName, CONVERT(VARCHAR(19), DATEADD(HOUR, 7, a.CreatedAt), 120) AS CreatedAt
     FROM wf.SalesOrderAudit a WITH (NOLOCK)
     LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = COALESCE(a.ActorUserId, a.UserId)
-    WHERE a.SoId = @acDraft
-    ORDER BY a.Id DESC`, { acDraft: { type: sql.Int, value: Number(head.SourceDraftId) } })).recordset || []);
+    WHERE a.SoId IN (${soKeys.map((_, i) => `@acAu${i}`).join(',')})
+    ORDER BY a.Id DESC`, Object.fromEntries(soKeys.map((k, i) => [`acAu${i}`, { type: sql.VarChar(50), value: k }])))).recordset || []);
 
   delete head.SourceDraftId;
   return { header: head, items, giveaways, scale, trace, audit };
 }
 
-module.exports = { loadDocumentChain, loadScale, listBills, billDetail, readRange, MAX_RANGE_DAYS, MAX_ROWS };
+module.exports = { loadDocumentChain, loadScale, listBills, billDetail, readRange, derivePaymentStatus, MAX_RANGE_DAYS, MAX_ROWS };

@@ -25,6 +25,7 @@ import {
 } from '../../services/api';
 import { WeighTicketPrint } from './WeighTicketPrint';
 import { bangkokDate, formatThaiDate, formatThaiTime24h } from '../../utils/date';
+import { exportToExcel, type ExportColumn } from '../../utils/exportUtils';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 
 const NAVY = '#0C447C';
@@ -282,23 +283,70 @@ export function WeighingReportsPage({ embedded = false }: { embedded?: boolean }
     setFrom(shiftBangkokDays(-30)); setTo(today);
   };
 
-  function exportCsv() {
-    const head = active.cols.map(c => c.label).join(',');
-    const cell = (c: Col, r: any) => {
-      const raw = r[c.key];
-      // ช่องที่ render เป็น element (ป้ายสถานะ) ต้อง export เป็นข้อความ ไม่ใช่ [object Object]
-      if (c.key === 'Status') return `${raw ?? ''} ${r.StatusText ?? ''}`.trim();
-      const out = c.fmt ? c.fmt(raw, r) : raw;
-      return typeof out === 'object' && out !== null ? String(raw ?? '') : String(out ?? '');
-    };
-    const body = visibleRows.map(r => active.cols.map(c => `"${cell(c, r).replace(/"/g, '""')}"`).join(',')).join('\n');
-    // BOM นำหน้าเพื่อให้ Excel อ่านภาษาไทยถูก
-    const blob = new Blob(['\ufeff' + head + '\n' + body], { type: 'text/csv;charset=utf-8;' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `ชั่ง-${active.key}${active.dated ? `-${from}-ถึง-${to}` : ''}.csv`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+  function exportExcel() {
+    const tonKeys = new Set(['TotalTon', 'Tons']);
+    const columns: ExportColumn<any>[] = active.cols.map(c => {
+      if (c.key === 'WeightNet') {
+        return {
+          key: c.key,
+          label: c.label,
+          numFormat: '#,##0',
+          aggregation: 'sum' as const,
+          formula: ({ rowNumber, colLetter, row }) =>
+            row.WeightIn != null && row.WeightOut != null
+              ? `${colLetter('WeightOut')}${rowNumber}-${colLetter('WeightIn')}${rowNumber}`
+              : null,
+        };
+      }
+      if (c.key === 'TotalTon') {
+        return {
+          key: c.key,
+          label: c.label,
+          numFormat: '#,##0.00',
+          aggregation: 'sum' as const,
+          formula: ({ rowNumber, colLetter, row }) =>
+            row.WeightNet != null ? `ROUND(${colLetter('WeightNet')}${rowNumber}/1000,2)` : null,
+        };
+      }
+      if (c.key === 'Tons' && active.key === 'by-date') {
+        return {
+          key: c.key,
+          label: c.label,
+          numFormat: '#,##0.00',
+          aggregation: 'sum' as const,
+          formula: ({ rowNumber, colLetter, row }) =>
+            row.NetKg != null ? `ROUND(${colLetter('NetKg')}${rowNumber}/1000,2)` : null,
+        };
+      }
+      if (tonKeys.has(c.key)) {
+        return { key: c.key, label: c.label, numFormat: '#,##0.00', aggregation: 'sum' as const };
+      }
+      if (c.align === 'right') {
+        return { key: c.key, label: c.label, numFormat: '#,##0', aggregation: 'sum' as const };
+      }
+      return { key: c.key, label: c.label };
+    });
+
+    const exportRows = visibleRows.map(r => {
+      const out: Record<string, any> = {};
+      for (const c of active.cols) {
+        const raw = r[c.key];
+        if (c.key === 'Status') {
+          out[c.key] = `${raw ?? ''} ${r.StatusText ?? ''}`.trim();
+        } else if (c.align === 'right') {
+          out[c.key] = raw == null ? null : Number(raw);
+        } else {
+          const rendered = c.fmt ? c.fmt(raw, r) : raw;
+          out[c.key] = typeof rendered === 'object' && rendered !== null ? (raw ?? '') : (rendered ?? '');
+        }
+      }
+      return out;
+    });
+
+    const suffix = active.dated
+      ? `-${formatThaiDate(from).replace(/\//g, '-')}_ถึง_${formatThaiDate(to).replace(/\//g, '-')}`
+      : '';
+    exportToExcel(`ชั่ง-${active.key}${suffix}`, active.label, columns, exportRows);
   }
 
   const showTicketButton = tab === 'live' || tab === 'tickets' || tab === 'anomalies';
@@ -370,10 +418,10 @@ export function WeighingReportsPage({ embedded = false }: { embedded?: boolean }
             </button>
           )}
 
-          <button onClick={exportCsv} disabled={!visibleRows.length}
+          <button onClick={exportExcel} disabled={!visibleRows.length}
             className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 text-xs font-semibold disabled:opacity-40"
             style={{ color: NAVY }}>
-            <Download size={14} /> CSV
+            <Download size={14} /> Excel
           </button>
           <button onClick={load} className="flex h-9 w-9 items-center justify-center rounded-xl border border-gray-200 bg-white"
             aria-label="โหลดใหม่">

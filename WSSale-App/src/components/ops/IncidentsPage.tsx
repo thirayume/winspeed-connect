@@ -4,6 +4,7 @@ import { ackIncident, fetchIncident, fetchIncidentTypes, fetchIncidents, shipSO,
 import { useAuthStore } from '../../store/auth-store';
 import { exportToCsv } from '../../utils/exportUtils';
 import { formatThaiDate } from '../../utils/date';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 const REVIEW_ROLES = ['MANAGER', 'ACCOUNTING', 'C_LEVEL', 'ADMIN'];
 const MANAGER_ROLES = ['MANAGER', 'C_LEVEL', 'ADMIN'];
@@ -190,8 +191,8 @@ export function IncidentsPage() {
                   <button onClick={confirmFromScale} className="px-3 py-2 rounded-xl bg-[#0C447C] text-white text-sm font-bold">ยืนยันส่งออกตามบันทึกชั่ง</button>
                   {MANAGER_ROLES.includes(role) && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                      <label className="text-xs text-gray-500">น้ำหนักรถพร้อมของ (กก.)<input type="number" value={manual.gross} onChange={e => setManual({ ...manual, gross: e.target.value })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm" /></label>
-                      <label className="text-xs text-gray-500">น้ำหนักรถเปล่า (กก.)<input type="number" value={manual.tare} onChange={e => setManual({ ...manual, tare: e.target.value })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm" /></label>
+                      <label className="text-xs text-gray-500">น้ำหนักรถพร้อมของ (กก.)<ThaiNumberInput decimals={0} min={0} value={manual.gross} onChange={val => setManual({ ...manual, gross: val })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm text-right tabular-nums" /></label>
+                      <label className="text-xs text-gray-500">น้ำหนักรถเปล่า (กก.)<ThaiNumberInput decimals={0} min={0} value={manual.tare} onChange={val => setManual({ ...manual, tare: val })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm text-right tabular-nums" /></label>
                       <label className="text-xs text-gray-500">เหตุผลที่บันทึกชั่งไม่ถูกต้อง<input value={manual.reason} onChange={e => setManual({ ...manual, reason: e.target.value })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm" /></label>
                       <label className="text-xs text-gray-500">ลิงก์รูปหลักฐาน<input value={manual.photo} onChange={e => setManual({ ...manual, photo: e.target.value })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm" /></label>
                       <button onClick={shipByHand} className="sm:col-span-2 px-3 py-2 rounded-xl border border-[#0C447C] text-[#0C447C] text-sm font-bold">บันทึกน้ำหนักด้วยตนเอง</button>

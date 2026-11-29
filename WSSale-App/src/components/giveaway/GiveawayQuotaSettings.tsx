@@ -12,6 +12,8 @@ import {
 import type { GiveawayBudgetLine, GiveawayItem, GiveawayOrgRoster } from '../../types';
 import { formatThaiDate } from '../../utils/date';
 import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableSelect';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { formatNumber } from '../../utils/number';
 import { appConfirm } from '../ui/AppAlert';
 
 // "ตั้งค่าโควต้าของแถม" — เชื่อมรายการของแถมหลัก (98 รายการ) + ผังองค์กร/พนักงาน + CRUD ครบถ้วน
@@ -363,13 +365,13 @@ export function GiveawayQuotaSettings({
           </div>
           <div className="md:col-span-2">
             <label className="text-gray-600 font-semibold mb-1 block">งบ (ชิ้น) *</label>
-            <input
-              type="number"
+            <ThaiNumberInput
+              decimals={0}
               min={0}
               value={newQty}
-              onChange={e => setNewQty(e.target.value)}
+              onChange={setNewQty}
               placeholder="0"
-              className="w-full border border-gray-300 rounded-lg px-2.5 py-2 text-right font-semibold bg-white"
+              className="w-full border border-gray-300 rounded-lg px-2.5 py-2 text-right font-semibold bg-white tabular-nums"
             />
           </div>
         </div>
@@ -458,14 +460,14 @@ export function GiveawayQuotaSettings({
                     )}
                   </td>
                   <td className="py-2 px-3 text-right tabular-nums text-gray-500">
-                    {Number(l.WithdrawnQty).toLocaleString()}
+                    {formatNumber(l.WithdrawnQty, 0)}
                   </td>
                   <td className="py-2 px-3 text-right">
-                    <input
-                      type="number"
+                    <ThaiNumberInput
+                      decimals={0}
                       min={0}
                       value={value}
-                      onChange={e => setEdits(p => ({ ...p, [l.Id]: e.target.value }))}
+                      onChange={val => setEdits(p => ({ ...p, [l.Id]: val }))}
                       className="w-24 border border-gray-300 rounded px-2 py-1 text-right tabular-nums font-semibold"
                     />
                   </td>
@@ -474,7 +476,7 @@ export function GiveawayQuotaSettings({
                       remaining < 0 ? 'text-red-600' : 'text-emerald-700'
                     }`}
                   >
-                    {remaining.toLocaleString()}
+                    {formatNumber(remaining, 0)}
                   </td>
                   <td className="py-2 px-3 text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-1">
@@ -633,18 +635,18 @@ export function GiveawayQuotaSettings({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-gray-600 font-semibold block mb-1">งบโควต้า (ชิ้น) *</label>
-                  <input
-                    type="number"
+                  <ThaiNumberInput
+                    decimals={0}
                     min={0}
                     value={editQty}
-                    onChange={e => setEditQty(e.target.value)}
-                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-right font-bold"
+                    onChange={setEditQty}
+                    className="w-full border border-gray-300 rounded-lg px-3 py-2 text-right font-bold tabular-nums"
                   />
                 </div>
                 <div>
                   <label className="text-gray-600 font-semibold block mb-1">เบิกไปแล้ว</label>
-                  <div className="border border-gray-200 bg-gray-50 rounded-lg px-3 py-2 text-right text-gray-500 font-semibold">
-                    {Number(editingRow.WithdrawnQty || 0).toLocaleString()} ชิ้น
+                  <div className="border border-gray-200 bg-gray-50 rounded-lg px-3 py-2 text-right tabular-nums text-gray-500 font-semibold">
+                    {formatNumber(editingRow.WithdrawnQty || 0, 0)} ชิ้น
                   </div>
                 </div>
               </div>

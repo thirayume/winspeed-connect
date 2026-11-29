@@ -1,12 +1,13 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import {
-  ShieldAlert, RefreshCw, Plus, CheckCircle2, Rocket, Archive,
-  FileClock, Save, Search, Edit3, Lock, FileSpreadsheet,
+  ShieldAlert, RefreshCw, Plus, Rocket, Archive,
+  FileClock, Save, Search, Edit3, Lock, FileSpreadsheet, Send, RotateCcw,
 } from 'lucide-react';
 import {
   fetchCostBooks, fetchCostBook, createCostBook, updateCostBookHeader,
-  setCostBookLines, upsertCostBookItem, costBookAction, fetchGoods,
-  type CostBook, type CostBookLine, type CostBookAuditRow,
+  setCostBookLines, upsertCostBookItem, costBookAction, fetchGoods, fetchPricingGovernance,
+  fetchPriceBooks, fetchPriceBook,
+  type CostBook, type CostBookLine, type CostBookAuditRow, type PricingGovernanceResponse,
 } from '../../services/api';
 import type { EMGood } from '../../types';
 import { useAuthStore } from '../../store/auth-store';
@@ -15,12 +16,29 @@ import { appAlert, appConfirm } from '../ui/AppAlert';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { SearchableSelect } from '../ui/SearchableSelect';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { formatMoney, formatYearMonthBe } from '../../utils/number';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 const STATUS_COLOR: Record<string, string> = {
-  DRAFT: 'bg-gray-100 text-gray-600',
-  APPROVED: 'bg-amber-100 text-amber-700',
-  ACTIVE: 'bg-green-100 text-green-700',
+  DRAFT: 'bg-gray-100 text-gray-700',
+  PENDING_APPROVAL: 'bg-amber-100 text-amber-800 border border-amber-200',
+  APPROVED: 'bg-blue-100 text-blue-700',
+  ACTIVE: 'bg-emerald-600 text-white',
   ARCHIVED: 'bg-gray-100 text-gray-400',
+};
+
+const STATUS_LABEL: Record<string, string> = {
+  DRAFT: 'ฉบับร่าง',
+  PENDING_APPROVAL: 'รออนุมัติ',
+  APPROVED: 'อนุมัติแล้ว',
+  ACTIVE: 'ประกาศใช้งาน',
+  ARCHIVED: 'เก็บเข้าคลัง',
+};
+
+const LINE_STATUS_BADGE: Record<string, { label: string; style: string }> = {
+  ACTIVE: { label: 'ปกติ', style: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  DISCONTINUING: { label: 'ใกล้หมด', style: 'bg-amber-50 text-amber-800 border-amber-200' },
+  SUSPENDED: { label: 'งดขาย', style: 'bg-red-50 text-red-700 border-red-200' },
 };
 
 type CostDetail = CostBook & { lines: CostBookLine[]; audit: CostBookAuditRow[] };
@@ -33,11 +51,18 @@ export function CostBookManager() {
   const canManageCost = actions ? actions.includes('cost.manage') : ['ADMIN', 'C_LEVEL', 'MANAGER', 'ACCOUNTING'].includes(role);
 
   const [books, setBooks] = useState<CostBook[]>([]);
+  const [governance, setGovernance] = useState<PricingGovernanceResponse | null>(null);
   const [sel, setSel] = useState<CostDetail | null>(null);
   const [editableLines, setEditableLines] = useState<CostBookLine[]>([]);
   const [goods, setGoods] = useState<EMGood[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
+  const [rejectNote, setRejectNote] = useState('');
+
+  const authority = governance?.authority;
+  const canMakeHere = canManageCost && Boolean(authority?.canMake);
+  const canApproveHere = canManageCost && Boolean(authority?.canApprove);
 
   const [creating, setCreating] = useState(false);
   const [form, setForm] = useState({
@@ -58,28 +83,14 @@ export function CostBookManager() {
   });
 
   const [lineSearch, setLineSearch] = useState('');
+  const [hideSuspended, setHideSuspended] = useState(false);
+  const [priceLineMap, setPriceLineMap] = useState<Record<string, { lineStatus: 'ACTIVE' | 'DISCONTINUING' | 'SUSPENDED'; price: number | null }>>({});
   const [addForm, setAddForm] = useState({ goodId: '', costPrice: '', note: '' });
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [bookList, goodsList] = await Promise.all([
-        fetchCostBooks(),
-        fetchGoods({ forSale: true }).catch(() => [] as EMGood[]),
-      ]);
-      setBooks(bookList);
-      setGoods(goodsList);
-    } catch (e: unknown) {
-      await appAlert((e as Error).message || 'โหลด Costlist ไม่สำเร็จ', 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => { load(); }, [load]);
 
   const open = useCallback(async (id: number) => {
     try {
+      setRejecting(false);
+      setRejectNote('');
       const b = await fetchCostBook(id);
       setSel(b);
       setEditableLines(b.lines || []);
@@ -94,6 +105,51 @@ export function CostBookManager() {
       await appAlert((e as Error).message, 'error');
     }
   }, []);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [bookList, goodsList, gov, priceBookList] = await Promise.all([
+        fetchCostBooks(),
+        fetchGoods({ forSale: true }).catch(() => [] as EMGood[]),
+        fetchPricingGovernance().catch(() => null),
+        fetchPriceBooks().catch(() => []),
+      ]);
+      setBooks(bookList);
+      setGoods(goodsList);
+      if (gov) setGovernance(gov);
+
+      const activePb = priceBookList.find(b => b.IsCurrentActive) || priceBookList.find(b => b.Status === 'ACTIVE');
+      if (activePb && activePb.Id > 0) {
+        const pbDetail = await fetchPriceBook(activePb.Id).catch(() => null);
+        if (pbDetail?.lines) {
+          const map: Record<string, { lineStatus: 'ACTIVE' | 'DISCONTINUING' | 'SUSPENDED'; price: number | null }> = {};
+          for (const line of pbDetail.lines) {
+            map[String(line.GoodId)] = {
+              lineStatus: line.LineStatus || 'ACTIVE',
+              price: line.Price ?? null,
+            };
+          }
+          setPriceLineMap(map);
+        } else {
+          setPriceLineMap({});
+        }
+      } else {
+        setPriceLineMap({});
+      }
+
+      if (bookList.length > 0 && !sel) {
+        const activeBook = bookList.find(b => b.IsCurrentActive) || bookList.find(b => b.Status === 'ACTIVE') || bookList[0];
+        if (activeBook) await open(activeBook.Id);
+      }
+    } catch (e: unknown) {
+      await appAlert((e as Error).message || 'โหลด Costlist ไม่สำเร็จ', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [sel, open]);
+
+  useEffect(() => { load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function doCreate() {
     if (!form.name.trim()) {
@@ -198,15 +254,30 @@ export function CostBookManager() {
     }
   }
 
-  async function act(action: 'approve' | 'activate' | 'archive') {
+  async function act(action: 'submit' | 'reject' | 'approve' | 'activate' | 'archive', noteText?: string) {
     if (!sel) return;
-    const label = { approve: 'อนุมัติ', activate: 'เปิดใช้งานเป็นเกณฑ์ควบคุม (ACTIVE)', archive: 'เก็บเข้าคลัง' }[action];
-    if (!await appConfirm(`ยืนยัน${label} Costlist "${sel.Name}"?`)) return;
+    const label = {
+      submit: 'ส่งขออนุมัติ',
+      reject: canApproveHere ? 'ส่งกลับแก้ไข' : 'ดึงกลับเป็นฉบับร่าง',
+      approve: 'อนุมัติ',
+      activate: 'อนุมัติและประกาศใช้เป็นเกณฑ์ควบคุม (ACTIVE)',
+      archive: 'เก็บเข้าคลัง',
+    }[action];
+    if (action !== 'reject' && !await appConfirm(`ยืนยัน${label} Costlist "${sel.Name}"?`)) return;
     setBusy(true);
     try {
-      await costBookAction(sel.Id, action);
+      await costBookAction(sel.Id, action, noteText);
+      setRejecting(false);
+      setRejectNote('');
       await load();
       await open(sel.Id);
+      if (action === 'submit') {
+        await appAlert('ส่งขออนุมัติ Costlist เรียบร้อย', 'success');
+      } else if (action === 'reject') {
+        await appAlert('ส่ง Costlist กลับเป็นฉบับร่างเรียบร้อย', 'success');
+      } else if (action === 'activate') {
+        await appAlert('อนุมัติและประกาศใช้ Costlist เรียบร้อย', 'success');
+      }
     } catch (e: unknown) {
       await appAlert((e as Error).message, 'error');
     } finally {
@@ -223,18 +294,44 @@ export function CostBookManager() {
     }))
   ), [goods]);
 
-  const filteredLines = useMemo(() => {
-    const q = lineSearch.trim().toLowerCase();
-    if (!q) return editableLines;
-    return editableLines.filter(l =>
-      String(l.GoodName || '').toLowerCase().includes(q) ||
-      String(l.GoodCode || '').toLowerCase().includes(q) ||
-      String(l.GoodId || '').toLowerCase().includes(q) ||
-      String(l.GoodGroupName || '').toLowerCase().includes(q)
-    );
-  }, [editableLines, lineSearch]);
+  const hasPriceLineMap = useMemo(() => Object.keys(priceLineMap).length > 0, [priceLineMap]);
 
-  const canEditSelected = Boolean(sel && canManageCost && sel.Status !== 'ARCHIVED');
+  const getPriceStatus = useCallback((goodId: string): 'ACTIVE' | 'DISCONTINUING' | 'SUSPENDED' => {
+    const entry = priceLineMap[String(goodId)];
+    if (entry) return entry.lineStatus;
+    return hasPriceLineMap ? 'SUSPENDED' : 'ACTIVE';
+  }, [priceLineMap, hasPriceLineMap]);
+
+  const filteredLines = useMemo(() => {
+    let list = [...editableLines];
+    if (hideSuspended) {
+      list = list.filter(l => getPriceStatus(l.GoodId) !== 'SUSPENDED');
+    }
+    const q = lineSearch.trim().toLowerCase();
+    if (q) {
+      list = list.filter(l =>
+        String(l.GoodName || '').toLowerCase().includes(q) ||
+        String(l.GoodCode || '').toLowerCase().includes(q) ||
+        String(l.GoodId || '').toLowerCase().includes(q) ||
+        String(l.GoodGroupName || '').toLowerCase().includes(q)
+      );
+    }
+    // จัดเรียงลำดับเดียวกับ Pricelist: รายการปกติ/ใกล้หมดก่อน (เรียง ก-ฮ / A-Z) และงดขายไว้ท้ายลิสต์
+    list.sort((a, b) => {
+      const aSuspended = getPriceStatus(a.GoodId) === 'SUSPENDED' ? 1 : 0;
+      const bSuspended = getPriceStatus(b.GoodId) === 'SUSPENDED' ? 1 : 0;
+      if (aSuspended !== bSuspended) return aSuspended - bSuspended;
+      return String(a.GoodName || '').localeCompare(String(b.GoodName || ''), 'th');
+    });
+    return list;
+  }, [editableLines, lineSearch, hideSuspended, getPriceStatus]);
+
+  const canEditSelected = Boolean(
+    sel &&
+    sel.Status !== 'ARCHIVED' &&
+    sel.Status !== 'PENDING_APPROVAL' &&
+    ((sel.Status === 'DRAFT' && canMakeHere) || (sel.Status === 'ACTIVE' && canApproveHere))
+  );
 
   return (
     <div className="h-full flex flex-col bg-white">
@@ -246,7 +343,7 @@ export function CostBookManager() {
           </h2>
           <p className="text-xs text-rose-700/80 mt-0.5 flex items-center gap-1.5">
             <ShieldAlert size={13} />
-            ข้อมูลลับ: ใช้เป็นเส้นกำกับห้ามจำหน่ายต่ำกว่าราคาทุนทุกกรณี โดยไม่แสดงคำว่า "ราคาทุน" ให้ฝ่ายขายเห็น
+            ข้อมูลลับ (จัดทำภายใน WF-SaleApp · WinSpeed ไม่มีตาราง Costlist): ใช้เป็นเส้นกำกับห้ามจำหน่ายต่ำกว่าราคาทุนทุกกรณี
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -256,7 +353,7 @@ export function CostBookManager() {
           >
             <FileSpreadsheet size={14} /> รายงาน Costlist
           </button>
-          {canManageCost && (
+          {canMakeHere && (
             <button
               onClick={() => setCreating(v => !v)}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-rose-700 text-white hover:bg-rose-800"
@@ -274,10 +371,33 @@ export function CostBookManager() {
         </div>
       </div>
 
+      {governance?.config && (
+        <div className="px-4 py-2 bg-rose-50/20 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-600">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span>
+              <strong className="text-rose-800">ผู้จัดทำ/ส่งขออนุมัติ:</strong> {governance.config.makerPositionName} ({governance.config.makerPositionCode})
+              {governance.config.makerHolders.length > 0 && ` · ${governance.config.makerHolders.map(h => h.displayName).join(', ')}`}
+              {governance.config.makerAssistant && ` · ผู้ช่วย: ${governance.config.makerAssistant.displayName}`}
+            </span>
+            <span>
+              <strong className="text-emerald-800">ผู้อนุมัติ/ประกาศใช้:</strong> {governance.config.approverPositionName} ({governance.config.approverPositionCode})
+              {governance.config.approverHolders.length > 0 && ` · ${governance.config.approverHolders.map(h => h.displayName).join(', ')}`}
+              {governance.config.approverAssistant && ` · ผู้ช่วย: ${governance.config.approverAssistant.displayName}`}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 font-semibold">
+            {authority?.isAdmin && <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">สิทธิ์: ADMIN</span>}
+            {!authority?.isAdmin && authority?.canMake && <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800">สิทธิ์ของคุณ: ผู้กำหนดราคาทุน</span>}
+            {!authority?.isAdmin && authority?.canApprove && <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">สิทธิ์ของคุณ: ผู้อนุมัติ</span>}
+            {!authority?.canMake && !authority?.canApprove && <span className="px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">อ่านอย่างเดียว</span>}
+          </div>
+        </div>
+      )}
+
       <div className="flex-1 overflow-hidden grid grid-cols-1 md:grid-cols-5 gap-0">
         {/* CostBook List */}
         <div className="md:col-span-2 border-r border-gray-200 overflow-y-auto p-4 space-y-2">
-          {creating && canManageCost && (
+          {creating && canMakeHere && (
             <div className="bg-white rounded-xl border border-rose-200 shadow-sm p-3 space-y-2.5">
               <div className="text-xs font-bold text-rose-900">สร้างรอบราคาทุนใหม่ (DRAFT)</div>
               <input
@@ -330,31 +450,37 @@ export function CostBookManager() {
             </div>
           )}
 
-          {books.map(b => (
-            <button
-              key={b.Id}
-              onClick={() => open(b.Id)}
-              className={`w-full text-left bg-white rounded-xl border shadow-sm p-3 hover:border-rose-700 transition ${
-                sel?.Id === b.Id ? 'border-rose-700 ring-1 ring-rose-700' : 'border-gray-100'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-gray-800 text-sm">{b.Name}</span>
-                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${STATUS_COLOR[b.Status]}`}>
-                  {b.Status}
-                </span>
-              </div>
-              <div className="text-xs text-gray-500 mt-1">
-                {b.EffectiveFrom && b.EffectiveTo
-                  ? `${formatThaiDate(b.EffectiveFrom)} ถึง ${formatThaiDate(b.EffectiveTo)}`
-                  : b.EffectiveFrom
-                    ? `ตั้งแต่ ${formatThaiDate(b.EffectiveFrom)}`
-                    : `เดือน ${b.EffectiveMonth}`}
-                {' · '}
-                {b.PricedCount ?? 0}/{b.LineCount ?? 0} รายการมีราคาทุน
-              </div>
-            </button>
-          ))}
+          {books.map(b => {
+            const isCur = Boolean(b.IsCurrentActive || b.Status === 'ACTIVE');
+            const isSel = sel?.Id === b.Id;
+            return (
+              <button
+                key={b.Id}
+                onClick={() => open(b.Id)}
+                className={`w-full text-left rounded-xl border shadow-sm p-3 transition ${
+                  isCur
+                    ? `bg-emerald-50/50 border-emerald-500 ${isSel ? 'ring-2 ring-emerald-500' : 'hover:border-emerald-600'}`
+                    : `bg-white ${isSel ? 'border-rose-700 ring-1 ring-rose-700' : 'border-gray-100 hover:border-rose-700'}`
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <span className={`font-semibold text-sm ${isCur ? 'text-emerald-950' : 'text-gray-800'}`}>{b.Name}</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${STATUS_COLOR[b.Status] || 'bg-gray-100 text-gray-600'}`}>
+                    {isCur ? 'ใช้งานปัจจุบัน' : (STATUS_LABEL[b.Status] || b.Status)}
+                  </span>
+                </div>
+                <div className="text-xs text-gray-500 mt-1">
+                  {b.EffectiveFrom && b.EffectiveTo
+                    ? `${formatThaiDate(b.EffectiveFrom)} ถึง ${formatThaiDate(b.EffectiveTo)}`
+                    : b.EffectiveFrom
+                      ? `ตั้งแต่ ${formatThaiDate(b.EffectiveFrom)}`
+                      : `เดือน ${formatYearMonthBe(b.EffectiveMonth)}`}
+                  {' · '}
+                  {b.PricedCount ?? 0}/{b.LineCount ?? 0} รายการมีราคาทุน
+                </div>
+              </button>
+            );
+          })}
 
           {!loading && books.length === 0 && (
             <div className="rounded-xl border border-dashed border-gray-200 p-6 text-center space-y-2 bg-gray-50/50 text-sm text-gray-500">
@@ -390,7 +516,7 @@ export function CostBookManager() {
                         <div className="text-xs text-gray-500 mt-0.5">
                           {sel.EffectiveFrom && sel.EffectiveTo
                             ? `ช่วงเวลา: ${formatThaiDate(sel.EffectiveFrom)} ถึง ${formatThaiDate(sel.EffectiveTo)}`
-                            : `เดือน ${sel.EffectiveMonth}`}
+                            : `เดือน ${formatYearMonthBe(sel.EffectiveMonth)}`}
                           {' · '}
                           {editableLines.length} รายการสินค้า
                         </div>
@@ -434,32 +560,83 @@ export function CostBookManager() {
                       </div>
                     )}
                   </div>
-                  <span className={`px-3 py-1 rounded-full text-xs font-bold ${STATUS_COLOR[sel.Status]}`}>
-                    {sel.Status}
+                  <span className={`px-3 py-1 rounded-full text-xs font-bold shrink-0 ${STATUS_COLOR[sel.Status] || 'bg-gray-100 text-gray-600'}`}>
+                    {STATUS_LABEL[sel.Status] || sel.Status}
                   </span>
                 </div>
 
+                {(sel.CreatedByName || sel.SubmittedByName || sel.ApprovedByName || sel.ActivatedByName) && (
+                  <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-gray-500">
+                    {sel.CreatedByName && <span>จัดทำโดย: <strong className="text-gray-700">{sel.CreatedByName}</strong></span>}
+                    {sel.SubmittedByName && <span>ส่งขออนุมัติโดย: <strong className="text-amber-700">{sel.SubmittedByName}</strong></span>}
+                    {sel.ApprovedByName && <span>อนุมัติโดย: <strong className="text-emerald-700">{sel.ApprovedByName}</strong></span>}
+                    {sel.ActivatedByName && <span>ประกาศใช้โดย: <strong className="text-emerald-800">{sel.ActivatedByName}</strong></span>}
+                  </div>
+                )}
+
+                {sel.Status === 'PENDING_APPROVAL' && (
+                  <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <strong>อยู่ระหว่างรออนุมัติ:</strong> ล็อกการแก้ไขชั่วคราวจนกว่าผู้อนุมัติจะประกาศใช้เป็นเกณฑ์ราคาทุน หรือส่งกลับเป็นฉบับร่าง
+                  </div>
+                )}
+
                 {canManageCost && (
                   <div className="flex flex-wrap gap-2 mt-3">
-                    {sel.Status === 'DRAFT' && (
+                    {canMakeHere && sel.Status === 'DRAFT' && (
                       <button
-                        onClick={() => act('approve')}
+                        onClick={() => act('submit')}
                         disabled={busy}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-amber-500 text-white hover:opacity-90 disabled:opacity-40"
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40"
                       >
-                        <CheckCircle2 size={15} /> อนุมัติ
+                        <Send size={15} /> ส่งขออนุมัติ
                       </button>
                     )}
-                    {(sel.Status === 'APPROVED' || sel.Status === 'DRAFT') && (
+                    {canApproveHere && sel.Status === 'PENDING_APPROVAL' && (
+                      <>
+                        <button
+                          onClick={() => act('activate')}
+                          disabled={busy}
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40"
+                        >
+                          <Rocket size={15} /> อนุมัติและประกาศใช้ (ACTIVE)
+                        </button>
+                        <button
+                          onClick={() => setRejecting(v => !v)}
+                          disabled={busy}
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-40"
+                        >
+                          <RotateCcw size={15} /> ส่งกลับแก้ไข
+                        </button>
+                      </>
+                    )}
+                    {!canApproveHere && canMakeHere && sel.Status === 'PENDING_APPROVAL' && (
+                      <button
+                        onClick={() => act('reject', 'ผู้จัดทำดึงกลับฉบับร่างเพื่อแก้ไข')}
+                        disabled={busy}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold border border-gray-300 bg-white text-gray-700 hover:bg-gray-50 disabled:opacity-40"
+                      >
+                        <RotateCcw size={15} /> ดึงกลับเป็นฉบับร่าง
+                      </button>
+                    )}
+                    {canApproveHere && sel.Status === 'APPROVED' && (
+                      <button
+                        onClick={() => act('activate')}
+                        disabled={busy}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40"
+                      >
+                        <Rocket size={15} /> ประกาศใช้ (ACTIVE)
+                      </button>
+                    )}
+                    {canApproveHere && authority?.isAdmin && sel.Status === 'DRAFT' && (
                       <button
                         onClick={() => act('activate')}
                         disabled={busy}
                         className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold bg-green-600 text-white hover:opacity-90 disabled:opacity-40"
                       >
-                        <Rocket size={15} /> เปิดใช้งาน (ACTIVE)
+                        <Rocket size={15} /> เปิดใช้งานทันที (ADMIN)
                       </button>
                     )}
-                    {sel.Status === 'ACTIVE' && (
+                    {canApproveHere && sel.Status === 'ACTIVE' && (
                       <button
                         onClick={() => act('archive')}
                         disabled={busy}
@@ -468,6 +645,33 @@ export function CostBookManager() {
                         <Archive size={15} /> เก็บเข้าคลัง
                       </button>
                     )}
+                  </div>
+                )}
+
+                {rejecting && canApproveHere && sel.Status === 'PENDING_APPROVAL' && (
+                  <div className="mt-3 p-3 rounded-xl border border-amber-200 bg-amber-50/70 flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={rejectNote}
+                      onChange={e => setRejectNote(e.target.value)}
+                      placeholder="ระบุเหตุผลที่ส่งกลับแก้ไข..."
+                      className="flex-1 min-w-[200px] border border-amber-300 rounded-lg px-2.5 py-1.5 text-xs bg-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => act('reject', rejectNote.trim() || 'ผู้อนุมัติส่งกลับแก้ไข')}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-40"
+                    >
+                      ยืนยันส่งกลับฉบับร่าง
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setRejecting(false); setRejectNote(''); }}
+                      className="px-2.5 py-1.5 rounded-lg text-xs border border-gray-200 bg-white text-gray-600"
+                    >
+                      ยกเลิก
+                    </button>
                   </div>
                 )}
               </div>
@@ -479,6 +683,15 @@ export function CostBookManager() {
                     รายการราคาทุนต่อตัน ({filteredLines.length}/{editableLines.length})
                   </div>
                   <div className="flex items-center gap-2">
+                    <label className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer select-none px-2.5 py-1 bg-gray-50 hover:bg-gray-100 rounded-lg border border-gray-200 transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={hideSuspended}
+                        onChange={e => setHideSuspended(e.target.checked)}
+                        className="rounded text-rose-700 focus:ring-rose-500 h-3.5 w-3.5"
+                      />
+                      <span>ซ่อนงดขาย</span>
+                    </label>
                     <div className="relative">
                       <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
                       <input
@@ -486,7 +699,7 @@ export function CostBookManager() {
                         value={lineSearch}
                         onChange={e => setLineSearch(e.target.value)}
                         placeholder="กรองสูตร / รหัส..."
-                        className="border border-gray-200 rounded-lg pl-8 pr-3 py-1 text-xs w-48"
+                        className="border border-gray-200 rounded-lg pl-8 pr-3 py-1 text-xs w-44"
                       />
                     </div>
                     {canEditSelected && (
@@ -514,11 +727,12 @@ export function CostBookManager() {
                       />
                     </div>
                     <div className="sm:col-span-3">
-                      <input
-                        type="number"
+                      <ThaiNumberInput
+                        decimals="auto"
+                        maxDecimals={2}
                         placeholder="ราคาทุน (บาท/ตัน)"
                         value={addForm.costPrice}
-                        onChange={e => setAddForm(prev => ({ ...prev, costPrice: e.target.value }))}
+                        onChange={val => setAddForm(prev => ({ ...prev, costPrice: val }))}
                         className="w-full border border-gray-300 rounded-lg px-2.5 py-1.5 text-xs bg-white"
                       />
                     </div>
@@ -546,10 +760,11 @@ export function CostBookManager() {
 
                 <div className="max-h-96 overflow-y-auto">
                   <table className="w-full text-sm">
-                    <thead className="sticky top-0 bg-gray-50 text-gray-500 text-xs uppercase">
+                    <thead className="sticky top-0 z-10 whitespace-nowrap bg-gray-50 text-gray-500 text-xs uppercase">
                       <tr>
-                        <th className="text-left px-3 py-2">รหัส / สูตรสินค้า</th>
-                        <th className="text-left px-3 py-2">หมวด</th>
+                        <th className="text-left px-3 py-2">สูตรสินค้า</th>
+                        <th className="text-left px-3 py-2">สถานะ Pricelist</th>
+                        <th className="text-right px-3 py-2 text-[#0C447C]">ราคาขาย (฿)</th>
                         <th className="text-right px-3 py-2">ราคาทุน/ตัน (฿)</th>
                         <th className="text-left px-3 py-2">หมายเหตุ</th>
                       </tr>
@@ -557,32 +772,50 @@ export function CostBookManager() {
                     <tbody className="divide-y divide-gray-100">
                       {filteredLines.map(l => {
                         const actualIdx = editableLines.findIndex(x => x.GoodId === l.GoodId);
+                        const refPrice = priceLineMap[String(l.GoodId)];
+                        const statusKey = getPriceStatus(l.GoodId);
+                        const badge = LINE_STATUS_BADGE[statusKey] || LINE_STATUS_BADGE.ACTIVE;
                         return (
-                          <tr key={`${l.Id || l.GoodId}`}>
+                          <tr
+                            key={`${l.Id || l.GoodId}`}
+                            className={statusKey === 'SUSPENDED' ? 'bg-red-50/30' : statusKey === 'DISCONTINUING' ? 'bg-amber-50/20' : ''}
+                          >
                             <td className="px-3 py-2">
                               <div className="font-semibold text-gray-800">{l.GoodName || l.GoodId}</div>
-                              <div className="text-[11px] text-gray-400">{l.GoodCode || l.GoodId}</div>
+                              <div className="text-[11px] text-gray-400">
+                                {l.GoodCode || l.GoodId}{l.GoodGroupName ? ` · ${l.GoodGroupName}` : ''}
+                              </div>
                             </td>
-                            <td className="px-3 py-2 text-xs text-gray-500">{l.GoodGroupName || 'ปุ๋ย'}</td>
+                            <td className="px-3 py-2">
+                              <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${badge.style}`}>
+                                {badge.label}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 text-right text-xs font-mono text-[#0C447C]">
+                              {statusKey === 'SUSPENDED'
+                                ? <span className="text-red-500 font-sans font-semibold italic">งดขาย</span>
+                                : (refPrice?.price != null ? `฿${formatMoney(refPrice.price)}` : '—')}
+                            </td>
                             <td className="px-3 py-2 text-right">
                               {canEditSelected ? (
-                                <input
-                                  type="number"
+                                <ThaiNumberInput
+                                  decimals="auto"
+                                  maxDecimals={2}
                                   value={l.CostPrice ?? ''}
                                   placeholder="ยังไม่ระบุ"
-                                  onChange={e => {
-                                    const val = e.target.value ? Number(e.target.value) : null;
+                                  onValueChange={val => {
                                     const next = [...editableLines];
                                     if (actualIdx >= 0) {
                                       next[actualIdx] = { ...next[actualIdx], CostPrice: val };
                                       setEditableLines(next);
                                     }
                                   }}
-                                  className="w-28 text-right border border-gray-200 rounded px-2 py-1 text-xs font-semibold text-rose-900 bg-white"
+                                  onChange={() => {}}
+                                  className="w-28 border border-gray-200 rounded px-2 py-1 text-xs font-semibold text-rose-900 bg-white"
                                 />
                               ) : (
-                                <span className="font-semibold text-rose-900">
-                                  {l.CostPrice != null ? `฿${Number(l.CostPrice).toLocaleString()}` : '—'}
+                                <span className="font-semibold text-rose-900 tabular-nums">
+                                  {l.CostPrice != null ? `฿${formatMoney(l.CostPrice)}` : '—'}
                                 </span>
                               )}
                             </td>
@@ -610,7 +843,7 @@ export function CostBookManager() {
                       })}
                       {filteredLines.length === 0 && (
                         <tr>
-                          <td colSpan={4} className="px-3 py-6 text-center text-xs text-gray-400">
+                          <td colSpan={5} className="px-3 py-6 text-center text-xs text-gray-400">
                             ไม่พบรายการสินค้า
                           </td>
                         </tr>

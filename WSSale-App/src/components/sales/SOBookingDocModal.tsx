@@ -7,6 +7,8 @@ import { DocHeaderSettingsModal } from '../common/DocHeaderSettingsModal';
 import { fetchSalesOrder, fetchCustomers, listUsers } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { canManageDocHeaderSettings } from '../../utils/permissions';
+import { formatThaiDate } from '../../utils/date';
+import { formatNumber, formatQty } from '../../utils/number';
 import type { SalesOrder, EMCust, AdminUser } from '../../types';
 
 const PRINT_CSS = `
@@ -227,15 +229,7 @@ export function SOBookingDocModal({
     })();
   }, [soId, JSON.stringify(soIds), headerConfig.verificationBaseUrl, currentUser]);
 
-  const fmtDate = (d?: string) => {
-    if (!d) return '-';
-    const dateObj = new Date(d);
-    if (isNaN(dateObj.getTime())) return d;
-    const day = String(dateObj.getDate()).padStart(2, '0');
-    const month = String(dateObj.getMonth() + 1).padStart(2, '0');
-    const year = dateObj.getFullYear() + 543;
-    return `${day}/${month}/${year}`;
-  };
+  const fmtDate = (d?: string) => formatThaiDate(d);
 
   // Consolidated Items for Summary Attachment Page
   const combinedItemsMap = new Map<string, { goodCode: string; goodName: string; totalTon: number; totalBag: number; isGiveaway: boolean }>();
@@ -493,8 +487,8 @@ export function SOBookingDocModal({
                   </div>
                   <div className="col-span-4 border border-black rounded p-2.5 space-y-1 bg-gray-50/50">
                     <div className="flex justify-between"><span className="font-bold">วันที่พิมพ์:</span> <span>{fmtDate(new Date().toISOString())}</span></div>
-                    <div className="flex justify-between"><span className="font-bold">จำนวนบิลรวม:</span> <span className="font-bold">{orders.length} ใบ</span></div>
-                    <div className="flex justify-between"><span className="font-bold">น้ำหนักรวมชั่ง:</span> <b className="text-sm">{grandTotalTon.toFixed(2)} ตัน</b></div>
+                    <div className="flex justify-between"><span className="font-bold">จำนวนบิลรวม:</span> <span className="font-bold">{formatNumber(orders.length, 0)} ใบ</span></div>
+                    <div className="flex justify-between"><span className="font-bold">น้ำหนักรวมชั่ง:</span> <b className="text-sm tabular-nums">{formatQty(grandTotalTon, 2)} ตัน</b></div>
                   </div>
                 </div>
 
@@ -517,8 +511,8 @@ export function SOBookingDocModal({
                           <td className="py-2 px-2 border-r border-black text-center font-mono">{idx + 1}</td>
                           <td className="py-2 px-2 border-r border-black font-mono font-bold">{item.goodCode}</td>
                           <td className="py-2 px-3 border-r border-black font-medium">{item.goodName}</td>
-                          <td className="py-2 px-2 border-r border-black text-right font-black text-sm">{item.isGiveaway ? '-' : item.totalTon.toFixed(2)}</td>
-                          <td className="py-2 px-2 border-r border-black text-right font-bold">{item.isGiveaway ? `${item.totalBag.toLocaleString()} ชิ้น (แถม)` : item.totalBag.toLocaleString()}</td>
+                          <td className="py-2 px-2 border-r border-black text-right font-black text-sm tabular-nums">{item.isGiveaway ? '-' : formatQty(item.totalTon, 2)}</td>
+                          <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{item.isGiveaway ? `${formatNumber(item.totalBag, 0)} ชิ้น (แถม)` : formatNumber(item.totalBag, 0)}</td>
                           <td className="py-2 px-2 text-center">
                             <div className="w-4 h-4 border border-black inline-block rounded-sm"></div>
                           </td>
@@ -528,8 +522,8 @@ export function SOBookingDocModal({
                     <tfoot>
                       <tr className="border-t border-black font-bold text-xs bg-gray-50">
                         <td colSpan={3} className="py-2 px-3 text-right border-r border-black font-black">รวมน้ำหนักสินค้าทั้งหมดประจำรถคันนี้</td>
-                        <td className="py-2 px-2 text-right border-r border-black font-black text-sm text-blue-900">{grandTotalTon.toFixed(2)}</td>
-                        <td className="py-2 px-2 text-right border-r border-black font-black text-sm">{grandTotalBag.toLocaleString()}</td>
+                        <td className="py-2 px-2 text-right border-r border-black font-black text-sm text-blue-900 tabular-nums">{formatQty(grandTotalTon, 2)}</td>
+                        <td className="py-2 px-2 text-right border-r border-black font-black text-sm tabular-nums">{formatNumber(grandTotalBag, 0)}</td>
                         <td className="py-2 px-2 text-center font-bold text-[10px]">ครบถ้วน</td>
                       </tr>
                     </tfoot>
@@ -718,10 +712,10 @@ export function SOBookingDocModal({
                                     </div>
                                   )}
                                 </td>
-                                <td className="py-2 px-2 border-r border-black text-right font-bold">{l.isGiveaway ? l.qtyBag : l.qtyTon.toFixed(2)}</td>
+                                <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{l.isGiveaway ? formatNumber(l.qtyBag, 0) : formatQty(l.qtyTon, 2)}</td>
                                 <td className="py-2 px-2 border-r border-black text-center">{l.isGiveaway ? 'ชิ้น (แถม)' : 'ตัน'}</td>
-                                <td className="py-2 px-2 border-r border-black text-right">{l.masterQty ? Number(l.masterQty).toFixed(2) : '-'}</td>
-                                <td className="py-2 px-2 text-right">{l.childQty ? Number(l.childQty).toFixed(2) : '-'}</td>
+                                <td className="py-2 px-2 border-r border-black text-right tabular-nums">{l.masterQty ? formatQty(l.masterQty, 2) : '-'}</td>
+                                <td className="py-2 px-2 text-right tabular-nums">{l.childQty ? formatQty(l.childQty, 2) : '-'}</td>
                               </tr>
                             ))
                           ) : (
@@ -733,7 +727,7 @@ export function SOBookingDocModal({
                         <tfoot>
                           <tr className="border-t border-black font-bold text-xs bg-gray-50">
                             <td colSpan={2} className="py-2 px-3 text-right border-r border-black">ยอดรวมจำนวน</td>
-                            <td className="py-2 px-2 text-right border-r border-black font-black text-sm">{totalTon.toFixed(2)}</td>
+                            <td className="py-2 px-2 text-right border-r border-black font-black text-sm tabular-nums">{formatQty(totalTon, 2)}</td>
                             <td className="py-2 px-2 text-center border-r border-black">ตัน</td>
                             <td colSpan={2} className="py-2 px-2"></td>
                           </tr>
