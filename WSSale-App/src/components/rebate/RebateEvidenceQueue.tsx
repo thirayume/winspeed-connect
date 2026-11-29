@@ -1,11 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { fetchRebateShipmentEvidence, stageRebateShipmentEvidence, reviewRebateShipmentEvidence,
   type RebateShipmentEvidence } from '../../services/api';
 import { formatThaiDate } from '../../utils/date';
 
-export function RebateEvidenceQueue({ onChanged }: { onChanged?: () => void } = {}) {
+export function RebateEvidenceQueue({ onChanged, defaultOpen = false }: { onChanged?: () => void; defaultOpen?: boolean } = {}) {
   const [rows,setRows]=useState<RebateShipmentEvidence[]>([]);
-  const [open,setOpen]=useState(false);
+  const [open,setOpen]=useState(Boolean(defaultOpen));
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState('');
   const [source,setSource]=useState('');
@@ -19,6 +19,7 @@ export function RebateEvidenceQueue({ onChanged }: { onChanged?: () => void } = 
     catch(e:unknown){setRows([]);setError(e instanceof Error?e.message:'โหลดคิวหลักฐานไม่สำเร็จ');}
     finally{setLoading(false);}
   };
+  useEffect(()=>{ if(defaultOpen) void refresh(); },[defaultOpen]);
   const stage=async()=>{
     const a=Number(source),b=Number(line);
     if(!/^\d+$/.test(source)||!/^\d+$/.test(line)||![a,b].every(n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647)) {
@@ -43,9 +44,15 @@ export function RebateEvidenceQueue({ onChanged }: { onChanged?: () => void } = 
     finally{setLoading(false);}
   };
   return <section className="rounded-xl border border-amber-200 bg-white p-4">
-    <button type="button" aria-expanded={open} className="font-bold text-[#0C447C]" onClick={()=>{setOpen(!open);if(!open)void refresh();}}>
-      {open?'ซ่อน':'ดู'}รายการขนส่งที่รอตรวจหลักฐาน
-    </button>
+    {defaultOpen ? (
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="font-bold text-[#0C447C]">รายการขนส่งที่รอตรวจหลักฐาน</h2>
+      </div>
+    ) : (
+      <button type="button" aria-expanded={open} className="font-bold text-[#0C447C]" onClick={()=>{setOpen(!open);if(!open)void refresh();}}>
+        {open?'ซ่อน':'ดู'}รายการขนส่งที่รอตรวจหลักฐาน
+      </button>
+    )}
     {open && <div className="mt-3 space-y-3">
       <p className="text-sm text-gray-600">คิวนี้แสดงเฉพาะรายการขนส่งที่ต้องตรวจเพิ่มเติม เช่น เวลาขนส่งหรือราคาต้นทางยังยืนยันไม่ได้ ไม่ใช่ยอด Rebate รวมของลูกค้า ผู้มีสิทธิ์ตรวจหลักฐานก่อนนำรายการมาคำนวณ</p>
       <div className="flex flex-wrap gap-2">

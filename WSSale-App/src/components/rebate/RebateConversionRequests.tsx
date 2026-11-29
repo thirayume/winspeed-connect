@@ -8,15 +8,16 @@ import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableS
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 
 const labels:Record<string,string> = { PENDING:'รออนุมัติ', APPROVED:'อนุมัติแล้ว', REJECTED:'ไม่อนุมัติ', CANCELLED:'ยกเลิก' };
-export function RebateConversionRequests({ customers, goods, onChanged }: {
-  customers:SearchableSelectOption[]; goods:SearchableSelectOption[]; onChanged?: () => void;
+export function RebateConversionRequests({ customers, goods, initialCustId, onChanged }: {
+  customers:SearchableSelectOption[]; goods:SearchableSelectOption[]; initialCustId?: string; onChanged?: () => void;
 }) {
   const user = useAuthStore(s => s.user); const can = useCan();
   const canRequest = can('rebate.conversion.request'), canApprove = can('rebate.conversion.approve');
   const [items,setItems] = useState<RebateConversionRequestItem[]|null>(null);
   const [database,setDatabase] = useState('');
   const [unavailable,setUnavailable] = useState(false), [busy,setBusy] = useState(false);
-  const [custId,setCustId] = useState(''), [goodId,setGoodId] = useState('');
+  const [custId,setCustId] = useState(initialCustId || ''), [goodId,setGoodId] = useState('');
+  useEffect(()=>{ if(initialCustId) setCustId(initialCustId); },[initialCustId]);
   const [year,setYear] = useState(String(new Date().getFullYear())), [tons,setTons] = useState('');
   const [all,setAll] = useState(false), [note,setNote] = useState(''), [expiryDate,setExpiryDate] = useState('');
   const refresh = useCallback(async () => {

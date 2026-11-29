@@ -3,7 +3,6 @@ import {
   Calculator,
   XCircle,
   AlertTriangle,
-  RefreshCw,
   Lock,
   ArrowRightLeft,
   Plus,
@@ -74,19 +73,25 @@ const PRICING_MODE_META: Record<RebatePricingMode, { label: string; badge: strin
   },
 };
 
-type SubTab = 'calculator' | 'conversion';
+export type RebatePoolTab = 'customers' | 'requests' | 'fifo' | 'calculator' | 'evidence';
 
-export function RebatePoolPanel() {
+interface RebatePoolPanelProps {
+  activeTab?: RebatePoolTab;
+  onTabChange?: (tab: RebatePoolTab) => void;
+  refreshSignal?: number;
+}
+
+export function RebatePoolPanel(props: RebatePoolPanelProps = {}) {
   const poolEnabled = useFeature()('rebate-pool-103');
   if (!poolEnabled) {
     return <div role="status" className="m-4 rounded-xl border border-gray-200 bg-white p-4 text-sm text-gray-600">
       Rebate Pool ยังไม่เปิดใช้งานในระบบนี้
     </div>;
   }
-  return <EnabledRebatePoolPanel />;
+  return <EnabledRebatePoolPanel {...props} />;
 }
 
-function EnabledRebatePoolPanel() {
+function EnabledRebatePoolPanel({ activeTab, onTabChange, refreshSignal = 0 }: RebatePoolPanelProps) {
   const user = useAuthStore(s => s.user);
   const can = useCan();
 
@@ -99,7 +104,13 @@ function EnabledRebatePoolPanel() {
   const canManageSnapshot =
     canConvert || canApproveOverLimit;
 
-  const [subTab, setSubTab] = useState<SubTab>('conversion');
+  const [internalTab, setInternalTab] = useState<RebatePoolTab>('customers');
+  const subTab = activeTab ?? internalTab;
+  const setSubTab = useCallback((next: RebatePoolTab) => {
+    if (onTabChange) onTabChange(next);
+    else setInternalTab(next);
+  }, [onTabChange]);
+  const [requestCustId, setRequestCustId] = useState('');
   // Discount limits from App Settings, as the server applies them; generic words until they load.
   const [limits, setLimits] = useState<{ standard: number; max: number } | null>(null);
   useEffect(() => {
@@ -458,43 +469,47 @@ function EnabledRebatePoolPanel() {
     if (queueCustId) void loadCustomerQueue(queueCustId, queueAsOfDate);
   }, [loadAll, loadCustomerQueue, queueCustId, queueAsOfDate]);
 
+  const prevRefreshSignal = useRef(refreshSignal);
+  useEffect(() => {
+    if (refreshSignal !== prevRefreshSignal.current) {
+      prevRefreshSignal.current = refreshSignal;
+      refreshBalances();
+    }
+  }, [refreshSignal, refreshBalances]);
+
   return (
     <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
-      <RebateCustomersOverview refreshKey={balanceRevision} onSelect={id => { setQueueCustId(String(id)); setQueueAsOfDate(bangkokDate()); setSubTab('conversion'); }} />
-      <RebateConversionRequests customers={customerOptions} goods={goodOptions} onChanged={refreshBalances} />
-      {/* Sub-navigation bar */}
-      <div className="bg-white rounded-xl border border-gray-200 p-2 flex flex-wrap items-center justify-between gap-2 shadow-sm">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setSubTab('calculator')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 ${
-              subTab === 'calculator' ? 'bg-[#0C447C] text-white' : 'text-gray-600 hover:bg-gray-100'
-            }`}
-          >
-            <Calculator size={14} /> ทดลองคำนวณราคา
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('conversion')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 ${
-              subTab === 'conversion' ? 'bg-[#0C447C] text-white' : 'text-gray-600 hover:bg-gray-100'
-            }`}
-          >
-            <ArrowRightLeft size={14} /> คิว FIFO · ราคา 31 ต.ค. · แปลงตั๋วปุ๋ย
-          </button>
-        </div>
-        <button
-          type="button"
-          onClick={refreshBalances}
-          disabled={loading}
-          className="px-3 py-1.5 rounded-lg border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50 flex items-center gap-1.5"
-        >
-          <RefreshCw size={13} className={loading ? 'animate-spin' : ''} /> รีเฟรช
-        </button>
-      </div>
+      {subTab === 'customers' && (
+        <RebateCustomersOverview
+          refreshKey={balanceRevision}
+          onSelect={id => {
+            setQueueCustId(String(id));
+            setQueueAsOfDate(bangkokDate());
+            setSubTab('fifo');
+          }}
+          onRequestConversion={
+            can('rebate.conversion.request')
+              ? id => {
+                  setRequestCustId(String(id));
+                  setSubTab('requests');
+                }
+              : undefined
+          }
+        />
+      )}
 
-      {can('rebate.evidence.verify') && <RebateEvidenceQueue onChanged={refreshBalances} />}
+      {subTab === 'requests' && (
+        <RebateConversionRequests
+          customers={customerOptions}
+          goods={goodOptions}
+          initialCustId={requestCustId}
+          onChanged={refreshBalances}
+        />
+      )}
+
+      {subTab === 'evidence' && can('rebate.evidence.verify') && (
+        <RebateEvidenceQueue defaultOpen onChanged={refreshBalances} />
+      )}
 
       {/* Price preview only: accrual comes from verified shipments. */}
       {subTab === 'calculator' && (
@@ -666,7 +681,7 @@ function EnabledRebatePoolPanel() {
       )}
 
       {/* Shipment FIFO queue, standing prices and conversion */}
-      {subTab === 'conversion' && (
+      {subTab === 'fifo' && (
         <div className="space-y-4">
           {/* Customer Queue + Manual Conversion Split */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">

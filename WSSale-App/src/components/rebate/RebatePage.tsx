@@ -1,15 +1,31 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
-import { Coins, RefreshCw, ArrowLeft, X, Info, Download } from 'lucide-react';
+import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
+import {
+  Coins,
+  RefreshCw,
+  ArrowLeft,
+  X,
+  Info,
+  Download,
+  Users,
+  FileCheck2,
+  ArrowRightLeft,
+  Calculator,
+  ClipboardCheck,
+  History,
+} from 'lucide-react';
 import {
   fetchRebatePools, fetchRebateLedger, fetchRebateClaims,
 } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { useExport } from '../../hooks/useExport';
+import { useCan } from '../../utils/capabilities';
 import { canViewRebateAmounts } from '../../utils/permissions';
 import type { RebatePool, RebateLedger, RebateClaim } from '../../types';
 import { ClaimDetailDialog } from './RebateClaimForm';
-import { RebatePoolPanel } from './RebatePoolPanel';
+import { RebatePoolPanel, type RebatePoolTab } from './RebatePoolPanel';
 import { formatThaiDate } from '../../utils/date';
+
+type RebateTab = RebatePoolTab | 'legacy';
 
 const CLAIM_STATUS: Record<string, string> = {
   DRAFT: 'ร่าง', PENDING: 'รอดำเนินการ',
@@ -24,8 +40,38 @@ const STATUS_TONE: Record<string, string> = {
 
 export function RebatePage() {
   const user = useAuthStore(s => s.user);
+  const can = useCan();
   const role = user?.role;
-  const [viewTab, setViewTab] = useState<'pool-fifo' | 'legacy'>('pool-fifo');
+  const [activeTab, setActiveTab] = useState<RebateTab>('customers');
+  const [poolRefreshSignal, setPoolRefreshSignal] = useState(0);
+
+  const canRequest = can('rebate.conversion.request');
+  const canApprove = can('rebate.conversion.approve');
+  const canVerifyEvidence = can('rebate.evidence.verify');
+
+  const tabs = useMemo(() => {
+    const list: { key: RebateTab; label: string; icon: typeof Users }[] = [
+      { key: 'customers', label: 'กองรีเบทลูกค้า', icon: Users },
+    ];
+    if (canRequest || canApprove) {
+      list.push({ key: 'requests', label: 'คำขอแปลงตั๋ว', icon: FileCheck2 });
+    }
+    list.push(
+      { key: 'fifo', label: 'คิว FIFO · ราคา 31 ต.ค.', icon: ArrowRightLeft },
+      { key: 'calculator', label: 'ทดลองคำนวณราคา', icon: Calculator },
+    );
+    if (canVerifyEvidence) {
+      list.push({ key: 'evidence', label: 'คิวตรวจหลักฐาน', icon: ClipboardCheck });
+    }
+    list.push({ key: 'legacy', label: 'ประวัติและคำขอเดิม', icon: History });
+    return list;
+  }, [canRequest, canApprove, canVerifyEvidence]);
+
+  useEffect(() => {
+    if (!tabs.some(t => t.key === activeTab)) {
+      setActiveTab('customers');
+    }
+  }, [tabs, activeTab]);
   // owner 2026-10-09: a salesperson sees no rebate amount here either; the server sends none
   const seeMoney = canViewRebateAmounts(role);
   const [pools, setPools]       = useState<RebatePool[]>([]);
@@ -67,7 +113,7 @@ export function RebatePage() {
 
   const load = useCallback(async () => {
     const seq=++legacyRequest.current;
-    if(viewTab!=='legacy'){setLoading(false);return;}
+    if(activeTab!=='legacy'){setLoading(false);return;}
     setLoading(true);
     try {
       const [p, c] = await Promise.all([fetchRebatePools(), fetchRebateClaims()]);
@@ -76,7 +122,7 @@ export function RebatePage() {
       setClaims(c);
     } catch (e) { if(seq===legacyRequest.current){setPools([]);setClaims([]);console.error(e);} }
     if(seq===legacyRequest.current)setLoading(false);
-  }, [viewTab,user?.id,user?.actorId]);
+  }, [activeTab,user?.id,user?.actorId]);
   useEffect(() => {setSelectedPool(null);setLedger([]);setDetailId(null);void load();return()=>{legacyRequest.current++;};}, [load]);
 
   async function openPool(pool: RebatePool) {
@@ -90,54 +136,73 @@ export function RebatePage() {
 
   return (
     <div className="h-full flex flex-col" style={{ background: '#F1EFE8' }}>
-      <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-gray-200 bg-white shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-black flex items-center gap-2 leading-tight" style={{ color: '#0C447C' }}>
-            <Coins className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" /> รีเบท (Rebate)
-          </h1>
-          <p className="text-xs sm:text-sm text-gray-500 mt-1">Rebate ลูกค้า · การแปลงตั๋วปุ๋ย · รายการเดิมที่ยังต้องติดตาม</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center bg-gray-100 p-1 rounded-xl">
-            <button
-              type="button"
-              onClick={() => setViewTab('pool-fifo')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                viewTab === 'pool-fifo' ? 'bg-[#0C447C] text-white shadow-sm' : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              Rebate Pool &amp; แปลงตั๋วปุ๋ย (FIFO)
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewTab('legacy')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                viewTab === 'legacy' ? 'bg-[#0C447C] text-white shadow-sm' : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              ประวัติและคำขอเดิม
-            </button>
+      <div className="px-4 py-3 sm:px-6 sm:pt-4 sm:pb-0 border-b border-gray-200 bg-white shadow-sm">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl sm:text-2xl font-black flex items-center gap-2 leading-tight" style={{ color: '#0C447C' }}>
+              <Coins className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" /> รีเบท (Rebate)
+            </h1>
+            <p className="text-xs sm:text-sm text-gray-500 mt-0.5">Rebate ลูกค้า · คำขอแปลงตั๋วปุ๋ย · คิว FIFO · ราคา 31 ต.ค. · รายการเดิม</p>
           </div>
-          {viewTab === 'legacy' && (
-            <>
-              <button onClick={handleExportClaims} disabled={claims.length === 0}
-                className="px-3 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-bold text-[#0C447C] flex items-center gap-1.5 shadow-sm disabled:opacity-50">
-                <Download size={14} /> ส่งออกคำขอ (Excel)
+          <div className="flex flex-wrap items-center gap-2">
+            {activeTab === 'legacy' ? (
+              <>
+                <button onClick={handleExportClaims} disabled={claims.length === 0}
+                  className="px-3 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-bold text-[#0C447C] flex items-center gap-1.5 shadow-sm disabled:opacity-50">
+                  <Download size={14} /> ส่งออกคำขอ (Excel)
+                </button>
+                <button onClick={() => setShowInfo(true)} className="h-9 w-9 flex items-center justify-center rounded-xl border border-blue-200 bg-blue-50 text-blue-600" title="วิธีทำงาน">
+                  <Info size={17} />
+                </button>
+                <button onClick={load} className="h-9 w-9 flex items-center justify-center rounded-xl border border-gray-200 bg-white hover:bg-gray-50" title="รีเฟรช">
+                  <RefreshCw size={15} className={loading ? 'animate-spin text-gray-400' : 'text-gray-500'} />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setPoolRefreshSignal(n => n + 1)}
+                className="px-3 py-1.5 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-600 flex items-center gap-1.5"
+              >
+                <RefreshCw size={13} /> รีเฟรช
               </button>
-              <button onClick={() => setShowInfo(true)} className="h-10 w-10 flex items-center justify-center rounded-xl border border-blue-200 bg-blue-50 text-blue-600">
-                <Info size={18} />
+            )}
+          </div>
+        </div>
+
+        {/* Unified Top Navigation Tabs */}
+        <div role="tablist" aria-label="หมวดงานรีเบท" className="mt-3 flex items-center gap-1 overflow-x-auto pb-2 sm:pb-0">
+          {tabs.map(t => {
+            const Icon = t.icon;
+            const active = activeTab === t.key;
+            return (
+              <button
+                key={t.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTab(t.key)}
+                className={`whitespace-nowrap px-3.5 py-2.5 text-xs font-bold flex items-center gap-1.5 border-b-2 transition-colors ${
+                  active
+                    ? 'border-[#0C447C] text-[#0C447C] bg-blue-50/50 rounded-t-lg'
+                    : 'border-transparent text-gray-600 hover:text-gray-900 hover:bg-gray-50 rounded-t-lg'
+                }`}
+              >
+                <Icon size={14} />
+                <span>{t.label}</span>
               </button>
-              <button onClick={load} className="h-10 w-10 flex items-center justify-center rounded-xl border border-gray-200 bg-white">
-                <RefreshCw size={16} className={loading ? 'animate-spin text-gray-400' : 'text-gray-500'} />
-              </button>
-            </>
-          )}
+            );
+          })}
         </div>
       </div>
 
       <div className="flex-1 overflow-hidden flex flex-col">
-        {viewTab === 'pool-fifo' ? (
-          <RebatePoolPanel />
+        {activeTab !== 'legacy' ? (
+          <RebatePoolPanel
+            activeTab={activeTab}
+            onTabChange={t => setActiveTab(t)}
+            refreshSignal={poolRefreshSignal}
+          />
         ) : (
         <div className="flex-1 overflow-hidden flex mt-2 lg:mt-4">
           {/* Left: Pools + Claims */}

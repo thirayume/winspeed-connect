@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { fetchRebateCustomerOverview, type RebateCustomerOverview } from '../../services/api';
 
-export function RebateCustomersOverview({ onSelect, refreshKey = 0 }: {
+export function RebateCustomersOverview({ onSelect, onRequestConversion, refreshKey = 0 }: {
   onSelect: (id: number) => void;
+  onRequestConversion?: (id: number) => void;
   refreshKey?: number;
 }) {
   const [input, setInput] = useState('');
@@ -43,7 +44,14 @@ export function RebateCustomersOverview({ onSelect, refreshKey = 0 }: {
           <td className="p-2">{row.custCode || row.custId} · {row.custName || 'ไม่พบข้อมูลลูกค้า'}</td>
           <td className="p-2">{row.status === 'ready' && row.balance != null ? `฿${row.balance.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : 'ไม่พร้อมแสดง'}</td>
           <td className="p-2">{row.status === 'ready' ? 'ตรวจต้นทางแล้ว' : 'ต้องตรวจหลักฐาน'}</td>
-          <td className="p-2"><button type="button" disabled={row.status !== 'ready'} onClick={() => onSelect(row.custId)} className="text-blue-700 underline disabled:text-gray-400">ดูคิว FIFO</button></td>
+          <td className="p-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <button type="button" disabled={row.status !== 'ready'} onClick={() => onSelect(row.custId)} className="text-blue-700 underline disabled:text-gray-400">ดูคิว FIFO</button>
+              {onRequestConversion && (
+                <button type="button" disabled={row.status !== 'ready'} onClick={() => onRequestConversion(row.custId)} className="text-emerald-700 underline disabled:text-gray-400">ยื่นคำขอแปลงตั๋ว</button>
+              )}
+            </div>
+          </td>
         </tr>)}</tbody>
       </table></div>
       {!result.items.length && <p className="text-sm text-gray-500">ไม่พบลูกค้าที่มีรายการสะสมตามเงื่อนไขนี้</p>}
