@@ -50,7 +50,7 @@ export function NativeInvoiceButton({soid,onCreated,compact=false}:{soid:string|
    className={compact
     ?'h-7 px-2.5 rounded-md border border-blue-800 bg-blue-50 hover:bg-blue-100 text-[11px] font-bold text-blue-900 whitespace-nowrap disabled:opacity-50'
     :'rounded-lg border border-blue-800 px-3 py-2 text-xs font-bold text-blue-900 disabled:opacity-50'}
-  >Post Invoice · ทดสอบ UAT</button>
+  >Post Invoice</button>
   {open&&createPortal(<div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label="ทดสอบ Post Invoice"><div className="w-full max-w-lg rounded-xl bg-white p-6 shadow-xl">
    <h2 className="text-lg font-bold text-[#0C447C]">ออกใบส่งของ (107) · ฝ่ายบัญชี</h2>
    <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">จำลอง UAT2 จากใบตัดตั๋ว ไม่มีหลักฐานชั่งหรือส่งจริง การยืนยันจะออก Invoice และตัดสต็อกเต็มจำนวน</p>

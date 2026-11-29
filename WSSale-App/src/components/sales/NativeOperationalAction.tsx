@@ -124,7 +124,7 @@ export function NativeOperationalAction({soid,stage,onCreated,compact=false}:{so
  const pending=context?.requests.filter(r=>r.docuType===stage)||[];
  const groups=[...new Set(context?.cuts.map(c=>`${c.deliveryId}:${c.docDate}`)||[])];
  const ready=stage===119?!context?.approvalNo:stage===104?!context?.deliveries.length:true;
- const action=stage===119?'อนุมัติใบจอง':stage===104?'ออกใบสั่งขาย (104)':stage===116?'ขอตัดตั๋ว / บันทึกใบขน (116)':'Post Invoice (107)';
+ const action=stage===119?'อนุมัติใบจอง':stage===104?'ออกใบสั่งขาย':stage===116?'ขอตัดตั๋ว / บันทึกใบขน':'Post Invoice';
  return <>
   <button
    type="button"

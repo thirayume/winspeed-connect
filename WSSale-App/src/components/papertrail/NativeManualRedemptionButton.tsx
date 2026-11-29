@@ -59,7 +59,7 @@ export function NativeManualRedemptionButton({soid,onCreated}:{soid:string|numbe
  }
  const r=preview?.request,expired=Boolean(r?.expiresAt&&Date.parse(r.expiresAt)<=Date.now()),slip=preview?.slip,manual=slip?.source==='MANUAL';
  return <>
-  <button disabled={busy} onClick={inspect} className="rounded-lg border border-amber-700 px-3 py-2 text-xs font-bold text-amber-900 disabled:opacity-50">ใบตัดตั๋วปุ๋ย (116) · ทดสอบ UAT</button>
+  <button disabled={busy} onClick={inspect} className="rounded-lg border border-amber-700 px-3 py-2 text-xs font-bold text-amber-900 disabled:opacity-50">ใบตัดตั๋วปุ๋ย · ทดสอบ UAT</button>
   {open&&createPortal(<div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label="ทดสอบใบตัดตั๋วปุ๋ย (116)"><div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl bg-white p-6 shadow-xl">
    <h2 className="text-lg font-bold text-[#0C447C]">ใบตัดตั๋วปุ๋ย (116) · ข้อยกเว้นแบบระบุผู้อนุมัติ</h2>
    <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">รอบจำลอง UAT2 เท่านั้น รายการนี้ไม่รับรองการส่งสินค้าจริง · เลขที่ใบตัดตั๋วปุ๋ย (116) คือเลขใบขน: ใช้ MoveBill จากตาชั่ง หรือกรอกเองเมื่อไม่มีบันทึกชั่ง (เป็นข้อยกเว้น)</p>

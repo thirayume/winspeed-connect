@@ -370,7 +370,13 @@ export function NativeDocPrint({ type, docuNo, onClose }: { type: NativeDocType;
 }
 
 /** ปุ่มเปิดพิมพ์เอกสาร WinSpeed ด้วยเลขที่ — ใช้ได้ทั้งใบที่ Sale-App ออกและที่ทำใน WinSpeed */
-export function NativeDocPrintLauncher() {
+export function NativeDocPrintLauncher({
+  asMenuItem = false,
+  onOpen,
+}: {
+  asMenuItem?: boolean;
+  onOpen?: () => void;
+} = {}) {
   const can = useCan();
   const types = ([104, 116, 107] as const).filter(t => can(`native.print-${t}`));
   const [open, setOpen] = useState(false);
@@ -382,8 +388,14 @@ export function NativeDocPrintLauncher() {
   const go = () => { if (valid) { setShow({ type, no: no.trim() }); setOpen(false); } };
   return (
     <>
-      <button onClick={() => setOpen(true)} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-white text-gray-700 rounded-lg text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 border border-gray-200">
-        <Printer size={14} className="sm:w-4 sm:h-4" /> พิมพ์เอกสาร WinSpeed
+      <button
+        type="button"
+        onClick={() => { onOpen?.(); setOpen(true); }}
+        className={asMenuItem
+          ? 'w-full text-left px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 flex items-center gap-2 rounded-lg'
+          : 'whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-white text-gray-700 rounded-lg text-xs sm:text-sm font-semibold hover:bg-gray-50 transition-colors flex items-center gap-1.5 border border-gray-200'}
+      >
+        <Printer size={14} className={asMenuItem ? 'shrink-0 text-gray-500' : 'sm:w-4 sm:h-4'} /> พิมพ์เอกสาร WinSpeed
       </button>
       {open && createPortal(
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label="พิมพ์เอกสาร WinSpeed">

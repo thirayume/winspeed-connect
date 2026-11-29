@@ -8,7 +8,11 @@ const { checkCustomerCreditAndAging, parseNullableAgingInput } = require('../ser
  */
 const router = require('express').Router();
 const { sql, wfQuery, wfTransaction, getTarget } = require('../db');
-const { wghdStatusBySoSql } = require('../services/native-plate-and-wghd');
+const {
+  wghdStatusBySoSql,
+  enrichNativeOrdersWithBookingPlateAndWghd,
+  reconcileStatusWithWghd,
+} = require('../services/native-plate-and-wghd');
 const { toHttpError } = require('../services/error-adapter');
 const { requireAuth, requireRole, requireCapability, requireRebateAmountAccess, canViewAllRebateAmounts } = require('../middleware/auth');
 const { hasPermission, canConfirmWithoutCounterVerify } = require('../services/role-capabilities');
@@ -1553,22 +1557,47 @@ router.get('/:id', async (req, res) => {
     };
 
     // Which WinSpeed documents this bill has reached; the bill is still shown when this read fails.
-    const stageCarrier = [{ id: so.Id, importedDocuNo: so.ImportedDocuNo, status: so.Status }];
+    const stageCarrier = [{
+      id: so.Id,
+      importedDocuNo: so.ImportedDocuNo, status: so.Status,
+      docuType: party.NativeDocuType || 0,
+      truckPlate: so.TruckPlate,
+      soPrefix: so.SoPrefix,
+      noTruckRequired: so.NoTruckRequired,
+    }];
     try {
-      const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
       await require('../services/document-stage').attachDocumentStages(stageCarrier, { query: wfQuery, sql, dataWindow });
     } catch (stageError) {
       console.warn('[so-detail] document stage unavailable:', stageError.code || '', stageError.message);
     }
     await require('../services/native-status').attachIssuedDeliveryMeta(stageCarrier, wfQuery);
+    try {
+      await enrichNativeOrdersWithBookingPlateAndWghd(stageCarrier, {
+        query: wfQuery, sql, dataWindow, allowWghdPlateFallback: false,
+      });
+    } catch (wghdError) {
+      console.warn('[so-detail] wghd enrichment unavailable:', wghdError.code || '', wghdError.message);
+    }
+    const reconciledStatus = reconcileStatusWithWghd(
+      stageCarrier[0].status,
+      stageCarrier[0].docStage,
+      stageCarrier[0].wghd,
+    );
 
     res.json(redactSoForRole(req, {
       ...camelizeRow(so),
+      status: reconciledStatus,
+      truckPlate: stageCarrier[0].truckPlate ?? so.TruckPlate,
       docuDate:party.NativeDocuDate||null,docuType:party.NativeDocuType||0,
       docStage: stageCarrier[0].docStage || null,
       aiNo: stageCarrier[0].aiNo ?? null,
       deliveryNo: stageCarrier[0].deliveryNo ?? null,
       deliverySoid: stageCarrier[0].deliverySoid ?? null,
+      wghd: stageCarrier[0].wghd || null,
+      wghdStatus: stageCarrier[0].wghdStatus ?? null,
+      wghdStatusText: stageCarrier[0].wghdStatusText || null,
+      wghdMoveBill: stageCarrier[0].wghdMoveBill || null,
+      wghdLastAt: stageCarrier[0].wghdLastAt || null,
       custCode: so.CustCode || party.CustCode || null,
       salesName: party.SalesName || null,
       custAddress,

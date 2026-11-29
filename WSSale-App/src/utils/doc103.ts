@@ -1,4 +1,4 @@
-import type { DocStage } from '../types';
+import type { DocStage, SalesOrderWeighingLink } from '../types';
 
 /**
  * Company policy (27 Nov 2026):
@@ -12,9 +12,15 @@ export function isDirectEditable103(order: {
   isWinspeedPosted?: boolean;
   winspeedInvoices?: unknown[];
   docStage?: DocStage | null;
+  wghdStatus?: number | null;
+  weighingLink?: SalesOrderWeighingLink | null;
 } | null | undefined): boolean {
   if (!order) return false;
   if (!['DRAFT', 'PENDING_APPROVAL', 'CONFIRMED'].includes(String(order.status || ''))) return false;
+  if (Number(order.wghdStatus || 0) >= 2) return false;
+  if (order.weighingLink && ((order.weighingLink.weighedInCount || 0) > 0 || (order.weighingLink.weighedOutCount || 0) > 0)) {
+    return false;
+  }
   if (Number(order.docuType || 0) === 104) return false;
   if (order.docStage?.docType != null && Number(order.docStage.docType) >= 104) return false;
   if (order.docStage?.code && [

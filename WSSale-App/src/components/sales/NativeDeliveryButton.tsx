@@ -67,7 +67,7 @@ export function NativeDeliveryButton({soid,onCreated}:{soid:string|number;onCrea
  const r=preview?.request;
  const expired=Boolean(r?.expiresAt && Date.parse(r.expiresAt)<=Date.now());
  return <>
-  <button onClick={inspect} disabled={busy} className="rounded-lg bg-blue-800 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">ออกใบสั่งขาย (104)</button>
+  <button onClick={inspect} disabled={busy} className="rounded-lg bg-blue-800 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">ออกใบสั่งขาย</button>
   {open&&createPortal(<div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label="ออกใบสั่งขาย (104)">
    <div className="w-full max-w-md rounded-xl bg-white p-6 shadow-xl">
     <h2 className="text-lg font-bold text-[#0C447C]">ออกใบสั่งขาย (104)</h2>

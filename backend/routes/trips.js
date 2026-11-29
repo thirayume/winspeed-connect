@@ -2,7 +2,11 @@ const { validateBookingNotes } = require('../services/booking-notes');
 const router = require('express').Router();
 const { sql, wfQuery, wfTransaction } = require('../db');
 const { retryOnDeadlock } = require('../services/db-retry');
-const { wghdStatusBySoSql } = require('../services/native-plate-and-wghd');
+const {
+  wghdStatusBySoSql,
+  enrichNativeOrdersWithBookingPlateAndWghd,
+  reconcileStatusWithWghd,
+} = require('../services/native-plate-and-wghd');
 
 // The board only reads, so a read that loses a deadlock to a writer can simply run again
 const readQuery = (text, inputs) => retryOnDeadlock(() => wfQuery(text, inputs));
@@ -1000,7 +1004,7 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
     if (!trip.recordset[0]) return res.status(404).json({ message: 'ไม่พบ Trip นี้' });
 
     const orders = await wfQuery(`
-      SELECT o.Id, o.WfRef, o.SoPrefix, o.CustId, RTRIM(co.CustCode) AS CustCode, o.CustName, o.TruckPlate, o.Status, o.CreatedAt, o.NoTruckRequired, o.PSling, o.DeliveryDate, o.RequestedAt, o.PickupDueDate, o.TripId,CAST(NULL AS DATETIME) AS DocuDate,CAST(NULL AS SMALLINT) AS DocuType
+      SELECT o.Id, o.WfRef, o.SoPrefix, o.CustId, RTRIM(co.CustCode) AS CustCode, o.CustName, o.TruckPlate, o.Status, o.CreatedAt, o.NoTruckRequired, o.PSling, o.DeliveryDate, o.RequestedAt, o.PickupDueDate, o.TripId,CAST(NULL AS DATETIME) AS DocuDate,CAST(NULL AS SMALLINT) AS DocuType,CAST(NULL AS NVARCHAR(50)) AS ImportedDocuNo
       FROM wf.SalesOrder o
       LEFT JOIN dbo.EMCust co WITH (NOLOCK)
         ON co.CustID = CASE
@@ -1013,7 +1017,7 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
         END
       WHERE o.TripId = @id AND o.Status NOT IN ('CANCELLED', 'DELETED')
       UNION ALL
-      SELECT soe.SOID AS Id, ISNULL(soe.WfRef, soh.DocuNo) AS WfRef, soe.SoPrefix, soh.CustID AS CustId, RTRIM(c.CustCode) AS CustCode, soh.CustName, soh.TransRegistration AS TruckPlate, 'CONFIRMED' AS Status, soh.DocuDate AS CreatedAt, soe.NoTruckRequired, soe.PSling, soe.DeliveryDate, soe.RequestedAt, soe.PickupDueDate, soe.TripId,soh.DocuDate,soh.DocuType
+      SELECT soe.SOID AS Id, ISNULL(soe.WfRef, soh.DocuNo) AS WfRef, soe.SoPrefix, soh.CustID AS CustId, RTRIM(c.CustCode) AS CustCode, soh.CustName, soh.TransRegistration AS TruckPlate, 'CONFIRMED' AS Status, soh.DocuDate AS CreatedAt, soe.NoTruckRequired, soe.PSling, soe.DeliveryDate, soe.RequestedAt, soe.PickupDueDate, soe.TripId,soh.DocuDate,soh.DocuType,soh.DocuNo AS ImportedDocuNo
       FROM wf.SalesOrderExt soe
       JOIN dbo.SOHD soh ON soh.SOID = soe.SOID
       LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustID = soh.CustID
@@ -1024,6 +1028,24 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
 
     const data = camelizeRow(trip.recordset[0]);
     data.orders = camelizeRows(orders.recordset || []);
+    if (data.orders.some(o => o.importedDocuNo)) {
+      try {
+        const dataWindow = await readGlobalDataWindow();
+        try {
+          await require('../services/document-stage').attachDocumentStages(data.orders, { query: wfQuery, sql, dataWindow });
+        } catch (stageErr) {
+          console.warn('[trip-detail] document stage unavailable:', stageErr.code || '', stageErr.message);
+        }
+        await enrichNativeOrdersWithBookingPlateAndWghd(data.orders, {
+          query: wfQuery, sql, dataWindow, allowWghdPlateFallback: false,
+        });
+        for (const o of data.orders) {
+          o.status = reconcileStatusWithWghd(o.status, o.docStage, o.wghd);
+        }
+      } catch (wghdErr) {
+        console.warn('[trip-detail] wghd enrichment unavailable:', wghdErr.code || '', wghdErr.message);
+      }
+    }
     data.multiCustApproval = await fetchTripMultiCustStatus({ tripId: data.tripId, members: data.orders,
       dataWindow:{utcInstant:ds.inputs.tripStartUtc.value} });
     res.json(data);

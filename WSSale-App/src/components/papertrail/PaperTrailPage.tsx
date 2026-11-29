@@ -1,5 +1,5 @@
-import { useEffect, useState, useCallback, useMemo } from 'react';
-import { LayoutGrid, RefreshCw, Truck, FileText, ArrowRight, ArrowLeft, Clock, Printer, ScanLine, AlertTriangle, ShieldCheck, Unlock, X, Search, Trash2, Edit, ListOrdered, CheckCircle2 } from 'lucide-react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import { LayoutGrid, RefreshCw, Truck, FileText, ArrowRight, ArrowLeft, Clock, Printer, ScanLine, AlertTriangle, ShieldCheck, Unlock, X, Search, Trash2, Edit, ListOrdered, CheckCircle2, ChevronDown, SlidersHorizontal } from 'lucide-react';
 import { fetchPaperBoard, fetchTrip, fetchSalesOrder, confirmSO, confirmTrip, createTrip, moveToPicking, confirmLoading, syncImported, fetchLostPapers, verifySO, listUnlockRequests, cancelSO, deleteSO } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
@@ -8,7 +8,7 @@ import { useAppStore } from '../../store/app-store';
 import type { SalesOrder } from '../../types';
 import { fetchSalesOrders } from '../../services/api';
 import { appAlert, appConfirm, appPrompt } from '../ui/AppAlert';
-import { formatThaiDate } from '../../utils/date';
+import { formatThaiDate, formatThaiShortDateTime } from '../../utils/date';
 import type { PaperBoard, PaperCard, SOStatus } from '../../types';
 import { PaperDocModal } from './PaperDocModal';
 import { ScanModal } from './ScanModal';
@@ -38,12 +38,24 @@ const CAN_APPROVE_UNLOCK = ['APPROVER', 'ADMIN', 'MANAGER'];
 const CAN_PAPER_OPS = ['COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'];
 
 const STATUS_NEXT: Record<string, { label: string; roles: string[] } | undefined> = {
-  DRAFT:     { label: 'ยืนยัน / ออกใบจอง (103)', roles: ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'] },
+  DRAFT:     { label: 'ยืนยัน / ออกใบจอง', roles: ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'] },
   PENDING_APPROVAL: { label: 'อนุมัติ AI ก่อน', roles: ['WAREHOUSE', 'ADMIN'] },
   CONFIRMED: { label: 'เริ่มรับสินค้า', roles: ['WAREHOUSE', 'ADMIN'] },
   PICKING:   { label: 'โหลดสินค้า', roles: ['WAREHOUSE', 'ADMIN'] },
   LOADED:    { label: 'ส่งออกจากตาชั่ง', roles: ['WAREHOUSE', 'ADMIN', 'MANAGER', 'C_LEVEL'] },
 };
+
+function parseTimestampMs(raw?: string | null): number {
+  if (!raw) return 0;
+  const s = String(raw).trim();
+  if (!s) return 0;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const ms = Date.parse(`${s}T00:00:00+07:00`);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : 0;
+}
 
 function PreSlingNetIcon() {
   return (
@@ -77,7 +89,28 @@ export function PaperTrailPage() {
   const [pickupDateFilter, setPickupDateFilter] = useState<'all' | 'scheduled' | 'unscheduled'>('all');
   const [orderKindFilter, setOrderKindFilter] = useState<'all' | 'truck' | 'ticket'>('truck');
   const [rangeMode, setRangeMode] = useState<'30d' | 'all'>('30d');
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const [showDateFilterBar, setShowDateFilterBar] = useState(false);
+  const toolsMenuRef = useRef<HTMLDivElement | null>(null);
   const canApproveUnlock = !!role && CAN_APPROVE_UNLOCK.includes(role);
+
+  useEffect(() => {
+    if (!toolsMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (toolsMenuRef.current && !toolsMenuRef.current.contains(e.target as Node)) {
+        setToolsMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setToolsMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [toolsMenuOpen]);
   
   // New States for Edit and Cancel requests
   const [requestModalConfig, setRequestModalConfig] = useState<{ isOpen: boolean; type: 'EDIT' | 'CANCEL'; card: PaperCard | null }>({ isOpen: false, type: 'EDIT', card: null });
@@ -405,7 +438,7 @@ export function PaperTrailPage() {
     return { pickupIso, hasPickupDate, dateDisplay, truck, key };
   }, [tripRealPlateById]);
 
-  const { plateCounts, pickupDateCounts, orderKindCounts } = useMemo(() => {
+  const { plateCounts, pickupDateCounts, orderKindCounts, totalHoldTrips } = useMemo(() => {
     const flatCards = stages.flatMap(stage => data?.board?.[stage] || []);
     const makeBucket = () => ({ bills: 0, keys: new Set<string>() });
     const finalize = (b: { bills: number; keys: Set<string> }) => ({ bills: b.bills, trips: b.keys.size });
@@ -420,9 +453,11 @@ export function PaperTrailPage() {
     const unscheduled = makeBucket();
     const ticket = makeBucket();
     const truck = makeBucket();
+    const holdTripKeys = new Set<string>();
     for (const c of flatCards) {
       const { key } = resolveCardGroupMeta(c);
       addTo(allBucket, key);
+      if (c.isOnHold) holdTripKeys.add(`${c.status}::${key}`);
       if (isCardUnassignedPlate(c)) addTo(unassigned, key);
       else addTo(assigned, key);
       if (isCardUnscheduledPickup(c)) addTo(unscheduled, key);
@@ -435,6 +470,7 @@ export function PaperTrailPage() {
       plateCounts: { all: allSummary, assigned: finalize(assigned), unassigned: finalize(unassigned) },
       pickupDateCounts: { all: allSummary, scheduled: finalize(scheduled), unscheduled: finalize(unscheduled) },
       orderKindCounts: { all: allSummary, truck: finalize(truck), ticket: finalize(ticket) },
+      totalHoldTrips: holdTripKeys.size,
     };
   }, [data, stages, resolveCardGroupMeta, isCardUnassignedPlate, isCardUnscheduledPickup]);
 
@@ -493,6 +529,13 @@ export function PaperTrailPage() {
         return true;
       })
       .sort((a, b) => {
+        const ha = Boolean(a.isOnHold);
+        const hb = Boolean(b.isOnHold);
+        if (ha !== hb) return ha ? -1 : 1;
+        if (ha && hb) {
+          const dHold = parseTimestampMs(b.holdRequestedAt) - parseTimestampMs(a.holdRequestedAt);
+          if (dHold !== 0) return dHold;
+        }
         const ra = completenessRank(a);
         const rb = completenessRank(b);
         if (ra !== rb) return ra - rb;
@@ -525,238 +568,171 @@ export function PaperTrailPage() {
 
   return (
     <div className="h-full flex flex-col w-full overflow-hidden max-w-full" style={{ background: '#F1EFE8' }}>
-      <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-gray-200 bg-white shadow-sm flex flex-col gap-2.5 shrink-0 print:hidden">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <div>
-              <h1 className="text-xl sm:text-2xl font-black flex items-center gap-2" style={{ color: '#0C447C' }}>
-                <LayoutGrid className="w-5 h-5 sm:w-6 sm:h-6" /> Paper Trail
-              </h1>
-              <p className="hidden sm:block text-sm text-gray-500 mt-0.5">ติดตามสถานะใบสั่งขาย & คิววันนัดรับคลัง</p>
-            </div>
-            <div className="inline-flex rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-xs font-bold">
+      <div className="px-3 py-2 sm:px-5 sm:py-2.5 border-b border-gray-200 bg-white shadow-sm flex flex-col gap-2 shrink-0 print:hidden">
+        <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <h1 className="text-lg sm:text-xl font-black flex items-center gap-1.5 whitespace-nowrap" style={{ color: '#0C447C' }}>
+              <LayoutGrid className="w-5 h-5" /> Paper Trail
+            </h1>
+            <div className="inline-flex rounded-lg border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
               <button
                 type="button"
                 onClick={() => setViewMode('board')}
-                className={`px-3 py-1.5 rounded-lg transition-colors ${viewMode === 'board' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+                className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${viewMode === 'board' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
               >
-                กระดานสถานะ (Kanban)
+                กระดาน (Kanban)
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode('pickup-queue')}
-                className={`px-3 py-1.5 rounded-lg transition-colors ${viewMode === 'pickup-queue' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+                className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${viewMode === 'pickup-queue' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
               >
-                คิววันนัดรับ (เก่า → ใหม่)
+                คิววันนัดรับ
               </button>
             </div>
           </div>
 
-          <div className="flex-1 w-full sm:w-auto sm:max-w-sm">
+          <div className="flex-1 min-w-[200px] sm:max-w-md order-3 lg:order-2">
             <div className="relative">
-              <Search className="absolute left-3 top-2.5 sm:top-2 text-gray-400 w-4 h-4 sm:w-5 sm:h-5" />
+              <Search className="absolute left-2.5 top-2 text-gray-400 w-4 h-4" />
               <input
                 type="text"
-                placeholder="ค้นหาเลขบิล, ลูกค้า, รหัสลูกค้า, ทะเบียนรถ, ทริป..."
+                placeholder="ค้นหาเลขบิล, ลูกค้า, รหัส, ทะเบียนรถ, ทริป..."
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                className="w-full pl-10 pr-8 py-2 sm:py-1.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#0C447C]/50 transition-all"
+                className="w-full h-8 pl-8 pr-7 bg-gray-50 border border-gray-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-[#0C447C]/50 transition-all"
               />
               {searchQuery && (
-                <button onClick={() => setSearchQuery('')} className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600">
-                  <X size={14} />
+                <button onClick={() => setSearchQuery('')} className="absolute right-2.5 top-2 text-gray-400 hover:text-gray-600">
+                  <X size={13} />
                 </button>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-hide w-full sm:w-auto">
-            <NativeCreditRequests onApproved={load} />
-            <NativeDocPrintLauncher />
-            {lostCount > 0 && (
-              <span className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-red-50 text-red-700 rounded-lg text-xs sm:text-sm font-semibold flex items-center gap-1.5 border border-red-200">
-                <AlertTriangle size={14} className="sm:w-4 sm:h-4" /> ใบค้าง/หาย {lostCount}
-              </span>
-            )}
-            {canApproveUnlock && (
-              <button onClick={() => setShowUnlockReview(true)} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-amber-500 text-white rounded-lg text-xs sm:text-sm font-semibold hover:opacity-90 transition-colors flex items-center gap-1.5">
-                <Unlock size={14} className="sm:w-4 sm:h-4" /> คำขอปลดล็อก{pendingUnlocks > 0 ? ` (${pendingUnlocks})` : ''}
-              </button>
-            )}
+          <div className="flex items-center gap-1.5 shrink-0 order-2 lg:order-3">
             {canUsePaperOps && (
-              <button onClick={() => setShowScan(true)} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-[#0C447C] text-white rounded-lg text-xs sm:text-sm font-semibold hover:opacity-90 transition-colors flex items-center gap-1.5">
-                <ScanLine size={14} className="sm:w-4 sm:h-4" /> สแกนเอกสาร
+              <button
+                type="button"
+                onClick={() => setShowScan(true)}
+                className="h-8 whitespace-nowrap px-2.5 bg-[#0C447C] text-white rounded-lg text-xs font-semibold hover:opacity-90 transition-colors flex items-center gap-1.5"
+              >
+                <ScanLine size={14} /> สแกนเอกสาร
               </button>
             )}
-            <button onClick={() => setViewMode('cancelled')} className="whitespace-nowrap px-2.5 py-1.5 sm:px-3 sm:py-2 bg-gray-100 text-gray-700 rounded-lg text-xs sm:text-sm font-semibold hover:bg-gray-200 transition-colors flex items-center gap-1.5 border border-gray-200">
-              <Clock size={14} className="sm:w-4 sm:h-4" /> ประวัติยกเลิก
-            </button>
-            <button onClick={load} className="shrink-0 h-8 w-8 sm:h-10 sm:w-10 flex items-center justify-center rounded-lg sm:rounded-xl border border-gray-200 bg-white">
-              <RefreshCw size={14} className={`sm:w-4 sm:h-4 ${loading ? 'animate-spin text-gray-400' : 'text-gray-500'}`} />
+            {canApproveUnlock && pendingUnlocks > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowUnlockReview(true)}
+                className="h-8 whitespace-nowrap px-2.5 bg-amber-500 text-white rounded-lg text-xs font-semibold hover:opacity-90 transition-colors flex items-center gap-1"
+              >
+                <Unlock size={13} /> ปลดล็อก ({pendingUnlocks.toLocaleString('th-TH')})
+              </button>
+            )}
+            <div className="relative" ref={toolsMenuRef}>
+              <button
+                type="button"
+                onClick={() => setToolsMenuOpen(o => !o)}
+                aria-expanded={toolsMenuOpen}
+                className="h-8 whitespace-nowrap px-2.5 bg-gray-50 text-gray-700 border border-gray-200 rounded-lg text-xs font-semibold hover:bg-gray-100 transition-colors flex items-center gap-1"
+              >
+                <span>เครื่องมือ</span>
+                {lostCount > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-red-600 text-white text-[10px] font-bold tabular-nums">
+                    {lostCount.toLocaleString('th-TH')}
+                  </span>
+                )}
+                <ChevronDown size={13} className={`transition-transform ${toolsMenuOpen ? 'rotate-180' : ''}`} />
+              </button>
+              <div
+                className={toolsMenuOpen
+                  ? 'absolute right-0 mt-1.5 w-60 rounded-xl border border-gray-200 bg-white shadow-xl p-1.5 z-50 space-y-0.5'
+                  : 'hidden'}
+              >
+                <NativeCreditRequests asMenuItem onApproved={load} onOpen={() => setToolsMenuOpen(false)} />
+                <NativeDocPrintLauncher asMenuItem onOpen={() => setToolsMenuOpen(false)} />
+                {canApproveUnlock && (
+                  <button
+                    type="button"
+                    onClick={() => { setToolsMenuOpen(false); setShowUnlockReview(true); }}
+                    className="w-full text-left px-3 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-50 flex items-center justify-between gap-2 rounded-lg"
+                  >
+                    <span className="flex items-center gap-2"><Unlock size={14} className="shrink-0" /> คำขอปลดล็อก</span>
+                    {pendingUnlocks > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold tabular-nums">
+                        {pendingUnlocks.toLocaleString('th-TH')}
+                      </span>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => { setToolsMenuOpen(false); setViewMode('cancelled'); }}
+                  className="w-full text-left px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 flex items-center gap-2 rounded-lg"
+                >
+                  <Clock size={14} className="shrink-0 text-gray-500" /> ประวัติยกเลิก
+                </button>
+                {lostCount > 0 && (
+                  <div className="mt-1 px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-[11px] font-semibold text-red-700 flex items-center gap-1.5">
+                    <AlertTriangle size={13} className="shrink-0" /> ใบค้าง/หาย {lostCount.toLocaleString('th-TH')} ใบ
+                  </div>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={load}
+              title="รีเฟรชข้อมูล"
+              aria-label="รีเฟรชข้อมูล"
+              className="shrink-0 h-8 w-8 flex items-center justify-center rounded-lg border border-gray-200 bg-white hover:bg-gray-50"
+            >
+              <RefreshCw size={14} className={loading ? 'animate-spin text-gray-400' : 'text-gray-500'} />
             </button>
           </div>
         </div>
 
-        {/* Pickup date-range filter bar */}
-        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100 text-xs">
-          <span className="font-semibold text-gray-600 flex items-center gap-1">
-            <Clock size={13} className="text-[#0C447C]" /> กรองวันนัดรับ (Trip):
-          </span>
-          <div className="w-36">
-            <ThaiDatePicker
-              value={pickupFrom}
-              onChange={v => {
-                setPickupFrom(v);
-                if (v && pickupDateFilter === 'unscheduled') setPickupDateFilter('all');
-              }}
-              ariaLabel="จากวันนัดรับ"
-              placeholder="จากวันที่"
-              className="w-full rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-[#0C447C]"
-            />
-          </div>
-          <span className="text-gray-400">ถึง</span>
-          <div className="w-36">
-            <ThaiDatePicker
-              value={pickupTo}
-              onChange={v => {
-                setPickupTo(v);
-                if (v && pickupDateFilter === 'unscheduled') setPickupDateFilter('all');
-              }}
-              ariaLabel="ถึงวันนัดรับ"
-              placeholder="ถึงวันที่"
-              className="w-full rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-[#0C447C]"
-            />
-          </div>
-          <button
-            type="button"
-            onClick={() => setQuickPickupRange(0)}
-            className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 font-medium text-gray-700 hover:bg-blue-50 hover:text-[#0C447C]"
-          >
-            วันนี้
-          </button>
-          <button
-            type="button"
-            onClick={() => setQuickPickupRange(7)}
-            className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 font-medium text-gray-700 hover:bg-blue-50 hover:text-[#0C447C]"
-          >
-            7 วันข้างหน้า
-          </button>
-          {(pickupFrom || pickupTo) && (
-            <button
-              type="button"
-              onClick={() => setQuickPickupRange(null)}
-              className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 font-medium text-red-600 hover:bg-red-100"
-            >
-              ล้างวันที่
-            </button>
-          )}
-          <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
+        {/* Compact single-row filter bar */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-gray-100 text-[11px]">
+          <div className="inline-flex items-center rounded-lg border border-gray-200 bg-gray-100 p-0.5 font-bold">
             <button
               type="button"
               onClick={() => setRangeMode('30d')}
-              className={`px-2.5 py-1 rounded-lg transition-colors ${rangeMode === '30d' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+              className={`px-2 py-1 rounded-md transition-colors ${rangeMode === '30d' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
             >
-              30 วันล่าสุด
+              30 วัน
             </button>
             <button
               type="button"
               onClick={() => setRangeMode('all')}
-              className={`px-2.5 py-1 rounded-lg transition-colors ${rangeMode === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+              className={`px-2 py-1 rounded-md transition-colors ${rangeMode === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
             >
               ทั้งหมด
             </button>
           </div>
-          <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
-            <button
-              type="button"
-              onClick={() => setPickupDateFilter('all')}
-              title={`${pickupDateCounts.all.bills} บิล / ${pickupDateCounts.all.trips} ทริป`}
-              className={`px-2.5 py-1 rounded-lg transition-colors ${pickupDateFilter === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
-            >
-              นัดรับทั้งหมด ({formatCompactBillTrip(pickupDateCounts.all)})
-            </button>
-            <button
-              type="button"
-              onClick={() => setPickupDateFilter('scheduled')}
-              title={`${pickupDateCounts.scheduled.bills} บิล / ${pickupDateCounts.scheduled.trips} ทริป`}
-              className={`px-2.5 py-1 rounded-lg transition-colors ${pickupDateFilter === 'scheduled' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
-            >
-              กำหนดวันนัดรับแล้ว ({formatCompactBillTrip(pickupDateCounts.scheduled)})
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPickupDateFilter('unscheduled');
-                setPickupFrom('');
-                setPickupTo('');
-              }}
-              title={`${pickupDateCounts.unscheduled.bills} บิล / ${pickupDateCounts.unscheduled.trips} ทริป`}
-              className={`px-2.5 py-1 rounded-lg transition-colors ${
-                pickupDateFilter === 'unscheduled'
-                  ? 'bg-amber-600 text-white shadow-xs'
-                  : pickupDateCounts.unscheduled.bills > 0
-                    ? 'text-amber-800 hover:bg-amber-50'
-                    : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              ยังไม่กำหนดวันนัดรับ ({formatCompactBillTrip(pickupDateCounts.unscheduled)})
-            </button>
-          </div>
-          <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
-            <button
-              type="button"
-              onClick={() => setPlateFilter('all')}
-              title={`${plateCounts.all.bills} บิล / ${plateCounts.all.trips} ทริป`}
-              className={`px-2.5 py-1 rounded-lg transition-colors ${plateFilter === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
-            >
-              รถทั้งหมด ({formatCompactBillTrip(plateCounts.all)})
-            </button>
-            <button
-              type="button"
-              onClick={() => setPlateFilter('assigned')}
-              title={`${plateCounts.assigned.bills} บิล / ${plateCounts.assigned.trips} ทริป`}
-              className={`px-2.5 py-1 rounded-lg transition-colors ${plateFilter === 'assigned' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
-            >
-              ระบุทะเบียนแล้ว ({formatCompactBillTrip(plateCounts.assigned)})
-            </button>
-            <button
-              type="button"
-              onClick={() => setPlateFilter('unassigned')}
-              title={`${plateCounts.unassigned.bills} บิล / ${plateCounts.unassigned.trips} ทริป`}
-              className={`px-2.5 py-1 rounded-lg transition-colors ${
-                plateFilter === 'unassigned'
-                  ? 'bg-amber-600 text-white shadow-xs'
-                  : plateCounts.unassigned.bills > 0
-                    ? 'text-amber-800 hover:bg-amber-50'
-                    : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              ไม่ระบุทะเบียนรถ ({formatCompactBillTrip(plateCounts.unassigned)})
-            </button>
-          </div>
+
           {viewMode === 'board' && (
-            <div className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-100 p-0.5 text-[11px] font-bold">
+            <div className="inline-flex items-center rounded-lg border border-gray-200 bg-gray-100 p-0.5 font-bold">
               <button
                 type="button"
                 onClick={() => setOrderKindFilter('all')}
                 title={`${orderKindCounts.all.bills} บิล / ${orderKindCounts.all.trips} ทริป`}
-                className={`px-2.5 py-1 rounded-lg transition-colors ${orderKindFilter === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+                className={`px-2 py-1 rounded-md transition-colors ${orderKindFilter === 'all' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
               >
-                งานทั้งหมด ({formatCompactBillTrip(orderKindCounts.all)})
+                ทั้งหมด ({formatCompactBillTrip(orderKindCounts.all)})
               </button>
               <button
                 type="button"
                 onClick={() => setOrderKindFilter('truck')}
                 title={`${orderKindCounts.truck.bills} บิล / ${orderKindCounts.truck.trips} ทริป`}
-                className={`px-2.5 py-1 rounded-lg transition-colors ${orderKindFilter === 'truck' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
+                className={`px-2 py-1 rounded-md transition-colors ${orderKindFilter === 'truck' ? 'bg-[#0C447C] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'}`}
               >
-                รถมารับของ ({formatCompactBillTrip(orderKindCounts.truck)})
+                รถรับของ ({formatCompactBillTrip(orderKindCounts.truck)})
               </button>
               <button
                 type="button"
                 onClick={() => setOrderKindFilter('ticket')}
                 title={`${orderKindCounts.ticket.bills} บิล / ${orderKindCounts.ticket.trips} ทริป`}
-                className={`px-2.5 py-1 rounded-lg transition-colors ${
+                className={`px-2 py-1 rounded-md transition-colors ${
                   orderKindFilter === 'ticket'
                     ? 'bg-purple-700 text-white shadow-xs'
                     : orderKindCounts.ticket.bills > 0
@@ -768,8 +744,77 @@ export function PaperTrailPage() {
               </button>
             </div>
           )}
+
+          <select
+            aria-label="กรองสถานะวันนัดรับ"
+            value={pickupDateFilter}
+            onChange={e => {
+              const v = e.target.value as 'all' | 'scheduled' | 'unscheduled';
+              setPickupDateFilter(v);
+              if (v === 'unscheduled') {
+                setPickupFrom('');
+                setPickupTo('');
+              }
+            }}
+            className={`h-7 rounded-lg border px-2 font-semibold focus:outline-none focus:ring-1 focus:ring-[#0C447C] ${
+              pickupDateFilter === 'unscheduled'
+                ? 'border-amber-300 bg-amber-50 text-amber-800'
+                : pickupDateFilter === 'scheduled'
+                  ? 'border-blue-300 bg-blue-50 text-[#0C447C]'
+                  : 'border-gray-200 bg-gray-50 text-gray-700'
+            }`}
+          >
+            <option value="all">นัดรับ: ทั้งหมด ({formatCompactBillTrip(pickupDateCounts.all)})</option>
+            <option value="scheduled">นัดรับ: กำหนดแล้ว ({formatCompactBillTrip(pickupDateCounts.scheduled)})</option>
+            <option value="unscheduled">นัดรับ: ยังไม่กำหนด ({formatCompactBillTrip(pickupDateCounts.unscheduled)})</option>
+          </select>
+
+          <select
+            aria-label="กรองทะเบียนรถ"
+            value={plateFilter}
+            onChange={e => setPlateFilter(e.target.value as 'all' | 'assigned' | 'unassigned')}
+            className={`h-7 rounded-lg border px-2 font-semibold focus:outline-none focus:ring-1 focus:ring-[#0C447C] ${
+              plateFilter === 'unassigned'
+                ? 'border-amber-300 bg-amber-50 text-amber-800'
+                : plateFilter === 'assigned'
+                  ? 'border-blue-300 bg-blue-50 text-[#0C447C]'
+                  : 'border-gray-200 bg-gray-50 text-gray-700'
+            }`}
+          >
+            <option value="all">รถ: ทั้งหมด ({formatCompactBillTrip(plateCounts.all)})</option>
+            <option value="assigned">รถ: ระบุทะเบียน ({formatCompactBillTrip(plateCounts.assigned)})</option>
+            <option value="unassigned">รถ: ไม่ระบุทะเบียน ({formatCompactBillTrip(plateCounts.unassigned)})</option>
+          </select>
+
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setShowDateFilterBar(v => !v)}
+              className={`h-7 px-2 rounded-lg border font-semibold inline-flex items-center gap-1 transition-colors ${
+                pickupFrom || pickupTo || showDateFilterBar
+                  ? 'border-[#0C447C]/40 bg-blue-50 text-[#0C447C]'
+                  : 'border-gray-200 bg-gray-50 text-gray-700 hover:bg-gray-100'
+              }`}
+            >
+              <SlidersHorizontal size={12} />
+              {pickupFrom || pickupTo
+                ? `ช่วงนัดรับ: ${pickupFrom ? formatThaiShortDateTime(pickupFrom) : '...'}–${pickupTo ? formatThaiShortDateTime(pickupTo) : '...'}`
+                : 'ช่วงวันนัดรับ'}
+            </button>
+            {(pickupFrom || pickupTo) && (
+              <button
+                type="button"
+                onClick={() => setQuickPickupRange(null)}
+                title="ล้างช่วงวันนัดรับ"
+                className="h-7 px-1.5 rounded-lg border border-red-200 bg-red-50 text-red-600 hover:bg-red-100 font-bold"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+
           {viewMode === 'pickup-queue' && (
-            <label className="ml-auto inline-flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
+            <label className="inline-flex items-center gap-1.5 text-gray-600 cursor-pointer px-1.5">
               <input
                 type="checkbox"
                 checked={includeDraftsInQueue}
@@ -779,7 +824,69 @@ export function PaperTrailPage() {
               รวมบิลร่าง
             </label>
           )}
+
+          {totalHoldTrips > 0 && (
+            <span className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600 text-white font-bold text-[11px] shadow-xs animate-pulse">
+              <AlertTriangle size={12} /> ON-HOLD {totalHoldTrips.toLocaleString('th-TH')} ทริป
+            </span>
+          )}
         </div>
+
+        {showDateFilterBar && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-100 text-xs">
+            <span className="font-semibold text-gray-600 flex items-center gap-1">
+              <Clock size={12} className="text-[#0C447C]" /> วันนัดรับ:
+            </span>
+            <div className="w-34">
+              <ThaiDatePicker
+                value={pickupFrom}
+                onChange={v => {
+                  setPickupFrom(v);
+                  if (v && pickupDateFilter === 'unscheduled') setPickupDateFilter('all');
+                }}
+                ariaLabel="จากวันนัดรับ"
+                placeholder="จากวันที่"
+                className="w-full rounded-lg border border-gray-200 bg-gray-50 px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-[#0C447C]"
+              />
+            </div>
+            <span className="text-gray-400">ถึง</span>
+            <div className="w-34">
+              <ThaiDatePicker
+                value={pickupTo}
+                onChange={v => {
+                  setPickupTo(v);
+                  if (v && pickupDateFilter === 'unscheduled') setPickupDateFilter('all');
+                }}
+                ariaLabel="ถึงวันนัดรับ"
+                placeholder="ถึงวันที่"
+                className="w-full rounded-lg border border-gray-200 bg-gray-50 px-2 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-[#0C447C]"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setQuickPickupRange(0)}
+              className="rounded-lg border border-gray-200 bg-gray-50 px-2 py-1 font-medium text-gray-700 hover:bg-blue-50 hover:text-[#0C447C]"
+            >
+              วันนี้
+            </button>
+            <button
+              type="button"
+              onClick={() => setQuickPickupRange(7)}
+              className="rounded-lg border border-gray-200 bg-gray-50 px-2 py-1 font-medium text-gray-700 hover:bg-blue-50 hover:text-[#0C447C]"
+            >
+              7 วันข้างหน้า
+            </button>
+            {(pickupFrom || pickupTo) && (
+              <button
+                type="button"
+                onClick={() => setQuickPickupRange(null)}
+                className="rounded-lg border border-red-200 bg-red-50 px-2 py-1 font-medium text-red-600 hover:bg-red-100"
+              >
+                ล้างวันที่
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {viewMode === 'pickup-queue' ? (
@@ -826,8 +933,12 @@ export function PaperTrailPage() {
                     const next = STATUS_NEXT[card.status];
                     const canAdvance = next && (card.status === 'DRAFT' ? canAct('so.confirm') : Boolean(role && next.roles.includes(role)));
                     const direct103 = isDirectEditable103(card);
+                    const cardUpdateIso = card.statusUpdatedAt || card.updatedAt || card.createdAt || card.docuDate || null;
                     return (
-                      <tr key={String(card.id)} className="hover:bg-gray-50/70">
+                      <tr
+                        key={String(card.id)}
+                        className={card.isOnHold ? 'bg-red-50/80 hover:bg-red-50 border-l-4 border-l-red-600' : 'hover:bg-gray-50/70'}
+                      >
                         <td className="px-3 py-2.5 whitespace-nowrap">
                           <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${dueClass}`}>
                             <Clock size={11} />
@@ -835,11 +946,26 @@ export function PaperTrailPage() {
                           </span>
                         </td>
                         <td className="px-3 py-2.5 whitespace-nowrap">
-                          <div className="font-mono font-bold text-gray-800">{card.wfRef}</div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-bold text-gray-800">{card.wfRef}</span>
+                            {card.isOnHold && (
+                              <span
+                                title={card.holdReason || 'ระงับการรับ/โหลดสินค้า'}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold"
+                              >
+                                <AlertTriangle size={10} /> ON-HOLD
+                              </span>
+                            )}
+                          </div>
                           <div className="flex items-center gap-1.5 mt-0.5 text-[10px] text-gray-500">
                             {card.tripCode && <span className="font-mono text-[#0C447C]">{card.tripCode}</span>}
                             <DocStageChip stage={card.docStage} />
                           </div>
+                          {card.isOnHold && card.holdReason && (
+                            <div className="text-[10px] font-semibold text-red-700 mt-0.5 max-w-[240px] truncate" title={card.holdReason}>
+                              {card.holdReason}
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2.5 whitespace-nowrap font-mono text-gray-700">
                           {card.truckPlate || 'ยังไม่ระบุรถ'}
@@ -854,9 +980,16 @@ export function PaperTrailPage() {
                           {formatQty(card.qtyTon || 0, 2)}
                         </td>
                         <td className="px-3 py-2.5 text-center whitespace-nowrap">
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full" style={{ color: sm.color, background: sm.bg }}>
-                            {sm.label}
-                          </span>
+                          <div>
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full" style={{ color: sm.color, background: sm.bg }}>
+                              {sm.label}
+                            </span>
+                          </div>
+                          {cardUpdateIso && (
+                            <div className="text-[10px] text-gray-500 mt-0.5 tabular-nums" title={`อัปเดตล่าสุด ${formatThaiDate(cardUpdateIso, true)}`}>
+                              อัปเดต {formatThaiShortDateTime(cardUpdateIso)}
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2.5 whitespace-nowrap">
                           <div className="flex flex-wrap items-center justify-end gap-1">
@@ -957,6 +1090,12 @@ export function PaperTrailPage() {
               hasPickupDate: boolean;
               hasPreSling: boolean;
               hasLoadInOrder: boolean;
+              isOnHold: boolean;
+              holdReasons: string[];
+              latestHoldAtMs: number;
+              latestHoldAtIso: string | null;
+              latestUpdatedAtMs: number;
+              latestUpdatedAtIso: string | null;
               cust: string;
               custCount: number;
               truck: string;
@@ -977,6 +1116,12 @@ export function PaperTrailPage() {
                   hasPickupDate,
                   hasPreSling: false,
                   hasLoadInOrder: false,
+                  isOnHold: false,
+                  holdReasons: [],
+                  latestHoldAtMs: 0,
+                  latestHoldAtIso: null,
+                  latestUpdatedAtMs: 0,
+                  latestUpdatedAtIso: null,
                   cust: '',
                   custCount: 0,
                   truck,
@@ -998,6 +1143,24 @@ export function PaperTrailPage() {
               }
               const cardTs = card.createdAt ? new Date(card.createdAt).getTime() : 0;
               if (cardTs > g.latestCreatedAt) g.latestCreatedAt = cardTs;
+              const updatedIso = card.statusUpdatedAt || card.updatedAt || card.createdAt || card.docuDate || null;
+              const updatedMs = parseTimestampMs(updatedIso);
+              if (updatedIso && (!g.latestUpdatedAtIso || updatedMs > g.latestUpdatedAtMs)) {
+                g.latestUpdatedAtMs = updatedMs;
+                g.latestUpdatedAtIso = updatedIso;
+              }
+              if (card.isOnHold) {
+                g.isOnHold = true;
+                const rsn = card.holdReason?.trim();
+                if (rsn && !g.holdReasons.includes(rsn)) {
+                  g.holdReasons.push(rsn);
+                }
+                const holdMs = parseTimestampMs(card.holdRequestedAt);
+                if (card.holdRequestedAt && (!g.latestHoldAtIso || holdMs > g.latestHoldAtMs)) {
+                  g.latestHoldAtMs = holdMs;
+                  g.latestHoldAtIso = card.holdRequestedAt;
+                }
+              }
               if (card.pSling) g.hasPreSling = true;
               if (card.loadInOrder) g.hasLoadInOrder = true;
               g.cards.push(card);
@@ -1009,7 +1172,12 @@ export function PaperTrailPage() {
             }
 
             for (const g of map.values()) {
-              g.cards.sort((a, b) => Number(isControlTicketPurchase(a)) - Number(isControlTicketPurchase(b)));
+              g.cards.sort((a, b) => {
+                const ha = Number(Boolean(a.isOnHold));
+                const hb = Number(Boolean(b.isOnHold));
+                if (ha !== hb) return hb - ha;
+                return Number(isControlTicketPurchase(a)) - Number(isControlTicketPurchase(b));
+              });
               g.isTicketOnly = g.cards.length > 0 && g.cards.every(isControlTicketPurchase);
               const names = Array.from(new Set(g.cards.map(c => c.custName || 'ไม่ระบุลูกค้า')));
               g.custCount = names.length;
@@ -1022,6 +1190,10 @@ export function PaperTrailPage() {
             };
 
             const groups = Array.from(map.values()).sort((a, b) => {
+              if (a.isOnHold !== b.isOnHold) return a.isOnHold ? -1 : 1;
+              if (a.isOnHold && b.isOnHold && a.latestHoldAtMs !== b.latestHoldAtMs) {
+                return b.latestHoldAtMs - a.latestHoldAtMs;
+              }
               const ra = completenessRank(a);
               const rb = completenessRank(b);
               if (ra !== rb) return ra - rb;
@@ -1030,14 +1202,22 @@ export function PaperTrailPage() {
               }
               return b.latestCreatedAt - a.latestCreatedAt;
             });
+            const holdGroupCount = groups.filter(g => g.isOnHold).length;
 
             return (
               <div key={stage} className="w-[300px] shrink-0 flex flex-col rounded-xl sm:rounded-2xl border border-gray-200 bg-white/60 overflow-hidden">
                 <div className="px-3 py-2.5 border-b border-gray-100 flex items-center justify-between gap-2" style={{ background: m.bg }}>
                   <span className="text-sm font-bold" style={{ color: m.color }}>{m.label}</span>
-                  <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-white/70 whitespace-nowrap shrink-0 tabular-nums" style={{ color: m.color }}>
-                    {cards.length > 0 ? `${cards.length.toLocaleString('th-TH')} บิล / ${groups.length.toLocaleString('th-TH')} ทริป` : '0'}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {holdGroupCount > 0 && (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-red-600 text-white whitespace-nowrap tabular-nums">
+                        HOLD {holdGroupCount.toLocaleString('th-TH')}
+                      </span>
+                    )}
+                    <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-white/70 whitespace-nowrap shrink-0 tabular-nums" style={{ color: m.color }}>
+                      {cards.length > 0 ? `${cards.length.toLocaleString('th-TH')} บิล / ${groups.length.toLocaleString('th-TH')} ทริป` : '0'}
+                    </span>
+                  </div>
                 </div>
                 <div className="flex-1 overflow-y-auto p-2 space-y-3">
                   {groups.map((g, idx) => {
@@ -1087,9 +1267,31 @@ export function PaperTrailPage() {
                         }
                       }}
                       title="คลิกเพื่อเปิดดู / จัดการ Sale Trip"
-                      className="rounded-xl border border-gray-200 shadow-sm overflow-hidden cursor-pointer hover:border-[#0C447C] hover:shadow-md transition-all"
-                      style={{ background: '#F9F9FB' }}
+                      className={g.isOnHold
+                        ? 'rounded-xl border-2 border-red-500 ring-2 ring-red-200/80 shadow-md overflow-hidden cursor-pointer hover:border-red-600 hover:shadow-lg transition-all'
+                        : 'rounded-xl border border-gray-200 shadow-sm overflow-hidden cursor-pointer hover:border-[#0C447C] hover:shadow-md transition-all'}
+                      style={{ background: g.isOnHold ? '#FFF8F8' : '#F9F9FB' }}
                     >
+                      {g.isOnHold && (
+                        <>
+                          <div className="px-3 py-1.5 bg-red-600 text-white flex items-center justify-between gap-2 text-[11px] font-bold">
+                            <span className="inline-flex items-center gap-1 min-w-0 truncate">
+                              <AlertTriangle size={13} className="shrink-0 animate-pulse" />
+                              ON-HOLD · ระงับการรับ/โหลดสินค้า
+                            </span>
+                            {g.latestHoldAtIso && (
+                              <span className="shrink-0 text-[10px] font-semibold bg-red-700/80 px-1.5 py-0.5 rounded tabular-nums">
+                                {formatThaiShortDateTime(g.latestHoldAtIso)}
+                              </span>
+                            )}
+                          </div>
+                          {g.holdReasons.length > 0 && (
+                            <div className="px-3 py-1 bg-red-50 border-b border-red-200 text-[10px] font-semibold text-red-800 break-words">
+                              เหตุผล: {g.holdReasons.join(' / ')}
+                            </div>
+                          )}
+                        </>
+                      )}
                       <div className="px-3 py-2 border-b border-gray-100 bg-white flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 flex-wrap">
                           {g.isTicketOnly ? (
@@ -1121,7 +1323,7 @@ export function PaperTrailPage() {
                         )}
                       </div>
                       <div className="px-3 py-2 bg-white flex items-start gap-2">
-                        <div className={`${g.isTicketOnly ? 'bg-purple-600' : 'bg-[#1F2937]'} text-white p-1.5 rounded-lg shrink-0 flex items-center justify-center shadow-sm`}>
+                        <div className={`${g.isOnHold ? 'bg-red-600' : g.isTicketOnly ? 'bg-purple-600' : 'bg-[#1F2937]'} text-white p-1.5 rounded-lg shrink-0 flex items-center justify-center shadow-sm`}>
                           {g.isTicketOnly ? <FileText size={14} /> : <Truck size={14} />}
                         </div>
                         <div className="min-w-0 flex-1">
@@ -1134,8 +1336,18 @@ export function PaperTrailPage() {
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] text-gray-500 mt-0.5">
-                            {g.cards.length.toLocaleString('th-TH')} บิล{g.custCount > 1 ? ` · ${g.custCount} ลูกค้า` : ''}
+                          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] text-gray-500 mt-0.5">
+                            <span>
+                              {g.cards.length.toLocaleString('th-TH')} บิล{g.custCount > 1 ? ` · ${g.custCount} ลูกค้า` : ''}
+                            </span>
+                            {g.latestUpdatedAtIso && (
+                              <span
+                                className="inline-flex items-center gap-0.5 text-gray-500 font-medium tabular-nums"
+                                title={`อัปเดตล่าสุด ${formatThaiDate(g.latestUpdatedAtIso, true)}`}
+                              >
+                                <Clock size={9} /> อัปเดต {formatThaiShortDateTime(g.latestUpdatedAtIso)}
+                              </span>
+                            )}
                           </div>
                           {(g.hasPreSling || g.hasLoadInOrder) && (
                             <div className="flex flex-wrap items-center gap-1.5 mt-1">
@@ -1162,13 +1374,22 @@ export function PaperTrailPage() {
                               key={card.id}
                               data-testid={`paper-card-${card.id}`}
                               className={`rounded-lg p-2.5 shadow-sm relative overflow-hidden group border ${
-                                isTicket ? 'bg-purple-50/30 border-purple-200' : 'bg-white border-gray-100'
+                                card.isOnHold
+                                  ? 'bg-red-50/60 border-red-300'
+                                  : isTicket
+                                    ? 'bg-purple-50/30 border-purple-200'
+                                    : 'bg-white border-gray-100'
                               }`}
                             >
-                              <div className="absolute top-0 left-0 w-1 h-full" style={{ background: isTicket ? '#9333EA' : m.color }} />
+                              <div className="absolute top-0 left-0 w-1 h-full" style={{ background: card.isOnHold ? '#DC2626' : isTicket ? '#9333EA' : m.color }} />
                               <div className="flex items-center justify-between mb-1 pl-1">
-                                <div className="flex items-center gap-1.5 min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                                   <span className="font-mono text-[11px] font-bold text-gray-800">{card.wfRef}</span>
+                                  {card.isOnHold && (
+                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-red-600 text-white">
+                                      ON-HOLD
+                                    </span>
+                                  )}
                                   {isTicket && (
                                     <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 border border-purple-200">
                                       ตั๋วคุม
@@ -1318,8 +1539,8 @@ export function PaperTrailPage() {
                             className="w-full h-8 px-3 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold disabled:opacity-50 flex items-center justify-center gap-1.5 shadow-sm transition-colors"
                           >
                             {ticketIssuableCards.length > 1
-                              ? `ออกใบสั่งขาย (104) / ตั๋วปุ๋ย (${ticketIssuableCards.length} บิล)`
-                              : 'ออกใบสั่งขาย (104) / ตั๋วปุ๋ย'}
+                              ? `ออกใบสั่งขาย / ตั๋วปุ๋ย (${ticketIssuableCards.length} บิล)`
+                              : 'ออกใบสั่งขาย / ตั๋วปุ๋ย'}
                             <ArrowRight size={13} />
                           </button>
                         </div>

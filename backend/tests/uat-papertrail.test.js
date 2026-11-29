@@ -18,7 +18,44 @@ const copies = [];
 let multiRoleFixture = false;
 let copiesBeforeWindow = false;
 let boardStageFixture = false;
+let boardHoldTimestampFixture = false;
 const db = h.installDbStub(({ text, inputs }) => {
+  if (boardHoldTimestampFixture && /WITH Orders AS/.test(text)) return [
+    {
+      Id: '601', WfRef: 'I69-0601', ImportedDocuNo: 'I69-0601', DocuType: 104,
+      BookingSoid: 5001, TripId: 77, Status: 'PICKING', TotalQtyTon: 15,
+      CreatedAt: '2026-11-28T01:00:00.000Z', UpdatedAt: '2026-11-28T02:00:00.000Z',
+      TripUpdatedAt: '2026-11-28T03:00:00.000Z', DocuDate: '2026-11-28',
+    },
+    {
+      Id: '602', WfRef: 'I69-0602', ImportedDocuNo: 'I69-0602', DocuType: 103,
+      BookingSoid: 602, TripId: 88, Status: 'CONFIRMED', TotalQtyTon: 10,
+      CreatedAt: '2026-11-29T00:00:00.000Z', UpdatedAt: null,
+      TripUpdatedAt: null, DocuDate: '2026-11-29',
+    },
+  ];
+  if (boardHoldTimestampFixture && /FROM dbo\.SOHD h WITH \(NOLOCK\)/.test(text)) return [
+    { SOID: 601, DocuNo: 'I69-0601', DocuType: 104, DocuStatus: 'N', AppvFlag: 'Y', HasApproval: 1 },
+    { SOID: 602, DocuNo: 'I69-0602', DocuType: 103, DocuStatus: 'N', AppvFlag: 'W', HasApproval: 0 },
+  ];
+  if (boardHoldTimestampFixture && /FROM Requested r/.test(text)) return [
+    {
+      RequestedSOID: 601, RequestedDocuType: 104, BookingSOID: 5001, BookingPlate: '70-1234',
+      WeighId: 991, WghdStatus: 2, WghdPlate: '70-1234', MoveBill: '1234567',
+      // 2026-11-29 14:30 Bangkok wall clock (= 07:30Z) — newer than 06:00Z hold only? Let's test holdRequestedAt = 08:15Z winning!
+      WghdLastAt: '2026-11-29 14:30:00',
+    },
+  ];
+  if (boardHoldTimestampFixture && /FROM dbo\.SMAudit a WITH \(NOLOCK\)/.test(text)) return [
+    { DocuNo: 'I69-0602', LastAuditAt: '2026-11-29 08:55:08' },
+  ];
+  if (boardHoldTimestampFixture && /FROM wf\.EditRequest er WITH \(NOLOCK\)/.test(text)) return [
+    {
+      Id: 9001, SOID: '5001', TripId: 77, RequestType: 'EDIT',
+      ReasonCode: 'QTY', ReasonText: 'ปรับจำนวน', ReasonDetail: 'ลดยอดเหลือ 12 ตัน',
+      RequestedAt: '2026-11-29T08:15:00.000Z', RequestedByName: 'Tester',
+    },
+  ];
   if (boardStageFixture && /WITH Orders AS/.test(text)) return [
     {Id:'501',WfRef:'QA-501',ImportedDocuNo:'QA-501',Status:'PENDING_APPROVAL',CreatedAt:'2026-06-01',TotalQtyTon:1},
     {Id:'502',WfRef:'DRAFT-QA',ImportedDocuNo:null,Status:'DRAFT',CreatedAt:'2026-06-01',TotalQtyTon:1},
@@ -204,4 +241,29 @@ test('board classifies WGHD Status=3 in SQL before RN<=100 and validates docDate
   assert.equal(boardQ.inputs.docDateFrom, '2026-10-30');
   assert.match(boardQ.text, /ISNULL\(ws\.IsOut, 0\) = 1[\s\S]*FROM dbo\.WGHD w WITH \(NOLOCK\)[\s\S]*w\.Status = '3'/);
   assert.match(boardQ.text, /hd\.DocuDate >= @docDateFrom/);
+});
+
+test('board attaches On-Hold state from pending EditRequest and computes latest statusUpdatedAt', async () => {
+  boardHoldTimestampFixture = true;
+  try {
+    const res = await app.call('GET', '/api/papertrail/board?fresh=1', { user: { sub: 12, role: 'ACCOUNTING' } });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const heldCard = (res.body.board.LOADED || []).find(c => String(c.id) === '601');
+    assert.ok(heldCard, 'WGHD Status=2 reconciles card 601 into LOADED');
+    assert.equal(heldCard.isOnHold, true);
+    assert.equal(heldCard.holdCount, 1);
+    assert.equal(heldCard.holdRequestType, 'EDIT');
+    assert.match(heldCard.holdReason, /ปรับจำนวน.*ลดยอดเหลือ 12 ตัน/);
+    assert.equal(heldCard.holdRequestedAt, '2026-11-29T08:15:00.000Z');
+    // holdRequestedAt (08:15Z = 15:15 BKK) > wghdLastAt (14:30 BKK = 07:30Z) > TripUpdatedAt (03:00Z)
+    assert.equal(heldCard.statusUpdatedAt, '2026-11-29T08:15:00.000Z');
+
+    const auditTimestampCard = (res.body.board.CONFIRMED || []).find(c => String(c.id) === '602');
+    assert.ok(auditTimestampCard, 'card 602 stays in CONFIRMED');
+    assert.equal(auditTimestampCard.isOnHold, false);
+    // 2026-11-29 08:55:08 Bangkok wall clock from dbo.SMAudit -> 2026-11-29T01:55:08.000Z
+    assert.equal(auditTimestampCard.statusUpdatedAt, '2026-11-29T01:55:08.000Z');
+  } finally {
+    boardHoldTimestampFixture = false;
+  }
 });

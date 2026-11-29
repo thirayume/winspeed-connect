@@ -432,6 +432,10 @@ export type SalesOrder = {
   quotationLockReason?: string | null;
   weighOutWeight?: number;
   weighOutAt?: string | null;
+  wghdStatus?: number | null;
+  wghdStatusText?: string | null;
+  wghdMoveBill?: string | null;
+  wghdLastAt?: string | null;
   isLoaded?: boolean;
   statusTimeline?: StatusTimelineItem[];
   /**
@@ -1144,6 +1148,16 @@ export type PaperCard = {
   wghdStatus?: number | null;
   wghdStatusText?: string | null;
   wghdMoveBill?: string | null;
+  wghdLastAt?: string | null;
+  updatedAt?: string | null;
+  tripUpdatedAt?: string | null;
+  statusUpdatedAt?: string | null;
+  isOnHold?: boolean;
+  holdReason?: string | null;
+  holdRequestedAt?: string | null;
+  holdRequestedBy?: string | null;
+  holdRequestType?: string | null;
+  holdCount?: number;
 };
 
 export type PaperBoard = {

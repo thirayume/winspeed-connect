@@ -90,6 +90,80 @@ function reconcilePaperBoardStatus(card) {
   return reconcileStatusWithWghd(baseStatus, card?.docStage, card?.wghd);
 }
 
+function parsePaperTimestampCandidate(raw, { isBangkokWall = false, dateOnlyHint = false, inferMidnightDateOnly = false } = {}) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return null;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+      const ms = Date.parse(`${s}T00:00:00+07:00`);
+      return Number.isFinite(ms) ? { ms, value: s, hasTime: false, bkkDay: s } : null;
+    }
+    if (isBangkokWall) {
+      const m = s.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)$/);
+      if (m) {
+        const hhmm = m[2].length === 5 ? `${m[2]}:00` : m[2];
+        const ms = Date.parse(`${m[1]}T${hhmm}+07:00`);
+        if (!Number.isFinite(ms)) return null;
+        const hasTime = !/^00:00(?::00)?$/.test(m[2]);
+        return {
+          ms,
+          value: hasTime ? new Date(ms).toISOString() : m[1],
+          hasTime,
+          bkkDay: m[1],
+        };
+      }
+    }
+    const isoMidnight = s.match(/^(\d{4}-\d{2}-\d{2})T00:00:00(?:\.000)?(?:Z|[+-]\d{2}:\d{2})?$/);
+    if (isoMidnight && (dateOnlyHint || inferMidnightDateOnly)) {
+      const ms = Date.parse(`${isoMidnight[1]}T00:00:00+07:00`);
+      return Number.isFinite(ms) ? { ms, value: isoMidnight[1], hasTime: false, bkkDay: isoMidnight[1] } : null;
+    }
+  }
+  const d = raw instanceof Date ? raw : new Date(raw);
+  if (!Number.isFinite(d.getTime())) return null;
+  const isUtcMidnight =
+    d.getUTCHours() === 0 &&
+    d.getUTCMinutes() === 0 &&
+    d.getUTCSeconds() === 0 &&
+    d.getUTCMilliseconds() === 0;
+  if (dateOnlyHint || (inferMidnightDateOnly && isUtcMidnight)) {
+    const ymd = d.toISOString().slice(0, 10);
+    const ms = Date.parse(`${ymd}T00:00:00+07:00`);
+    return Number.isFinite(ms) ? { ms, value: ymd, hasTime: false, bkkDay: ymd } : null;
+  }
+  const bkkDay = new Date(d.getTime() + 7 * 3600000).toISOString().slice(0, 10);
+  return { ms: d.getTime(), value: d.toISOString(), hasTime: true, bkkDay };
+}
+
+function resolveStatusUpdatedAt(card) {
+  const candidates = [
+    parsePaperTimestampCandidate(card?.updatedAt),
+    parsePaperTimestampCandidate(card?.tripUpdatedAt),
+    parsePaperTimestampCandidate(card?.holdRequestedAt),
+    parsePaperTimestampCandidate(card?.verifiedAt),
+    parsePaperTimestampCandidate(card?.wghdLastAt, { isBangkokWall: true }),
+    parsePaperTimestampCandidate(card?.wsAuditAt, { isBangkokWall: true }),
+    parsePaperTimestampCandidate(card?.createdAt, { inferMidnightDateOnly: true }),
+    parsePaperTimestampCandidate(card?.docuDate, { dateOnlyHint: true }),
+  ].filter(Boolean);
+  if (candidates.length === 0) return null;
+  let best = candidates[0];
+  for (let i = 1; i < candidates.length; i++) {
+    const cur = candidates[i];
+    if (cur.bkkDay === best.bkkDay) {
+      if (cur.hasTime && !best.hasTime) {
+        best = cur;
+      } else if (cur.hasTime === best.hasTime && cur.ms > best.ms) {
+        best = cur;
+      }
+    } else if (cur.bkkDay > best.bkkDay) {
+      best = cur;
+    }
+  }
+  return best.value;
+}
+
 // ใบจ่ายของ (ISSUE) 4 สี ตามเอกสารจริง
 const ISSUE_COPIES = [
   { color: 'WHITE',  label: 'ต้นฉบับ (บัญชี)' },
@@ -128,6 +202,7 @@ router.get('/board', async (req, res) => {
     const hasReservedSoid = await hasColumn(wfQuery, 'wf.SalesOrder', 'ReservedSOID');
     const reservedFilterSql = hasReservedSoid ? ' AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)' : '';
     const hasEditReqType = await hasColumn(wfQuery, 'wf.EditRequest', 'RequestType');
+    const hasTripUpdatedAt = await hasColumn(wfQuery, 'wf.SalesTrip', 'UpdatedAt');
     const editReqTypeCol = hasEditReqType ? "ISNULL(er.RequestType, 'EDIT')" : "'EDIT'";
     const r = await wfQuery(`
       WITH Orders AS (
@@ -141,6 +216,7 @@ router.get('/board', async (req, res) => {
           so.ControlTicketNo,
           so.ImportedDocuNo,
           so.CreatedAt,CAST(NULL AS DATETIME) AS DocuDate,
+          ISNULL(so.UpdatedAt, so.CreatedAt) AS UpdatedAt,
           so.DeliveryDate,
           so.SalesUserId,
           CAST('DRAFT' AS VARCHAR(20)) AS SourceType,
@@ -167,6 +243,7 @@ router.get('/board', async (req, res) => {
           w.ControlTicketNo,
           w.ImportedDocuNo,
           w.CreatedAt,w.DocuDate,
+          w.UpdatedAt,
           w.DeliveryDate,
           w.SalesUserId,
           CAST('WINSPEED' AS VARCHAR(20)) AS SourceType,
@@ -188,6 +265,7 @@ router.get('/board', async (req, res) => {
             ext.ControlTicketNo,
             hd.DocuNo AS ImportedDocuNo,
             ISNULL(ext.CreatedAt, hd.DocuDate) AS CreatedAt,hd.DocuDate,
+            ext.UpdatedAt,
             ext.DeliveryDate,
             ext.SalesUserId,
             ext.TripId,
@@ -235,7 +313,9 @@ router.get('/board', async (req, res) => {
       ),
       ActiveSO AS ( SELECT * FROM RankedSO WHERE RN <= 100 )
       SELECT so.Id, so.WfRef, so.CustId, RTRIM(cu.CustCode) AS CustCode, so.CustName, so.Status, so.TruckPlate, so.ControlTicketNo,
-             so.ImportedDocuNo, so.CreatedAt,so.DocuDate, so.DeliveryDate, u.DisplayName AS SalesName,
+             so.ImportedDocuNo, so.CreatedAt,so.DocuDate, so.UpdatedAt,
+             ${hasTripUpdatedAt ? 'st.UpdatedAt' : 'CAST(NULL AS DATETIME)'} AS TripUpdatedAt,
+             so.DeliveryDate, u.DisplayName AS SalesName,
              so.DocuType, so.TripId, st.TripCode, st.PickupDueDate AS TripPickupDueDate, RTRIM(ISNULL(st.TransRegistration, '')) AS TripPlate, so.SoPrefix, so.NoTruckRequired, so.BookingSoid,
              CAST(CASE WHEN ISNULL(so.PSling, 0) = 1 OR ISNULL(st.PreSlingRequired, 0) = 1 THEN 1 ELSE 0 END AS BIT) AS PSling,
              CAST(MAX(CASE WHEN (so.SourceType = 'DRAFT' AND sol.LoadSequence IS NOT NULL) OR (so.SourceType = 'WINSPEED' AND sle.LoadSequence IS NOT NULL) THEN 1 ELSE 0 END) AS BIT) AS LoadInOrder,
@@ -295,7 +375,7 @@ router.get('/board', async (req, res) => {
       LEFT JOIN wf.SalesOrderLineExt sle WITH (NOLOCK)
         ON so.SourceType = 'WINSPEED' AND CONVERT(VARCHAR(50), sle.SOID) = so.Id AND sle.ListNo = dt.ListNo
       GROUP BY so.Id, so.WfRef, so.CustId, cu.CustCode, so.CustName, so.Status, so.TruckPlate, so.ControlTicketNo,
-               so.ImportedDocuNo, so.CreatedAt,so.DocuDate, so.DeliveryDate, u.DisplayName, so.DocuType,
+               so.ImportedDocuNo, so.CreatedAt,so.DocuDate, so.UpdatedAt, ${hasTripUpdatedAt ? 'st.UpdatedAt, ' : ''}so.DeliveryDate, u.DisplayName, so.DocuType,
                so.TripId, st.TripCode, st.PickupDueDate, st.TransRegistration, so.SoPrefix, so.NoTruckRequired, so.BookingSoid, so.PSling, st.PreSlingRequired
       ORDER BY so.CreatedAt DESC
       -- 18 Nov 2026: plan for the actual dates and scope; a cached plan timed out at 30 s, this one runs in 0.3 s
@@ -312,6 +392,8 @@ router.get('/board', async (req, res) => {
         id: row.Id, wfRef: row.WfRef, custId: row.CustId || null, custCode: row.CustCode || null, custName: row.CustName, status: row.Status,
         truckPlate: row.TruckPlate, tripPlate: row.TripPlate || null, controlTicketNo: row.ControlTicketNo,
         importedDocuNo: row.ImportedDocuNo, createdAt: row.CreatedAt,
+        updatedAt: row.UpdatedAt || null,
+        tripUpdatedAt: row.TripUpdatedAt || null,
         deliveryDate: row.DeliveryDate, tripPickupDueDate: row.TripPickupDueDate || null, tripCode: row.TripCode || null,
         salesName: row.SalesName, docuType: row.DocuType,docuDate:row.DocuDate,
         tripId: row.TripId, soPrefix: row.SoPrefix, noTruckRequired: row.NoTruckRequired, bookingSoid: row.BookingSoid || null,
@@ -325,6 +407,12 @@ router.get('/board', async (req, res) => {
         beneficiaryCustName: row.BeneficiaryCustName || null,
         ownerCustCode: row.OwnerCustCode || null,
         approved104EditAction: row.Approved104EditAction || null,
+        isOnHold: false,
+        holdReason: null,
+        holdRequestedAt: null,
+        holdRequestedBy: null,
+        holdRequestType: null,
+        holdCount: 0,
       };
       cards.push(card);
     }
@@ -338,8 +426,91 @@ router.get('/board', async (req, res) => {
     } catch (wghdErr) {
       console.warn('[paper-board] wghd/plate enrichment unavailable:', wghdErr.code || '', wghdErr.message);
     }
+    const auditDocNos = [...new Set(
+      cards.map(c => String(c.importedDocuNo || '').trim()).filter(Boolean)
+    )];
+    if (auditDocNos.length > 0) {
+      try {
+        const auditMap = new Map();
+        const chunkSize = 100;
+        for (let start = 0; start < auditDocNos.length; start += chunkSize) {
+          const chunk = auditDocNos.slice(start, start + chunkSize);
+          const inputs = {
+            globalStartDate: { type: sql.Date, value: dataWindow.businessDate },
+          };
+          const placeholders = chunk.map((docNo, idx) => {
+            inputs[`ad${idx}`] = { type: sql.NVarChar(50), value: docNo };
+            return `@ad${idx}`;
+          }).join(',');
+          const audRes = await wfQuery(`
+            SELECT RTRIM(a.audit_docuno) AS DocuNo,
+                   CONVERT(varchar(19), MAX(a.audit_datetime), 120) AS LastAuditAt
+            FROM dbo.SMAudit a WITH (NOLOCK)
+            WHERE a.audit_datetime >= @globalStartDate
+              AND a.audit_action IN ('I', 'U')
+              AND a.audit_docuno IN (${placeholders})
+            GROUP BY RTRIM(a.audit_docuno)
+          `, inputs);
+          for (const ar of audRes.recordset || []) {
+            const dn = String(ar.DocuNo || '').trim();
+            if (dn && ar.LastAuditAt) auditMap.set(dn, String(ar.LastAuditAt).trim());
+          }
+        }
+        for (const card of cards) {
+          const dn = String(card.importedDocuNo || '').trim();
+          if (dn && auditMap.has(dn)) {
+            card.wsAuditAt = auditMap.get(dn);
+          }
+        }
+      } catch (auditErr) {
+        console.warn('[paper-board] smaudit timestamp lookup unavailable:', auditErr.code || '', auditErr.message);
+      }
+    }
+    if (cards.length > 0) {
+      try {
+        const holdRows = (await wfQuery(`
+          SELECT er.Id, er.SOID, er.TripId, ${editReqTypeCol} AS RequestType,
+                 er.ReasonCode, er.ReasonDetail, er.RequestedAt,
+                 rs.ReasonText, u.DisplayName AS RequestedByName
+          FROM wf.EditRequest er WITH (NOLOCK)
+          LEFT JOIN wf.EditReason rs WITH (NOLOCK) ON rs.ReasonCode = er.ReasonCode
+          LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = er.RequestedBy
+          WHERE er.Status = 'PENDING'
+            AND ISNULL(er.HoldTruck, 0) = 1
+            AND er.RequestedAt >= @globalStartUtc
+          ORDER BY er.RequestedAt DESC, er.Id DESC
+        `, {
+          globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
+        })).recordset || [];
+        if (holdRows.length > 0) {
+          for (const card of cards) {
+            const matched = holdRows.filter(hr =>
+              (hr.SOID != null && String(hr.SOID) === String(card.id)) ||
+              (card.bookingSoid != null && hr.SOID != null && String(hr.SOID) === String(card.bookingSoid)) ||
+              (card.tripId != null && hr.TripId != null && Number(hr.TripId) === Number(card.tripId))
+            );
+            if (matched.length > 0) {
+              const latest = matched[0];
+              const reasonLabel = [latest.ReasonText || latest.ReasonCode, latest.ReasonDetail]
+                .map(v => (v == null ? '' : String(v).trim()))
+                .filter(Boolean)
+                .join(' — ');
+              card.isOnHold = true;
+              card.holdCount = matched.length;
+              card.holdRequestType = latest.RequestType || 'EDIT';
+              card.holdReason = reasonLabel || 'แจ้งระงับรถ (On-Hold)';
+              card.holdRequestedAt = latest.RequestedAt || null;
+              card.holdRequestedBy = latest.RequestedByName || null;
+            }
+          }
+        }
+      } catch (holdErr) {
+        console.warn('[paper-board] hold status lookup unavailable:', holdErr.code || '', holdErr.message);
+      }
+    }
     for (const card of cards) {
       card.status = reconcilePaperBoardStatus(card);
+      card.statusUpdatedAt = resolveStatusUpdatedAt(card);
     }
     const board = {};
     for (const st of STAGES) board[st] = [];

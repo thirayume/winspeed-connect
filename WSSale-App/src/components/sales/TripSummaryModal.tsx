@@ -889,7 +889,12 @@ export function TripSummaryModal({
   // a bill unlocked for an edit reads DRAFT while the rest of its confirmed trip stays as it was
   const hasRelockableBill = !allDraft && trip.orders.some(o => o.status === 'DRAFT');
   const pickingCandidates = trip.orders.filter(
-    o => o.id && !isControlTicketOrder(o) && ['CONFIRMED', 'PENDING_APPROVAL'].includes(o.status),
+    o =>
+      o.id &&
+      !isControlTicketOrder(o) &&
+      ['CONFIRMED', 'PENDING_APPROVAL'].includes(o.status) &&
+      Number(o.wghdStatus || 0) < 2 &&
+      !(o.weighingLink && ((o.weighingLink.weighedInCount || 0) > 0 || (o.weighingLink.weighedOutCount || 0) > 0)),
   );
   const loadingCandidates = trip.orders.filter(
     o => o.id && !isControlTicketOrder(o) && o.status === 'PICKING',
@@ -1798,6 +1803,20 @@ export function TripSummaryModal({
                             </div>
                             {/* which WinSpeed document this bill has reached: 103, 104 and tickets, 116, 107 */}
                             <DocStageChip stage={order.docStage} className="items-end" />
+                            {order.wghdStatus != null && (
+                              <span
+                                className={`inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                                  order.wghdStatus === 3
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : order.wghdStatus === 2
+                                      ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                                }`}
+                              >
+                                ตาชั่ง: {order.wghdStatus === 2 ? 'ชั่งเข้าแล้ว · กำลังโหลด' : (order.wghdStatusText || 'กำลังชั่ง')}
+                                {order.wghdMoveBill ? ` · เที่ยว ${order.wghdMoveBill}` : ''}
+                              </span>
+                            )}
                             {(order as any).requiresPriceApproval && (
                               <div>
                                 {(order as any).priceApprovalStatus === 'APPROVED' ? (

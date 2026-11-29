@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
+import { ShieldCheck } from 'lucide-react';
 import { req } from '../../services/api';
 import { useCan, useFeature } from '../../utils/capabilities';
 import { deliveryError } from '../sales/NativeDeliveryButton';
@@ -7,13 +8,13 @@ import {NativeCreditSummary} from '../sales/NativeCreditSummary';
 import type {CustomerCreditStatus} from '../../types';
 
 type Row={soid:number;requestId:string;fingerprint:string;docuNo:string;aiNo:string;amount:string};
-export function NativeCreditRequests({onApproved}:{onApproved:()=>void}) {
+export function NativeCreditRequests({onApproved,asMenuItem=false,onOpen}:{onApproved:()=>void;asMenuItem?:boolean;onOpen?:()=>void}) {
  const can=useCan();const [open,setOpen]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const operational=useFeature()('native-documents-v3');
  const [rows,setRows]=useState<Row[]>([]),[selected,setSelected]=useState<Row|null>(null),[reason,setReason]=useState('');
  const [credit,setCredit]=useState<CustomerCreditStatus|null>(null);
  if(!can('credit.approve-native'))return null;
- async function load(){setOpen(true);setBusy(true);setError('');try{setRows(await req<Row[]>(operational?'/native-documents/credit-requests':'/so/native-delivery/requests'));}catch(e){setError(deliveryError(e));}finally{setBusy(false);}}
+ async function load(){onOpen?.();setOpen(true);setBusy(true);setError('');try{setRows(await req<Row[]>(operational?'/native-documents/credit-requests':'/so/native-delivery/requests'));}catch(e){setError(deliveryError(e));}finally{setBusy(false);}}
  async function approve(){if(!selected||busy||reason.trim().length<5)return;setBusy(true);setError('');
   try{await req(operational?`/native-documents/104/${selected.soid}/approve`:`/so/${selected.soid}/native-delivery/requests/${selected.requestId}/approve`,{method:'POST',body:JSON.stringify({requestId:selected.requestId,fingerprint:selected.fingerprint,reason:reason.trim()})});
    setSelected(null);setReason('');await load();onApproved();
@@ -25,7 +26,17 @@ export function NativeCreditRequests({onApproved}:{onApproved:()=>void}) {
   catch(e){setError(deliveryError(e));}finally{setBusy(false);}
  }
  return <>
-  <button disabled={busy} onClick={load} className="whitespace-nowrap rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900">อนุมัติเกินวงเงิน ใบสั่งขาย (104)</button>
+  <button
+   type="button"
+   disabled={busy}
+   onClick={load}
+   className={asMenuItem
+    ? 'w-full text-left px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-50 flex items-center gap-2 rounded-lg disabled:opacity-50'
+    : 'whitespace-nowrap rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900'}
+  >
+   {asMenuItem && <ShieldCheck size={14} className="shrink-0 text-amber-700" />}
+   อนุมัติเกินวงเงินใบสั่งขาย
+  </button>
   {open&&createPortal(<div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label="Account อนุมัติเกินวงเงิน ใบสั่งขาย (104)">
    <div className="max-h-[85vh] w-full max-w-xl overflow-y-auto rounded-xl bg-white p-6 shadow-xl">
     <h2 className="text-lg font-bold text-[#0C447C]">Account อนุมัติเกินวงเงิน ใบสั่งขาย (104)</h2>

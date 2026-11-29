@@ -118,7 +118,8 @@ async function enrichNativeOrdersWithBookingPlateAndWghd(
       SELECT l.RequestedSOID, l.RequestedDocuType, l.BookingSOID, l.BookingPlate,
              h.Id AS WeighId, h.Status AS WghdStatus,
              RTRIM(ISNULL(h.CarNo, '')) AS WghdPlate,
-             RTRIM(ISNULL(h.MoveBill, '')) AS MoveBill
+             RTRIM(ISNULL(h.MoveBill, '')) AS MoveBill,
+             CONVERT(varchar(19), COALESCE(h.DateOut, h.DateIn, h.DateReg), 120) AS WghdLastAt
       FROM BookingLinks l
       LEFT JOIN dbo.WGHD h WITH (NOLOCK)
         ON h.WGType = 'SO'
@@ -190,6 +191,7 @@ async function enrichNativeOrdersWithBookingPlateAndWghd(
         statusText: resolvedStatus ? (WGHD_STATUS_TEXT[resolvedStatus] || null) : null,
         moveBill: latest?.MoveBill ? String(latest.MoveBill).trim() : null,
         actualPlate,
+        lastAt: latest?.WghdLastAt ? String(latest.WghdLastAt).trim() : null,
       };
     }
 
@@ -213,6 +215,7 @@ async function enrichNativeOrdersWithBookingPlateAndWghd(
       order.wghdStatusText = wghdSummary.statusText;
       order.wghdMoveBill = wghdSummary.moveBill;
       order.wghdActualPlate = wghdSummary.actualPlate;
+      order.wghdLastAt = wghdSummary.lastAt;
     }
   }
 

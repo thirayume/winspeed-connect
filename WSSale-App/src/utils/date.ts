@@ -112,6 +112,35 @@ export function formatThaiDateTime(dateStr: string | Date | undefined | null): s
   return formatThaiDate(dateStr, true);
 }
 
+/**
+ * Formats a timestamp as Thai Buddhist short date + 24h time: dd/MM/yy [HH:mm].
+ * Date-only inputs omit time and display dd/MM/yy (e.g., 29/11/69).
+ */
+export function formatThaiShortDateTime(dateStr: string | Date | undefined | null): string {
+  if (!dateStr) return '-';
+  const p = extractBangkokParts(dateStr);
+  if (!p) return '-';
+
+  const day = String(p.day).padStart(2, '0');
+  const month = String(p.month).padStart(2, '0');
+  const beYear = p.year >= 2400 ? p.year : p.year + 543;
+  const yy = String(beYear % 100).padStart(2, '0');
+
+  let isDateOnly = false;
+  if (typeof dateStr === 'string') {
+    const trimmed = dateStr.trim();
+    isDateOnly =
+      /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ||
+      /^\d{4}-\d{2}-\d{2}T00:00:00(?:\.000)?(?:Z|[+-]\d{2}:\d{2})?$/.test(trimmed) ||
+      /^\d{4}-\d{2}-\d{2}[ T]00:00(?::00(?:\.\d+)?)?$/.test(trimmed);
+  }
+  if (isDateOnly) return `${day}/${month}/${yy}`;
+
+  const hours = String(p.hours).padStart(2, '0');
+  const mins = String(p.minutes).padStart(2, '0');
+  return `${day}/${month}/${yy} ${hours}:${mins}`;
+}
+
 export function formatThaiTime24h(dateStr: string | Date | undefined | null): string {
   const p = extractBangkokParts(dateStr);
   if (!p) return '-';

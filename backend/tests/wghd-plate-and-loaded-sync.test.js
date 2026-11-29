@@ -150,50 +150,88 @@ test('104 delivery inherits plate from linked 103 booking and WGHD Option 2A adv
   assert.equal(boardRows[3].status, 'PICKING');
 });
 
-test('POST /api/so/:id/confirm-wghd-plate updates WinSpeed SOHD and wf.SalesTrip safely', async () => {
-  const executed = [];
-  const db = h.installDbStub(({ kind, text, inputs }) => {
-    executed.push({ kind, text, inputs });
-    if (text.includes('WHERE CustID=@scopeCustomerId')) {
-      return [{ CustID: 12002, CustCode: 'C12002' }];
-    }
-    if (text.includes('WHERE c.CustID=@visibilityCustId')) {
-      return [{ ok: 1 }];
-    }
-    if (/SELECT TOP 1 CAST\(EmpID AS VARCHAR\(20\)\) AS EmpID FROM dbo\.SOHD/.test(text)) {
-      return [{ EmpID: '4301' }];
-    }
+let routeStubMode = 'confirm';
+const sharedDbCalls = [];
+const sharedDb = h.installDbStub(({ kind, text, inputs }) => {
+  sharedDbCalls.push({ kind, text, inputs });
+  if (text.includes('WHERE CustID=@scopeCustomerId')) {
+    return [{ CustID: 12002, CustCode: 'C12002' }];
+  }
+  if (text.includes('WHERE c.CustID=@visibilityCustId')) {
+    return [{ ok: 1 }];
+  }
+  if (routeStubMode === 'detail') {
     if (/FROM wf\.v_AllSalesOrders WHERE CAST\(Id AS INT\) = @id/.test(text)) {
       return [{
-        Id: '901104',
-        WfRef: 'I69-09002',
-        Status: 'SHIPPED',
+        Id: '283019',
+        WfRef: 'I69-05509',
+        Status: 'PENDING_APPROVAL',
         SalesUserId: 43,
         CustId: '12002',
-        ImportedDocuNo: 'I69-09002',
-        CreatedAt: '2026-11-28T01:00:00Z',
+        TruckPlate: 'สพ84-8622',
+        ImportedDocuNo: 'I69-05509',
+        CreatedAt: '2026-11-25T00:00:00Z',
       }];
     }
-    if (/SELECT TOP 1 SOID, DocuType, RTRIM\(DocuNo\)/.test(text)) {
+    if (/AS NativeDocuType/.test(text)) {
+      return [{ NativeDocuDate: '2026-11-25', NativeDocuType: 103, CustCode: 'C12002', SalesName: 'Sales User' }];
+    }
+    if (/FROM dbo\.SOHD h WITH \(NOLOCK\)/.test(text)) {
+      return [{ SOID: 283019, DocuNo: 'I69-05509', DocuType: 103, DocuStatus: 'N', AppvFlag: 'W', HasApproval: 0 }];
+    }
+    if (/FROM Requested r/.test(text)) {
       return [{
-        SOID: 901104,
-        DocuType: 104,
-        DocuNo: 'I69-09002',
-        AiNo: '',
-        RefNo: 'AI69-00010',
-        CustID: 12002,
-        BrchID: 1,
+        RequestedSOID: 283019,
+        RequestedDocuType: 103,
+        BookingSOID: 283019,
+        BookingPlate: 'สพ84-8622',
+        WeighId: 8801,
+        WghdStatus: '3',
+        WghdPlate: 'สพ84-8622',
+        MoveBill: '6906075',
+        WghdLastAt: '2026-11-25 13:31:00',
       }];
-    }
-    if (/WHERE object_id = OBJECT_ID\('wf\.SalesOrder'\) AND name = 'ReservedSOID'/.test(text)) {
-      return [{ 1: 1 }];
-    }
-    if (/SELECT TOP 1 TripId FROM wf\.SalesOrderExt/.test(text)) {
-      return [{ TripId: 77 }];
     }
     return [];
-  }, { activeUserIds: h.TEST_USERS });
+  }
 
+  if (/SELECT TOP 1 CAST\(EmpID AS VARCHAR\(20\)\) AS EmpID FROM dbo\.SOHD/.test(text)) {
+    return [{ EmpID: '4301' }];
+  }
+  if (/FROM wf\.v_AllSalesOrders WHERE CAST\(Id AS INT\) = @id/.test(text)) {
+    return [{
+      Id: '901104',
+      WfRef: 'I69-09002',
+      Status: 'SHIPPED',
+      SalesUserId: 43,
+      CustId: '12002',
+      ImportedDocuNo: 'I69-09002',
+      CreatedAt: '2026-11-28T01:00:00Z',
+    }];
+  }
+  if (/SELECT TOP 1 SOID, DocuType, RTRIM\(DocuNo\)/.test(text)) {
+    return [{
+      SOID: 901104,
+      DocuType: 104,
+      DocuNo: 'I69-09002',
+      AiNo: '',
+      RefNo: 'AI69-00010',
+      CustID: 12002,
+      BrchID: 1,
+    }];
+  }
+  if (/WHERE object_id = OBJECT_ID\('wf\.SalesOrder'\) AND name = 'ReservedSOID'/.test(text)) {
+    return [{ 1: 1 }];
+  }
+  if (/SELECT TOP 1 TripId FROM wf\.SalesOrderExt/.test(text)) {
+    return [{ TripId: 77 }];
+  }
+  return [];
+}, { activeUserIds: h.TEST_USERS });
+
+test('POST /api/so/:id/confirm-wghd-plate updates WinSpeed SOHD and wf.SalesTrip safely', async () => {
+  routeStubMode = 'confirm';
+  sharedDbCalls.length = 0;
   const app = await h.startApp([['/api/so', '../../routes/so']]);
   try {
     const res = await app.call('POST', '/api/so/901104/confirm-wghd-plate', {
@@ -202,9 +240,25 @@ test('POST /api/so/:id/confirm-wghd-plate updates WinSpeed SOHD and wf.SalesTrip
     });
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.truckPlate, '70-6771/83-2303');
-    assert.ok(db.calls.some(c => /UPDATE wf\.SalesTrip SET TransRegistration = @plate/.test(c.text)));
-    assert.ok(!db.calls.some(c => /UPDATE wf\.Trip\b/.test(c.text)));
+    assert.ok(sharedDb.calls.some(c => /UPDATE wf\.SalesTrip SET TransRegistration = @plate/.test(c.text)));
+    assert.ok(!sharedDb.calls.some(c => /UPDATE wf\.Trip\b/.test(c.text)));
   } finally {
+    await app.close();
+  }
+});
+
+test('GET /api/so/:id reconciles 103 booking with WGHD Status=3 to SHIPPED and exposes scale metadata', async () => {
+  routeStubMode = 'detail';
+  const app = await h.startApp([['/api/so', '../../routes/so']]);
+  try {
+    const res = await app.call('GET', '/api/so/283019', { user: { sub: 43, role: 'ADMIN' } });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.status, 'SHIPPED');
+    assert.equal(res.body.wghdStatus, 3);
+    assert.equal(res.body.wghdMoveBill, '6906075');
+    assert.equal(res.body.wghdLastAt, '2026-11-25 13:31:00');
+  } finally {
+    routeStubMode = 'confirm';
     await app.close();
   }
 });
