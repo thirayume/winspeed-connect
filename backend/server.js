@@ -233,4 +233,5 @@ const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
   console.log(`🚀 WS-Sale-App API listening on :${PORT}`);
   obs.releaseSignal();
+  require('./services/employee-auto-sync').startEmployeeAutoSyncWorker();
 });

@@ -10,6 +10,7 @@ const fs = require('fs');
 const { sql, wfQuery, wfTransaction } = require('../db');
 const { ensureRebateDocCode } = require('../services/rebate-doc-code');
 const { activeAppUserSql } = require('../services/active-master-filters');
+const { syncNewWinSpeedEmployees } = require('../services/employee-auto-sync');
 
 /** best effort: the user is saved either way, and the code is given again on first use */
 async function giveRebateDocCode(userId) {
@@ -302,11 +303,21 @@ router.post('/login', async (req, res) => {
     const { username, password } = req.body;
     if (!username || !password) return res.status(400).json({ message: 'username และ password จำเป็น' });
 
-    const rows = await wfQuery(
+    let rows = await wfQuery(
       `SELECT Id, Username, PasswordHash, DisplayName, Role, RoleCode, AuthVersion, IsActive, MustChangePassword, PositionCode FROM wf.AppUser WHERE Username = @u`,
       { u: { type: sql.NVarChar(50), value: username } }
     );
-    const user = rows.recordset?.[0];
+    let user = rows.recordset?.[0];
+    if (!user) {
+      const synced = await syncNewWinSpeedEmployees({ username, reason: 'login' }).catch(() => null);
+      if (synced?.createdCount > 0) {
+        rows = await wfQuery(
+          `SELECT Id, Username, PasswordHash, DisplayName, Role, RoleCode, AuthVersion, IsActive, MustChangePassword, PositionCode FROM wf.AppUser WHERE Username = @u`,
+          { u: { type: sql.NVarChar(50), value: username } }
+        );
+        user = rows.recordset?.[0];
+      }
+    }
     if (!user || !user.IsActive) return res.status(401).json({ message: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง' });
 
     const valid = await bcrypt.compare(password, user.PasswordHash);
@@ -859,9 +870,33 @@ router.post('/users', requireAuth, requireCapability('users.manage'), requireCap
   }
 });
 
+// POST /api/auth/users/sync-employees — ซิงค์พนักงานใหม่จาก WinSpeed (dbo.EMEmp -> wf.AppUser)
+router.post('/users/sync-employees', requireAuth, requireCapability('users.manage'), async (req, res) => {
+  try {
+    if (req.user.isImpersonating) {
+      return res.status(403).json({ message: 'ออกจาก Access As ก่อนซิงค์ข้อมูลพนักงาน' });
+    }
+    const actorId = Number(req.user.sub ?? req.user.id);
+    const result = await syncNewWinSpeedEmployees({
+      reason: 'manual',
+      bypassCooldown: true,
+      force: true,
+      actorId,
+      includeGeneratedPasswords: true,
+    });
+    res.json({ ok: true, ...result });
+  } catch (e) {
+    console.error('[employee-auto-sync] manual sync error:', e);
+    res.status(e.status || 500).json({ message: e.message || 'ซิงค์ข้อมูลพนักงานไม่สำเร็จ' });
+  }
+});
+
 // GET /api/auth/users (ADMIN/MANAGER/ACCOUNTING)
 router.get('/users', requireAuth, requireCapability('users.manage'), async (req, res) => {
   try {
+    await syncNewWinSpeedEmployees({ reason: 'users-list', cooldownMs: 15000 }).catch(err => {
+      console.error('[employee-auto-sync]', err.message);
+    });
     const accessFilter=await organizationUserFilter(req.user);
     const activeOnlyClause = req.query.activeOnly === 'true' ? ` AND ${activeAppUserSql('u')}` : '';
     const result = await wfQuery(

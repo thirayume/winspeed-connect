@@ -234,6 +234,25 @@ export const updateUser = (id: number, patch: {
 export const deleteUser = (id: number) =>
   req<{ ok: boolean }>(`/auth/users/${id}`, { method: 'DELETE' });
 
+export interface SyncEmployeesResult {
+  ok: boolean;
+  createdCount: number;
+  usedConfiguredDefaultPassword: boolean;
+  created: Array<{
+    id: number;
+    username: string;
+    displayName: string;
+    empId: string;
+    empCode: string;
+    role: string;
+    passwordMode: 'configured' | 'random';
+    temporaryPassword?: string;
+  }>;
+}
+
+export const syncWinSpeedEmployees = () =>
+  req<SyncEmployeesResult>('/auth/users/sync-employees', { method: 'POST' });
+
 export const fetchEmployees = async () => (await req<Employee[]>('/master/employees')).map(e=>({...e,EmpID:String(e.EmpID)}));
 
 // ── ผังตำแหน่ง (wf.OrgPosition) — จากผังองค์กร 2568 ────────────

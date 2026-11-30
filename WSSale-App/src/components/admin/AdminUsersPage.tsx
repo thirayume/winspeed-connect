@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Users, RefreshCw, Check, AlertTriangle, Plus, FilePenLine, X, Search, ArrowUpDown, Trash2, KeyRound, Shield } from 'lucide-react';
-import { listUsers, fetchEmployees, updateUser, deleteUser, req } from '../../services/api';
+import { listUsers, fetchEmployees, updateUser, deleteUser, syncWinSpeedEmployees, req, type SyncEmployeesResult } from '../../services/api';
 import '../../store/db-mode';
 import { DataSummaryCard } from '../ui/DataSummaryCard';
 import { appAlert } from '../ui/AppAlert';
@@ -44,6 +44,9 @@ export const AdminUsersPage = ({
   const [resetError, setResetError] = useState('');
   const [isResetting, setIsResetting] = useState(false);
   const [resetNotice, setResetNotice] = useState('');
+  const [syncingEmployees, setSyncingEmployees] = useState(false);
+  const [syncBanner, setSyncBanner] = useState<SyncEmployeesResult | null>(null);
+  const [syncNotice, setSyncNotice] = useState('');
 
   // Pagination, Searching & Sorting
   const [searchQuery, setSearchQuery] = useState('');
@@ -127,6 +130,27 @@ export const AdminUsersPage = ({
   const sessionUser = useAuthStore(s => s.user);
   const myRole = sessionUser?.role || '';
   const canBatch = Boolean(sessionUser?.capabilities?.actions.includes('roles.manage')) && !sessionUser?.isImpersonating;
+  const canSyncEmployees = Boolean(sessionUser?.capabilities?.actions.includes('users.manage')) && !sessionUser?.isImpersonating;
+
+  async function handleSyncWinSpeed() {
+    if (syncingEmployees) return;
+    setSyncingEmployees(true);
+    setSyncNotice('');
+    setSyncBanner(null);
+    try {
+      const res = await syncWinSpeedEmployees();
+      await load();
+      if (res.createdCount === 0) {
+        setSyncNotice('ข้อมูลพนักงานตรงกับ WinSpeed แล้ว ไม่พบพนักงานใหม่ที่ต้องซิงค์');
+      } else {
+        setSyncBanner(res);
+      }
+    } catch (e: unknown) {
+      await appAlert((e as Error).message || 'ซิงค์ข้อมูลพนักงานไม่สำเร็จ', 'error');
+    } finally {
+      setSyncingEmployees(false);
+    }
+  }
 
   useEffect(() => { setSelected([]); }, [currentPage, itemsPerPage]);
 
@@ -285,6 +309,36 @@ export const AdminUsersPage = ({
         {/* Table Container Card */}
         <div className="flex-1 flex flex-col bg-white rounded-xl sm:rounded-2xl shadow-xs border border-gray-200 overflow-hidden relative">
           {loadError && <p role="alert" className="p-3 text-red-700 bg-red-50 text-xs border-b border-red-100">{loadError}</p>}
+          {syncNotice && (
+            <div className="px-4 py-2.5 bg-emerald-50 border-b border-emerald-200 text-emerald-900 text-xs flex items-center justify-between gap-3">
+              <span>{syncNotice}</span>
+              <button type="button" onClick={() => setSyncNotice('')} className="text-emerald-700 hover:text-emerald-950 cursor-pointer"><X size={14} /></button>
+            </div>
+          )}
+          {syncBanner && syncBanner.createdCount > 0 && (
+            <div className="px-4 py-3 bg-blue-50 border-b border-blue-200 text-blue-950 text-xs space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold">
+                  ซิงค์พนักงานใหม่จาก WinSpeed สำเร็จ {syncBanner.createdCount} รายการ (สิทธิ์เริ่มต้น: SALES · บังคับเปลี่ยนรหัสเมื่อเข้าระบบครั้งแรก)
+                </span>
+                <button type="button" onClick={() => setSyncBanner(null)} className="text-blue-700 hover:text-blue-950 cursor-pointer"><X size={14} /></button>
+              </div>
+              <div className="grid gap-1 sm:grid-cols-2">
+                {syncBanner.created.map(u => (
+                  <div key={u.id} className="bg-white/90 border border-blue-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+                    <span className="truncate">
+                      <b className="font-mono">{u.username}</b> · {u.displayName} (EmpID: {u.empId})
+                    </span>
+                    {u.temporaryPassword ? (
+                      <code className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-950 font-mono text-[11px] shrink-0">{u.temporaryPassword}</code>
+                    ) : (
+                      <span className="text-[11px] text-blue-700 shrink-0">ใช้รหัสผ่านเริ่มต้นของระบบ</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Toolbar: Search, Filters & Batch Trigger */}
           <div className="p-3 sm:p-4 border-b border-gray-100 flex flex-col gap-2.5 bg-gray-50/60 shrink-0">
@@ -330,6 +384,19 @@ export const AdminUsersPage = ({
                     onClick={() => setBatchUsers(users.filter(u => selected.includes(u.Id)))}
                   >
                     จัดการที่เลือก ({selected.length})
+                  </button>
+                )}
+
+                {canSyncEmployees && (
+                  <button
+                    type="button"
+                    onClick={handleSyncWinSpeed}
+                    disabled={syncingEmployees}
+                    className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                    title="ซิงค์พนักงานใหม่ที่เพิ่มใน WinSpeed (EMEmp) เข้ามาเป็นผู้ใช้ระบบ"
+                  >
+                    <RefreshCw size={14} className={syncingEmployees ? 'animate-spin' : ''} />
+                    <span>{syncingEmployees ? 'กำลังซิงค์...' : 'ซิงค์จาก WinSpeed'}</span>
                   </button>
                 )}
 
