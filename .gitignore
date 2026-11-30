@@ -171,6 +171,9 @@ docs/deploy/r740/sql/*
 !docs/deploy/r740/sql/r740-grant-app-access.sql
 !docs/deploy/r740/sql/r740-company-principals-dbwins_worldfert9.sql
 !docs/deploy/r740/sql/maintenance/
+!docs/deploy/r740/sql/one-off/
+docs/deploy/r740/sql/one-off/*
+!docs/deploy/r740/sql/one-off/2026-11-24-secondary-usage-counters.sql
 !docs/deploy/r740/sql/r740-company-principals-dbwins_worldfert2.sql
 !docs/deploy/r740/sql/r740-company-backup-dbwins_worldfert9.sql
 !docs/deploy/r740/sql/r740-company-backup-dbwins_worldfert2.sql
@@ -194,6 +197,11 @@ docs/deploy/r740/host/*
 !docs/deploy/r740/host/SaleApp-KeepAlive.ps1
 !docs/deploy/r740/host/Refresh-UAT.ps1
 !docs/deploy/r740/host/Initialize-R740UatIsolated.ps1
+!docs/deploy/r740/host/Invoke-WeeklyBackupRetention.ps1
+!docs/deploy/r740/host/Set-WeeklyBackupRetentionTask.ps1
+!docs/deploy/r740/host/tests/
+docs/deploy/r740/host/tests/*
+!docs/deploy/r740/host/tests/weekly-retention.test.ps1
 !docs/deploy/onprem/sql/local-uat2-principals.sql
 
 # Host-local database connection secrets must never enter Git.
