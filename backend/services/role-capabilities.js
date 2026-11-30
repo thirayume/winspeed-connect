@@ -99,6 +99,7 @@ const ACTIONS = Object.freeze({
   'users.manage': ['ACCOUNTING', 'MANAGER', 'ADMIN'],
   'roles.manage': ['ADMIN'],
   'settings.manage': ['ADMIN'],
+  'api-keys.manage': ['ADMIN'],
   'access-as': ACCESS_AS_ACTOR_ROLES,
   // Switch your own session to another dbwins_worldfert* database (owner 2026-10-25).
   // Add or remove roles here to change who may switch.
@@ -136,7 +137,8 @@ function capabilitiesFor(role, { positionCode = null } = {}) {
       && (k !== 'so.approve-native' || process.env.NATIVE_BOOKING_AI_ENABLED === 'true')
       && (!['so.create-native-delivery','credit.approve-native'].includes(k) || process.env.NATIVE_DELIVERY_104_ENABLED === 'true')
       && (!['coupon.manual116','coupon.request116'].includes(k) || process.env.NATIVE_MANUAL_116_ENABLED === 'true')
-      && (k !== 'invoice.post-native' || process.env.NATIVE_INVOICE_107_ENABLED === 'true')),
+      && (k !== 'invoice.post-native' || process.env.NATIVE_INVOICE_107_ENABLED === 'true')
+      && (k !== 'api-keys.manage' || process.env.EXTERNAL_API_ENABLED === 'true')),
   };
 }
 
@@ -182,6 +184,7 @@ const FEATURE_SWITCHES = Object.freeze({
   'credit.approve-native': ['NATIVE_DELIVERY_104_ENABLED'], 'coupon.manual116': ['NATIVE_MANUAL_116_ENABLED'],
   'coupon.request116': ['NATIVE_MANUAL_116_ENABLED'],
   'invoice.post-native': ['NATIVE_INVOICE_107_ENABLED'],
+  'api-keys.manage': ['EXTERNAL_API_ENABLED'],
   // Rebate Pool: price approval, evidence review, conversion and ticket actions exist only with the Pool on
   'rebate.approve-over-limit': [REBATE_POOL_SWITCH], 'rebate.evidence.verify': [REBATE_POOL_SWITCH],
   'rebate.convert': [REBATE_POOL_SWITCH, 'REBATE_CONVERSION_ENABLED'],
@@ -194,6 +197,7 @@ function featureEnabled(action, env = process.env) {
 function enabledFeatures(env = process.env) {
   return [...(env[REBATE_POOL_SWITCH] === 'true' ? ['rebate-pool-103'] : []),
     ...(env.NATIVE_DOCUMENT_WRITER_VERSION==='v3'?['native-documents-v3']:[]),
-    ...(env.NATIVE_DOCUMENT_WRITER_VERSION==='v3'&&env.NATIVE_COUPON_BRIDGE_ENABLED==='true'?['native-coupon-bridge']:[])];
+    ...(env.NATIVE_DOCUMENT_WRITER_VERSION==='v3'&&env.NATIVE_COUPON_BRIDGE_ENABLED==='true'?['native-coupon-bridge']:[]),
+    ...(env.EXTERNAL_API_ENABLED === 'true' ? ['external-api-v1'] : [])];
 }
 module.exports = { ROLES, ROLE_RANK, ACCESS_AS_ACTOR_ROLES, DIRECT_CONFIRM_ROLES, MENUS, ACTIONS, capabilitiesFor, rolesFor, roleRank, userRoles, hasRole, canConfirmWithoutCounterVerify, hasPermission, featureEnabled, enabledFeatures };

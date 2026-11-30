@@ -263,7 +263,10 @@
     "tests/excel-formulas-platform.test.js",
     "tests/plate-utils.test.js",
     "tests/price-cost-governance.test.js",
-    "tests/thai-format.test.js"
+    "tests/thai-format.test.js",
+    "tests/external-api-keys.test.js",
+    "tests/external-orders-v1.test.js",
+    "tests/external-openapi-contract.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -419,6 +422,9 @@
     "tests/trip-load-plan-audit-atomic.test.js",
     "tests/trip-approval-cancel-atomic.test.js",
     "tests/native-116-direct-stage.test.js",
-    "tests/native-116-recovery.test.js"
+    "tests/native-116-recovery.test.js",
+    "tests/external-api-keys.test.js",
+    "tests/external-orders-v1.test.js",
+    "tests/external-openapi-contract.test.js"
   ]
 }

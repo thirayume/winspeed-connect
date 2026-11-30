@@ -204,6 +204,12 @@ docs/deploy/r740/host/tests/*
 !docs/deploy/r740/host/tests/weekly-retention.test.ps1
 !docs/deploy/onprem/sql/local-uat2-principals.sql
 
+# Public External API v1 OpenAPI specification & integration guide (no secrets/PII)
+!docs/api/
+docs/api/*
+!docs/api/external-orders-v1.openapi.yaml
+!docs/api/EXTERNAL-ORDERS-API-V1.md
+
 # Host-local database connection secrets must never enter Git.
 *.connections.enc
 *.connection-key.bin
