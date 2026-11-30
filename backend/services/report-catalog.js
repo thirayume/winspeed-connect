@@ -34,9 +34,12 @@ function createReportCatalog(db, reportKeys) {
         const key = row.SettingKey.slice('REPORT_CFG_'.length);
         if (!known.has(key)) return [];
         const value = JSON.parse(row.SettingValue);
-        return [{ key, order: Number.isInteger(value.order) ? value.order : 9999, enabled: value.enabled !== false, isoStamp: stamp(value.isoStamp) }];
+        const fallbackIdx = reportKeys.indexOf(key);
+        return [{ key, order: Number.isInteger(value.order) ? value.order : (fallbackIdx >= 0 ? fallbackIdx : 9999), enabled: value.enabled !== false, isoStamp: stamp(value.isoStamp) }];
       }).sort((a, b) => a.order - b.order || a.key.localeCompare(b.key));
-      return { order: items.map(i => i.key), visibility: Object.fromEntries(items.map(i => [i.key, i.enabled])), isoStamps: Object.fromEntries(items.map(i=>[i.key,i.isoStamp])) };
+      const persistedOrder = items.map(i => i.key);
+      const order = [...persistedOrder, ...reportKeys.filter(k => !persistedOrder.includes(k))];
+      return { order, visibility: Object.fromEntries(items.map(i => [i.key, i.enabled])), isoStamps: Object.fromEntries(items.map(i=>[i.key,i.isoStamp])) };
     }, { ttl: 15000 });
   }
   async function save(payload, actorId) {
@@ -63,6 +66,6 @@ function createReportCatalog(db, reportKeys) {
     cache.clear(); // Also invalidates in-flight reads, so an older load cannot repopulate the cache.
     return config;
   }
-  return { get, save, validate };
+  return { get, save, validate, defaultOrder: [...reportKeys] };
 }
 module.exports = { createReportCatalog };

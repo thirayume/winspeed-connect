@@ -18,6 +18,7 @@ const { planShipmentClaim, applyShipmentClaimPlan, claimLinesFromPlan, releaseSh
 const { businessIds } = require('../services/business-identity');
 const { validateClaimReplay } = require('../services/rebate-claim-replay');
 const { verifyShipmentClaimReservations } = require('../services/rebate-shipment-claim-verification');
+const { activeAppUserSql } = require('../services/active-master-filters');
 
 // Messages for the shipment-ledger claim path (used once Rebate has been reset).
 const SHIPMENT_CLAIM_MESSAGES = Object.freeze({
@@ -338,9 +339,11 @@ router.delete('/regions/:code', requireRole('ADMIN', 'C_LEVEL'), async (req, res
 // คืนเฉพาะข้อมูลจำเป็น: Id, Username, DisplayName, Role, IsActive, EmpCode
 router.get('/candidates', requireRole('ADMIN', 'C_LEVEL', 'MANAGER'), async (req, res) => {
   try {
+    const includeInactive = req.query.includeInactive === 'true';
     const users = (await wfQuery(`
       SELECT u.Id, u.Username, u.DisplayName, u.Role, u.IsActive, e.EmpCode
       FROM wf.AppUser u LEFT JOIN dbo.EMEmp e ON e.EmpID = u.EmpId
+      ${includeInactive ? '' : `WHERE ${activeAppUserSql('u')}`}
       ORDER BY u.DisplayName ASC, u.Username ASC
     `)).recordset || [];
     res.json(users);

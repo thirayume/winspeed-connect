@@ -13,6 +13,7 @@ const { getVisibleScope } = require('../services/visible-scope');
 const { hasPermission } = require('../services/role-capabilities');
 const nativeFinanceReports = require('../services/native-finance-reports');
 const salesTargetReport = require('../services/sales-target-report');
+const { resolveSalespersonName } = require('../services/invoice-register-report');
 const {
   listSelectablePeriods,
   buildSheetReport,
@@ -42,7 +43,7 @@ const REPORTS = {
       { key: 'AckByName', label: 'ผู้ตรวจ', type: 'text' },
       { key: 'AckNote', label: 'ผลการตรวจ', type: 'text' },
     ],
-    sql: `SELECT TOP 1000 CONVERT(VARCHAR(16), DATEADD(hour, 7, i.OccurredAt), 120) AS OccurredAt,
+    sql: `SELECT TOP 10000 CONVERT(VARCHAR(16), DATEADD(hour, 7, i.OccurredAt), 120) AS OccurredAt,
             CASE i.IncidentType
               WHEN 'SHIP_BEFORE_AI' THEN N'รถชั่งออกก่อนอนุมัติใบสั่งจอง (AI)'
               WHEN 'SHIP_MANUAL_EXCEPTION' THEN N'ส่งออกโดยไม่มีบันทึกชั่ง'
@@ -198,7 +199,7 @@ const REPORTS = {
       { key: 'ScaleNo', label: 'ประเภท (SO/PO/MO)', type: 'text' },
       { key: 'Status', label: 'สถานะ', type: 'text' },
     ],
-    sql: `SELECT TOP 200
+    sql: `SELECT TOP 10000
             w.MoveBill                       AS Movebill,
             w.CarNo                          AS Plate,
             w.CVName                         AS CustName,
@@ -229,7 +230,7 @@ const REPORTS = {
       { key: 'LoadSequence', label: 'คิวโหลด', type: 'integer' },
       { key: 'Status', label: 'สถานะ', type: 'text' },
     ],
-    sql: `SELECT TOP 200 
+    sql: `SELECT TOP 10000 
             hd.DocuNo,
             CONVERT(VARCHAR(10), hd.DocuDate, 120) AS DocuDate,
             hd.CustName,
@@ -265,7 +266,7 @@ const REPORTS = {
       { key: 'PricePerTon', label: 'ราคา/ตัน', type: 'money', precision: 2, unit: 'บาท' },
       { key: 'TotalAmt', label: 'จำนวนเงิน (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
     ],
-    sql: `SELECT TOP 200 
+    sql: `SELECT TOP 10000 
             hd.DocuNo,
             CONVERT(VARCHAR(10), hd.DocuDate, 120) AS DocuDate,
             hd.CustName,
@@ -285,8 +286,8 @@ const REPORTS = {
     title: 'รายงานสรุปวิเคราะห์อายุลูกหนี้และการควบคุมเครดิต (AR Credit & Aging)',
     category: 'finance',
     columns: [
-      { key: 'CustId', label: 'รหัสลูกค้า', type: 'identifier' },
       { key: 'CustName', label: 'ชื่อลูกค้า', type: 'text' },
+      { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
       { key: 'CreditLimit', label: 'วงเงินเครดิต', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
       { key: 'CreditHold', label: 'สถานะ Hold', type: 'text' },
       { key: 'OutstandingBal', label: 'ยอดลูกหนี้คงค้าง', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
@@ -305,8 +306,8 @@ const REPORTS = {
     // A ticket's 107 stays out: the 202 raised the receivable, receipts settle only the 202, and the 107's
     // RemaAmnt never falls. Checked on 2 Nov 2026 against GL account 112100 for a real customer: equal to the baht.
     sql: `SELECT
-            RTRIM(c.CustCode) AS CustId,
             ISNULL(cm.CustName, c.CustName) AS CustName,
+            COALESCE(salesUser.DisplayName, cx.SalespersonName, salesEmp.EmpName, invEmp.EmpName, N'ไม่ระบุ') AS SalesName,
             CAST(ISNULL(cm.CreditLimit, 0) AS DECIMAL(12,2)) AS CreditLimit,
             CASE WHEN cm.CreditHold = 1 THEN N'HOLD' ELSE N'NORMAL' END AS CreditHold,
             CAST(ar.Bal AS DECIMAL(14,2)) AS OutstandingBal,
@@ -320,6 +321,7 @@ const REPORTS = {
           FROM (
             SELECT
               x.ARID,
+              MAX(x.EmpID) AS LatestEmpID,
               SUM(x.Rema) AS Bal,
               SUM(CASE WHEN x.DaysLate <= 0 THEN x.Rema ELSE 0 END) AS NotDue,
               SUM(CASE WHEN x.DaysLate BETWEEN 1 AND 30 THEN x.Rema ELSE 0 END) AS Overdue30,
@@ -330,6 +332,7 @@ const REPORTS = {
             FROM (
               SELECT
                 h.ARID,
+                h.EmpID,
                 CASE h.Docutype WHEN 109 THEN -1 ELSE 1 END * h.RemaAmnt AS Rema,
                 DATEDIFF(day, ISNULL(h.CreditEndDate, h.DocuDate), GETDATE()) AS DaysLate
               FROM dbo.SOInvHD h WITH (NOLOCK)
@@ -344,8 +347,22 @@ const REPORTS = {
           ) ar
           JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustID = ar.ARID
           LEFT JOIN wf.CreditMaster cm WITH (NOLOCK) ON CONVERT(VARCHAR(50), c.CustID) = CONVERT(VARCHAR(50), cm.CustId)
+          LEFT JOIN wf.CustomerExt cx WITH (NOLOCK) ON cx.CustId = c.CustID
+          LEFT JOIN wf.AppUser salesUser WITH (NOLOCK) ON salesUser.Id = cx.SalespersonUserId
+          LEFT JOIN dbo.EMEmp salesEmp WITH (NOLOCK) ON salesEmp.EmpID = c.BillEmp
+          LEFT JOIN dbo.EMEmp invEmp WITH (NOLOCK) ON invEmp.EmpID = ar.LatestEmpID
           WHERE ar.Bal <> 0
+            AND (
+              @salesFilter = N''
+              OR RTRIM(ISNULL(salesEmp.EmpCode, N'')) = @salesFilter
+              OR RTRIM(ISNULL(invEmp.EmpCode, N'')) = @salesFilter
+              OR CONVERT(NVARCHAR(50), salesEmp.EmpID) = @salesFilter
+              OR CONVERT(NVARCHAR(50), invEmp.EmpID) = @salesFilter
+              OR CONVERT(NVARCHAR(50), cx.SalespersonUserId) = @salesFilter
+              OR COALESCE(salesUser.DisplayName, cx.SalespersonName, salesEmp.EmpName, invEmp.EmpName, N'') LIKE N'%' + @salesFilter + N'%'
+            )
           ORDER BY CASE WHEN cm.CreditHold = 1 THEN 0 ELSE 1 END, ar.Bal DESC`,
+    run: (params, options) => runArAgingReport(params, options),
   },
   'so-backlog': {
     title: 'รายงานสินค้าค้างส่งแยกตามลูกค้า (Unfilled Sales Orders / Backlog)',
@@ -402,7 +419,6 @@ const REPORTS = {
     title: 'รายงานสรุปสต็อกสินค้าปุ๋ยคงเหลือรายโกดัง (Daily Warehouse Stock Balance)',
     category: 'logistics',
     columns: [
-      { key: 'GoodId', label: 'รหัสสินค้า', type: 'identifier' },
       { key: 'GoodName', label: 'ชื่อสูตรปุ๋ย', type: 'text' },
       { key: 'WarehouseId', label: 'โกดัง/คลัง', type: 'text' },
       { key: 'QtyOnHand', label: 'คงเหลือ (ตัน)', type: 'quantity', precision: 3, unit: 'ตัน', aggregation: 'sum' },
@@ -459,7 +475,7 @@ const REPORTS = {
       { key: 'VariancePct', label: 'ส่วนต่าง %', type: 'percent', precision: 2, unit: '%' },
       { key: 'OverrideReason', label: 'เหตุผลขอผ่าน', type: 'text' },
     ],
-    sql: `SELECT TOP 200 
+    sql: `SELECT TOP 10000 
             ISNULL(t.Movebill, so.DocuNo) AS Movebill,
             so.TransRegistration AS Plate,
             so.CustName,
@@ -495,7 +511,6 @@ const REPORTS = {
     title: 'รายงานสรุปเจ้าหนี้การค้าและค้างชำระค่าวัตถุดิบ (AP Aging & Material Liabilities)',
     category: 'finance',
     columns: [
-      { key: 'VendorId', label: 'รหัสเจ้าหนี้', type: 'identifier' },
       { key: 'VendorName', label: 'ชื่อเจ้าหนี้/ผู้จัดส่ง', type: 'text' },
       { key: 'TotalCredit', label: 'วงเงินเครดิต', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
       { key: 'OutstandingBal', label: 'ยอดค้างชำระรวม', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
@@ -547,8 +562,8 @@ const REPORTS = {
       { key: 'RedemptionStatus', label: 'สถานะคำขอตัดตั๋วปุ๋ย (116)', type: 'text' },
       { key: 'RedemptionBy', label: 'ผู้ขอตัดตั๋วปุ๋ย (116)', type: 'text' },
       { key: 'RedemptionApprovedBy', label: 'ผู้อนุมัติตัดตั๋วปุ๋ย (116)', type: 'text' },
-      { key: 'RecorderEmp', label: 'พนักงานผู้บันทึก', type: 'identifier' },
-      { key: 'ApproverEmp', label: 'พนักงานผู้อนุมัติ', type: 'identifier' },
+      { key: 'RecorderEmp', label: 'พนักงานผู้บันทึก', type: 'text' },
+      { key: 'ApproverEmp', label: 'พนักงานผู้อนุมัติ', type: 'text' },
       { key: 'RedemptionAt', label: 'ตัดตั๋วเมื่อ', type: 'datetime' },
       { key: 'InvoiceNo', label: 'ใบส่งของ (107)', type: 'identifier' },
       { key: 'InvoiceDate', label: 'วันที่ใบส่งของ (107)', type: 'date' },
@@ -569,21 +584,9 @@ const REPORTS = {
       { key: 'NewValue', label: 'ค่าใหม่', type: 'text' },
       { key: 'EffectiveFrom', label: 'มีผลตั้งแต่', type: 'datetime' },
       { key: 'ChangedBy', label: 'ผู้เปลี่ยน', type: 'text' },
-      { key: 'ReasonCode', label: 'รหัสเหตุผล', type: 'identifier' },
       { key: 'ReasonText', label: 'เหตุผล', type: 'text' },
     ],
     run: (params) => runPolicyHistoryReport(params),
-  },
-  'sequence-counters': {
-    title: 'ตัวนับเลขเอกสารของ Sale-App (SequenceCounter)',
-    category: 'audit',
-    columns: [
-      { key: 'SequenceName', label: 'ตัวนับ', type: 'identifier' },
-      { key: 'Purpose', label: 'ใช้สำหรับ', type: 'text' },
-      { key: 'CurrentValue', label: 'เลขล่าสุด', type: 'integer' },
-      { key: 'UpdatedAt', label: 'ปรับล่าสุดเมื่อ', type: 'datetime' },
-    ],
-    run: (params) => runSequenceCountersReport(params),
   },
   'truck-hold-log': {
     title: 'ประวัติพัก / ปลดพักใบสั่งจองใน WinSpeed (TruckHoldLog)',
@@ -634,11 +637,9 @@ const REPORTS = {
     title: 'รายงานสรุปสมุดรายวันขายและการลงบัญชี (Sales Journal & Ledger Posting Log)',
     category: 'finance',
     columns: [
-      { key: 'GLID', label: 'รหัส GL', type: 'identifier' },
       { key: 'ListNo', label: 'ลำดับ', type: 'integer' },
       { key: 'JournalNo', label: 'เลขที่สมุดรายวัน', type: 'identifier' },
       { key: 'DocuDate', label: 'วันที่ลงบัญชี', type: 'date' },
-      { key: 'AccountCode', label: 'รหัสบัญชี', type: 'identifier' },
       { key: 'AccountName', label: 'ชื่อบัญชี', type: 'text' },
       { key: 'Debit', label: 'เดบิต (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
       { key: 'Credit', label: 'เครดิต (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
@@ -666,14 +667,13 @@ const REPORTS = {
     category: 'rebate',
     columns: [
       { key: 'ClaimId', label: 'เลขที่เคลม', type: 'identifier' },
-      { key: 'CustId', label: 'รหัสลูกค้า', type: 'identifier' },
+      { key: 'CustName', label: 'ลูกค้า', type: 'text' },
       { key: 'RegionCode', label: 'ภาค', type: 'identifier' },
       { key: 'SalesName', label: 'ผู้ยื่นเคลม', type: 'text' },
       { key: 'Status', label: 'สถานะ', type: 'text' },
       { key: 'ClaimAmt', label: 'ยอดขอเคลม (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
       { key: 'LineType', label: 'ประเภทรายการ', type: 'text' },
       { key: 'InvoiceNo', label: 'เลขที่ใบกำกับ', type: 'identifier' },
-      { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
       { key: 'GoodName', label: 'ชื่อสินค้า', type: 'text' },
       { key: 'QtyTon', label: 'จำนวน (ตัน)', type: 'quantity', precision: 3, unit: 'ตัน', aggregation: 'sum' },
       { key: 'PricePerTon', label: 'ราคาขาย', type: 'money', precision: 2, unit: 'บาท' },
@@ -681,15 +681,16 @@ const REPORTS = {
       { key: 'RebatePerTon', label: 'ส่วนลด/ตัน', type: 'money', precision: 2, unit: 'บาท' },
       { key: 'LineRebateAmt', label: 'ยอดรวมส่วนลด (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
     ],
-    sql: `SELECT c.Id AS ClaimId, c.CustId, ISNULL(c.RegionCode, N'99') AS RegionCode,
+    sql: `SELECT c.Id AS ClaimId, COALESCE(cu.CustName, N'ไม่ระบุ') AS CustName, ISNULL(c.RegionCode, N'99') AS RegionCode,
                  u.DisplayName AS SalesName,
                  c.Status, c.ClaimAmt,
-                 ISNULL(l.LineType, N'REBATE') AS LineType, l.InvoiceNo, l.GoodCode, l.GoodName,
+                 ISNULL(l.LineType, N'REBATE') AS LineType, l.InvoiceNo, l.GoodName,
                  l.QtyTon, l.PricePerTon, l.NetPricePerTon, l.RebatePerTon,
                  CAST(ISNULL(l.QtyTon * l.RebatePerTon, 0) AS DECIMAL(12,2)) AS LineRebateAmt
           FROM wf.RebateClaim c WITH (NOLOCK)
           LEFT JOIN wf.RebateClaimLine l WITH (NOLOCK) ON l.ClaimId = c.Id
           LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = c.SalesUserId
+          LEFT JOIN dbo.EMCust cu WITH (NOLOCK) ON CONVERT(VARCHAR(50), cu.CustID) = CONVERT(VARCHAR(50), c.CustId) OR RTRIM(cu.CustCode) = CONVERT(VARCHAR(50), c.CustId)
           WHERE c.CreatedAt >= @globalStartUtc
           -- LineNo เป็นคำสงวนของ SQL Server ต้องครอบด้วยวงเล็บเหลี่ยมเสมอ
           ORDER BY c.Id DESC, l.[LineNo] ASC`,
@@ -698,10 +699,8 @@ const REPORTS = {
     title: 'รายงานรายละเอียดคำขอราคาพิเศษรายร้านค้า (Special Price Audit)',
     category: 'sales',
     columns: [
-      { key: 'Id', label: 'ID', type: 'identifier' },
       { key: 'PriceBookName', label: 'PriceBook', type: 'text' },
       { key: 'EffectiveMonth', label: 'เดือน', type: 'text' },
-      { key: 'CustId', label: 'รหัสลูกค้า', type: 'identifier' },
       { key: 'CustName', label: 'ชื่อร้านค้า', type: 'text' },
       { key: 'GoodName', label: 'สูตรปุ๋ย', type: 'text' },
       { key: 'RequestedPrice', label: 'ราคาที่ขอ (บาท)', type: 'money', precision: 2, unit: 'บาท' },
@@ -727,7 +726,6 @@ const REPORTS = {
     title: 'รายงานรายละเอียดการชั่งน้ำหนักโรงงานเข้า-ออก (Factory Weigh Detail)',
     category: 'weighing',
     columns: [
-      { key: 'Id', label: 'ID', type: 'identifier' },
       { key: 'WfRef', label: 'เลขที่ SO/อ้างอิง', type: 'identifier' },
       { key: 'TruckPlate', label: 'ทะเบียนรถ', type: 'identifier' },
       { key: 'Movebill', label: 'ใบชั่ง', type: 'identifier' },
@@ -752,7 +750,6 @@ const REPORTS = {
     title: 'รายงานการขนสินค้าตามรายชื่อลูกค้า',
     category: 'sales',
     columns: [
-      { key: 'CustCode', label: 'รหัสลูกค้า', type: 'identifier' },
       { key: 'CustName', label: 'ชื่อลูกค้า', type: 'text' },
       { key: 'DocuDate', label: 'วันที่ขน', type: 'date' },
       { key: 'DocuNo', label: 'เลขที่ใบส่งของ', type: 'identifier' },
@@ -761,7 +758,6 @@ const REPORTS = {
       { key: 'TruckPlate', label: 'ทะเบียนรถ', type: 'identifier' },
       { key: 'CouponNo', label: 'เลขตั๋วปุ๋ย', type: 'identifier' },
       { key: 'ControlTicketNo', label: 'ตั๋วคุมอ้างอิง', type: 'identifier' },
-      { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
       { key: 'GoodName', label: 'สูตรปุ๋ย', type: 'text' },
       { key: 'QtyTon', label: 'จำนวน (ตัน)', type: 'quantity', precision: 3, unit: 'ตัน', aggregation: 'sum' },
       { key: 'PricePerTon', label: 'ราคา/ตัน', type: 'money', precision: 2, unit: 'บาท' },
@@ -776,7 +772,6 @@ const REPORTS = {
     columns: [
       { key: 'SectionLabel', label: 'หมวดสินค้า', type: 'text' },
       { key: 'ItemNo', label: 'ลำดับ', type: 'integer' },
-      { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
       { key: 'GoodName', label: 'รายการ / สูตรปุ๋ย', type: 'text' },
       { key: 'UnitPrice', label: 'ราคาขาย NET/ตัน (บาท)', type: 'money', precision: 2 },
       { key: 'StatusMarker', label: 'สถานะ', type: 'text' },
@@ -799,7 +794,6 @@ const REPORTS = {
     columns: [
       { key: 'SectionLabel', label: 'หมวดสินค้า', type: 'text' },
       { key: 'ItemNo', label: 'ลำดับ', type: 'integer' },
-      { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
       { key: 'GoodName', label: 'รายการ / สูตรปุ๋ย', type: 'text' },
       { key: 'UnitPrice', label: 'ราคาทุน/ตัน (บาท)', type: 'money', precision: 2 },
       { key: 'StatusMarker', label: 'สถานะ', type: 'text' },
@@ -863,12 +857,33 @@ REPORTS['cn-returns']={title:'ทะเบียนใบลดหนี้แ�
 const budgetReports=require('../services/promotion-budget-report');
 REPORTS['budget-project-register']={title:'ทะเบียนโครงการส่งเสริมการขายตามแผนรายปี',category:'finance',columns:budgetReports.projectColumns,organizationScope:true,run:(p,o)=>budgetReports.run(p,{...o,register:true})};
 REPORTS['budget-annual-estimate']={title:'ประมาณการค่าใช้จ่ายส่งเสริมการขายรายปี (1 ม.ค. – 31 ธ.ค.)',category:'finance',columns:budgetReports.columns,organizationScope:true,run:(p,o)=>budgetReports.run(p,o)};
-REPORTS['budget-plan-approval']={title:'คำขออนุมัติงบส่งเสริมการขาย',category:'finance',columns:budgetReports.columns,organizationScope:true,run:(p,o)=>{
+REPORTS['budget-plan-approval']={title:'คำขออนุมัติงบส่งเสริมการขาย',category:'finance',hideFromReportCenter:true,columns:budgetReports.columns,organizationScope:true,run:(p,o)=>{
   if(!p.planId)throw Object.assign(Error('กรุณาเลือกเลขแผนที่ต้องการพิมพ์คำขออนุมัติ'),{status:400});
   return budgetReports.run(p,o);
 }};
+REPORTS['unbilled-103-by-trip'] = {
+  title: 'รายงานใบสั่งจองคงค้างที่ยังไม่ออกใบสั่งขาย แยกตาม Sale Trip',
+  category: 'sales',
+  organizationScope: true,
+  columns: [
+    { key: 'TripGroup', label: 'Sale Trip / กลุ่ม', type: 'identifier' },
+    { key: 'DocuNo', label: 'เลขที่ใบสั่งจอง', type: 'identifier' },
+    { key: 'AppvDocuNo', label: 'เลขที่อนุมัติ AI', type: 'identifier' },
+    { key: 'DocuDate', label: 'วันที่', type: 'date' },
+    { key: 'CustName', label: 'ลูกค้า', type: 'text' },
+    { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
+    { key: 'TruckPlate', label: 'ทะเบียนรถ', type: 'identifier' },
+    { key: 'GoodName', label: 'สินค้า', type: 'text' },
+    { key: 'QtyTon', label: 'จำนวน (ตัน)', type: 'quantity', precision: 3, unit: 'ตัน', aggregation: 'sum' },
+    { key: 'PricePerTon', label: 'ราคา/ตัน', type: 'money', precision: 2, unit: 'บาท' },
+    { key: 'Amount', label: 'มูลค่า (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
+    { key: 'Status', label: 'สถานะ', type: 'text' },
+  ],
+  run: (params, options) => runUnbilled103ByTripReport(params, options),
+};
 
 const REPORT_ROLES = {
+  'unbilled-103-by-trip': null,
   'daily-invoice': ['ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
   'net-sales-detail': ['ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
   'budget-annual-estimate': ['ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
@@ -900,7 +915,6 @@ const REPORT_ROLES = {
   'customer-dispatch': null,
   'native-documents': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'policy-history': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
-  'sequence-counters': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'truck-hold-log': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'control-ticket-alert-history': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'native-print-log': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
@@ -947,7 +961,57 @@ function canRunReport(req, type) {
   });
 }
 
-const catalog = require('../services/report-catalog').createReportCatalog(require('../db'), Object.keys(REPORTS));
+const DEFAULT_REPORT_ORDER = [
+  // Top 6 priority reports
+  'pricelist_sheet',
+  'costlist_sheet',
+  'ar-receipt-history',
+  'ar-aging-summary',
+  'net-sales-detail',
+  'unbilled-103-by-trip',
+  // Sales, orders, rebates & promotions
+  'so-backlog',
+  'sales-order-detail',
+  'customer-dispatch',
+  'so-status',
+  'sales-performance',
+  'sales-target-comparison',
+  'special-price-detail',
+  'giveaway',
+  'rebate-pools',
+  'rebate-claim-detail',
+  'cn-rebate',
+  'rebate-promotion-plans',
+  // Finance / Accounting / Budget
+  'daily-invoice',
+  'cn-returns',
+  'cq-cheque-register',
+  'gl-sales-journal',
+  'ap-liabilities',
+  'budget-annual-estimate',
+  'budget-project-register',
+  'budget-plan-approval',
+  // Logistics / Warehouse / Weighing
+  'wh-dispatch-daily',
+  'wh-stock-balance',
+  'paper-status',
+  'weighbridge-log',
+  'weighbridge-detail',
+  'weighbridge-variance',
+  // Ops / Audit
+  'rule-incidents',
+  'native-documents',
+  'truck-hold-log',
+  'control-ticket-alert-history',
+  'native-print-log',
+  'policy-history',
+];
+const ORDERED_REPORT_KEYS = [
+  ...DEFAULT_REPORT_ORDER.filter(k => Object.hasOwn(REPORTS, k)),
+  ...Object.keys(REPORTS).filter(k => !DEFAULT_REPORT_ORDER.includes(k)),
+];
+
+const catalog = require('../services/report-catalog').createReportCatalog(require('../db'), ORDERED_REPORT_KEYS);
 const getReportCatalogConfig = catalog.get;
 const saveReportCatalogConfig = catalog.save;
 
@@ -962,7 +1026,8 @@ router.get('/catalog-config', async (req, res) => {
       return res.status(403).json({ message: 'เฉพาะผู้มีสิทธิ์จัดการรายงาน (reports.manage) เท่านั้นที่สามารถดูการตั้งค่านี้' });
     }
     const config = await getReportCatalogConfig();
-    const reports = Object.entries(REPORTS).map(([key, r]) => {
+    const reports = ORDERED_REPORT_KEYS.map((key) => {
+      const r = REPORTS[key];
       const orderIdx = config.order.indexOf(key);
       return {
         key,
@@ -975,7 +1040,7 @@ router.get('/catalog-config', async (req, res) => {
       };
     });
     reports.sort((a, b) => a.orderIndex - b.orderIndex);
-    res.json({ config, reports });
+    res.json({ config, reports, defaultOrder: ORDERED_REPORT_KEYS });
   } catch (err) {
     console.error('Error fetching catalog config:', err);
     res.status(500).json({ message: err.message });
@@ -1002,7 +1067,7 @@ router.get('/types', async (req, res) => {
     const isAdmin = isUserAdmin(req.user);
 
     let list = Object.entries(REPORTS)
-      .filter(([key]) => canRunReport(req, key))
+      .filter(([key, r]) => !r.hideFromReportCenter && canRunReport(req, key))
       .map(([key, r]) => {
         const isEnabled = config.visibility[key] !== false;
         const orderIdx = config.order.indexOf(key);
@@ -1237,7 +1302,7 @@ router.get('/:type/export', async (req, res) => {
     if (config.visibility[req.params.type] === false && !isUserAdmin(req.user)) {
       return res.status(403).json({ message: 'รายงานนี้ถูกปิดการแสดงผลโดยผู้ดูแลระบบ' });
     }
-    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-target-comparison'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes});
+    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-target-comparison','unbilled-103-by-trip'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes});
     if (!data) return res.status(404).json({ message: 'ไม่พบรายงาน' });
     data.isoStamp = config.isoStamps?.[req.params.type] || null;
 
@@ -1290,6 +1355,7 @@ router.get('/:type/export', async (req, res) => {
     let budgetSummaryStartIdx = null;
     const fmtMetaVal = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '').trim()) ? (formatThaiBeDate(v, false) || String(v)) : v);
     if(data.meta?.filters)headerRows.push([Object.entries(data.meta.filters).filter(([,v])=>v).map(([k,v])=>`${k}: ${fmtMetaVal(v)}`).join(' | ')]);
+    if (data.meta?.salespersonName) headerRows.push([`พนักงานขาย: ${data.meta.salespersonName}`]);
     if(data.meta?.periodFrom)headerRows.push([`${fmtMetaVal(data.meta.periodFrom)} - ${fmtMetaVal(data.meta.periodTo)} | ประมาณการตามแผน ไม่ใช่ค่าใช้จ่ายจริง`]);
     let budgetSummaryTotIdx = null;
     if(data.meta?.budgetSummary?.length){
@@ -1306,13 +1372,21 @@ router.get('/:type/export', async (req, res) => {
     if (data.isoStamp) headerRows.push([`${data.isoStamp.code} Rev.${data.isoStamp.revision} ${formatThaiBeDate(data.isoStamp.effectiveDate, false) || ''}`.trim()]);
     headerRows.push([]); // บรรทัดว่างคั่นหัวกระดาษกับตาราง
 
+    const hideSalesColInExport = Boolean(data.meta?.salespersonName)
+      && data.type !== 'sales-target-comparison'
+      && data.columns.length > 1
+      && data.columns[0]?.key !== 'SalesName';
+    const exportCols = hideSalesColInExport
+      ? data.columns.filter(c => c.key !== 'SalesName')
+      : data.columns;
+
     // 2. หัวตารางภาษาไทย
-    const aoa = [...headerRows, data.columns.map(c => c.label)];
+    const aoa = [...headerRows, exportCols.map(c => c.label)];
     const dataStartRowIdx = aoa.length;
 
     // 3. ข้อมูลแถว แปลงให้ตรงกับ Column Contract
     for (const row of data.rows) {
-      const rowArr = data.columns.map(c => {
+      const rowArr = exportCols.map(c => {
         const val = row[c.key];
         if (val === null || val === undefined) return '';
         if (c.type === 'date') return formatThaiBeDate(val, false) || String(val);
@@ -1329,11 +1403,11 @@ router.get('/:type/export', async (req, res) => {
     }
 
     // 4. แถวสรุปผลรวม (Total Row) เฉพาะคอลัมน์ที่มี aggregation: 'sum' (ไม่รวม ID หรือรหัส)
-    const hasSumAgg = data.columns.some(c => c.aggregation === 'sum');
+    const hasSumAgg = exportCols.some(c => c.aggregation === 'sum');
     let totalRowIdx = null;
     if (hasSumAgg && data.rows.length > 0) {
       totalRowIdx = aoa.length;
-      const totalRow = data.columns.map((c, colIdx) => {
+      const totalRow = exportCols.map((c, colIdx) => {
         if (colIdx === 0) return 'รวมทั้งสิ้น (Total)';
         if (c.aggregation === 'sum') {
           const sum = data.rows.reduce((acc, r) => {
@@ -1348,12 +1422,12 @@ router.get('/:type/export', async (req, res) => {
     }
 
     const ws = XLSX.utils.aoa_to_sheet(aoa);
-    ws['!cols'] = data.columns.map(c => ({
+    ws['!cols'] = exportCols.map(c => ({
       wch: c.type === 'text' ? 28 : c.type === 'datetime' ? 18 : c.type === 'date' ? 14 : c.type === 'identifier' ? 18 : 16,
     }));
 
     // บังคับ cell type 's' สำหรับ identifier เพื่อรักษา leading zeros เสมอในทุกโปรแกรม spreadsheet
-    data.columns.forEach((c, colIdx) => {
+    exportCols.forEach((c, colIdx) => {
       if (c.type === 'identifier') {
         for (let rowIdx = dataStartRowIdx; rowIdx < dataStartRowIdx + data.rows.length; rowIdx++) {
           const cellRef = XLSX.utils.encode_cell({ r: rowIdx, c: colIdx });
@@ -1384,7 +1458,7 @@ router.get('/:type/export', async (req, res) => {
         setFormula(ws, budgetSummaryTotIdx, 3, `B${budgetSummaryTotIdx + 1}-C${budgetSummaryTotIdx + 1}`, Math.round((sumAlloc - sumEst) * 100) / 100, '#,##0.00');
       }
     }
-    require('../services/report-excel-formulas').applyReportFormulas(ws, data, dataStartRowIdx, totalRowIdx);
+    require('../services/report-excel-formulas').applyReportFormulas(ws, { ...data, columns: exportCols }, dataStartRowIdx, totalRowIdx);
 
     const format = String(req.query.format || 'xlsx').toLowerCase();
     const dateStr = formatThaiBeDate(bangkokDateIso(0), false).replace(/\//g, '-') || bangkokDateIso(0);
@@ -1421,6 +1495,197 @@ router.get('/:type/export', async (req, res) => {
   }
 });
 
+async function runArAgingReport(params = {}, options = {}) {
+  const queryFn = options.queryFn || wfQuery;
+  const salesFilter = String(params?.sales || params?.empCode || params?.salesperson || '').trim();
+  const r = await queryFn(REPORTS['ar-aging-summary'].sql, {
+    salesFilter: { type: sql.NVarChar(100), value: salesFilter },
+  });
+  const rows = r.recordset || [];
+  let salespersonName = resolveSalespersonName(salesFilter, params?.salesName, rows);
+  if (salesFilter && !salespersonName && rows.length === 0 && !options.queryFn) {
+    try {
+      const lookup = await queryFn(
+        `SELECT TOP 1 COALESCE(u.DisplayName, e.EmpName) AS Name
+         FROM dbo.EMEmp e WITH (NOLOCK)
+         LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.EmpId = CONVERT(varchar(20), e.EmpID)
+         WHERE RTRIM(ISNULL(e.EmpCode, N'')) = @salesFilter
+            OR CONVERT(NVARCHAR(50), e.EmpID) = @salesFilter
+            OR CONVERT(NVARCHAR(50), u.Id) = @salesFilter
+            OR COALESCE(u.DisplayName, e.EmpName, N'') = @salesFilter`,
+        { salesFilter: { type: sql.NVarChar(100), value: salesFilter } }
+      );
+      salespersonName = String(lookup.recordset?.[0]?.Name || '').trim();
+    } catch { /* fallback cleanly when lookup fails */ }
+  }
+  return {
+    rows,
+    meta: {
+      ...(salesFilter ? { filters: { sales: salespersonName || salesFilter } } : {}),
+      ...(salespersonName ? { salespersonName } : {}),
+    },
+  };
+}
+
+async function runUnbilled103ByTripReport(params = {}, options = {}) {
+  const queryFn = options.queryFn || wfQuery;
+  const readGlobalDataWindowFn =
+    options.readGlobalDataWindow || require('../services/global-data-window-store').readGlobalDataWindow;
+  const { businessDate } = await readGlobalDataWindowFn();
+
+  const scope = require('../services/report-organization-scope').predicate(
+    options.scopes,
+    { userCol: 'ext.SalesUserId', empCol: 'hd.EmpID' },
+    'unbilled103Org',
+  );
+
+  const today = new Date();
+  const defaultFrom = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 60);
+  const from = parseDateParam(params.from, defaultFrom);
+  const to = parseDateParam(params.to, today);
+  const ymd = d =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const fromStr = ymd(from);
+  const toStr = ymd(to);
+
+  const limit = Math.min(Math.max(parseInt(params.limit, 10) || 10000, 1), 10000);
+  const salesFilter = String(params?.sales || params?.empCode || params?.salesperson || '').trim();
+  const custFilter = String(params?.custCode || '').trim();
+  const tripFilter = String(params?.trip || '').trim();
+
+  const sqlText = `
+    SELECT TOP (@limit)
+      CASE
+        WHEN st.TripCode IS NOT NULL AND LTRIM(RTRIM(st.TripCode)) <> N''
+          THEN N'Sale Trip: ' + LTRIM(RTRIM(st.TripCode))
+        WHEN NULLIF(LTRIM(RTRIM(ISNULL(hd.TransRegistration, N''))), N'') IS NOT NULL
+          THEN N'ทะเบียนรถ: ' + LTRIM(RTRIM(hd.TransRegistration))
+        ELSE N'ใบสั่งจอง: ' + LTRIM(RTRIM(ISNULL(hd.DocuNo, N'-')))
+      END AS TripGroup,
+      hd.DocuNo,
+      NULLIF(LTRIM(RTRIM(ISNULL(hd.AppvDocuNo, N''))), N'') AS AppvDocuNo,
+      CONVERT(VARCHAR(10), hd.DocuDate, 120) AS DocuDate,
+      COALESCE(NULLIF(LTRIM(RTRIM(c.CustName)), N''), NULLIF(LTRIM(RTRIM(hd.CustName)), N''), N'ไม่ระบุ') AS CustName,
+      COALESCE(NULLIF(LTRIM(RTRIM(u.DisplayName)), N''), NULLIF(LTRIM(RTRIM(emp.EmpName)), N''), N'ไม่ระบุ') AS SalesName,
+      COALESCE(NULLIF(LTRIM(RTRIM(hd.TransRegistration)), N''), NULLIF(LTRIM(RTRIM(st.TransRegistration)), N''), N'-') AS TruckPlate,
+      dt.GoodName,
+      CAST(ISNULL(dt.GoodQty2, 0) AS DECIMAL(18,3)) AS QtyTon,
+      CAST(ISNULL(dt.GoodPrice2, 0) AS DECIMAL(18,2)) AS PricePerTon,
+      CAST(ISNULL(dt.GoodQty2, 0) * ISNULL(dt.GoodPrice2, 0) AS DECIMAL(18,2)) AS Amount,
+      CASE
+        WHEN ISNULL(hd.OnHold, 'N') = 'Y' THEN N'พักใบ'
+        WHEN NULLIF(LTRIM(RTRIM(ISNULL(hd.AppvDocuNo, N''))), N'') IS NOT NULL OR hd.AppvFlag = 'Y' THEN N'อนุมัติแล้ว'
+        ELSE N'รอออกใบสั่งขาย'
+      END AS Status
+    FROM dbo.SOHD hd WITH (NOLOCK)
+    JOIN dbo.SODT dt WITH (NOLOCK) ON dt.SOID = hd.SOID
+    LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), hd.SOID)
+    LEFT JOIN wf.SalesTrip st WITH (NOLOCK) ON st.TripId = ext.TripId AND ISNULL(st.Status, '') NOT IN ('DELETED', 'CANCELLED')
+    LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustID = hd.CustID
+    LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = ext.SalesUserId
+    LEFT JOIN dbo.EMEmp emp WITH (NOLOCK) ON emp.EmpID = hd.EmpID
+    WHERE hd.DocuType = 103
+      AND ISNULL(hd.DocuStatus, 'N') <> 'C'
+      AND ISNULL(ext.IsDeleted, 0) = 0
+      AND hd.DocuDate >= @globalStartDate
+      AND hd.DocuDate >= CONVERT(datetime, @from, 120)
+      AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @to, 120))
+      AND (${scope.sql})
+      AND NOT EXISTS (
+        SELECT 1
+        FROM dbo.SODT d104 WITH (NOLOCK)
+        JOIN dbo.SOHD h104 WITH (NOLOCK) ON h104.SOID = d104.SOID
+        WHERE h104.DocuType = 104
+          AND ISNULL(h104.DocuStatus, 'N') <> 'C'
+          AND d104.RefSOID = hd.SOID
+      )
+      AND (
+        @salesFilter = N''
+        OR RTRIM(ISNULL(emp.EmpCode, N'')) = @salesFilter
+        OR CONVERT(NVARCHAR(50), emp.EmpID) = @salesFilter
+        OR CONVERT(NVARCHAR(50), ext.SalesUserId) = @salesFilter
+        OR COALESCE(u.DisplayName, emp.EmpName, N'') LIKE N'%' + @salesFilter + N'%'
+      )
+      AND (
+        @custFilter = N''
+        OR RTRIM(ISNULL(c.CustCode, N'')) = @custFilter
+        OR COALESCE(c.CustName, hd.CustName, N'') LIKE N'%' + @custFilter + N'%'
+      )
+      AND (
+        @tripFilter = N''
+        OR ISNULL(st.TripCode, N'') LIKE N'%' + @tripFilter + N'%'
+      )
+    ORDER BY
+      CASE
+        WHEN st.TripCode IS NOT NULL AND LTRIM(RTRIM(st.TripCode)) <> N'' THEN 0
+        WHEN NULLIF(LTRIM(RTRIM(ISNULL(hd.TransRegistration, N''))), N'') IS NOT NULL THEN 1
+        ELSE 2
+      END,
+      CASE WHEN st.TripCode IS NOT NULL AND LTRIM(RTRIM(st.TripCode)) <> N'' THEN LTRIM(RTRIM(st.TripCode)) ELSE N'' END DESC,
+      CASE WHEN st.TripCode IS NULL OR LTRIM(RTRIM(st.TripCode)) = N'' THEN COALESCE(NULLIF(LTRIM(RTRIM(hd.TransRegistration)), N''), N'') ELSE N'' END ASC,
+      hd.DocuNo ASC,
+      dt.ListNo ASC
+  `;
+
+  const res = await queryFn(sqlText, {
+    ...scope.inputs,
+    limit: { type: sql.Int, value: limit },
+    globalStartDate: { type: sql.Date, value: businessDate },
+    from: { type: sql.VarChar(10), value: fromStr },
+    to: { type: sql.VarChar(10), value: toStr },
+    salesFilter: { type: sql.NVarChar(100), value: salesFilter },
+    custFilter: { type: sql.NVarChar(100), value: custFilter },
+    tripFilter: { type: sql.NVarChar(100), value: tripFilter },
+  });
+  const rows = res.recordset || [];
+
+  let salespersonName = resolveSalespersonName(salesFilter, params?.salesName, rows);
+  if (salesFilter && !salespersonName && rows.length === 0 && !options.queryFn) {
+    try {
+      const lookup = await queryFn(
+        `SELECT TOP 1 COALESCE(u.DisplayName, e.EmpName) AS Name
+         FROM dbo.EMEmp e WITH (NOLOCK)
+         LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.EmpId = CONVERT(varchar(20), e.EmpID)
+         WHERE RTRIM(ISNULL(e.EmpCode, N'')) = @salesFilter
+            OR CONVERT(NVARCHAR(50), e.EmpID) = @salesFilter
+            OR CONVERT(NVARCHAR(50), u.Id) = @salesFilter
+            OR COALESCE(u.DisplayName, e.EmpName, N'') = @salesFilter`,
+        { salesFilter: { type: sql.NVarChar(100), value: salesFilter } },
+      );
+      salespersonName = String(lookup.recordset?.[0]?.Name || '').trim();
+    } catch { /* fallback cleanly when lookup fails */ }
+  }
+
+  return {
+    rows,
+    meta: {
+      groupBy: ['TripGroup'],
+      dateBasis: 'DOCUMENT_DATE',
+      filters: {
+        from: fromStr,
+        to: toStr,
+        ...(salesFilter ? { sales: salespersonName || salesFilter } : {}),
+        ...(custFilter ? { custCode: custFilter } : {}),
+        ...(tripFilter ? { trip: tripFilter } : {}),
+      },
+      ...(salespersonName ? { salespersonName } : {}),
+      isTruncated: rows.length >= limit,
+      notes: ['แสดงเฉพาะใบสั่งจองที่ยังไม่ถูกยกเลิกและยังไม่ออกใบสั่งขาย (จัดกลุ่มตาม Sale Trip หรือทะเบียนรถและเลขที่ใบสั่งจอง)'],
+    },
+  };
+}
+
+function parseBookingTicketNos(text) {
+  if (typeof text !== 'string' || !text.startsWith('ตั๋วคุม ')) return null;
+  const rest = text.slice('ตั๋วคุม '.length);
+  if (!rest) return null;
+  const tokens = rest.split(', ');
+  for (const token of tokens) {
+    if (!/^(?:[IK]\d{2}-\d{5}|AI\d{2}-\d{5})$/.test(token)) return null;
+  }
+  return tokens.join(', ');
+}
+
 // ── R-4 รายงานการขนสินค้าตามรายชื่อลูกค้า ────────────────────────────────────
 async function runCustomerDispatchReport(params = {},options={}) {
   const organization=require('../services/report-organization-scope').predicate(options.scopes,{userCol:'ext.SalesUserId',empCol:'h.EmpID'},'dispatchOrg');
@@ -1435,9 +1700,9 @@ async function runCustomerDispatchReport(params = {},options={}) {
 
   const custFilter = String(params.custCode || '').trim();
 
-  return (await wfQuery(`
-    SELECT TOP 5000
-           cu.CustCode,
+  const rows = (await wfQuery(`
+    SELECT TOP 10000
+           h.SOID,
            ISNULL(cu.CustName, h.CustName)                AS CustName,
            CONVERT(VARCHAR(10), h.DocuDate, 120)          AS DocuDate,
            h.DocuNo,
@@ -1445,8 +1710,7 @@ async function runCustomerDispatchReport(params = {},options={}) {
            h.RefNo                                        AS TaxInvoiceNo,
            ISNULL(h.TransRegistration, bk.TransRegistration) AS TruckPlate,
            cp.CouponNo,
-           ISNULL(ext.ControlTicketNo, drawn.TicketNos)   AS ControlTicketNo,
-           g.GoodCode,
+           ext.ControlTicketNo                            AS ControlTicketNo,
            d.GoodName,
            CAST(d.GoodQty2 AS DECIMAL(18,3))              AS QtyTon,
            CAST(d.GoodPrice2 AS DECIMAL(18,2))            AS PricePerTon,
@@ -1454,7 +1718,6 @@ async function runCustomerDispatchReport(params = {},options={}) {
            emp.EmpName                                    AS SalesEmpName
     FROM   dbo.SOHD h WITH (NOLOCK)
     JOIN   dbo.SODT d WITH (NOLOCK)      ON d.SOID   = h.SOID
-    JOIN   dbo.EMGood g WITH (NOLOCK)    ON g.GoodID = d.GoodID
     LEFT JOIN dbo.EMCust cu WITH (NOLOCK)  ON cu.CustID = h.CustID
     LEFT JOIN dbo.EMEmp emp WITH (NOLOCK)  ON emp.EmpID = h.EmpID
     LEFT JOIN dbo.SOHD bk WITH (NOLOCK)    ON bk.SOID = d.RefSOID AND bk.DocuType = 103
@@ -1462,13 +1725,6 @@ async function runCustomerDispatchReport(params = {},options={}) {
            ON cp.DocuID = h.SOID AND cp.RefListno = d.ListNo
     LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
            ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), h.SOID)
-    OUTER APPLY (
-        SELECT TOP 1
-               wf.fn_BookingTicketNos(r.Remark) AS TicketNos
-        FROM dbo.SOHDRemark r WITH (NOLOCK)
-        WHERE r.SOID = h.SOID AND wf.fn_BookingTicketNos(r.Remark) IS NOT NULL
-        ORDER BY r.ListNo
-    ) drawn
     WHERE  h.DocuType = 104 AND (${organization.sql})
       AND  h.DocuStatus <> 'C'
       AND  d.GoodQty2 > 0
@@ -1485,6 +1741,41 @@ async function runCustomerDispatchReport(params = {},options={}) {
       custLike: { type: sql.NVarChar(64), value: '%' + custFilter + '%' },
     }
   )).recordset || [];
+
+  const missingSoids = [...new Set(
+    rows.filter(r => !r.ControlTicketNo && r.SOID != null).map(r => Number(r.SOID)).filter(Number.isSafeInteger)
+  )];
+  const ticketMap = new Map();
+  for (let i = 0; i < missingSoids.length; i += 200) {
+    const chunk = missingSoids.slice(i, i + 200);
+    const rInputs = {};
+    const rParams = chunk.map((id, idx) => {
+      const key = `sid${idx}`;
+      rInputs[key] = { type: sql.Int, value: id };
+      return `@${key}`;
+    });
+    const remRes = await wfQuery(
+      `SELECT r.SOID, r.Remark
+       FROM dbo.SOHDRemark r WITH (NOLOCK)
+       WHERE r.SOID IN (${rParams.join(',')})
+         AND LEFT(r.Remark, 8) = N'ตั๋วคุม '
+       ORDER BY r.SOID, r.ListNo`,
+      rInputs,
+    );
+    for (const rem of (remRes.recordset || [])) {
+      const sid = Number(rem.SOID);
+      if (ticketMap.has(sid)) continue;
+      const parsed = parseBookingTicketNos(rem.Remark);
+      if (parsed) ticketMap.set(sid, parsed);
+    }
+  }
+  for (const r of rows) {
+    if (!r.ControlTicketNo && r.SOID != null) {
+      r.ControlTicketNo = ticketMap.get(Number(r.SOID)) || null;
+    }
+    delete r.SOID;
+  }
+  return rows;
 }
 
 // ── Invoice Candidate Resolution (Enrichment separated from financial lines) ──────────
@@ -1630,7 +1921,7 @@ async function runSalesJournalReport(params = {}, options = {}) {
   const page = isAllScope ? 1 : Math.max(parseInt(params.page, 10) || 1, 1);
   const limit = isAllScope
     ? Math.min(Math.max(parseInt(params.maxLimit, 10) || 20000, 1), 50000)
-    : Math.min(Math.max(parseInt(params.limit, 10) || 2000, 1), 10000);
+    : Math.min(Math.max(parseInt(params.limit, 10) || 10000, 1), 10000);
   const offset = isAllScope ? 0 : (page - 1) * limit;
   const limitPlusOne = limit + 1;
 
@@ -1855,7 +2146,7 @@ function auditRange(params = {}) {
   return {
     from: { type: sql.Date, value: ymd(from) },
     to: { type: sql.Date, value: ymd(to) },
-    limit: { type: sql.Int, value: Math.min(Math.max(parseInt(params.limit, 10) || 1000, 1), 5000) },
+    limit: { type: sql.Int, value: Math.min(Math.max(parseInt(params.limit, 10) || 10000, 1), 10000) },
   };
 }
 
@@ -1958,7 +2249,7 @@ async function runNativeDocumentsReport(params = {}, options = {}) {
   const to = parseDateParam(params.to, today);
   const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const book = ['I', 'K'].includes(String(params.book || '').toUpperCase()) ? String(params.book).toUpperCase() : '';
-  const limit = Math.min(Math.max(parseInt(params.limit, 10) || 1000, 1), 5000);
+  const limit = Math.min(Math.max(parseInt(params.limit, 10) || 10000, 1), 10000);
   const ict = col => `CONVERT(varchar(16),DATEADD(hour,7,${col}),120)`;
   const result = await queryFn(`
     SELECT TOP (@limit)
@@ -1970,7 +2261,7 @@ async function runNativeDocumentsReport(params = {}, options = {}) {
       COALESCE(mr.RedemptionNo, mq.SlipNo) AS SlipNo, mq.SlipSource, mq.ExceptionRequired, mq.Status AS RedemptionState,
       mq.RequestedById AS RedReqUserId, mq.RequesterActorId AS RedReqActorId,
       mq.ApprovedById AS RedApprUserId, mq.ApproverActorId AS RedApprActorId, mq.SelfApproval AS RedSelf,
-      er.EmpCode AS RecorderEmp, ea.EmpCode AS ApproverEmp, ${ict('mr.CreatedAt')} AS RedemptionAt,
+      COALESCE(NULLIF(LTRIM(RTRIM(er.EmpName)), N''), er.EmpCode) AS RecorderEmp, COALESCE(NULLIF(LTRIM(RTRIM(ea.EmpName)), N''), ea.EmpCode) AS ApproverEmp, ${ict('mr.CreatedAt')} AS RedemptionAt,
       ir.InvoiceNo, CONVERT(varchar(10),ir.InvoiceDate,120) AS InvoiceDate, ir.AppliedById AS InvoiceUserId, ir.ApplierActorId AS InvoiceActorId
     FROM wf.NativeBookingOrigin o
     JOIN dbo.SOHD h ON h.SOID=o.SOID AND h.DocuType=103
@@ -2030,7 +2321,7 @@ async function runNativeDocumentsReport(params = {}, options = {}) {
 
 module.exports = router;
 module.exports.resolveReportTemplate = resolveReportTemplate;
-module.exports.__testing = { REPORTS, REPORT_ROLES, runReport, runCustomerDispatchReport, runSalesJournalReport, runNativeDocumentsReport, fetchInvoicesByPostIds, resolveReportTemplate,
+module.exports.__testing = { REPORTS, REPORT_ROLES, DEFAULT_REPORT_ORDER, ORDERED_REPORT_KEYS, runReport, runArAgingReport, runUnbilled103ByTripReport, runCustomerDispatchReport, runSalesJournalReport, runNativeDocumentsReport, fetchInvoicesByPostIds, resolveReportTemplate,
   runPolicyHistoryReport, runSequenceCountersReport, runTruckHoldLogReport, runTicketAlertHistoryReport, runNativePrintLogReport,
   getReportCatalogConfig, saveReportCatalogConfig, isUserAdmin, canRunReport };
 

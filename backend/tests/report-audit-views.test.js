@@ -23,7 +23,7 @@ test('policy history lists every change, newest first, with the person who chang
   assert.match(text, /DATEADD\(hour,7,pv\.CreatedAt\)/);
   assert.match(text, /'SYSTEM_INIT'/);
   assert.match(text, /ORDER BY pv\.CreatedAt DESC/);
-  assert.equal(inputs.limit.value, 1000);
+  assert.equal(inputs.limit.value, 10000);
 });
 
 test('sequence counters explain what each counter numbers', async () => {
@@ -43,7 +43,7 @@ test('truck hold log filters by Thai date and shows hold, result and booking num
   assert.match(text, /FROM wf\.TruckHoldLog l/);
   assert.match(text, /h\.DocuType = 103/);
   assert.match(text, /CAST\(DATEADD\(hour,7,l\.ActedAt\) AS date\) BETWEEN @from AND @to/);
-  assert.deepEqual([inputs.from.value, inputs.to.value, inputs.limit.value], ['2026-10-01', '2026-10-31', 5000]);
+  assert.deepEqual([inputs.from.value, inputs.to.value, inputs.limit.value], ['2026-10-01', '2026-10-31', 10000]);
   assert.deepEqual(rows.map(r => [r.Action, r.OnHold, r.Applied]), [['พักใบ', 'N → Y', 'ไม่ได้บันทึก'], ['ปลดพัก', 'Y → N', 'บันทึกแล้ว']]);
   assert.ok(!('PrevOnHold' in rows[0]));
 });

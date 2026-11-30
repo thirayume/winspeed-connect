@@ -18,6 +18,16 @@ function allocate(total,weights){
  if(!weights.length)return [];
  let used=0;return weights.map((w,i)=>{const n=i===weights.length-1?target-used:sum?Math.round(target*Math.abs(Number(w)||0)/sum):0;used+=n;return n/100;});
 }
+const joinDocLines = (...values) => {
+  const seen = [];
+  for (const val of values) {
+    for (const part of String(val || '').split(/[\r\n,]+/)) {
+      const cleaned = part.trim();
+      if (cleaned && !seen.includes(cleaned)) seen.push(cleaned);
+    }
+  }
+  return seen.sort((a, b) => a.localeCompare(b)).join('\n');
+};
 function normalize(rows){
  const documents=new Map();
  for(const row of rows){const key=String(row.SOInvID);if(!documents.has(key))documents.set(key,[]);documents.get(key).push(row);}
@@ -28,40 +38,111 @@ function normalize(rows){
   const sign=type===109?-1:1;
   if(Number(h.Sign)!==sign)throw Object.assign(Error('ทิศทางเอกสารขายไม่ตรงชนิดเอกสาร กรุณาตรวจต้นทาง'),{status:409,code:'SALES_DOCUMENT_SIGN_MISMATCH'});
   const weight=lines.map(l=>l.LineGross),net=allocate((money(h.NetAmnt)-money(h.VATAmnt))/100,weight),vat=allocate(h.VATAmnt,weight),discount=allocate(h.BillDiscAmnt,weight);
-  lines.forEach((l,i)=>result.push({...l,DocBook:String(l.DocuNo||'').split(/\d/)[0],
-   DocumentKind:{107:'ใบส่งของ',108:'ขายเงินสด',109:l.ReturnType==='G'?'รับคืนสินค้า / ลดหนี้':'ลดหนี้',110:'เพิ่มหนี้'}[type],
-   QtyTon:(type===110||type===109&&l.ReturnType!=='G'?0:Number(l.QtyTon||0)*sign),
-   Amount:net[i]*sign,VATAmount:vat[i]*sign,InvoiceAmount:(money(net[i])+money(vat[i]))/100*sign,BillDiscount:discount[i]*sign,
-   SaleAmount:type===107||type===108?net[i]:0,CreditAmount:type===109&&l.ReturnType!=='G'?net[i]:0,ReturnAmount:type===109&&l.ReturnType==='G'?net[i]:0,DebitAmount:type===110?net[i]:0,
-   DetailState:l.ListNo==null?'MISSING_DETAIL':'OK'}));
+  lines.forEach((l,i)=>{
+   const rawQty=Math.abs(Number(l.QtyTon||0));
+   const rawPrice=l.PricePerTon!=null&&Number.isFinite(Number(l.PricePerTon))?Number(l.PricePerTon):null;
+   const netPerTon=rawQty>0?Number((Math.abs(net[i])/rawQty).toFixed(2)):(rawPrice!=null&&rawPrice!==0?Number(Math.abs(rawPrice).toFixed(2)):null);
+   const refNoClean=String(l.RefNo||'').trim();
+   const docNoClean=String(l.DocuNo||'').trim();
+   result.push({...l,DocBook:docNoClean.split(/\d/)[0],
+    SalesName:l.SalesName||'',
+    RefNo:refNoClean,
+    RawQtyTon:rawQty,
+    AmountPerTon:netPerTon,
+    CreditRefNo:type===109?refNoClean:'',
+    CreditPerTon:type===109?netPerTon:null,
+    DebitRefNo:type===110?refNoClean:'',
+    DebitPerTon:type===110?netPerTon:null,
+    CreditDocNo:type===109?joinDocLines(l.CreditDocNo,docNoClean):type===110?'':joinDocLines(l.CreditDocNo),
+    DebitDocNo:type===110?joinDocLines(l.DebitDocNo,docNoClean):type===109?'':joinDocLines(l.DebitDocNo),
+    DocumentKind:{107:'ใบส่งของ',108:'ขายเงินสด',109:l.ReturnType==='G'?'รับคืนสินค้า / ลดหนี้':'ลดหนี้',110:'เพิ่มหนี้'}[type],
+    QtyTon:(type===110||type===109&&l.ReturnType!=='G'?0:Number(l.QtyTon||0)*sign),
+    Amount:net[i]*sign,VATAmount:vat[i]*sign,InvoiceAmount:(money(net[i])+money(vat[i]))/100*sign,BillDiscount:discount[i]*sign,
+    SaleAmount:type===107||type===108?net[i]:0,CreditAmount:type===109&&l.ReturnType!=='G'?net[i]:0,ReturnAmount:type===109&&l.ReturnType==='G'?net[i]:0,DebitAmount:type===110?net[i]:0,
+    DetailState:l.ListNo==null?'MISSING_DETAIL':'OK'});
+  });
+ }
+ const adjRows=result.filter(r=>Number(r.DocuType)===109||Number(r.DocuType)===110);
+ if(adjRows.length){
+  for(const inv of result){
+   const t=Number(inv.DocuType);
+   if(t!==107&&t!==108)continue;
+   const invId=Number(inv.SOInvID),invNo=String(inv.DocuNo||'').trim(),invSoNo=String(inv.SONo||'').trim(),invRefNo=String(inv.RefNo||'').trim(),invCust=String(inv.CustCode||'').trim(),invGood=String(inv.GoodCode||'').trim();
+   const invKeys=[invNo,invSoNo,invRefNo].filter(Boolean);
+   const matchedCredit=[],matchedDebit=[];
+   for(const adj of adjRows){
+    const byId=adj.RefSOID!=null&&Number(adj.RefSOID)===invId;
+    const adjKeys=[String(adj.RefNo||'').trim(),String(adj.SONo||'').trim(),inv.RefSOID!=null&&adj.RefSOID!=null&&Number(adj.RefSOID)===Number(inv.RefSOID)?'__SAME_SOID__':''].filter(Boolean);
+    const adjCust=String(adj.CustCode||'').trim();
+    const byRef=(!invCust||!adjCust||adjCust===invCust)&&(adjKeys.includes('__SAME_SOID__')||invKeys.some(k=>adjKeys.includes(k)));
+    if(!byId&&!byRef)continue;
+    const adjGood=String(adj.GoodCode||'').trim();
+    if(invGood&&adjGood&&adjGood!==invGood)continue;
+    const adjDoc=String(adj.DocuNo||'').trim();
+    if(!adjDoc)continue;
+    if(Number(adj.DocuType)===109)matchedCredit.push(adjDoc);
+    else matchedDebit.push(adjDoc);
+   }
+   if(matchedCredit.length)inv.CreditDocNo=joinDocLines(inv.CreditDocNo,...matchedCredit);
+   if(matchedDebit.length)inv.DebitDocNo=joinDocLines(inv.DebitDocNo,...matchedDebit);
+  }
  }
  return result;
 }
 const col=(key,label,type='text',sum=false)=>({key,label,type,...(sum?{aggregation:'sum',precision:type==='quantity'?4:2}:{})});
-const common=[col('CustCode','รหัสลูกค้า','identifier'),col('CustName','ลูกค้า'),col('DocuNo','เลขที่เอกสาร','identifier'),col('DocuDate','วันที่เอกสาร','date'),col('GoodCode','รหัสสินค้า','identifier'),col('GoodName','สินค้า'),col('QtyTon','จำนวนสุทธิ (ตัน)','quantity',true)];
+const common=[col('CustName','ลูกค้า'),col('DocuNo','เลขที่เอกสาร','identifier'),col('DocuDate','วันที่เอกสาร','date'),col('GoodName','สินค้า'),col('QtyTon','จำนวนสุทธิ (ตัน)','quantity',true)];
 const dailyColumns=[col('DocBook','ชุดเอกสาร'),...common,col('PricePerTon','ราคาต่อตัน','money'),col('BillDiscount','ส่วนลดท้ายใบจัดสรร','money',true),col('Amount','ยอดสุทธิ','money',true),col('CostAmount','ต้นทุนตัดสต็อก','money'),col('GrossProfit','กำไรหลังส่วนลด','money'),col('CostState','สถานะต้นทุน'),col('BookingRefs','ใบจอง / วันที่'),col('SaleRefs','ใบสั่งขาย / วันที่'),col('DebtRefs','ใบตั้งหนี้ / วันที่'),col('TicketRefs','ตั๋วปุ๋ย'),col('SlipRefs','ใบขนย้าย / วันที่'),col('TruckPlates','ทะเบียนรถ'),col('TraceState','ผลจับคู่'),col('DetailState','รายการสินค้า')];
-const netColumns=[...common,col('DocumentKind','ประเภท'),col('SaleAmount','ยอดขายหลังส่วนลด','money',true),col('CreditAmount','ลดหนี้ไม่คืนสินค้า','money',true),col('ReturnAmount','รับคืนสินค้า','money',true),col('DebitAmount','เพิ่มหนี้','money',true),col('Amount','ยอดขายสุทธิ','money',true),col('RefNo','เอกสารอ้างอิง','identifier'),col('DetailState','รายการสินค้า')];
+const netColumns=[col('CustName','ลูกค้า'),col('SalesName','พนักงานขาย'),col('DocuNo','เลขที่เอกสาร','identifier'),col('DocuDate','วันที่เอกสาร','date'),col('GoodName','สินค้า'),col('DocumentKind','ประเภท'),col('QtyTon','จำนวนสุทธิ (ตัน)','quantity',true),col('AmountPerTon','ยอดต่อตัน (บาท)','money'),col('SaleAmount','ยอดขายหลังส่วนลด','money',true),col('CreditDocNo','ลดหนี้','identifier'),col('ReturnAmount','รับคืนสินค้า','money',true),col('DebitDocNo','เพิ่มหนี้','identifier'),col('Amount','ยอดขายสุทธิ','money',true),col('RefNo','เอกสารอ้างอิง','identifier')];
 async function run(kind,params={},options={}){
  const organization=require('./report-organization-scope').predicate(options.scopes,{empCol:'h.EmpID'},'invoiceOrg');
  const q=options.queryFn||wfQuery,{businessDate}=await(options.readGlobalDataWindow||require('./global-data-window-store').readGlobalDataWindow)();
  const f=filters(params,options.now),daily=kind==='daily-invoice';
- const cap=params.exportAll==='true'?50000:1000;
+ const cap=params.exportAll==='true'?50000:10000;
  if(!daily&&f.book)throw fail('รายงานสุทธิไม่กรองเล่ม J/N เพราะเอกสารปรับปรุงใช้เล่มต่างกัน');
  const inputs={...organization.inputs,from:{type:sql.Date,value:f.from},to:{type:sql.Date,value:f.to},globalStartDate:{type:sql.Date,value:businessDate}};
  inputs.maxDocumentsPlusOne={type:sql.Int,value:cap+1};
  for(const k of ['book','docFrom','docTo','custCode','empCode'])inputs[k]={type:sql.NVarChar(100),value:f[k]};
+ const adjCteSql=daily?'':`,
+ adjDocs AS (
+  SELECT DISTINCT adj.SOInvID,adj.DocuType,LTRIM(RTRIM(ISNULL(adj.DocuNo,N''))) AS DocuNo,adj.RefSOID,
+   LTRIM(RTRIM(ISNULL(adj.RefNo,N''))) AS RefNo,LTRIM(RTRIM(ISNULL(adj.SONo,N''))) AS SONo,adj.CustID,adjDt.GoodID
+  FROM dbo.SOInvHD adj WITH (NOLOCK)
+  LEFT JOIN dbo.SOInvDT adjDt WITH (NOLOCK) ON adjDt.SOInvID=adj.SOInvID
+  WHERE adj.DocuType IN (109,110) AND ISNULL(adj.DocuStatus,'N')<>'C' AND ISNULL(adj.Revflag,'N')<>'Y'
+   AND adj.DocuDate>=@globalStartDate AND LTRIM(RTRIM(ISNULL(adj.DocuNo,N'')))<>N''
+   AND adj.CustID IN (SELECT DISTINCT CustID FROM headers)
+ )`;
+ const adjMatchSql=docType=>`CASE WHEN h.DocuType IN (107,108) THEN STUFF((
+   SELECT CHAR(10)+a.DocuNo FROM (
+    SELECT DISTINCT ad.DocuNo FROM adjDocs ad
+    WHERE ad.DocuType=${docType}
+     AND ((ad.RefSOID=h.SOInvID) OR (ad.CustID=h.CustID AND (
+       ad.RefNo=LTRIM(RTRIM(ISNULL(h.DocuNo,N'')))
+       OR ad.SONo=LTRIM(RTRIM(ISNULL(h.DocuNo,N'')))
+       OR (LTRIM(RTRIM(ISNULL(h.SONo,N'')))<>N'' AND (ad.RefNo=LTRIM(RTRIM(h.SONo)) OR ad.SONo=LTRIM(RTRIM(h.SONo))))
+       OR (LTRIM(RTRIM(ISNULL(h.RefNo,N'')))<>N'' AND (ad.RefNo=LTRIM(RTRIM(h.RefNo)) OR ad.SONo=LTRIM(RTRIM(h.RefNo))))
+       OR (h.RefSOID IS NOT NULL AND ad.RefSOID=h.RefSOID)
+     )))
+     AND (d.GoodID IS NULL OR ad.GoodID IS NULL OR ad.GoodID=d.GoodID)
+   ) a ORDER BY a.DocuNo FOR XML PATH(''),TYPE
+  ).value('.','NVARCHAR(MAX)'),1,1,N'')
+  WHEN h.DocuType=${docType} THEN LTRIM(RTRIM(ISNULL(h.DocuNo,N'')))
+  ELSE N'' END`;
+ const adjColsSql=daily?'':`,
+ ${adjMatchSql(109)} AS CreditDocNo,
+ ${adjMatchSql(110)} AS DebitDocNo`;
  const data=(await q(`WITH headers AS (
  SELECT TOP (@maxDocumentsPlusOne) h.* FROM dbo.SOInvHD h
  LEFT JOIN dbo.EMCust c ON c.CustID=h.CustID LEFT JOIN dbo.EMEmp e ON e.EmpID=h.EmpID
  WHERE (${organization.sql}) AND h.DocuType IN (${daily?'107':kind==='credit-returns'?'109':'107,108,109,110'}) AND ISNULL(h.DocuStatus,'N')<>'C' AND ISNULL(h.Revflag,'N')<>'Y'
  AND h.DocuDate>=@from AND h.DocuDate<DATEADD(day,1,@to) AND h.DocuDate>=@globalStartDate
  AND (@book='' OR LEFT(h.DocuNo,1)=@book) AND (@docFrom='' OR h.DocuNo>=@docFrom) AND (@docTo='' OR h.DocuNo<=@docTo)
- AND (@custCode='' OR c.CustCode=@custCode) AND (@empCode='' OR e.EmpCode=@empCode)
- ORDER BY h.DocuDate,h.SOInvID)
- SELECT h.SOInvID,h.DocuType,h.Sign,h.ReturnType,h.RefNo,h.NetAmnt,h.VATAmnt,h.BillDiscAmnt,h.DocuNo,
+ AND (@custCode=N'' OR RTRIM(ISNULL(c.CustCode,N''))=@custCode OR COALESCE(c.CustName,h.CustName,N'') LIKE N'%'+@custCode+N'%') AND (@empCode=N'' OR RTRIM(ISNULL(e.EmpCode,N''))=@empCode OR CONVERT(NVARCHAR(50),h.EmpID)=@empCode OR ISNULL(e.EmpName,N'') LIKE N'%'+@empCode+N'%')
+ ORDER BY h.DocuDate,h.SOInvID)${adjCteSql}
+ SELECT h.SOInvID,h.RefSOID,h.DocuType,h.Sign,h.ReturnType,LTRIM(RTRIM(ISNULL(h.SONo,N''))) AS SONo,COALESCE(NULLIF(LTRIM(RTRIM(h.RefNo)),N''),NULLIF(LTRIM(RTRIM(h.SONo)),N'')) AS RefNo,h.NetAmnt,h.VATAmnt,h.BillDiscAmnt,h.DocuNo,
  CONVERT(varchar(10),h.DocuDate,120) DocuDate,c.CustCode,COALESCE(c.CustName,h.CustName) CustName,
  h.EmpID,e.EmpCode,e.EmpName SalesName,
- d.ListNo,g.GoodCode,d.GoodName,d.GoodQty2 QtyTon,d.GoodPrice2 PricePerTon,d.GoodAmnt LineGross
+ d.ListNo,d.GoodID,g.GoodCode,d.GoodName,d.GoodQty2 QtyTon,d.GoodPrice2 PricePerTon,d.GoodAmnt LineGross${adjColsSql}
  FROM headers h LEFT JOIN dbo.SOInvDT d ON d.SOInvID=h.SOInvID
  LEFT JOIN dbo.EMCust c ON c.CustID=h.CustID LEFT JOIN dbo.EMGood g ON g.GoodID=d.GoodID
  LEFT JOIN dbo.EMEmp e ON e.EmpID=h.EmpID
@@ -129,10 +210,27 @@ async function run(kind,params={},options={}){
     TraceState:ambiguous?'AMBIGUOUS':lines.length?'MATCHED':'UNLINKED'};
   });
  }
- rows=rows.filter(r=>(!f.goodCode||r.GoodCode===f.goodCode)&&(!f.plate||String(r.TruckPlates||'').split(', ').includes(f.plate)));
+ const goodNeedle=f.goodCode.toLowerCase();
+ rows=rows.filter(r=>(!goodNeedle||String(r.GoodCode||'').trim().toLowerCase()===goodNeedle||String(r.GoodName||'').toLowerCase().includes(goodNeedle))&&(!f.plate||String(r.TruckPlates||'').split(', ').includes(f.plate)));
  if(!daily&&f.plate)throw fail('ทะเบียนรถใช้กับ Daily Invoice ซึ่งมีหลักฐานใบขน');
  rows.sort((a,b)=>daily?String(a.DocBook).localeCompare(String(b.DocBook))||String(a.DocuNo).localeCompare(String(b.DocuNo))||Number(a.ListNo)-Number(b.ListNo):String(a.CustCode).localeCompare(String(b.CustCode))||String(a.GoodCode).localeCompare(String(b.GoodCode))||a.DocuDate.localeCompare(b.DocuDate)||Number(a.ListNo)-Number(b.ListNo));
  const costPendingCount=daily?rows.filter(r=>r.CostState!=='COSTED').length:0;
- return {rows,...(daily?{columns:dailyColumns.map(c=>!costPendingCount&&['CostAmount','GrossProfit'].includes(c.key)?{...c,aggregation:'sum',precision:2}:c)}:{}),meta:{isTruncated:truncated,isPartialScope:truncated,voucherLimit:cap,voucherCount:kept.size,filters:f,groupBy:daily?['DocBook','DocuNo']:['CustCode','GoodCode'],dateBasis:'DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',...(daily?{costBasis:'POSTED_STOCK_PAY_AMOUNT',costPendingCount}:{}),missingDetailCount:rows.filter(r=>r.DetailState!=='OK').length}};
+ const salespersonName = resolveSalespersonName(f.empCode, params?.salesName, rows);
+ return {rows,...(daily?{columns:dailyColumns.map(c=>!costPendingCount&&['CostAmount','GrossProfit'].includes(c.key)?{...c,aggregation:'sum',precision:2}:c)}:{}),meta:{isTruncated:truncated,isPartialScope:truncated,voucherLimit:cap,voucherCount:kept.size,filters:f,...(salespersonName?{salespersonName}:{}),groupBy:daily?['DocBook','DocuNo']:['CustCode','GoodCode'],dateBasis:'DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',...(daily?{costBasis:'POSTED_STOCK_PAY_AMOUNT',costPendingCount}:{}),missingDetailCount:rows.filter(r=>r.DetailState!=='OK').length}};
 }
-module.exports={run,filters,allocate,normalize,dailyColumns,netColumns};
+/** Resolves a human-readable salesperson name for report headers when filtered by one salesperson. */
+function resolveSalespersonName(rawFilter, explicitName, rows = []) {
+  const filter = String(rawFilter || '').trim();
+  if (!filter) return '';
+  const explicit = String(explicitName || '').trim();
+  if (explicit) return explicit;
+  const distinct = [...new Set(
+    (rows || [])
+      .map(r => String(r?.SalesName || '').trim())
+      .filter(n => n && n !== 'ไม่ระบุ' && n !== 'ไม่ระบุพนักงานขาย')
+  )];
+  if (distinct.length === 1) return distinct[0];
+  if (!/^EMP[-_]?\d+$/i.test(filter) && !/^\d+$/.test(filter)) return filter;
+  return '';
+}
+module.exports={run,filters,allocate,normalize,dailyColumns,netColumns,resolveSalespersonName};

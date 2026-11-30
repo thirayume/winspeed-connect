@@ -20,6 +20,7 @@ import { formatThaiDate, bangkokDate } from '../../utils/date';
 import { formatMoney, formatQty } from '../../utils/number';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
+import { isActiveUserOption } from '../../utils/activeRecords';
 import type { EMCust, EMGood, CurrentPrice, SalesOrderLine, SOPrefix, AdminUser, GiveawayQuota, CustomerCreditStatus, TruckType } from '../../types';
 
 import { Pagination } from '../ui/Pagination';
@@ -231,7 +232,7 @@ export function CreateSODialog({
     apiFetch<GiveawayQuota[]>(quotaUrl).then(setMyQuota).catch(console.error);
     
     if (userRole === 'ADMIN') {
-      listUsers().then(setSalesUsers).catch(console.error);
+      listUsers({ activeOnly: true }).then(u => setSalesUsers((u || []).filter(isActiveUserOption))).catch(console.error);
     }
     return () => { disposed = true; };
   }, [isOpen, userRole, salesUserId, editSoId]);

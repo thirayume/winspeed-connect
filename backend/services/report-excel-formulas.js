@@ -124,7 +124,7 @@ function applyReportFormulas(ws, data, dataStartRowIdx, totalRowIdx) {
         },
         () => `ROUND(${ref('QtyTon')}*${ref('PricePerTon')},2)`,
       );
-    } else if (reportType === 'customer-dispatch') {
+    } else if (reportType === 'customer-dispatch' || reportType === 'unbilled-103-by-trip') {
       tryFormula(
         'Amount',
         () => {
@@ -145,7 +145,7 @@ function applyReportFormulas(ws, data, dataStartRowIdx, totalRowIdx) {
         1,
       );
     } else if (reportType === 'ar-receipt-history') {
-      const cashIdx = colIdx.get('CashAmount');
+      const cashIdx = colIdx.has('CashAmount') ? colIdx.get('CashAmount') : colIdx.get('TransferAmount');
       const otherIdx = colIdx.get('OtherAmount');
       if (cashIdx != null && otherIdx != null && otherIdx > cashIdx) {
         const payKeys = columns.slice(cashIdx, otherIdx + 1).map(c => c.key);
@@ -270,19 +270,21 @@ function applyReportFormulas(ws, data, dataStartRowIdx, totalRowIdx) {
         () => `${ref('Amount')}-${ref('CostAmount')}`,
       );
     } else if (reportType === 'net-sales-detail' || reportType === 'cn-returns') {
-      tryFormula(
-        'Amount',
-        () => {
-          const s = numVal('SaleAmount');
-          const cr = numVal('CreditAmount');
-          const ret = numVal('ReturnAmount');
-          const db = numVal('DebitAmount');
-          return isFiniteNum(s) && isFiniteNum(cr) && isFiniteNum(ret) && isFiniteNum(db)
-            ? s - cr - ret + db
-            : null;
-        },
-        () => `${ref('SaleAmount')}-${ref('CreditAmount')}-${ref('ReturnAmount')}+${ref('DebitAmount')}`,
-      );
+      if (colIdx.has('CreditAmount') && colIdx.has('DebitAmount')) {
+        tryFormula(
+          'Amount',
+          () => {
+            const s = numVal('SaleAmount');
+            const cr = numVal('CreditAmount');
+            const ret = numVal('ReturnAmount');
+            const db = numVal('DebitAmount');
+            return isFiniteNum(s) && isFiniteNum(cr) && isFiniteNum(ret) && isFiniteNum(db)
+              ? s - cr - ret + db
+              : null;
+          },
+          () => `${ref('SaleAmount')}-${ref('CreditAmount')}-${ref('ReturnAmount')}+${ref('DebitAmount')}`,
+        );
+      }
     } else if (reportType === 'sales-target-comparison') {
       tryFormula(
         'AchievedPct',

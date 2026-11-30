@@ -8,6 +8,7 @@ import { fetchSalesOrder, fetchCustomers, listUsers } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { canManageDocHeaderSettings } from '../../utils/permissions';
 import { formatThaiDate } from '../../utils/date';
+import { isActiveUserOption } from '../../utils/activeRecords';
 import { formatNumber, formatQty } from '../../utils/number';
 import type { SalesOrder, EMCust, AdminUser } from '../../types';
 
@@ -125,8 +126,8 @@ export function SOBookingDocModal({
 
   useEffect(() => {
     // Load Users list for signature assignment
-    listUsers().then(users => {
-      setUsersList(users);
+    listUsers({ activeOnly: true }).then(users => {
+      setUsersList((users || []).filter(isActiveUserOption));
     }).catch(() => {});
   }, []);
 

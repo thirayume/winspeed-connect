@@ -23,6 +23,12 @@ const { withActorScope } = require('../services/secondary-read-scope');
 const { currentActorId, hasColumn } = require('../services/request-context');
 const { logChangeEvent } = require('../services/policy-contract');
 const { notControlTicketPlateSql } = require('../services/plate-utils');
+const {
+  activeCustomerSql,
+  activeGoodSql,
+  activeEmployeeSql,
+  activeAppUserSql,
+} = require('../services/active-master-filters');
 
 async function masterReadScopes(user) {
   const effective = await getVisibleScope(user);
@@ -323,11 +329,11 @@ router.get('/customer-filters', async (req, res) => {
     const visibleCustomers=`;WITH visibleCustomers AS (
       SELECT c.CustID,c.SaleAreaID,c.CustGroupID,cx.SalespersonUserId,cx.RegionCode
       FROM dbo.EMCust c LEFT JOIN wf.CustomerExt cx ON cx.CustId=c.CustID
-      WHERE ISNULL(c.Inactive,'A')<>'I' AND ${customer.sql})`;
+      WHERE ${activeCustomerSql('c')} AND ${customer.sql})`;
     const salesperson=await query(`${visibleCustomers}
       SELECT CONVERT(NVARCHAR(50),u.Id) value,u.DisplayName+' (@'+u.Username+')' label,COUNT(DISTINCT c.CustID) count
       FROM wf.AppUser u LEFT JOIN visibleCustomers c ON c.SalespersonUserId=u.Id
-      WHERE u.IsActive=1 AND ${staffWhere} AND (u.Role IN('SALES','COUNTER_SALES','MANAGER')
+      WHERE ${activeAppUserSql('u')} AND ${staffWhere} AND (u.Role IN('SALES','COUNTER_SALES','MANAGER')
        OR u.RoleCode IN('SALES','COUNTER_SALES','MANAGER') OR EXISTS(SELECT 1 FROM wf.UserRole ur WHERE ur.UserId=u.Id AND ur.RoleCode IN('SALES','COUNTER_SALES','MANAGER')))
       GROUP BY u.Id,u.DisplayName,u.Username ORDER BY u.DisplayName,u.Id`,{...customer.inputs,...Object.assign({},...staffFilters.map(f=>f.inputs))});
     const area=await query(`${visibleCustomers}
@@ -357,10 +363,9 @@ router.get('/customers', async (req, res) => {
   try {
     const { q, salesperson, area, group, employee, region, includeInactive } = req.query;
     const limit = Math.min(Math.max(Number(req.query.limit) || 800, 50), 3000);
-    const conditions = [`c.CustName NOT LIKE N'%ไม่ใช้%'`, `c.CustName NOT LIKE N'%ยกเลิก%'`];
-    if (includeInactive !== 'true') {
-      conditions.push(`ISNULL(c.Inactive, 'A') <> 'I'`);
-    }
+    const conditions = includeInactive === 'true'
+      ? [`ISNULL(c.CustName, N'') NOT LIKE N'%ไม่ใช้%'`, `ISNULL(c.CustName, N'') NOT LIKE N'%ยกเลิก%'`]
+      : [activeCustomerSql('c')];
     const inputs = { limit: { type: sql.Int, value: limit } };
     // Customer rows include contact and credit information. Check both the
     // effective and actual actor on every database, retaining unassigned customers.
@@ -435,7 +440,7 @@ router.get('/customer-groups', async (req, res) => {
       SELECT g.CustGroupID, g.CustGroupCode, g.CustGroupName, g.CustGroupNameEng, g.Remark,
              COUNT(c.CustID) AS CustomerCount
       FROM dbo.EMCustGroup g WITH (NOLOCK)
-      LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustGroupID = g.CustGroupID AND ISNULL(c.Inactive, 'A') <> 'I'
+      LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustGroupID = g.CustGroupID AND ${activeCustomerSql('c')}
       GROUP BY g.CustGroupID, g.CustGroupCode, g.CustGroupName, g.CustGroupNameEng, g.Remark
       ORDER BY g.CustGroupID
     `);
@@ -1091,8 +1096,8 @@ router.get('/goods', async (req, res) => {
       extraFilter += ` AND ISNULL(g.GoodGroupID, 0) <> 1005`;
     }
     const inactiveFilter = includeInactive === 'true'
-      ? ''
-      : ` AND ISNULL(g.Inactive, 'A') = 'A'`;
+      ? `AND ISNULL(g.GoodName1, N'') NOT LIKE N'%ไม่ใช้%' AND ISNULL(g.GoodName1, N'') NOT LIKE N'%ยกเลิก%'`
+      : `AND ${activeGoodSql('g')}`;
 
     const rows = await query(`
       SELECT TOP (@limit)
@@ -1119,7 +1124,6 @@ router.get('/goods', async (req, res) => {
       ) st ON st.GoodID = g.GoodID
       WHERE 1=1
         ${inactiveFilter}
-        AND g.GoodName1 NOT LIKE N'%ไม่ใช้%' AND g.GoodName1 NOT LIKE N'%ยกเลิก%'
         ${extraFilter}
       ORDER BY g.GoodCode
     `, inputs);
@@ -1278,10 +1282,9 @@ router.get('/giveaway-goods', async (req, res) => {
       LEFT JOIN dbo.EMGoodGroup gg WITH (NOLOCK) ON g.GoodGroupID = gg.GoodGroupID
       LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON g.MainGoodUnitID = u.GoodUnitID
       WHERE (g.GoodGroupID = 1005 OR gg.GoodGroupName = N'ส่งเสริมการขาย' OR gg.GoodGroupName = N'ของแถม' OR m.Brand IS NOT NULL)
-        AND ISNULL(g.Inactive, 'A') = 'A'
+        AND ${activeGoodSql('g')}
         -- migration 249: an older giveaway good with a group-1005 twin is offered once, as the twin
         AND NOT EXISTS (SELECT 1 FROM wf.GiveawayGoodAlias ga WITH (NOLOCK) WHERE ga.OldGoodId = CONVERT(VARCHAR(50), g.GoodID))
-        AND g.GoodName1 NOT LIKE N'%ไม่ใช้%' AND g.GoodName1 NOT LIKE N'%ยกเลิก%'
       ORDER BY g.GoodCode ASC
     `);
 
@@ -1313,13 +1316,15 @@ router.get('/giveaway-goods', async (req, res) => {
 // GET /api/master/employees — พนักงาน WINSpeed (EMEmp) สำหรับ map EmpId
 router.get('/employees', async (req, res) => {
   try {
+    const includeInactive = req.query.includeInactive === 'true';
     const scopes=await require('../services/secondary-budget-report-access').businessScopes(req.user);
     const filters=scopes.map((s,i)=>require('../services/visible-scope').scopeFilter(s,{empCol:'e.EmpID',userCol:'u.Id',prefix:'employeeDirectory'+i}));
+    const activeClause = includeInactive ? '' : ` AND ${activeEmployeeSql('e')}`;
     const rows = await query(`
       SELECT DISTINCT e.EmpID,e.EmpCode,e.EmpName,e.EmpNameEng,e.EmpHead,e.EmpTitle,
              CASE WHEN e.EmpStatus='1' AND e.EmpResignDate IS NULL THEN 1 ELSE 0 END AS IsActive
       FROM dbo.EMEmp e WITH (NOLOCK) LEFT JOIN wf.AppUser u ON u.EmpId=CONVERT(varchar(20),e.EmpID)
-      WHERE ${filters.map(f=>'('+f.sql+')').join(' AND ')||'1=0'}
+      WHERE (${filters.map(f=>'('+f.sql+')').join(' AND ')||'1=0'})${activeClause}
       ORDER BY e.EmpCode
     `,Object.assign({},...filters.map(f=>f.inputs)));
     res.json(rows);
@@ -1838,10 +1843,8 @@ router.get('/customers/:id/top-goods', async (req, res) => {
         AND hd.DocuDate >= @globalStartDate
         AND ISNULL(hd.DocuStatus, '') <> 'C'
         AND (hd.DocuType = 104 OR (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') <> 'Y'))
-        AND ISNULL(g.Inactive, 'A') = 'A'
+        AND ${activeGoodSql('g')}
         AND g.GoodGroupID IN (1003, 1004, 1005)
-        AND g.GoodName1 NOT LIKE N'%ไม่ใช้%'
-        AND g.GoodName1 NOT LIKE N'%ยกเลิก%'
         AND dt.GoodID IS NOT NULL
         ${ownerWhere}
       GROUP BY dt.GoodID
@@ -2283,9 +2286,11 @@ router.get('/aging/search', async (req, res) => {
 router.get('/truck-types', async (req, res) => {
   try {
     const { wfQuery: wq } = require('../db');
+    const includeInactive = req.query.includeInactive === 'true';
     const rows = await wq(`
       SELECT Id, Name, MaxWeightMain, MaxWeightTrailer, IsActive
       FROM wf.TruckType
+      ${includeInactive ? '' : 'WHERE ISNULL(IsActive, 1) = 1'}
       ORDER BY MaxWeightMain ASC
     `);
     res.json(rows.recordset || []);

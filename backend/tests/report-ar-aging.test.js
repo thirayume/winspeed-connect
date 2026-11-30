@@ -3,9 +3,46 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 // UAT accounting case: the AR report must show a ticket's receivable once, the figure WinSpeed's aging and GL 112100 show
-const { REPORTS, REPORT_ROLES } = require('../routes/reports').__testing;
+const { REPORTS, REPORT_ROLES, runArAgingReport } = require('../routes/reports').__testing;
 
 const report = REPORTS['ar-aging-summary'];
+
+test('ar-aging-summary omits CustId, shows SalesName, and filters by salesperson', async () => {
+  const keys = report.columns.map(c => c.key);
+  assert.equal(keys.includes('CustId'), false);
+  assert.equal(keys.includes('SalesName'), true);
+  assert.match(report.sql, /@salesFilter/);
+
+  const calls = [];
+  const res = await runArAgingReport(
+    { sales: 'สมชาย' },
+    {
+      queryFn: async (sql, inputs) => {
+        calls.push({ sql, inputs });
+        return { recordset: [{ CustName: 'ร้านทดสอบ', SalesName: 'สมชาย', OutstandingBal: 1000 }] };
+      },
+    }
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].inputs.salesFilter.value, 'สมชาย');
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.meta.filters.sales, 'สมชาย');
+  assert.equal(res.meta.salespersonName, 'สมชาย');
+
+  const codeCalls = [];
+  const codeRes = await runArAgingReport(
+    { sales: 'EMP-00034' },
+    {
+      queryFn: async (sql, inputs) => {
+        codeCalls.push({ sql, inputs });
+        return { recordset: [{ CustName: 'ร้านทดสอบ', SalesName: 'ผู้ขายทดสอบ', OutstandingBal: 500 }] };
+      },
+    }
+  );
+  assert.equal(codeCalls.length, 1);
+  assert.equal(codeRes.meta.salespersonName, 'ผู้ขายทดสอบ');
+  assert.equal(codeRes.meta.filters.sales, 'ผู้ขายทดสอบ');
+});
 
 test('the balance is what is unpaid on invoices, not bookings and sales orders', () => {
   assert.match(report.sql, /FROM dbo\.SOInvHD h/);

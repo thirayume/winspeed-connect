@@ -10,6 +10,7 @@ const { logChangeEvent } = require('../services/policy-contract');
 const { businessIds, actorPerspective } = require('../services/business-identity');
 const { hasColumn, currentActorId } = require('../services/request-context');
 const { matchGiveawayItem } = require('../services/giveaway-matcher');
+const { activeAppUserSql, activeGoodSql } = require('../services/active-master-filters');
 const { createHash } = require('crypto');
 
 // Optimistic concurrency complements SQL locks: the lock alone cannot tell
@@ -167,7 +168,7 @@ async function loadOrgRoster(scope) {
         ORDER BY x.IsPrimary DESC, x.Id ASC
       ) ua
       LEFT JOIN wf.SaleRegion sr ON sr.RegionCode = ua.RegionCode
-      WHERE ISNULL(u.IsActive, 1) = 1
+      WHERE ${activeAppUserSql('u')}
         AND (
           u.Role IN ('SALES', 'COUNTER_SALES')
           OR u.PositionCode LIKE 'SALE-%'
@@ -506,7 +507,7 @@ router.get('/items', async (req, res) => {
     const { brand, includeInactive } = req.query;
     const inactiveFilter = includeInactive === 'true'
       ? ''
-      : `AND ISNULL(g.Inactive, 'A') = 'A'`;
+      : `AND ${activeGoodSql('g')}`;
     const items = await query(`
       SELECT g.GoodID AS Id,
              g.GoodID,
@@ -1003,7 +1004,7 @@ router.get('/available-lenders', async (req, res) => {
       FROM wf.v_GiveawayBudgetStatus v
       JOIN wf.AppUser u ON u.Id = v.SalesUserId
       WHERE v.Brand = @b AND v.ItemName = @i AND v.PeriodYear = @y AND v.RemainingQty > 0 AND v.SalesUserId != @u
-       AND u.IsActive=1 AND ${loanFilters.join(' AND ')}
+       AND ${activeAppUserSql('u')} AND ${loanFilters.join(' AND ')}
       ORDER BY v.RemainingQty DESC
     `, {
       b: { type: sql.NVarChar(50), value: brand },

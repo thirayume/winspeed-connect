@@ -16,7 +16,7 @@ export const TruckTypesManager = () => {
   const loadData = async () => {
     setLoading(true);
     try {
-      const data = await fetchTruckTypes();
+      const data = await fetchTruckTypes({ includeInactive: true });
       setTruckTypes(data);
     } catch (e) {
       console.error(e);

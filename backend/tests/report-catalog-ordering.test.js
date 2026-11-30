@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const reports = require('../routes/reports');
-const { isUserAdmin, canRunReport, REPORTS, REPORT_ROLES } = reports.__testing;
+const { isUserAdmin, canRunReport, REPORTS, REPORT_ROLES, DEFAULT_REPORT_ORDER, ORDERED_REPORT_KEYS } = reports.__testing;
 
 for (const empty of [false, true]) {
   test(`Report payload keeps typed columns when node-mssql returns ${empty ? 'an empty' : 'a populated'} recordset with driver metadata`, async () => {
@@ -99,4 +99,43 @@ test('Report Catalog - sorting and visibility logic handles custom ordering and 
   assert.equal(adminList[1].key, 'so-status');
   assert.equal(adminList[2].key, 'rule-incidents');
   assert.equal(adminList[2].enabled, false);
+});
+
+test('Report Catalog - removes sequence-counters, hides budget-plan-approval, and excludes code columns across all reports', () => {
+  assert.equal('sequence-counters' in REPORTS, false);
+  assert.equal('sequence-counters' in REPORT_ROLES, false);
+  assert.equal(REPORTS['budget-plan-approval'].hideFromReportCenter, true);
+
+  const forbiddenCodeKeys = new Set([
+    'CustCode', 'CustId', 'EmpCode', 'GoodCode', 'GoodId',
+    'VendorId', 'BankCode', 'StatusCode', 'BranchPositionCode',
+    'ReasonCode', 'GLID', 'AccountCode',
+  ]);
+  for (const [key, def] of Object.entries(REPORTS)) {
+    const keys = (def.columns || []).map(c => c.key);
+    for (const bad of forbiddenCodeKeys) {
+      assert.equal(keys.includes(bad), false, `Report ${key} must not expose code column ${bad}`);
+    }
+  }
+  assert.equal(REPORTS['gl-sales-journal'].columns.some(c => c.key === 'JournalNo'), true);
+  assert.equal(REPORTS['daily-invoice'].columns.some(c => c.key === 'DocuNo'), true);
+  assert.equal(REPORTS['net-sales-detail'].columns.some(c => c.key === 'DocuNo'), true);
+  assert.equal(REPORTS['net-sales-detail'].columns.some(c => c.key === 'RefNo'), true);
+});
+
+test('Report Catalog - places 6 priority reports first and emphasizes sales reports before logistics/audit', () => {
+  assert.deepEqual(ORDERED_REPORT_KEYS.slice(0, 6), [
+    'pricelist_sheet',
+    'costlist_sheet',
+    'ar-receipt-history',
+    'ar-aging-summary',
+    'net-sales-detail',
+    'unbilled-103-by-trip',
+  ]);
+  for (const key of Object.keys(REPORTS)) {
+    assert.equal(ORDERED_REPORT_KEYS.includes(key), true, `Missing report ${key} in ORDERED_REPORT_KEYS`);
+  }
+  assert.ok(ORDERED_REPORT_KEYS.indexOf('so-backlog') < ORDERED_REPORT_KEYS.indexOf('wh-dispatch-daily'));
+  assert.ok(ORDERED_REPORT_KEYS.indexOf('customer-dispatch') < ORDERED_REPORT_KEYS.indexOf('rule-incidents'));
+  assert.ok(Array.isArray(DEFAULT_REPORT_ORDER) && DEFAULT_REPORT_ORDER.length >= ORDERED_REPORT_KEYS.length);
 });

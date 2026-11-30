@@ -20,6 +20,7 @@ import { CustomerCreditAlertBanner } from '../sales/CustomerCreditAlertBanner';
 import { QuotationPrintModal } from './QuotationPrintModal';
 import { ExtendMaePuiQuoteModal } from './ExtendMaePuiQuoteModal';
 import { isMaePuiGood, getLocalDateStr, parseMaePuiMaxValidDays, formatThaiShortDate } from '../../utils/quotation-policy';
+import { isActiveUserOption } from '../../utils/activeRecords';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
 const STATUS_STYLE: Record<QuoteStatus, string> = {
@@ -628,7 +629,7 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
       .then(res => setMaePuiMaxDays(parseMaePuiMaxValidDays(res.raw, res.settings)))
       .catch(() => {});
     if (userRole === 'ADMIN') {
-      listUsers().then(setSalesUsers).catch(()=>{});
+      listUsers({ activeOnly: true }).then(u => setSalesUsers((u || []).filter(isActiveUserOption))).catch(()=>{});
     }
   }, [userRole]);
   useEffect(() => { 

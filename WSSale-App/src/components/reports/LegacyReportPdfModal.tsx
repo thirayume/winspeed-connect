@@ -23,6 +23,11 @@ import {
 
 const SHEET_HIDDEN_KEYS = new Set(['SectionLabel', 'ItemNo', 'GoodCode']);
 const SHEET_HIDDEN_LABELS = new Set(['หมวดสินค้า', 'ลำดับ', 'รหัสสินค้า']);
+const GLOBAL_HIDDEN_CODE_KEYS = new Set([
+  'CustCode', 'CustId', 'EmpCode', 'GoodCode', 'GoodId',
+  'VendorId', 'BankCode', 'StatusCode', 'BranchPositionCode',
+  'ReasonCode', 'GLID', 'AccountCode',
+]);
 
 function computeSheetPrintSpec(cols: ReportColumn[], isLandscape: boolean) {
   const totalCols = Math.max(1, cols.length);
@@ -92,42 +97,117 @@ function computeSheetPrintSpec(cols: ReportColumn[], isLandscape: boolean) {
   return { pctWidths, thFont, tdFont, cellPad };
 }
 
+const WIDE_LANDSCAPE_REPORTS = new Set([
+  'net-sales-detail',
+  'cn-returns',
+  'ar-aging-summary',
+  'unbilled-103-by-trip',
+  'daily-invoice',
+  'ar-receipt-history',
+  'cq-cheque-register',
+  'native-documents',
+  'customer-dispatch',
+  'rebate-claim-detail',
+]);
+
+function weightForFitColumn(col: ReportColumn): number {
+  const k = col.key;
+  if (k === 'RefDocNo') return 22;
+  if (k === 'ChequeRefs') return 16;
+  if (['CustName', 'VendorName'].includes(k)) return 20;
+  if (['GoodName', 'ItemName'].includes(k)) return 21;
+  if (['Detail', 'Remark', 'Note', 'HeaderGLDesc', 'DetailGLDesc'].includes(k)) return 16;
+  if (['SalesName', 'SalesEmpName', 'DocType', 'IncidentType'].includes(k)) return 11;
+  if (['ReceiptKind', 'Status'].includes(k)) return 9;
+  if (k === 'PostedGL') return 5;
+  if (['CreditDocNo', 'DebitDocNo'].includes(k)) return 11;
+  if (['ReceiptNo', 'DocuNo', 'RefNo', 'TaxInvoiceNo', 'JournalNo', 'CouponNo', 'ControlTicketNo', 'ChequeNo'].includes(k)) return 9.5;
+  if (['TripGroup', 'TruckPlate'].includes(k)) return 9;
+  if (k === 'AppvDocuNo') return 8.5;
+  if (['DocuDate', 'ReceiptDate'].includes(k)) return 8;
+  if (col.type === 'date' || col.type === 'datetime') return 9;
+  if (col.type === 'quantity' || col.type === 'integer' || col.type === 'percent') return 7.5;
+  if (k === 'PricePerTon') return 8.5;
+  if (['TransferAmount', 'ChequeAmount', 'CardAmount', 'WithholdingAmount', 'DiscountAmount', 'AdvanceAmount', 'OtherAmount'].includes(k)) return 7.5;
+  if (col.type === 'money') return 9;
+  return 10;
+}
+
+function computeFitTablePrintSpec(cols: ReportColumn[], isLandscape: boolean) {
+  const totalCols = Math.max(1, cols.length + 1);
+  const indexWeight = totalCols >= 14 ? 3 : 3.5;
+  const colWeights = cols.map(weightForFitColumn);
+  const totalWeight = indexWeight + colWeights.reduce((a, b) => a + b, 0) || 100;
+
+  const indexWidthPct = `${Number(((indexWeight / totalWeight) * 100).toFixed(2))}%`;
+  const colWidthsPct = colWeights.map(w => `${Number(((w / totalWeight) * 100).toFixed(2))}%`);
+
+  let thFont = '10px';
+  let tdFont = '9.5px';
+  let cellPad = '4px 5px';
+  if (isLandscape) {
+    if (totalCols >= 14) { thFont = '8px'; tdFont = '7.5px'; cellPad = '2.5px 3px'; }
+    else if (totalCols >= 11) { thFont = '8.5px'; tdFont = '8px'; cellPad = '3px 3.5px'; }
+    else if (totalCols >= 8) { thFont = '9px'; tdFont = '8.5px'; cellPad = '3.5px 4px'; }
+  } else {
+    if (totalCols >= 10) { thFont = '8px'; tdFont = '7.5px'; cellPad = '2.5px 3px'; }
+    else if (totalCols >= 8) { thFont = '8.5px'; tdFont = '8px'; cellPad = '3px 3.5px'; }
+    else if (totalCols >= 6) { thFont = '9.5px'; tdFont = '9px'; cellPad = '3.5px 4px'; }
+  }
+
+  return { indexWidthPct, colWidthsPct, thFont, tdFont, cellPad };
+}
+
 export function LegacyReportPdfModal({
   data,
   template,
+  salespersonName,
+  filterLabels,
   onClose,
 }: {
   data: ReportData;
   template: ResolvedReportTemplateDto | null;
+  salespersonName?: string;
+  filterLabels?: Record<string, string>;
   onClose: () => void;
 }) {
+  const effectiveSalespersonName = String(salespersonName || data.meta?.salespersonName || '').trim();
+  const hideSalesColumn = Boolean(effectiveSalespersonName)
+    && data.type !== 'sales-target-comparison'
+    && data.columns.length > 1
+    && data.columns[0]?.key !== 'SalesName';
   const isSheetReport = data.type === 'pricelist_sheet' || data.type === 'costlist_sheet';
   const sheetLayout = data.meta?.sheetLayout;
   const sheetMode = sheetLayout?.mode || data.meta?.mode || 'current';
-  const isLandscape = isSheetReport ? sheetMode === 'compare' : template?.orientation === 'landscape';
+  // Transport references can be long. Keep every reference in a second row
+  // instead of shrinking a 21-column invoice register until it is unreadable.
+  const referencesByType: Record<string,string[]> = {
+  'cq-cheque-register':['LastMoveNo','LastMoveDate'],
+  'daily-invoice':['BookingRefs','SaleRefs','DebtRefs','TicketRefs','SlipRefs','TruckPlates','TraceState','DetailState','CostState'],
+  };
+  const referenceKeys=referencesByType[data.type]||[];
+  const referenceColumns=data.columns.filter(c=>referenceKeys.includes(c.key) && !GLOBAL_HIDDEN_CODE_KEYS.has(c.key) && !(hideSalesColumn && c.key==='SalesName'));
+  const hideTripGroupCol = Boolean(data.meta?.groupBy?.includes('TripGroup'));
+  const printColumns=data.columns.filter(c=>
+    !(data.type==='daily-invoice'&&c.key==='DocBook')
+    && !referenceKeys.includes(c.key)
+    && !GLOBAL_HIDDEN_CODE_KEYS.has(c.key)
+    && !(hideSalesColumn && c.key==='SalesName')
+    && !(hideTripGroupCol && c.key==='TripGroup')
+    && !(isSheetReport && (SHEET_HIDDEN_KEYS.has(c.key) || SHEET_HIDDEN_LABELS.has(c.label)))
+  );
+  const isLandscape = isSheetReport
+    ? sheetMode === 'compare'
+    : (template?.orientation === 'landscape' || WIDE_LANDSCAPE_REPORTS.has(data.type) || printColumns.length >= 8);
   const paperSize = isSheetReport
     ? 'A4'
     : (['A3','A4','A5','Letter','Legal'].includes(template?.paperSize || '') ? template!.paperSize : 'A4');
   const [shortEdge,longEdge]=({A3:[297,420],A4:[210,297],A5:[148,210],Letter:[215.9,279.4],Legal:[215.9,355.6]} as Record<string,number[]>)[paperSize];
   const pageWidth=isLandscape?longEdge:shortEdge,pageHeight=isLandscape?shortEdge:longEdge;
   const defaultLimit=isSheetReport
-    ? (isLandscape ? 20 : 32)
-    : (data.meta?.groupBy?.length?(isLandscape?6:10):isLandscape?13:22);
+    ? (isLandscape ? 26 : 38)
+    : (isLandscape ? 28 : 34);
   const {pages,areaRef}=useReportPagination(data,template,pageHeight,defaultLimit);
-  // Transport references can be long. Keep every reference in a second row
-  // instead of shrinking a 21-column invoice register until it is unreadable.
-  const referencesByType: Record<string,string[]> = {
-  'ar-receipt-history':['ReceiptKind','EmpCode','RefDocNo','ChequeRefs','PostedGL'],
-  'cq-cheque-register':['LastMoveNo','LastMoveDate','StatusCode','BankCode','CustCode'],
-  'daily-invoice':['BookingRefs','SaleRefs','DebtRefs','TicketRefs','SlipRefs','TruckPlates','TraceState','DetailState','CostState'],
-  };
-  const referenceKeys=referencesByType[data.type]||[];
-  const referenceColumns=data.columns.filter(c=>referenceKeys.includes(c.key));
-  const printColumns=data.columns.filter(c=>
-    !(data.type==='daily-invoice'&&c.key==='DocBook')
-    && !referenceKeys.includes(c.key)
-    && !(isSheetReport && (SHEET_HIDDEN_KEYS.has(c.key) || SHEET_HIDDEN_LABELS.has(c.label)))
-  );
   const monthGroups = isSheetReport ? (sheetLayout?.monthGroups || []) : [];
   const hasMonthGroupHeader = isSheetReport && monthGroups.length > 0;
   const mgColLookup = new Map<string, { mg: SheetMonthGroup; mc: SheetMonthGroupColumn; isFirst: boolean; mIdx: number }>();
@@ -140,11 +220,25 @@ export function LegacyReportPdfModal({
     });
   }
   const sheetPrintSpec = isSheetReport ? computeSheetPrintSpec(printColumns, isLandscape) : null;
-  const printMarginMm = isSheetReport ? 6 : 8;
+  const useFitTable = !isSheetReport && referenceKeys.length === 0;
+  const fitPrintSpec = useFitTable ? computeFitTablePrintSpec(printColumns, isLandscape) : null;
+  const printMarginMm = (isSheetReport || isLandscape) ? 6 : 8;
 
   const PRINT_CSS = `
 .report-invoice-table { table-layout: fixed; width: 100%; }
 .report-invoice-table th, .report-invoice-table td { padding: 6px; font-size: 10px; overflow-wrap: anywhere; letter-spacing: normal; }
+.report-fit-table { table-layout: fixed; width: 100%; max-width: 100%; border-collapse: collapse; }
+.report-fit-table th, .report-fit-table td {
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  letter-spacing: normal;
+  padding: ${fitPrintSpec?.cellPad || '3px 4px'};
+  line-height: 1.25;
+}
+.report-fit-table th { font-size: ${fitPrintSpec?.thFont || '9px'}; }
+.report-fit-table td { font-size: ${fitPrintSpec?.tdFont || '8.5px'}; }
+.report-fit-table tfoot td { font-size: ${fitPrintSpec?.thFont || '9px'}; }
 .report-sheet-table { table-layout: fixed; width: 100%; max-width: 100%; border-collapse: collapse; }
 .report-sheet-table th, .report-sheet-table td {
   box-sizing: border-box;
@@ -350,7 +444,7 @@ export function LegacyReportPdfModal({
                 className="report-page-container mx-auto print:max-w-none"
                 style={{maxWidth:`${pageWidth}mm`}}
               >
-                <div className={`report-page bg-white border border-gray-200 rounded-xl p-8 shadow-sm print:border-none print:shadow-none print:p-0 min-h-[700px] flex flex-col justify-between`}>
+                <div className={`report-page bg-white border border-gray-200 rounded-xl ${isLandscape && printColumns.length >= 10 ? 'p-5' : 'p-8'} shadow-sm print:border-none print:shadow-none print:p-0 min-h-[700px] flex flex-col justify-between`}>
                   
                   {/* Page Content */}
                   <div>
@@ -378,10 +472,15 @@ export function LegacyReportPdfModal({
                           </div>
                         </div>
 
-                        {/* A report has no signed verification endpoint. Only show page count. */}
+                        {/* A report has no signed verification endpoint. Only show page count and active salesperson. */}
                         <div className="text-right shrink-0 flex flex-col items-end gap-1">
                           {resolvedHeader.showPageNumber && (
                             <div className="text-[11px] font-mono text-gray-800 font-bold mb-0.5">{pageNumberStr}</div>
+                          )}
+                          {effectiveSalespersonName && (
+                            <div className="text-xs font-bold text-black border border-gray-400 rounded px-2.5 py-1 bg-gray-50">
+                              พนักงานขาย: {effectiveSalespersonName}
+                            </div>
                           )}
                         </div>
                       </div>
@@ -406,12 +505,20 @@ export function LegacyReportPdfModal({
                     )}
 
                     {/* Data Table */}
-                    {pageIdx===0&&<ReportContext data={data}/>}
+                    {pageIdx===0&&<ReportContext data={data} hideSalesFilter={Boolean(effectiveSalespersonName)} filterLabels={filterLabels}/>}
                     <div className="overflow-x-auto print:overflow-visible mb-4">
-                      <table data-report-rows className={`w-full text-xs text-left border-collapse border border-gray-300 ${isSheetReport ? 'report-sheet-table' : referenceKeys.length ? 'report-invoice-table' : ''}`}>
+                      <table data-report-rows className={`w-full text-xs text-left border-collapse border border-gray-300 ${isSheetReport ? 'report-sheet-table' : referenceKeys.length ? 'report-invoice-table' : 'report-fit-table'}`}>
                         {isSheetReport && sheetPrintSpec && (
                           <colgroup>
                             {sheetPrintSpec.pctWidths.map((w, wIdx) => (
+                              <col key={wIdx} style={{ width: w }} />
+                            ))}
+                          </colgroup>
+                        )}
+                        {useFitTable && fitPrintSpec && (
+                          <colgroup>
+                            <col style={{ width: fitPrintSpec.indexWidthPct }} />
+                            {fitPrintSpec.colWidthsPct.map((w, wIdx) => (
                               <col key={wIdx} style={{ width: w }} />
                             ))}
                           </colgroup>
@@ -465,14 +572,14 @@ export function LegacyReportPdfModal({
                               </tr>
                             </>
                           ) : (
-                            <tr className="bg-[#1F3864] text-white text-[11px] font-semibold uppercase tracking-wider">
-                              {!isSheetReport && <th className="border border-gray-400 px-2.5 py-2 text-center w-10">#</th>}
+                            <tr className={`bg-[#1F3864] text-white font-semibold ${useFitTable ? 'tracking-normal' : 'text-[11px] uppercase tracking-wider'}`}>
+                              {!isSheetReport && <th className={`border border-gray-400 text-center ${useFitTable ? '' : 'px-2.5 py-2 w-10'}`}>#</th>}
                               {printColumns.map(c => {
                                 const isNum = isColumnNumeric(c);
                                 return (
                                   <th
                                     key={c.key}
-                                    className={`border border-gray-400 ${isSheetReport ? '' : 'px-3 py-2'} ${
+                                    className={`border border-gray-400 ${isSheetReport || useFitTable ? '' : 'px-3 py-2'} ${
                                       isSheetReport && c.key === 'StatusMarker' ? 'text-center' : isNum ? 'text-right' : 'text-left'
                                     }`}
                                   >
@@ -486,28 +593,57 @@ export function LegacyReportPdfModal({
                         <tbody>
                           {pageRows.map((row, i) => {
                             const globalRowIdx = startRowIndex + i;
+                            const isUnbilled103 = data.type === 'unbilled-103-by-trip';
+                            const prevPageRow = pageRows[i - 1];
+                            const isSameBookingContinuation =
+                              isUnbilled103 &&
+                              Boolean(prevPageRow) &&
+                              prevPageRow.DocuNo === row.DocuNo &&
+                              prevPageRow.TripGroup === row.TripGroup;
+                            const headerOnlyKeys = new Set(['DocuNo', 'AppvDocuNo', 'DocuDate', 'CustName', 'SalesName', 'TruckPlate', 'Status']);
+                            const nowrapKeys = new Set(['DocuNo', 'AppvDocuNo', 'DocuDate', 'TruckPlate', 'Status']);
                             return (
-                              <Fragment key={globalRowIdx}><ReportGroupHeading data={data} row={row} previous={pageRows[i-1]} colSpan={printColumns.length + (isSheetReport ? 0 : 1)}/><tr className={globalRowIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/60'}>
-                                {!isSheetReport && <td className="border border-gray-300 px-2.5 py-1.5 text-center text-gray-400 text-[11px]">{globalRowIdx + 1}</td>}
+                              <Fragment key={globalRowIdx}><ReportGroupHeading data={data} row={row} previous={prevPageRow} colSpan={printColumns.length + (isSheetReport ? 0 : 1)} compact={useFitTable}/><tr className={globalRowIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/60'}>
+                                {!isSheetReport && <td className={`border border-gray-300 text-center text-gray-400 ${useFitTable ? '' : 'px-2.5 py-1.5 text-[11px]'}`}>{globalRowIdx + 1}</td>}
                                 {printColumns.map(c => {
                                   const isNum = isColumnNumeric(c);
                                   const isIdent = c.type === 'identifier';
                                   const isAvg = Boolean(c.isAverage);
                                   const isStatus = isSheetReport && c.key === 'StatusMarker';
+                                  const isMultiDocCol = c.key === 'CreditDocNo' || c.key === 'DebitDocNo' || c.key === 'RefDocNo' || c.key === 'ChequeRefs';
+                                  const blankContinuation = isSameBookingContinuation && headerOnlyKeys.has(c.key);
+                                  const isNetAdj = (data.type === 'net-sales-detail' || data.type === 'cn-returns') &&
+                                    c.key === 'ReturnAmount' && Number(row.ReturnAmount) > 0;
+                                  const adjRef = String(row.CreditRefNo || row.RefNo || '').trim();
+                                  const rawPerTon = row.CreditPerTon;
+                                  const adjPerTon = rawPerTon != null && rawPerTon !== '' && Number.isFinite(Number(rawPerTon))
+                                    ? Number(rawPerTon)
+                                    : null;
                                   return (
                                     <td
                                       key={c.key}
-                                      className={`border border-gray-300 ${isSheetReport ? '' : 'px-3 py-1.5'} ${
+                                      className={`border border-gray-300 ${isSheetReport || useFitTable ? '' : 'px-3 py-1.5'} ${
                                         isStatus
                                           ? 'text-center'
                                           : isNum
-                                          ? 'text-right font-mono tabular-nums font-medium'
+                                          ? `text-right font-mono tabular-nums font-medium${isUnbilled103 ? ' whitespace-nowrap' : ''}`
                                           : 'text-left'
                                       } ${isIdent ? 'font-mono font-semibold' : ''} ${
+                                        isUnbilled103 && nowrapKeys.has(c.key) ? 'whitespace-nowrap' : ''
+                                      } ${
                                         isAvg ? 'bg-amber-50/60 font-bold text-gray-900' : ''
                                       }`}
                                     >
-                                      {formatReportCell(row[c.key], c)}
+                                      <div className={isMultiDocCol ? 'whitespace-pre-line leading-snug' : undefined}>
+                                        {blankContinuation ? '' : formatReportCell(row[c.key], c)}
+                                      </div>
+                                      {isNetAdj && (adjRef || adjPerTon !== null) && (
+                                        <div className="text-[9px] text-gray-600 font-normal mt-0.5 whitespace-nowrap">
+                                          {adjRef ? `อ้างอิง: ${adjRef}` : ''}
+                                          {adjRef && adjPerTon !== null ? ' · ' : ''}
+                                          {adjPerTon !== null ? `${adjPerTon.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/ตัน` : ''}
+                                        </div>
+                                      )}
                                     </td>
                                   );
                                 })}
@@ -525,15 +661,15 @@ export function LegacyReportPdfModal({
                         {/* Table Totals Row on the Final Page */}
                         {!isSheetReport && isLastPage && data.rows.length > 0 && (
                           <tfoot>
-                            <tr className="bg-gray-100 font-bold border-t-2 border-gray-400 text-gray-900 text-[11px]">
-                              <td className="border border-gray-300 px-2.5 py-2 text-center" colSpan={2}>รวมทั้งสิ้น</td>
+                            <tr className={`bg-gray-100 font-bold border-t-2 border-gray-400 text-gray-900 ${useFitTable ? '' : 'text-[11px]'}`}>
+                              <td className={`border border-gray-300 text-center ${useFitTable ? '' : 'px-2.5 py-2'}`} colSpan={2}>รวมทั้งสิ้น</td>
                               {printColumns.slice(1).map(c => {
                                 const isNum = isColumnNumeric(c);
                                 const hasTotal = totals[c.key] !== undefined;
                                 return (
                                   <td
                                     key={c.key}
-                                    className={`border border-gray-300 px-3 py-2 ${hasTotal && isNum ? 'text-right font-mono font-bold text-blue-900' : 'text-left'}`}
+                                    className={`border border-gray-300 ${useFitTable ? '' : 'px-3 py-2'} ${hasTotal && isNum ? 'text-right font-mono font-bold text-blue-900' : 'text-left'}`}
                                   >
                                     {hasTotal ? formatReportTotal(totals[c.key], c) : ''}
                                   </td>

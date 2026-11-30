@@ -5,7 +5,7 @@ const columns=[{key:'PeriodYear',label:'ปี พ.ศ.',type:'identifier'},{key
  {key:'Region',label:'ภาค / หน่วยงาน',type:'text'},{key:'Quantity',label:'จำนวน',type:'quantity',precision:4},
  {key:'UnitPrice',label:'ราคาต่อหน่วย',type:'money',precision:2},{key:'Amount',label:'ประมาณการ (บาท)',type:'money',precision:2,aggregation:'sum'},
  {key:'Status',label:'สถานะ',type:'text'},{key:'Note',label:'หมายเหตุ',type:'text'},
- {key:'BranchPositionCode',label:'รหัสสายงาน',type:'identifier'},{key:'BranchName',label:'สายงานเจ้าของแผน',type:'text'}];
+ {key:'BranchName',label:'สายงานเจ้าของแผน',type:'text'}];
 const projectColumns=[{key:'PlanId',label:'เลขแผนรายปี',type:'identifier'},{key:'PeriodYear',label:'ปี พ.ศ.',type:'identifier'},
  {key:'Channel',label:'ช่องทาง',type:'text'},{key:'ProjectTitle',label:'โครงการ',type:'text'},{key:'ProjectCategory',label:'หมวดโครงการ',type:'text'},
  {key:'RefDoc',label:'เอกสารอ้างอิง',type:'text'},{key:'Region',label:'ภาค / หน่วยงาน',type:'text'},
@@ -13,7 +13,7 @@ const projectColumns=[{key:'PlanId',label:'เลขแผนรายปี',ty
  {key:'EstimateAmount',label:'ประมาณการ',type:'money',precision:2,aggregation:'sum'},
  {key:'ValidFrom',label:'เริ่ม',type:'date'},{key:'ValidTo',label:'สิ้นสุด',type:'date'},
  {key:'Objective',label:'วัตถุประสงค์',type:'text'},{key:'Status',label:'สถานะ',type:'text'},
- {key:'BranchPositionCode',label:'รหัสสายงาน',type:'identifier'},{key:'BranchName',label:'สายงานเจ้าของแผน',type:'text'}];
+ {key:'BranchName',label:'สายงานเจ้าของแผน',type:'text'}];
 async function run(params={},options={}){
  const query=options.queryFn||db.wfQuery,{businessDate}=await(options.readGlobalDataWindow||require('./global-data-window-store').readGlobalDataWindow)();
  const ce=year(params.year||require('./so-pickup-policy').getBangkokDateString(options.now).slice(0,4)),id=Number(params.planId||0);

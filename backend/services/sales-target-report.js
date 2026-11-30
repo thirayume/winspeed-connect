@@ -1,7 +1,7 @@
 'use strict';
 const db=require('../db'),sales=require('./invoice-register-report');
 const { formatThaiBeDate } = require('./thai-format');
-const columns=[{key:'EmpCode',label:'รหัสฝ่ายขาย',type:'identifier'},{key:'SalesName',label:'พนักงานขาย',type:'text'},
+const columns=[{key:'SalesName',label:'พนักงานขาย',type:'text'},
  {key:'ActualTon',label:'ยอดขายสุทธิ (ตัน)',type:'quantity',precision:4,aggregation:'sum'},
  {key:'ActualAmt',label:'ยอดขายสุทธิ',type:'money',precision:2,aggregation:'sum'},
  {key:'TargetAmt',label:'เป้ายอดขาย WinSpeed (บาท)',type:'money',precision:2},
@@ -24,7 +24,7 @@ async function run(params={},options={}){
    FROM dbo.EMSalePeriod WHERE BeginDate<=@to AND EndDate>=@from ORDER BY BeginDate,PeriodID`,{from:{type:db.sql.Date,value:from},to:{type:db.sql.Date,value:f.to}}),
   query(`/* NATIVE_SALES_TARGETS */ SELECT t.PeriodID,t.EmpID,e.EmpCode,e.EmpName SalesName,COUNT(*) TargetRows,SUM(t.PeriodTarget) TargetAmt
    FROM dbo.EMSaleTarget t JOIN dbo.EMSalePeriod p ON p.PeriodID=t.PeriodID LEFT JOIN dbo.EMEmp e ON e.EmpID=t.EmpID
-   WHERE p.BeginDate<=@to AND p.EndDate>=@from AND (@empCode='' OR e.EmpCode=@empCode)
+   WHERE p.BeginDate<=@to AND p.EndDate>=@from AND (@empCode=N'' OR e.EmpCode=@empCode OR ISNULL(e.EmpName,N'') LIKE N'%'+@empCode+N'%')
    GROUP BY t.PeriodID,t.EmpID,e.EmpCode,e.EmpName`,{from:{type:db.sql.Date,value:from},to:{type:db.sql.Date,value:f.to},empCode:{type:db.sql.NVarChar(100),value:f.empCode}}),
  ]);
  const periods=periodsResult.recordset||[],targets=targetsResult.recordset||[],state=coverage(periods,from,f.to),byEmployee=new Map();
@@ -44,6 +44,7 @@ async function run(params={},options={}){
   if(actual.meta?.isTruncated)s='PARTIAL_ACTUAL';
   return {EmpCode:e.EmpCode,SalesName:e.SalesName,ActualTon:Number(e.ActualTon.toFixed(4)),ActualAmt:Number(e.ActualAmt.toFixed(2)),TargetAmt:target,AchievedPct:s==='MATCHED'&&target>0?Number((e.ActualAmt/target*100).toFixed(2)):null,TargetState:labels[s]};
  }).sort((a,b)=>a.EmpCode.localeCompare(b.EmpCode));
- return {columns,rows,meta:{...actual.meta,filters:{from:f.from,to:f.to,empCode:f.empCode},dateBasis:'SALES_ADJUSTMENT_DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',targetCoverage:state,duplicateTargetCount:duplicates,missingTargetCount:missing,notes:['ยอดจริงคือ 107/108 หักลดหนี้หรือรับคืน 109 และเพิ่มหนี้ 110 ตามวันที่เอกสาร ไม่รวมใบจอง 103 หรือใบสั่งขาย 104','เป้ายอดขายอ่านจากงวดและเป้ารายเซลล์ WinSpeed เทียบเฉพาะงวดเต็มที่ตรงช่วงรายงาน ไม่เฉลี่ยเป้ารายวัน','ไม่มีเป้าหรือเป้าซ้ำจะแสดงค่าว่างและงดคำนวณเปอร์เซ็นต์ ไม่ใช้เป้าสมมติ',`เริ่มข้อมูลที่ ${formatThaiBeDate(businessDate,false)||businessDate}; เป้าจำนวนตันไม่ได้กำหนดจากต้นทางรายงานนี้`]}};
+ const salespersonName = sales.resolveSalespersonName(f.empCode, params?.salesName, rows);
+ return {columns,rows,meta:{...actual.meta,filters:{from:f.from,to:f.to,empCode:f.empCode},...(salespersonName?{salespersonName}:{}),dateBasis:'SALES_ADJUSTMENT_DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',targetCoverage:state,duplicateTargetCount:duplicates,missingTargetCount:missing,notes:['ยอดจริงคือ 107/108 หักลดหนี้หรือรับคืน 109 และเพิ่มหนี้ 110 ตามวันที่เอกสาร ไม่รวมใบจอง 103 หรือใบสั่งขาย 104','เป้ายอดขายอ่านจากงวดและเป้ารายเซลล์ WinSpeed เทียบเฉพาะงวดเต็มที่ตรงช่วงรายงาน ไม่เฉลี่ยเป้ารายวัน','ไม่มีเป้าหรือเป้าซ้ำจะแสดงค่าว่างและงดคำนวณเปอร์เซ็นต์ ไม่ใช้เป้าสมมติ',`เริ่มข้อมูลที่ ${formatThaiBeDate(businessDate,false)||businessDate}; เป้าจำนวนตันไม่ได้กำหนดจากต้นทางรายงานนี้`]}};
 }
 module.exports={run,columns,coverage};

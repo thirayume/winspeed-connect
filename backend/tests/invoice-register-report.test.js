@@ -49,11 +49,77 @@ test('adjustments follow their own document date and product filtering happens a
  assert.equal(result.rows.length,1);assert.equal(result.rows[0].Amount,45);assert.equal(result.meta.dateBasis,'DOCUMENT_DATE');
 });
 test('preview cap counts documents and export expands the scope without dropping a multiline document',async()=>{
- const fixture=Array.from({length:1001},(_,i)=>row({SOInvID:i+1,DocuType:108,DocuNo:'QA-'+i}));
+ const fixture=Array.from({length:10001},(_,i)=>row({SOInvID:i+1,DocuType:108,DocuNo:'QA-'+i}));
  fixture.splice(1,0,row({SOInvID:1,ListNo:2,DocuType:108,LineGross:100,DocuNo:'QA-0'}));
- const queryFn=async(text,inputs)=>{assert.match(text,/TOP \(@maxDocumentsPlusOne\)/);assert.ok([1001,50001].includes(inputs.maxDocumentsPlusOne.value));return {recordset:fixture};};
+ const queryFn=async(text,inputs)=>{assert.match(text,/TOP \(@maxDocumentsPlusOne\)/);assert.ok([10001,50001].includes(inputs.maxDocumentsPlusOne.value));return {recordset:fixture};};
  const preview=await s.run('net-sales-detail',{}, {queryFn,readGlobalDataWindow:window});
- assert.equal(preview.meta.voucherCount,1000);assert.equal(preview.meta.isTruncated,true);assert.equal(preview.rows.filter(r=>r.SOInvID===1).length,2);
+ assert.equal(preview.meta.voucherCount,10000);assert.equal(preview.meta.isTruncated,true);assert.equal(preview.rows.filter(r=>r.SOInvID===1).length,2);
  const exported=await s.run('net-sales-detail',{exportAll:'true'},{queryFn,readGlobalDataWindow:window});
- assert.equal(exported.meta.voucherCount,1001);assert.equal(exported.meta.isTruncated,false);assert.equal(exported.rows.length,1002);
+ assert.equal(exported.meta.voucherCount,10001);assert.equal(exported.meta.isTruncated,false);assert.equal(exported.rows.length,10002);
+});
+test('netColumns and dailyColumns omit code columns while keeping DocuNo/RefNo and computing per-ton adjustment details',async()=>{
+ for(const cols of [s.netColumns,s.dailyColumns]){
+  const keys=cols.map(c=>c.key);
+  assert.equal(keys.includes('CustCode'),false);
+  assert.equal(keys.includes('GoodCode'),false);
+  assert.equal(keys.includes('EmpCode'),false);
+  assert.equal(keys.includes('DocuNo'),true);
+ }
+ const netKeys=s.netColumns.map(c=>c.key);
+ assert.equal(netKeys.includes('SalesName'),true);
+ assert.equal(netKeys.includes('AmountPerTon'),true);
+ assert.equal(netKeys.includes('CreditDocNo'),true);
+ assert.equal(netKeys.includes('DebitDocNo'),true);
+ assert.equal(netKeys.includes('CreditAmount'),false);
+ assert.equal(netKeys.includes('DebitAmount'),false);
+ assert.equal(netKeys.includes('RefNo'),true);
+ const creditCol=s.netColumns.find(c=>c.key==='CreditDocNo');
+ const debitCol=s.netColumns.find(c=>c.key==='DebitDocNo');
+ assert.equal(creditCol.label,'ลดหนี้');assert.equal(creditCol.type,'identifier');assert.equal(creditCol.aggregation,undefined);
+ assert.equal(debitCol.label,'เพิ่มหนี้');assert.equal(debitCol.type,'identifier');assert.equal(debitCol.aggregation,undefined);
+
+ const rows=s.normalize([
+  row({SOInvID:1,DocuNo:'J69-001',DocuType:107,Sign:1,QtyTon:10,PricePerTon:15000,NetAmnt:150000,SalesName:'สมชาย'}),
+  row({SOInvID:2,DocuNo:'J69-002',DocuType:107,Sign:1,QtyTon:8,PricePerTon:15000,NetAmnt:120000,SalesName:'สมชาย'}),
+  row({SOInvID:6,DocuNo:'N69-01629',SONo:'K69-01518',DocuType:107,Sign:1,QtyTon:5,PricePerTon:15000,NetAmnt:75000,SalesName:'สมชาย'}),
+  row({SOInvID:3,DocuType:109,Sign:-1,ReturnType:'C',DocuNo:'CN69-001',RefSOID:1,RefNo:'J69-001',QtyTon:5,PricePerTon:500,NetAmnt:2500,SalesName:'สมชาย'}),
+  row({SOInvID:4,DocuType:109,Sign:-1,ReturnType:'C',DocuNo:'CN69-002',RefSOID:1,RefNo:'J69-001',QtyTon:2,PricePerTon:500,NetAmnt:1000,SalesName:'สมชาย'}),
+  row({SOInvID:5,DocuType:110,Sign:1,DocuNo:'DN69-001',RefSOID:1,RefNo:'J69-001',QtyTon:2,PricePerTon:300,NetAmnt:600,SalesName:'สมหญิง'}),
+  row({SOInvID:7,DocuType:109,Sign:-1,ReturnType:'C',DocuNo:'CRK69-041',SONo:'K69-01518',RefNo:'K69-01518',QtyTon:1,PricePerTon:500,NetAmnt:500,SalesName:'สมชาย'}),
+  row({SOInvID:8,DocuType:110,Sign:1,DocuNo:'DNK69-004',RefNo:'K69-01518',QtyTon:1,PricePerTon:300,NetAmnt:300,SalesName:'สมชาย'}),
+ ]);
+ assert.equal(rows[0].AmountPerTon,15000);
+ assert.equal(rows[0].CreditDocNo,'CN69-001\nCN69-002');
+ assert.equal(rows[0].DebitDocNo,'DN69-001');
+ assert.equal(rows[1].CreditDocNo,'');
+ assert.equal(rows[1].DebitDocNo,'');
+ assert.equal(rows[2].CreditDocNo,'CRK69-041');
+ assert.equal(rows[2].DebitDocNo,'DNK69-004');
+ assert.equal(rows[3].CreditDocNo,'CN69-001');
+ assert.equal(rows[3].DebitDocNo,'');
+ assert.equal(rows[3].CreditRefNo,'J69-001');
+ assert.equal(rows[3].CreditPerTon,500);
+ assert.equal(rows[5].DebitDocNo,'DN69-001');
+ assert.equal(rows[5].CreditDocNo,'');
+ assert.equal(rows[5].DebitRefNo,'J69-001');
+ assert.equal(rows[5].DebitPerTon,300);
+
+ const filtered=await s.run('net-sales-detail',{custCode:'ร้านก',empCode:'สมชาย',goodCode:'สูตรพิเศษ'},{
+  readGlobalDataWindow:window,
+  queryFn:async(text,inputs)=>{
+   assert.equal(inputs.custCode.value,'ร้านก');
+   assert.equal(inputs.empCode.value,'สมชาย');
+   assert.match(text,/adjDocs AS/i);
+   assert.match(text,/FOR XML PATH\(''\),TYPE/i);
+   assert.match(text,/AS CreditDocNo/i);
+   assert.match(text,/AS DebitDocNo/i);
+   return {recordset:[
+    row({SOInvID:1,CustName:'ร้านก',SalesName:'สมชาย',GoodCode:'G1',GoodName:'ปุ๋ยสูตรพิเศษ',NetAmnt:100,LineGross:100}),
+    row({SOInvID:2,CustName:'ร้านก',SalesName:'สมชาย',GoodCode:'G2',GoodName:'ปุ๋ยธรรมดา',NetAmnt:100,LineGross:100}),
+   ]};
+  },
+ });
+ assert.equal(filtered.rows.length,1);
+ assert.equal(filtered.rows[0].GoodName,'ปุ๋ยสูตรพิเศษ');
+ assert.equal(filtered.meta.salespersonName,'สมชาย');
 });

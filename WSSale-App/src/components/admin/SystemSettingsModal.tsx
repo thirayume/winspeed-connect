@@ -25,6 +25,7 @@ import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { OrgPositionApprovalSelect } from '../common/OrgPositionApprovalSelect';
 import { ANNUAL_BUDGET_SECTION_DEFS, formatThaiMoney, type BudgetOrgDirectory } from '../../utils/budgetPlan';
 import { formatThaiDate } from '../../utils/date';
+import { isActiveUserOption } from '../../utils/activeRecords';
 
 export interface SystemSettingsModalProps {
   isOpen: boolean;
@@ -164,8 +165,8 @@ export function SystemSettingsModal({
         .then(dir => setBudgetOrgDirectory(dir))
         .catch(() => {});
 
-      listUsers()
-        .then(users => setAllActiveUsers((users || []).filter(u => u.IsActive)))
+      listUsers({ activeOnly: true })
+        .then(users => setAllActiveUsers((users || []).filter(isActiveUserOption)))
         .catch(() => setAllActiveUsers([]));
 
       fetchSystemSettings()

@@ -4,6 +4,7 @@ const { requireAuth, requireRole } = require('../middleware/auth');
 const budget = require('../services/promotion-budget');
 const access=require('../services/secondary-budget-report-access');
 const {hasPermission,hasRole}=access;
+const { activeAppUserSql, activeCustomerSql } = require('../services/active-master-filters');
 
 router.use(requireAuth);
 router.use(async(req,res,next)=>{try{req.user.budgetRecordScopes=await access.businessScopes(req.user);next();}catch(e){res.status(e.status||503).json({message:'ตรวจขอบเขตแผนงบประมาณไม่สำเร็จ'});}});
@@ -101,7 +102,7 @@ router.get('/org-directory',async(req,res)=>{
   if(!access.mayUseBudget(req.user)&&!hasPermission(req.user,'settings.manage'))return res.status(403).json({message:'ไม่มีสิทธิ์ดูข้อมูลผังองค์กรงบประมาณ'});
   const [posRes,userRes]=await Promise.all([
    wfQuery(`SELECT PositionCode, PositionName, ReportsTo, Tier, OrgUnit, DefaultRole FROM wf.OrgPosition WITH (NOLOCK) WHERE IsActive = 1 AND Tier IN (1, 2, 3) ORDER BY Tier ASC, PositionName ASC, PositionCode ASC`),
-   wfQuery(`SELECT u.Id, u.Username, u.DisplayName, u.Role, u.PositionCode, p.PositionName, p.Tier, p.OrgUnit FROM wf.AppUser u WITH (NOLOCK) JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = u.PositionCode WHERE u.IsActive = 1 AND p.IsActive = 1 AND p.Tier IN (1, 2, 3) ORDER BY p.Tier ASC, p.PositionName ASC, u.DisplayName ASC, u.Id ASC`),
+   wfQuery(`SELECT u.Id, u.Username, u.DisplayName, u.Role, u.PositionCode, p.PositionName, p.Tier, p.OrgUnit FROM wf.AppUser u WITH (NOLOCK) JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = u.PositionCode WHERE ${activeAppUserSql('u')} AND p.IsActive = 1 AND p.Tier IN (1, 2, 3) ORDER BY p.Tier ASC, p.PositionName ASC, u.DisplayName ASC, u.Id ASC`),
   ]);
   const positions=posRes.recordset||[];
   const managers=userRes.recordset||[];
@@ -144,7 +145,7 @@ router.get('/staff',async(req,res)=>{
   const scopes=await access.businessScopes(req.user),filters=scopes.map((s,i)=>scopeFilter(s,{userCol:'u.Id',empCol:'u.EmpId',prefix:i===0?'bp':'bpa'+i}));
   const filter={sql:filters.map(f=>'('+f.sql+')').join(' AND '),inputs:Object.assign({},...filters.map(f=>f.inputs))};
   const q=String(req.query.q||'').trim();if(q.length>100)return res.status(400).json({message:'คำค้นยาวเกินไป'});
-  const r=await wfQuery(`SELECT TOP 50 u.Id,u.DisplayName,u.Role,u.PositionCode FROM wf.AppUser u WHERE u.IsActive=1 AND ${filter.sql} AND (@q=N'' OR u.DisplayName LIKE @search OR u.PositionCode LIKE @search) ORDER BY u.DisplayName,u.Id`,{...filter.inputs,q:{type:sql.NVarChar(100),value:q},search:{type:sql.NVarChar(202),value:'%'+q+'%'}});
+  const r=await wfQuery(`SELECT TOP 50 u.Id,u.DisplayName,u.Role,u.PositionCode FROM wf.AppUser u WHERE ${activeAppUserSql('u')} AND ${filter.sql} AND (@q=N'' OR u.DisplayName LIKE @search OR u.PositionCode LIKE @search) ORDER BY u.DisplayName,u.Id`,{...filter.inputs,q:{type:sql.NVarChar(100),value:q},search:{type:sql.NVarChar(202),value:'%'+q+'%'}});
   res.json({data:r.recordset||[]});
  }catch(e){res.status(e.status||500).json({message:e.message});}
 });
@@ -153,7 +154,7 @@ router.get('/customers',async(req,res)=>{
   for(const p of access.perspectives(req.user,true))if(!require('../services/role-capabilities').hasPermission(p.user,'budget.plan.create'))return res.status(403).json({message:'ไม่มีสิทธิ์ค้นลูกค้าผู้ร่วมงาน'});
   const q=String(req.query.q||'').trim();if(q.length>100)return res.status(400).json({message:'คำค้นยาวเกินไป'});
   const scopes=await access.businessScopes(req.user),filter=await require('../services/secondary-customer-scope').customerPredicate(req.user,{scopes});
-  const r=await wfQuery(`SELECT TOP 50 c.CustID,RTRIM(c.CustCode) AS CustCode,c.CustName FROM dbo.EMCust c LEFT JOIN wf.CustomerExt cx ON cx.CustId=c.CustID WHERE ${filter.sql} AND (@q=N'' OR c.CustName LIKE @search OR c.CustCode LIKE @search) ORDER BY c.CustCode,c.CustID`,{...filter.inputs,q:{type:sql.NVarChar(100),value:q},search:{type:sql.NVarChar(202),value:'%'+q+'%'}});
+  const r=await wfQuery(`SELECT TOP 50 c.CustID,RTRIM(c.CustCode) AS CustCode,c.CustName FROM dbo.EMCust c LEFT JOIN wf.CustomerExt cx ON cx.CustId=c.CustID WHERE ${activeCustomerSql('c')} AND ${filter.sql} AND (@q=N'' OR c.CustName LIKE @search OR c.CustCode LIKE @search) ORDER BY c.CustCode,c.CustID`,{...filter.inputs,q:{type:sql.NVarChar(100),value:q},search:{type:sql.NVarChar(202),value:'%'+q+'%'}});
   res.json(r.recordset||[]);
  }catch(e){res.status(e.status||500).json({message:e.message,code:e.code});}
 });
@@ -164,11 +165,11 @@ router.get('/approvers',async(req,res)=>{
   if(!branch)return res.json({data:[]});
   if(!require('../services/budget-record-scope').branchVisible(req.user.budgetRecordScopes,branch))return res.status(403).json({message:'สายงานอยู่นอกสิทธิ์'});
   const reviewer=Number(req.query.reviewerId||0);if(!Number.isSafeInteger(reviewer)||reviewer<0)return res.status(400).json({message:'ผู้ตรวจไม่ถูกต้อง'});
-  const result=await wfQuery(`SELECT Id,DisplayName,
-   CASE WHEN wf.fn_UserHasPermission(Id,'budget.plan.review')=1 AND wf.fn_IsUserAbovePosition(Id,@branch)=1 THEN 1 ELSE 0 END CanReview,
-   CASE WHEN wf.fn_UserHasPermission(Id,'budget.plan.approve')=1 AND wf.fn_IsUserAbovePosition(Id,@branch)=1 AND (@reviewer=0 OR wf.fn_IsOrganizationSuperior(Id,@reviewer)=1) THEN 1 ELSE 0 END CanApprove
-   FROM wf.AppUser WHERE IsActive=1 AND wf.fn_IsUserAbovePosition(Id,@branch)=1
-   AND (wf.fn_UserHasPermission(Id,'budget.plan.review')=1 OR wf.fn_UserHasPermission(Id,'budget.plan.approve')=1) ORDER BY DisplayName,Id`,{branch:{type:sql.VarChar(30),value:branch},reviewer:{type:sql.Int,value:reviewer}});
+  const result=await wfQuery(`SELECT u.Id,u.DisplayName,
+   CASE WHEN wf.fn_UserHasPermission(u.Id,'budget.plan.review')=1 AND wf.fn_IsUserAbovePosition(u.Id,@branch)=1 THEN 1 ELSE 0 END CanReview,
+   CASE WHEN wf.fn_UserHasPermission(u.Id,'budget.plan.approve')=1 AND wf.fn_IsUserAbovePosition(u.Id,@branch)=1 AND (@reviewer=0 OR wf.fn_IsOrganizationSuperior(u.Id,@reviewer)=1) THEN 1 ELSE 0 END CanApprove
+   FROM wf.AppUser u WHERE ${activeAppUserSql('u')} AND wf.fn_IsUserAbovePosition(u.Id,@branch)=1
+   AND (wf.fn_UserHasPermission(u.Id,'budget.plan.review')=1 OR wf.fn_UserHasPermission(u.Id,'budget.plan.approve')=1) ORDER BY u.DisplayName,u.Id`,{branch:{type:sql.VarChar(30),value:branch},reviewer:{type:sql.Int,value:reviewer}});
   res.json({data:result.recordset||[]});
  }catch(e){res.status(e.status||500).json({message:e.message});}
 });

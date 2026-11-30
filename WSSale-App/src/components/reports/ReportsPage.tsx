@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import { BarChart3, RefreshCw, Download, FileSpreadsheet, FileText, Search, AlertCircle, ShieldAlert } from 'lucide-react';
-import { req, fetchReportTypes, fetchReport, exportReport, fetchReportTemplate, fetchReportPeriods } from '../../services/api';
+import { req, fetchReportTypes, fetchReport, exportReport, fetchReportTemplate, fetchReportPeriods, fetchCustomers, fetchEmployees, fetchGoods } from '../../services/api';
 import type {
   ReportData,
   ReportTypeItem,
@@ -18,6 +18,7 @@ import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { SearchableSelect } from '../ui/SearchableSelect';
 import { appAlert } from '../ui/AppAlert';
 import { bangkokDate } from '../../utils/date';
+import { isActiveCustomerOption, isActiveGoodOption } from '../../utils/activeRecords';
 import {
   formatReportCell,
   isColumnNumeric,
@@ -99,7 +100,6 @@ function SheetSideBySideSection({
               <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-1 rounded">***</span>
             )}
           </div>
-          <div className="text-[10px] text-slate-500 mt-0.5">{entry.goodCode} · ID {entry.goodId}</div>
           {entry.remark && <div className="text-[10px] text-gray-500 mt-0.5">{entry.remark}</div>}
         </td>
         <td className="px-3 py-2 text-right text-xs whitespace-nowrap">
@@ -222,7 +222,6 @@ function SheetReportPreview({ layout }: { layout: SheetLayout }) {
                       <td className="px-2 py-2 text-center text-gray-500 tabular-nums">{idx + 1}</td>
                       <td className="px-3 py-2 font-semibold text-gray-900">
                         {prod.goodName}
-                        <div className="text-[10px] font-normal text-slate-500 mt-0.5">{prod.goodCode} · ID {prod.goodId}</div>
                       </td>
                       {monthGroups.flatMap(mg =>
                         mg.columns.map((mc, mIdx) => (
@@ -310,7 +309,7 @@ function SheetReportPreview({ layout }: { layout: SheetLayout }) {
                         {prod.goodGroupName || (prod.groupType === 'SINGLE' ? 'ปุ๋ยเดี่ยว/แม่ปุ๋ย' : 'ปุ๋ยสูตร')}
                       </td>
                       <td className="px-2 py-2 text-center text-gray-500 tabular-nums">{idx + 1}</td>
-                      <td className="px-3 py-2 font-semibold text-gray-900">{prod.goodName}<div className="text-[10px] font-normal text-slate-500 mt-0.5">{prod.goodCode} · ID {prod.goodId}</div></td>
+                      <td className="px-3 py-2 font-semibold text-gray-900">{prod.goodName}</td>
                       {periods.map(sp => (
                         <td
                           key={sp.key}
@@ -467,15 +466,82 @@ export function ReportsPage() {
   const needsBookFilter = BOOK_FILTER_REPORTS.includes(active);
   const [book, setBook] = useState('');
   const isInvoiceReport = ['daily-invoice','net-sales-detail','cn-returns'].includes(active);
+  const isNetSalesReport = active === 'net-sales-detail' || active === 'cn-returns';
+  const isArAgingReport = active === 'ar-aging-summary';
+  const isUnbilled103Report = active === 'unbilled-103-by-trip';
   const isFinanceReport = ['ar-receipt-history','cq-cheque-register'].includes(active);
   const isTargetReport = active==='sales-target-comparison';
   const [invoiceFilters,setInvoiceFilters] = useState<Record<string,string>>({});
+  const [arSalesFilter, setArSalesFilter] = useState('');
+  const [unbilled103Filters, setUnbilled103Filters] = useState<{ custCode: string; sales: string }>({ custCode: '', sales: '' });
+  const [filterSalespeople, setFilterSalespeople] = useState<Array<{ value: string; label: string; keywords?: string }>>([]);
+  const [filterCustomers, setFilterCustomers] = useState<Array<{ value: string; label: string; keywords?: string }>>([]);
+  const [filterGoods, setFilterGoods] = useState<Array<{ value: string; label: string; keywords?: string }>>([]);
   const [financeFilters,setFinanceFilters] = useState<Record<string,string>>({});
   const isBudgetReport = ['budget-annual-estimate','budget-plan-approval','budget-project-register'].includes(active);
   const [budgetYear,setBudgetYear] = useState(new Date().getFullYear()+543);
   const [budgetPlanId,setBudgetPlanId] = useState('');
   const [budgetBranches,setBudgetBranches]=useState<{PositionCode:string;PositionName:string}[]>([]);
   useEffect(()=>{let active=true;if(isBudgetReport)req<{data:{PositionCode:string;PositionName:string}[]}>('/budget/branches').then(r=>{if(active)setBudgetBranches(r.data||[]);}).catch(()=>{if(active)setBudgetBranches([]);});return()=>{active=false;};},[isBudgetReport]);
+  const needsSalesOptions = isArAgingReport || isNetSalesReport || isUnbilled103Report || isTargetReport || active === 'ar-receipt-history' || active === 'daily-invoice';
+  const needsCustomerOptions = isNetSalesReport || isUnbilled103Report || isFinanceReport || needsCustFilter || active === 'daily-invoice';
+  const needsGoodOptions = isNetSalesReport || active === 'daily-invoice';
+  useEffect(() => {
+    if (!needsSalesOptions && !needsCustomerOptions && !needsGoodOptions) return;
+    let alive = true;
+    if (needsSalesOptions) {
+      fetchEmployees()
+        .then(list => {
+          if (!alive || !Array.isArray(list)) return;
+          setFilterSalespeople(
+            list
+              .filter(e => e?.EmpName && e.IsActive !== 0)
+              .map(e => ({
+                value: String(e.EmpCode || e.EmpID || e.EmpName),
+                label: e.EmpName,
+                keywords: `${e.EmpName} ${e.EmpCode || ''}`,
+              }))
+              .sort((a, b) => a.label.localeCompare(b.label, 'th'))
+          );
+        })
+        .catch(() => {});
+    }
+    if (needsCustomerOptions) {
+      fetchCustomers({ limit: 2000 })
+        .then(list => {
+          if (!alive || !Array.isArray(list)) return;
+          setFilterCustomers(
+            list
+              .filter(isActiveCustomerOption)
+              .map(c => ({
+                value: String(c.CustCode || c.CustName),
+                label: c.CustName,
+                keywords: `${c.CustName} ${c.CustCode || ''}`,
+              }))
+              .sort((a, b) => a.label.localeCompare(b.label, 'th'))
+          );
+        })
+        .catch(() => {});
+    }
+    if (needsGoodOptions) {
+      fetchGoods()
+        .then(list => {
+          if (!alive || !Array.isArray(list)) return;
+          setFilterGoods(
+            list
+              .filter(isActiveGoodOption)
+              .map(g => ({
+                value: String(g.GoodCode || g.GoodName),
+                label: g.GoodName,
+                keywords: `${g.GoodName} ${g.GoodCode || ''}`,
+              }))
+              .sort((a, b) => a.label.localeCompare(b.label, 'th'))
+          );
+        })
+        .catch(() => {});
+    }
+    return () => { alive = false; };
+  }, [needsSalesOptions, needsCustomerOptions, needsGoodOptions]);
   const [budgetFilters,setBudgetFilters]=useState({channel:'',branchPositionCode:'',region:'',category:'',status:'APPROVED'});
 
   useEffect(() => {
@@ -542,14 +608,46 @@ export function ReportsPage() {
     if (BOOK_FILTER_REPORTS.includes(active) && book) {
       p.book = book;
     }
-    if (isInvoiceReport) Object.entries(invoiceFilters).forEach(([k,v])=>{if(v.trim() && !(active!=='daily-invoice' && ['book','plate'].includes(k)))p[k]=v.trim();});
+    if (isArAgingReport && arSalesFilter.trim()) {
+      const val = arSalesFilter.trim();
+      p.sales = val;
+      const matched = filterSalespeople.find(o => o.value === val)?.label?.trim();
+      if (matched) p.salesName = matched;
+    }
+    if (isUnbilled103Report) {
+      if (unbilled103Filters.custCode.trim()) p.custCode = unbilled103Filters.custCode.trim();
+      if (unbilled103Filters.sales.trim()) {
+        const val = unbilled103Filters.sales.trim();
+        p.sales = val;
+        const matched = filterSalespeople.find(o => o.value === val)?.label?.trim();
+        if (matched) p.salesName = matched;
+      }
+    }
+    if (isInvoiceReport) {
+      Object.entries(invoiceFilters).forEach(([k, v]) => {
+        if (!v.trim()) return;
+        if (isNetSalesReport && !['custCode', 'empCode', 'goodCode'].includes(k)) return;
+        if (active !== 'daily-invoice' && ['book', 'plate'].includes(k)) return;
+        p[k] = v.trim();
+      });
+      if (isNetSalesReport && invoiceFilters.empCode?.trim()) {
+        const val = invoiceFilters.empCode.trim();
+        const matched = filterSalespeople.find(o => o.value === val)?.label?.trim();
+        if (matched) p.salesName = matched;
+      }
+    }
     if (isFinanceReport||isTargetReport) {
       const keys=isTargetReport?['empCode']:active==='ar-receipt-history'?['docFrom','docTo','custCode','empCode','receiptType']:['docFrom','docTo','custCode','bankCode','chequeNo','status'];
       for(const k of keys)if(financeFilters[k]?.trim())p[k]=financeFilters[k].trim();
+      if (financeFilters.empCode?.trim()) {
+        const val = financeFilters.empCode.trim();
+        const matched = filterSalespeople.find(o => o.value === val)?.label?.trim();
+        if (matched) p.salesName = matched;
+      }
     }
     if (isBudgetReport){Object.assign(p,budgetFilters);p.year=String(budgetYear);if(active==='budget-plan-approval'&&budgetPlanId)p.planId=budgetPlanId;}
     return Object.keys(p).length ? p : undefined;
-  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isInvoiceReport, invoiceFilters,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,isTargetReport,financeFilters]);
+  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isInvoiceReport, isNetSalesReport, invoiceFilters,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,isTargetReport,financeFilters, filterSalespeople]);
 
   const load = useCallback(async (type: string, range?: Record<string, string>) => {
     if (!type) return;
@@ -673,12 +771,73 @@ export function ReportsPage() {
     return data?.columns.some(c => c.aggregation === 'sum') ?? false;
   }, [data]);
 
+  const activeSalesFilterRaw = useMemo(() => {
+    if (isArAgingReport) return arSalesFilter.trim();
+    if (isUnbilled103Report) return unbilled103Filters.sales.trim();
+    if (isInvoiceReport) return (invoiceFilters.empCode || '').trim();
+    if (isFinanceReport || isTargetReport) return (financeFilters.empCode || '').trim();
+    return '';
+  }, [isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters.sales, isInvoiceReport, invoiceFilters.empCode, isFinanceReport, isTargetReport, financeFilters.empCode]);
+
+  const resolvedSalespersonName = useMemo(() => {
+    const fromMeta = String(data?.meta?.salespersonName || '').trim();
+    if (fromMeta) return fromMeta;
+    const raw = activeSalesFilterRaw || String(data?.meta?.filters?.sales || data?.meta?.filters?.empCode || '').trim();
+    if (!raw) return '';
+    const fromOption = filterSalespeople.find(o => o.value === raw || o.label === raw)?.label?.trim();
+    if (fromOption) return fromOption;
+    const distinctRows = Array.from(
+      new Set(
+        (data?.rows || [])
+          .map(r => String(r.SalesName || '').trim())
+          .filter(n => n && n !== 'ไม่ระบุ' && n !== 'ไม่ระบุพนักงานขาย')
+      )
+    );
+    if (distinctRows.length === 1) return distinctRows[0];
+    if (!/^EMP[-_]?\d+$/i.test(raw) && !/^\d+$/.test(raw)) return raw;
+    return '';
+  }, [data, activeSalesFilterRaw, filterSalespeople]);
+
+  const filterLabels = useMemo(() => {
+    const out: Record<string, string> = {};
+    const cRaw = String(data?.meta?.filters?.custCode || invoiceFilters.custCode || unbilled103Filters.custCode || financeFilters.custCode || custCode || '').trim();
+    if (cRaw) {
+      const cLabel = filterCustomers.find(o => o.value === cRaw || o.label === cRaw)?.label?.trim();
+      if (cLabel) out.custCode = cLabel;
+    }
+    const gRaw = String(data?.meta?.filters?.goodCode || invoiceFilters.goodCode || '').trim();
+    if (gRaw) {
+      const gLabel = filterGoods.find(o => o.value === gRaw || o.label === gRaw)?.label?.trim();
+      if (gLabel) out.goodCode = gLabel;
+    }
+    if (resolvedSalespersonName) {
+      out.sales = resolvedSalespersonName;
+      out.empCode = resolvedSalespersonName;
+    }
+    return out;
+  }, [data, invoiceFilters.custCode, invoiceFilters.goodCode, unbilled103Filters.custCode, financeFilters.custCode, custCode, filterCustomers, filterGoods, resolvedSalespersonName]);
+
+  const hideSalesColumn = Boolean(resolvedSalespersonName)
+    && active !== 'sales-target-comparison'
+    && (data?.columns.length || 0) > 1
+    && data?.columns[0]?.key !== 'SalesName';
+  const hideTripGroupCol = Boolean(data?.meta?.groupBy?.includes('TripGroup'));
+
+  const visibleColumns = useMemo(
+    () => (data
+      ? data.columns.filter(c => !(hideSalesColumn && c.key === 'SalesName') && !(hideTripGroupCol && c.key === 'TripGroup'))
+      : []),
+    [data, hideSalesColumn, hideTripGroupCol]
+  );
+
   return (
     <div className="h-full flex flex-col" style={{ background: '#F1EFE8' }}>
       {showPdfModal && data && (
         <LegacyReportPdfModal
           data={data}
           template={activeTemplate}
+          salespersonName={resolvedSalespersonName}
+          filterLabels={filterLabels}
           onClose={() => setShowPdfModal(false)}
         />
       )}
@@ -715,12 +874,17 @@ export function ReportsPage() {
           </button>
 
           {needsCustFilter && (
-            <input
-              value={custCode}
-              onChange={e => setCustCode(e.target.value)}
-              placeholder="รหัส/ชื่อลูกค้า (เว้นว่าง = ทุกราย)"
-              className="px-3 py-2 rounded-lg border border-gray-200 text-sm w-52 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
-            />
+            <div className="w-56">
+              <SearchableSelect
+                options={filterCustomers}
+                value={custCode}
+                onChange={val => setCustCode(val)}
+                placeholder="ลูกค้าทั้งหมด"
+                searchPlaceholder="ค้นหาลูกค้า..."
+                allowClear
+                className="h-10 text-xs"
+              />
+            </div>
           )}
 
           {needsBookFilter && (
@@ -762,16 +926,180 @@ export function ReportsPage() {
 
           {isBudgetReport&&<div className="flex gap-2 items-center"><label>ปี พ.ศ. <input aria-label="ปีรายงานงบประมาณ" type="number" className="border rounded px-2 py-2 w-28" value={budgetYear} onChange={e=>setBudgetYear(Number(e.target.value))}/></label>{active==='budget-plan-approval'&&<input aria-label="เลขแผนงบประมาณ" type="number" min="1" className="border rounded px-2 py-2 w-32" placeholder="เลขแผน" value={budgetPlanId} onChange={e=>setBudgetPlanId(e.target.value)}/>}</div>}
           {isBudgetReport&&<div className="flex flex-wrap gap-2"><select aria-label="สายงานรายงานงบประมาณ" className="border rounded-lg px-2 py-2" value={budgetFilters.branchPositionCode} onChange={e=>setBudgetFilters(f=>({...f,branchPositionCode:e.target.value}))}><option value="">รวมทุกสายงานที่มีสิทธิ์</option>{budgetBranches.map(b=><option key={b.PositionCode} value={b.PositionCode}>{b.PositionName}</option>)}</select><select aria-label="ช่องทางรายงานงบประมาณ" className="border rounded-lg px-2 py-2" value={budgetFilters.channel} onChange={e=>setBudgetFilters(f=>({...f,channel:e.target.value}))}><option value="">ทุกช่องทาง</option><option>ทั่วไป</option><option>โรงงานน้ำตาล</option></select>{(['region','category'] as const).map(k=><input key={k} aria-label={k==='region'?'ภาครายงานงบประมาณ':'หมวดรายงานงบประมาณ'} placeholder={k==='region'?'ภาค / หน่วยงาน':'หมวดโครงการ'} className="border rounded-lg px-2 py-2 w-40" value={budgetFilters[k]} onChange={e=>setBudgetFilters(f=>({...f,[k]:e.target.value}))}/>)}{active==='budget-project-register'&&<select aria-label="สถานะรายงานโครงการ" className="border rounded-lg px-2" value={budgetFilters.status} onChange={e=>setBudgetFilters(f=>({...f,status:e.target.value}))}>{['ALL','DRAFT','PENDING','REJECTED','APPROVED','CLOSED'].map(v=><option key={v}>{v}</option>)}</select>}</div>}
-          {(isFinanceReport||isTargetReport)&&<div className="flex gap-2 flex-wrap">
-            {(isTargetReport?[['empCode','รหัสฝ่ายขาย']]:active==='ar-receipt-history'?[['docFrom','เอกสารรับชำระตั้งแต่'],['docTo','เอกสารรับชำระถึง'],['custCode','รหัสลูกค้า'],['empCode','รหัสพนักงาน']]:[['docFrom','เอกสารรับเช็คตั้งแต่'],['docTo','เอกสารรับเช็คถึง'],['custCode','รหัสลูกค้า'],['bankCode','รหัสธนาคาร'],['chequeNo','เลขที่เช็ค']]).map(([key,label])=><input key={key} aria-label={label} placeholder={label} maxLength={100} className="w-36 border rounded-lg px-2 py-2 text-xs" value={financeFilters[key]||''} onChange={e=>setFinanceFilters(p=>({...p,[key]:e.target.value}))}/>)}
-            {active==='ar-receipt-history'&&<select aria-label="ประเภทรับชำระ" className="border rounded-lg px-2 text-xs" value={financeFilters.receiptType||'ALL'} onChange={e=>setFinanceFilters(p=>({...p,receiptType:e.target.value}))}><option value="ALL">รับชำระหนี้และขายสด</option><option value="DEBT">รับชำระหนี้ 206</option><option value="CASH">รับจากขายสด 108</option></select>}
-            {active==='cq-cheque-register'&&<select aria-label="สถานะเช็ค ณ วันสิ้นสุด" className="border rounded-lg px-2 text-xs" value={financeFilters.status||'OPEN'} onChange={e=>setFinanceFilters(p=>({...p,status:e.target.value}))}>{[['OPEN','ยังไม่ผ่าน / ไม่ยกเลิก'],['ALL','ทุกสถานะ'],['H','เช็คในมือ'],['B','เช็คฝาก'],['S','ขายลดเช็ค'],['R','เช็คคืน'],['P','เช็คผ่าน'],['C','ยกเลิกเช็ค']].map(([value,label])=><option key={value} value={value}>{label}</option>)}</select>}
+          {(isFinanceReport||isTargetReport)&&<div className="flex gap-2 flex-wrap items-center">
+            {isTargetReport ? (
+              <div className="w-52">
+                <SearchableSelect
+                  options={filterSalespeople}
+                  value={financeFilters.empCode || ''}
+                  onChange={val => setFinanceFilters(p => ({ ...p, empCode: val }))}
+                  placeholder="พนักงานขายทั้งหมด (Sale)"
+                  searchPlaceholder="ค้นหาพนักงานขาย..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+            ) : active==='ar-receipt-history' ? (
+              <>
+                <div className="w-52">
+                  <SearchableSelect
+                    options={filterCustomers}
+                    value={financeFilters.custCode || ''}
+                    onChange={val => setFinanceFilters(p => ({ ...p, custCode: val }))}
+                    placeholder="ลูกค้าทั้งหมด"
+                    searchPlaceholder="ค้นหาลูกค้า..."
+                    allowClear
+                    className="h-10 text-xs"
+                  />
+                </div>
+                <div className="w-48">
+                  <SearchableSelect
+                    options={filterSalespeople}
+                    value={financeFilters.empCode || ''}
+                    onChange={val => setFinanceFilters(p => ({ ...p, empCode: val }))}
+                    placeholder="พนักงานขายทั้งหมด (Sale)"
+                    searchPlaceholder="ค้นหาพนักงานขาย..."
+                    allowClear
+                    className="h-10 text-xs"
+                  />
+                </div>
+                <input aria-label="เลขที่รับชำระตั้งแต่" placeholder="เลขที่รับชำระตั้งแต่" maxLength={100} className="w-36 h-10 border border-gray-200 rounded-xl px-2.5 text-xs bg-white" value={financeFilters.docFrom||''} onChange={e=>setFinanceFilters(p=>({...p,docFrom:e.target.value}))}/>
+                <input aria-label="เลขที่รับชำระถึง" placeholder="เลขที่รับชำระถึง" maxLength={100} className="w-36 h-10 border border-gray-200 rounded-xl px-2.5 text-xs bg-white" value={financeFilters.docTo||''} onChange={e=>setFinanceFilters(p=>({...p,docTo:e.target.value}))}/>
+                <select aria-label="ประเภทรับชำระ" className="h-10 border border-gray-200 rounded-xl px-2.5 text-xs bg-white" value={financeFilters.receiptType||'ALL'} onChange={e=>setFinanceFilters(p=>({...p,receiptType:e.target.value}))}><option value="ALL">รับชำระหนี้และขายสด</option><option value="DEBT">รับชำระหนี้</option><option value="CASH">รับจากขายสด</option></select>
+              </>
+            ) : (
+              <>
+                <div className="w-52">
+                  <SearchableSelect
+                    options={filterCustomers}
+                    value={financeFilters.custCode || ''}
+                    onChange={val => setFinanceFilters(p => ({ ...p, custCode: val }))}
+                    placeholder="ลูกค้าทั้งหมด"
+                    searchPlaceholder="ค้นหาลูกค้า..."
+                    allowClear
+                    className="h-10 text-xs"
+                  />
+                </div>
+                {[['docFrom','เอกสารรับเช็คตั้งแต่'],['docTo','เอกสารรับเช็คถึง'],['bankCode','ธนาคาร'],['chequeNo','เลขที่เช็ค']].map(([key,label])=><input key={key} aria-label={label} placeholder={label} maxLength={100} className="w-36 h-10 border border-gray-200 rounded-xl px-2.5 text-xs bg-white" value={financeFilters[key]||''} onChange={e=>setFinanceFilters(p=>({...p,[key]:e.target.value}))}/>)}
+                <select aria-label="สถานะเช็ค ณ วันสิ้นสุด" className="h-10 border border-gray-200 rounded-xl px-2.5 text-xs bg-white" value={financeFilters.status||'OPEN'} onChange={e=>setFinanceFilters(p=>({...p,status:e.target.value}))}>{[['OPEN','ยังไม่ผ่าน / ไม่ยกเลิก'],['ALL','ทุกสถานะ'],['H','เช็คในมือ'],['B','เช็คฝาก'],['S','ขายลดเช็ค'],['R','เช็คคืน'],['P','เช็คผ่าน'],['C','ยกเลิกเช็ค']].map(([value,label])=><option key={value} value={value}>{label}</option>)}</select>
+              </>
+            )}
           </div>}
-          {isInvoiceReport && <div className="flex gap-2 flex-wrap">
-            {[['docFrom','เอกสารตั้งแต่'],['docTo','เอกสารถึง'],['custCode','รหัสลูกค้า'],['goodCode','รหัสสินค้า'],['empCode','รหัสฝ่ายขาย'],...(active==='daily-invoice'?[['plate','ทะเบียนรถ']]:[])].map(([key,label])=>
-              <input key={key} aria-label={label} placeholder={label} maxLength={100} value={invoiceFilters[key]||''} onChange={e=>setInvoiceFilters(p=>({...p,[key]:e.target.value}))} className="w-36 border rounded-lg px-2 py-2 text-xs" />)}
-            {active==='daily-invoice' && <select aria-label="ชุดเอกสาร Invoice" value={invoiceFilters.book||''} onChange={e=>setInvoiceFilters(p=>({...p,book:e.target.value}))} className="border rounded-lg px-2 text-xs"><option value="">ทุกชุด J/N</option><option value="J">J</option><option value="N">N</option></select>}
-          </div>}
+          {isArAgingReport && (
+            <div className="w-56">
+              <SearchableSelect
+                options={filterSalespeople}
+                value={arSalesFilter}
+                onChange={val => setArSalesFilter(val)}
+                placeholder="พนักงานขายทั้งหมด (Sale)"
+                searchPlaceholder="ค้นหาพนักงานขาย..."
+                allowClear
+                className="h-10 text-xs"
+              />
+            </div>
+          )}
+          {isUnbilled103Report && (
+            <div className="flex gap-2 flex-wrap items-center">
+              <div className="w-52">
+                <SearchableSelect
+                  options={filterCustomers}
+                  value={unbilled103Filters.custCode}
+                  onChange={val => setUnbilled103Filters(p => ({ ...p, custCode: val }))}
+                  placeholder="ลูกค้าทั้งหมด"
+                  searchPlaceholder="ค้นหาลูกค้า..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+              <div className="w-48">
+                <SearchableSelect
+                  options={filterSalespeople}
+                  value={unbilled103Filters.sales}
+                  onChange={val => setUnbilled103Filters(p => ({ ...p, sales: val }))}
+                  placeholder="พนักงานขายทั้งหมด (Sale)"
+                  searchPlaceholder="ค้นหาพนักงานขาย..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+            </div>
+          )}
+          {isNetSalesReport ? (
+            <div className="flex gap-2 flex-wrap items-center">
+              <div className="w-52">
+                <SearchableSelect
+                  options={filterCustomers}
+                  value={invoiceFilters.custCode || ''}
+                  onChange={val => setInvoiceFilters(p => ({ ...p, custCode: val }))}
+                  placeholder="ลูกค้าทั้งหมด"
+                  searchPlaceholder="ค้นหาลูกค้า..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+              <div className="w-48">
+                <SearchableSelect
+                  options={filterSalespeople}
+                  value={invoiceFilters.empCode || ''}
+                  onChange={val => setInvoiceFilters(p => ({ ...p, empCode: val }))}
+                  placeholder="พนักงานขายทั้งหมด (Sale)"
+                  searchPlaceholder="ค้นหาพนักงานขาย..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+              <div className="w-48">
+                <SearchableSelect
+                  options={filterGoods}
+                  value={invoiceFilters.goodCode || ''}
+                  onChange={val => setInvoiceFilters(p => ({ ...p, goodCode: val }))}
+                  placeholder="สินค้าทั้งหมด"
+                  searchPlaceholder="ค้นหาสินค้า..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+            </div>
+          ) : isInvoiceReport && (
+            <div className="flex gap-2 flex-wrap items-center">
+              <div className="w-52">
+                <SearchableSelect
+                  options={filterCustomers}
+                  value={invoiceFilters.custCode || ''}
+                  onChange={val => setInvoiceFilters(p => ({ ...p, custCode: val }))}
+                  placeholder="ลูกค้าทั้งหมด"
+                  searchPlaceholder="ค้นหาลูกค้า..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+              <div className="w-48">
+                <SearchableSelect
+                  options={filterSalespeople}
+                  value={invoiceFilters.empCode || ''}
+                  onChange={val => setInvoiceFilters(p => ({ ...p, empCode: val }))}
+                  placeholder="พนักงานขายทั้งหมด (Sale)"
+                  searchPlaceholder="ค้นหาพนักงานขาย..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+              <div className="w-48">
+                <SearchableSelect
+                  options={filterGoods}
+                  value={invoiceFilters.goodCode || ''}
+                  onChange={val => setInvoiceFilters(p => ({ ...p, goodCode: val }))}
+                  placeholder="สินค้าทั้งหมด"
+                  searchPlaceholder="ค้นหาสินค้า..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+              {[['docFrom','เอกสารตั้งแต่'],['docTo','เอกสารถึง'],...(active==='daily-invoice'?[['plate','ทะเบียนรถ']]:[])].map(([key,label])=>
+                <input key={key} aria-label={label} placeholder={label} maxLength={100} value={invoiceFilters[key]||''} onChange={e=>setInvoiceFilters(p=>({...p,[key]:e.target.value}))} className="w-36 h-10 border border-gray-200 rounded-xl px-2.5 text-xs bg-white" />)}
+              {active==='daily-invoice' && <select aria-label="ชุดเอกสาร Invoice" value={invoiceFilters.book||''} onChange={e=>setInvoiceFilters(p=>({...p,book:e.target.value}))} className="h-10 border border-gray-200 rounded-xl px-2.5 text-xs bg-white"><option value="">ทุกชุด J/N</option><option value="J">J</option><option value="N">N</option></select>}
+            </div>
+          )}
           <button
             onClick={() => load(active, reportParams())}
             disabled={loading}
@@ -914,13 +1242,17 @@ export function ReportsPage() {
           ) : (
             <div className="bg-white rounded-none sm:rounded-2xl border border-gray-200 shadow-sm overflow-hidden flex flex-col">
               {/* Report Header Card */}
-              <div className="px-5 pt-4"><ReportContext data={data}/></div>
               <div className="px-5 py-4 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-r from-gray-50 to-white">
                 <div>
                   <h2 className="text-base font-bold text-gray-800">{data.title}</h2>
                   <span className="text-xs text-gray-400">รหัสรายงาน: <code className="font-mono">{data.type}</code></span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {resolvedSalespersonName && (
+                    <span className="text-xs font-bold px-3 py-1 rounded-full bg-emerald-50 text-emerald-900 border border-emerald-200">
+                      พนักงานขาย: {resolvedSalespersonName}
+                    </span>
+                  )}
                   {data.meta?.isTruncated && (
                     <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
                       แสดงข้อมูลบางส่วน
@@ -930,6 +1262,9 @@ export function ReportsPage() {
                     {data.rows.length.toLocaleString('th-TH')} แถว
                   </span>
                 </div>
+              </div>
+              <div className="px-5 pt-3 empty:hidden">
+                <ReportContext data={data} hideSalesFilter={Boolean(resolvedSalespersonName)} filterLabels={filterLabels} />
               </div>
 
               {/* Truncation Warning Banner */}
@@ -942,7 +1277,7 @@ export function ReportsPage() {
                     </span>
                   </div>
                   <span className="px-2.5 py-1 bg-amber-200 text-amber-950 font-bold rounded-lg text-[11px] shrink-0">
-                    จำกัดสูงสุด {data.meta.voucherLimit || 2000} ใบ
+                    จำกัดสูงสุด {(data.meta.voucherLimit || 10000).toLocaleString('th-TH')} ใบ
                   </span>
                 </div>
               )}
@@ -1114,7 +1449,7 @@ export function ReportsPage() {
                   <table className="w-full text-sm min-w-full">
                     <thead className="bg-gray-50 text-xs font-semibold text-gray-600 border-b border-gray-200 whitespace-nowrap">
                       <tr>
-                        {data.columns.map(c => {
+                        {visibleColumns.map(c => {
                           const isNum = isColumnNumeric(c);
                           const isIdent = c.type === 'identifier';
                           return (
@@ -1130,27 +1465,59 @@ export function ReportsPage() {
                     </thead>
 
                     <tbody className="divide-y divide-gray-100">
-                      {data.rows.map((row, i) => (
-                        <Fragment key={i}><ReportGroupHeading data={data} row={row} previous={data.rows[i-1]} colSpan={data.columns.length}/><tr className="hover:bg-blue-50/30 transition-colors">
-                          {data.columns.map(c => {
+                      {data.rows.map((row, i) => {
+                        const prevRow = data.rows[i - 1];
+                        const isSameBookingContinuation =
+                          isUnbilled103Report &&
+                          Boolean(prevRow) &&
+                          prevRow.DocuNo === row.DocuNo &&
+                          prevRow.TripGroup === row.TripGroup;
+                        const headerOnlyKeys = new Set(['DocuNo', 'AppvDocuNo', 'DocuDate', 'CustName', 'SalesName', 'TruckPlate', 'Status']);
+                        const nowrapKeys = new Set(['DocuNo', 'AppvDocuNo', 'DocuDate', 'TruckPlate', 'Status']);
+                        return (
+                        <Fragment key={i}><ReportGroupHeading data={data} row={row} previous={prevRow} colSpan={visibleColumns.length}/><tr className="hover:bg-blue-50/30 transition-colors">
+                          {visibleColumns.map(c => {
                             const isNum = isColumnNumeric(c);
                             const isIdent = c.type === 'identifier';
+                            const isMultiDocCol = c.key === 'CreditDocNo' || c.key === 'DebitDocNo' || c.key === 'RefDocNo' || c.key === 'ChequeRefs';
+                            const blankContinuation = isSameBookingContinuation && headerOnlyKeys.has(c.key);
+                            const showAdjSub =
+                              isNetSalesReport &&
+                              c.key === 'ReturnAmount' &&
+                              Number(row.ReturnAmount) > 0;
+                            const adjRef = String(row.CreditRefNo || row.RefNo || '').trim();
+                            const rawPerTon = row.CreditPerTon;
+                            const adjPerTon = rawPerTon != null && rawPerTon !== '' && Number.isFinite(Number(rawPerTon))
+                              ? Number(rawPerTon)
+                              : null;
                             return (
                               <td
                                 key={c.key}
-                                className={`px-4 py-2.5 text-xs ${
-                                  isNum ? 'text-right tabular-nums font-medium text-gray-800' : 'text-left text-gray-700'
-                                } ${isIdent ? 'font-mono text-gray-900 font-semibold' : ''}`}
+                                className={`${isUnbilled103Report ? 'px-2.5 py-1.5' : 'px-4 py-2.5'} text-xs ${
+                                  isNum ? 'text-right tabular-nums font-medium text-gray-800 whitespace-nowrap' : 'text-left text-gray-700'
+                                } ${isIdent ? 'font-mono text-gray-900 font-semibold' : ''} ${
+                                  isUnbilled103Report && nowrapKeys.has(c.key) ? 'whitespace-nowrap' : ''
+                                }`}
                               >
-                                {formatReportCell(row[c.key], c)}
+                                <div className={isMultiDocCol ? 'whitespace-pre-line leading-snug' : undefined}>
+                                  {blankContinuation ? '' : formatReportCell(row[c.key], c)}
+                                </div>
+                                {showAdjSub && (adjRef || adjPerTon !== null) && (
+                                  <div className="text-[10px] text-slate-500 font-normal mt-0.5 whitespace-nowrap">
+                                    {adjRef ? `อ้างอิง: ${adjRef}` : ''}
+                                    {adjRef && adjPerTon !== null ? ' · ' : ''}
+                                    {adjPerTon !== null ? `${formatSheetMoney(adjPerTon)}/ตัน` : ''}
+                                  </div>
+                                )}
                               </td>
                             );
                           })}
                         </tr></Fragment>
-                      ))}
+                        );
+                      })}
                       {data.rows.length === 0 && (
                         <tr>
-                          <td colSpan={data.columns.length} className="py-14 text-center text-gray-400 whitespace-nowrap">
+                          <td colSpan={visibleColumns.length} className="py-14 text-center text-gray-400 whitespace-nowrap">
                             ไม่มีข้อมูลในช่วงที่เลือก
                           </td>
                         </tr>
@@ -1161,7 +1528,7 @@ export function ReportsPage() {
                     {hasTotals && data.rows.length > 0 && (
                       <tfoot className="bg-amber-50/70 border-t-2 border-amber-200 text-xs font-bold text-gray-800">
                         <tr>
-                          {data.columns.map((c, colIdx) => {
+                          {visibleColumns.map((c, colIdx) => {
                             const isNum = isColumnNumeric(c);
                             if (colIdx === 0) {
                               return (

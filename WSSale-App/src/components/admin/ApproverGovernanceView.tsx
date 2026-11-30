@@ -14,6 +14,7 @@ import {
 import { useAuthStore } from '../../store/auth-store';
 import { appAlert, appConfirm } from '../ui/AppAlert';
 import { formatThaiDate } from '../../utils/date';
+import { isActiveUserOption } from '../../utils/activeRecords';
 
 const NAVY = '#0C447C';
 
@@ -139,10 +140,10 @@ export function ApproverGovernanceView({ initialSubTab }: { initialSubTab?: stri
     try {
       const [cov, cands] = await Promise.all([
         fetchRegionCoverage(),
-        fetchRebateCandidates().catch(() => listUsers().catch(() => []) as any)
+        fetchRebateCandidates().catch(() => listUsers({ activeOnly: true }).catch(() => []) as any)
       ]);
       setRegionRows(cov || []);
-      setCandidates((cands || []).filter((u: any) => u.IsActive));
+      setCandidates((cands || []).filter(isActiveUserOption));
     } catch (e: any) {
       setRegionErr(e?.message || 'โหลดข้อมูลผู้ดูแลภาคไม่สำเร็จ');
     } finally {

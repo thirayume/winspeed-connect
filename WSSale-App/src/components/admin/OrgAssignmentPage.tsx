@@ -19,6 +19,7 @@ import { listUsers, listOrgPositions, updateUser, fetchOrgHints,
          type OrgPosition, type OrgHintUser } from '../../services/api';
 import type { AdminUser } from '../../types';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { isActiveUserOption } from '../../utils/activeRecords';
 
 const NAVY = '#0C447C';
 const UNASSIGNED = '__none__';
@@ -83,7 +84,7 @@ export function OrgAssignmentPage() {
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return users
-      .filter(u => (onlyActive ? u.IsActive : true))
+      .filter(u => (onlyActive ? isActiveUserOption(u) : true))
       .filter(u => (onlyUnassigned ? !u.PositionCode : true))
       .filter(u => (unitFilter ? u.OrgUnit === unitFilter : true))
       .filter(u => !needle || [u.DisplayName, u.Username, u.EmpCode, u.PositionName]

@@ -216,7 +216,8 @@ export const createUser = (payload: {
   address?:string|null;phone?:string|null;email?:string|null;idCardNo?:string|null;taxId?:string|null;
 }) => req<AppUser>('/auth/users', { method: 'POST', body: JSON.stringify(payload) });
 
-export const listUsers = () => req<AdminUser[]>('/auth/users');
+export const listUsers = (params?: { activeOnly?: boolean }) =>
+  req<AdminUser[]>(`/auth/users${params?.activeOnly ? '?activeOnly=true' : ''}`);
 
 export const updateUser = (id: number, patch: {
   expectedEmpId?:string|null;
@@ -547,7 +548,8 @@ export const fetchTruckStats = (q?: string) =>
 export const fetchTruckHistory = (plate: string) => 
   req<TruckHistoryItem[]>(`/master/trucks/${encodeURIComponent(plate)}/history`);
 
-export const fetchTruckTypes = () => req<import('../types').TruckType[]>('/master/truck-types');
+export const fetchTruckTypes = (params?: { includeInactive?: boolean }) =>
+  req<import('../types').TruckType[]>(`/master/truck-types${params?.includeInactive ? '?includeInactive=true' : ''}`);
 export const fetchTruckPlateProfiles = () => req<import('../types').TruckPlateProfile[]>('/master/truck-plate-profiles');
 export const upsertTruckPlateProfile = (truckPlate: string, truckTypeId: string) =>
   req<import('../types').TruckPlateProfile>('/master/truck-plate-profiles', {
@@ -1925,6 +1927,7 @@ export type ReportCatalogConfigResponse = {
     isoStamps?: Record<string, ReportIsoStamp | null>;
   };
   reports: ReportCatalogConfigItem[];
+  defaultOrder?: string[];
 };
 
 export interface ReportPeriodItem {
@@ -2052,6 +2055,7 @@ export type ReportMeta = {
   dateBasis?: string;
   amountBasis?: string;
   filters?: Record<string,string>;
+  salespersonName?: string;
   periodFrom?: string;
   periodTo?: string;
   basis?: string;

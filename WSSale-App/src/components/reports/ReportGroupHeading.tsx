@@ -1,10 +1,32 @@
 import type {ReportData} from '../../services/api';
 export function reportGroupKey(data:ReportData,row:Record<string,unknown>){return JSON.stringify((data.meta?.groupBy||[]).map(k=>row[k]));}
-const cache=new WeakMap<ReportData,Map<string,{count:number;amount:number}>>();
-function groups(data:ReportData){let all=cache.get(data);if(!all){all=new Map();for(const r of data.rows){const key=reportGroupKey(data,r),g=all.get(key)||{count:0,amount:0};g.count++;g.amount+=Number(r.Amount)||0;all.set(key,g);}cache.set(data,all);}return all;}
-export function ReportGroupHeading({data,row,previous,colSpan}:{data:ReportData;row:Record<string,unknown>;previous?:Record<string,unknown>;colSpan:number}){
+interface GroupSummary{count:number;amount:number;qtyTon:number;docNos:string[]}
+const cache=new WeakMap<ReportData,Map<string,GroupSummary>>();
+function groups(data:ReportData){let all=cache.get(data);if(!all){all=new Map();for(const r of data.rows){const key=reportGroupKey(data,r),g=all.get(key)||{count:0,amount:0,qtyTon:0,docNos:[]};g.count++;g.amount+=Number(r.Amount)||0;g.qtyTon+=Number(r.QtyTon)||0;const docNo=String(r.DocuNo||'').trim();if(docNo&&!g.docNos.includes(docNo))g.docNos.push(docNo);all.set(key,g);}cache.set(data,all);}return all;}
+export function ReportGroupHeading({data,row,previous,colSpan,compact=false}:{data:ReportData;row:Record<string,unknown>;previous?:Record<string,unknown>;colSpan:number;compact?:boolean}){
  const fields=data.meta?.groupBy;if(!fields?.length)return null;
  const key=reportGroupKey(data,row);if(previous&&reportGroupKey(data,previous)===key)return null;
  const summary=groups(data).get(key)!;
- return <tr className="bg-blue-50 text-[#0C447C] border-y border-blue-200" data-testid="report-group"><td colSpan={colSpan} className="p-2 text-xs font-bold">{fields.map(k=>String(row[k]??'ไม่ระบุ')).join(' · ')} {fields.includes('CustCode')?String(row.CustName||''):''} {fields.includes('GoodCode')?String(row.GoodName||''):''} · {summary.count} รายการ · ยอดสุทธิ {summary.amount.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})} บาท</td></tr>;
+ const hasQtyTon=data.columns.some(c=>c.key==='QtyTon');
+ const labelForField = (field: string, r: Record<string, unknown>) => {
+  if (field === 'CustCode') return String(r.CustName || 'ไม่ระบุ');
+  if (field === 'GoodCode') return String(r.GoodName || 'ไม่ระบุ');
+  if (field === 'EmpCode') return String(r.SalesName || 'ไม่ระบุ');
+  if (field === 'TripGroup') {
+   const v = String(r.TripGroup ?? '').trim();
+   if (!v || v === 'ไม่มี Sale Trip') return 'ไม่มี Sale Trip';
+   if (v.startsWith('Sale Trip:') || v.startsWith('ทะเบียนรถ:') || v.startsWith('ใบสั่งจอง:')) return v;
+   return `Sale Trip: ${v}`;
+  }
+  return String(r[field] ?? 'ไม่ระบุ');
+ };
+ const groupLabel = fields.map(k => labelForField(k, row)).join(' · ');
+ let docNosText = '';
+ if (data.type === 'unbilled-103-by-trip' && !groupLabel.startsWith('ใบสั่งจอง:') && summary.docNos.length > 0) {
+  const listed = summary.docNos.length > 6
+   ? `${summary.docNos.slice(0, 5).join(', ')} (+${summary.docNos.length - 5} ใบ)`
+   : summary.docNos.join(', ');
+  docNosText = ` · ใบสั่งจอง: ${listed}`;
+ }
+ return <tr className="bg-blue-50 text-[#0C447C] border-y border-blue-200" data-testid="report-group"><td colSpan={colSpan} className={compact ? 'px-2 py-1 text-[10px] font-bold leading-tight' : 'p-2 text-xs font-bold'}>{groupLabel}{docNosText} · {summary.count} รายการ{hasQtyTon ? ` · ${summary.qtyTon.toLocaleString('th-TH',{minimumFractionDigits:3,maximumFractionDigits:3})} ตัน` : ''} · ยอดสุทธิ {summary.amount.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})} บาท</td></tr>;
 }

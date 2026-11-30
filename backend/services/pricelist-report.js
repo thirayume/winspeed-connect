@@ -697,7 +697,6 @@ async function buildSheetReport({
     const columns = [
       { key: 'SectionLabel', label: 'หมวดสินค้า', type: 'text' },
       { key: 'ItemNo', label: 'ลำดับ', type: 'integer' },
-      { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
       { key: 'GoodName', label: 'รายการ / สูตรปุ๋ย', type: 'text' },
       ...flatMonthCols,
       { key: 'StatusMarker', label: normMode === 'compare' ? 'สถานะล่าสุด' : 'สถานะ', type: 'text' },
@@ -802,7 +801,6 @@ async function buildSheetReport({
     const columns = [
       { key: 'SectionLabel', label: 'หมวดสินค้า', type: 'text' },
       { key: 'ItemNo', label: 'ลำดับ', type: 'integer' },
-      { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
       { key: 'GoodName', label: 'รายการ / สูตรปุ๋ย', type: 'text' },
       {
         key: 'UnitPrice',
@@ -927,7 +925,6 @@ async function buildSheetReport({
   const columns = [
     { key: 'SectionLabel', label: 'หมวดสินค้า', type: 'text' },
     { key: 'ItemNo', label: 'ลำดับ', type: 'integer' },
-    { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
     { key: 'GoodName', label: 'รายการ / สูตรปุ๋ย', type: 'text' },
     ...periodCols,
     { key: 'StatusMarker', label: 'สถานะล่าสุด', type: 'text' },
@@ -1021,8 +1018,8 @@ function buildSheetWorkbook({ reportData }) {
     aoa.push(['', '', layout.priceHeaderLabel, '', '', '', '', '', '', layout.priceHeaderLabel, '', '', '', '']);
     aoa.push(['รอบราคา', '', layout.periodSubtitle, '', '', '', '', 'รอบราคา', '', layout.periodSubtitle, '', '', '', '']);
     aoa.push([
-      'ที่', 'รหัส/สูตร (ซ้าย)', 'ราคา/ตัน', 'สถานะ', 'หมายเหตุ', '', '',
-      'ที่', 'รหัส/สูตร (ขวา)', 'ราคา/ตัน', 'สถานะ', 'หมายเหตุ', '', '',
+      'ที่', 'รายการ / สูตร (ซ้าย)', 'ราคา/ตัน', 'สถานะ', 'หมายเหตุ', '', '',
+      'ที่', 'รายการ / สูตร (ขวา)', 'ราคา/ตัน', 'สถานะ', 'หมายเหตุ', '', '',
     ]);
 
     merges.push(
@@ -1045,14 +1042,14 @@ function buildSheetWorkbook({ reportData }) {
         pairRowIndices.push(aoa.length);
         aoa.push([
           l ? l.no : '',
-          l ? `${l.goodCode ? `[${l.goodCode}] ` : ''}${l.goodName}` : '',
+          l ? l.goodName : '',
           l ? l.displayPrice : '',
           l ? l.marker : '',
           l ? (l.remark || '') : '',
           '',
           '',
           r ? r.no : '',
-          r ? `${r.goodCode ? `[${r.goodCode}] ` : ''}${r.goodName}` : '',
+          r ? r.goodName : '',
           r ? r.displayPrice : '',
           r ? r.marker : '',
           r ? (r.remark || '') : '',

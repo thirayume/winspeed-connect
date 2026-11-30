@@ -9,6 +9,7 @@ const path = require('path');
 const fs = require('fs');
 const { sql, wfQuery, wfTransaction } = require('../db');
 const { ensureRebateDocCode } = require('../services/rebate-doc-code');
+const { activeAppUserSql } = require('../services/active-master-filters');
 
 /** best effort: the user is saved either way, and the code is given again on first use */
 async function giveRebateDocCode(userId) {
@@ -484,7 +485,7 @@ router.get('/access-as/candidates', requireAuth, requireCapability('access-as'),
               e.EmpCode, e.EmpName
        FROM wf.AppUser u
        LEFT JOIN dbo.EMEmp e WITH (NOLOCK) ON e.EmpID = u.EmpId
-       WHERE u.IsActive = 1 AND ${filter.sql}
+       WHERE u.IsActive = 1 AND ${activeAppUserSql('u')} AND ${filter.sql}
        ORDER BY u.DisplayName`,filter.inputs);
     });
     const actorId = getUserId(actor);
@@ -862,6 +863,7 @@ router.post('/users', requireAuth, requireCapability('users.manage'), requireCap
 router.get('/users', requireAuth, requireCapability('users.manage'), async (req, res) => {
   try {
     const accessFilter=await organizationUserFilter(req.user);
+    const activeOnlyClause = req.query.activeOnly === 'true' ? ` AND ${activeAppUserSql('u')}` : '';
     const result = await wfQuery(
       `SELECT u.Id, u.Username, u.DisplayName, u.Role, u.RoleCode, u.EmpId, u.IsActive, u.CreatedAt,
               u.Address, u.Phone, u.Email, u.IdCardNo, u.TaxId, u.SignatureFile,
@@ -874,7 +876,7 @@ router.get('/users', requireAuth, requireCapability('users.manage'), async (req,
        LEFT JOIN dbo.EMEmp e WITH (NOLOCK) ON e.EmpID = u.EmpId
        LEFT JOIN wf.OrgPosition p ON p.PositionCode = u.PositionCode
        LEFT JOIN wf.v_NearestApprover na ON na.PositionCode = u.PositionCode
-       WHERE ${accessFilter.sql} ORDER BY u.DisplayName`,accessFilter.inputs
+       WHERE ${accessFilter.sql}${activeOnlyClause} ORDER BY u.DisplayName`,accessFilter.inputs
     );
     const memberships = (await wfQuery('SELECT r.UserId, r.RoleCode, p.BaseRole FROM wf.vUserRole r JOIN wf.RoleProfile p ON p.Code = r.RoleCode')).recordset;
     res.json(result.recordset.map(u => {
@@ -1162,8 +1164,9 @@ async function wouldCreateCycle(positionCode, newReportsTo) {
 router.get('/org-users', requireAuth, mayViewOrganization, async (req,res) => {
   try {
     const filter=await organizationUserFilter(req.user);
+    const activeOnlyClause = req.query.includeInactive === 'true' ? '' : ` AND ${activeAppUserSql('u')}`;
     const result = await wfQuery(`SELECT u.Id,u.Username,u.DisplayName,u.Role,u.IsActive,u.EmpId,u.PositionCode,e.EmpCode,e.EmpName
-      FROM wf.AppUser u LEFT JOIN dbo.EMEmp e ON e.EmpID=u.EmpId WHERE ${filter.sql} ORDER BY u.DisplayName`,filter.inputs);
+      FROM wf.AppUser u LEFT JOIN dbo.EMEmp e ON e.EmpID=u.EmpId WHERE ${filter.sql}${activeOnlyClause} ORDER BY u.DisplayName`,filter.inputs);
     res.json(result.recordset || []);
   } catch { res.status(503).json({message:'โหลดรายชื่อในผังองค์กรไม่สำเร็จ'}); }
 });

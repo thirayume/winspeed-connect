@@ -50,6 +50,7 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
   onCatalogUpdated,
 }) => {
   const [items, setItems] = useState<ReportCatalogConfigItem[]>([]);
+  const [defaultOrder, setDefaultOrder] = useState<string[]>([]);
   const [baseline, setBaseline] = useState('');
   const signature = (rows: ReportCatalogConfigItem[]) => JSON.stringify(rows.map(r => [r.key, r.enabled, r.isoStamp]));
   const dirty = Boolean(baseline && baseline !== signature(items));
@@ -74,6 +75,7 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
     try {
       const res = await fetchReportCatalogConfig();
       setItems(res.reports || []);
+      setDefaultOrder(Array.isArray(res.defaultOrder) ? res.defaultOrder : []);
       setBaseline(signature(res.reports || []));
     } catch (err: any) {
       console.error('Failed to load report catalog config:', err);
@@ -115,13 +117,19 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
     );
   };
 
-  // Reset to original alphabetical / default order
+  // Reset to recommended default order
   const handleReset = async () => {
     if (!await appConfirm('ต้องการรีเซ็ตลำดับรายงานและเปิดการแสดงผลทั้งหมดเป็นค่าเริ่มต้นใช่หรือไม่?')) return;
     setItems(prev =>
       [...prev]
-        .sort((a, b) => a.title.localeCompare(b.title, 'th'))
-        .map(i => ({ ...i, enabled: true }))
+        .sort((a, b) => {
+          const ia = defaultOrder.indexOf(a.key);
+          const ib = defaultOrder.indexOf(b.key);
+          const ra = ia >= 0 ? ia : 9999;
+          const rb = ib >= 0 ? ib : 9999;
+          return ra !== rb ? ra - rb : a.title.localeCompare(b.title, 'th');
+        })
+        .map((i, idx) => ({ ...i, enabled: true, orderIndex: idx }))
     );
   };
 

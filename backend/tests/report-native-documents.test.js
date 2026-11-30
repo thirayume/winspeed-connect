@@ -63,5 +63,5 @@ test('stages, typed slips and unknown filters are reported safely', async () => 
   assert.equal(rows[1].Stage, 'ยืนยันทริปแล้ว');
   assert.equal(rows[1].SlipException, null);
   assert.equal(f.calls[0].inputs.book.value, '');
-  assert.equal(f.calls[0].inputs.limit.value, 5000);
+  assert.equal(f.calls[0].inputs.limit.value, 10000);
 });
