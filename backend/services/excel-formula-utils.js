@@ -86,6 +86,24 @@ function setLandscapePageSetup(ws) {
   };
 }
 
+function setPortraitPageSetup(ws) {
+  if (!ws) return;
+  ws['!pageSetup'] = {
+    orientation: 'portrait',
+    paperSize: 9, // A4
+    fitToWidth: 1,
+    fitToHeight: 0,
+  };
+  ws['!margins'] = {
+    left: 0.35,
+    right: 0.35,
+    top: 0.5,
+    bottom: 0.5,
+    header: 0.25,
+    footer: 0.25,
+  };
+}
+
 module.exports = {
   colLetter,
   addr,
@@ -96,4 +114,5 @@ module.exports = {
   setFormula,
   setNumberFormat,
   setLandscapePageSetup,
+  setPortraitPageSetup,
 };

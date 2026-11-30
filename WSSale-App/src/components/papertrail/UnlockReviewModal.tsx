@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   X, Check, Unlock, RefreshCw, Eye, ClipboardCheck,
-  AlertTriangle, Clock, PauseOctagon, Truck, Undo2, Filter, Users,
+  AlertTriangle, Clock, PauseOctagon, Truck, Undo2, Filter, Users, ShieldCheck,
 } from 'lucide-react';
 import {
   listUnlockRequests, resolveUnlockReq, fetchSalesOrder, listPendingGiveaways, approveGiveawayLine,
@@ -19,8 +19,14 @@ import { useAuthStore } from '../../store/auth-store';
 import {
   useHoldCapability, HoldCapabilityBanner, HoldScopeChip,
 } from '../common/HoldCapabilityBanner';
-import { canDo } from '../../utils/capabilities';
+import { canDo, hasFeature } from '../../utils/capabilities';
 import { RebateBookingApproval } from '../sales/RebateBookingApproval';
+import {
+  NativeCreditRequestsPanel,
+  fetchNativeCreditRequests,
+  nativeCreditErrorMessage,
+  type NativeCreditRequestRow,
+} from './NativeCreditRequests';
 
 const NAVY = '#0C447C';
 
@@ -53,7 +59,7 @@ const UNLOCK_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'];
 const GIVEAWAY_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'C_LEVEL'];
 const EDIT_REQUEST_ROLES = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'APPROVER', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'];
 
-type TabKey = 'unlocks' | 'giveaways' | 'stage' | 'price' | 'trip';
+type TabKey = 'unlocks' | 'giveaways' | 'stage' | 'price' | 'trip' | 'credit';
 
 const thTime = (v?: string | null) => {
   if (!v) return '—';
@@ -583,13 +589,17 @@ export function UnlockReviewModal({
   const canSeeUnlocks = UNLOCK_ROLES.includes(role);
   const canSeeGiveaways = GIVEAWAY_ROLES.includes(role);
   const canSeeEditTabs = EDIT_REQUEST_ROLES.includes(role);
+  const canSeeNativeCredit = canDo(user, 'credit.approve-native');
+  const operationalNativeV3 = hasFeature(user, 'native-documents-v3');
 
   const defaultTab: TabKey = useMemo(() => {
     if (initialTab) return initialTab;
     if (canSeeUnlocks) return 'unlocks';
     if (canSeeGiveaways) return 'giveaways';
+    if (canSeeEditTabs) return 'stage';
+    if (canSeeNativeCredit) return 'credit';
     return 'stage';
-  }, [initialTab, canSeeUnlocks, canSeeGiveaways]);
+  }, [initialTab, canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, canSeeNativeCredit]);
 
   const [activeTab, setActiveTab] = useState<TabKey>(defaultTab);
   const [reqs, setReqs] = useState<UnlockReq[]>([]);
@@ -597,6 +607,8 @@ export function UnlockReviewModal({
   const [rows, setRows] = useState<EditRequestRow[]>([]);
   const [priceRows, setPriceRows] = useState<PriceApprovalRow[]>([]);
   const [tripRows, setTripRows] = useState<TripMultiCustApprovalRow[]>([]);
+  const [creditRows, setCreditRows] = useState<NativeCreditRequestRow[]>([]);
+  const [creditErr, setCreditErr] = useState<string | null>(null);
   const [canApproveTripRole, setCanApproveTripRole] = useState<boolean>(true);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
@@ -614,7 +626,8 @@ export function UnlockReviewModal({
   const reload = useCallback(async () => {
     setLoading(true);
     setErr(null);
-    const [u, g, r, p, t] = await Promise.allSettled([
+    setCreditErr(null);
+    const [u, g, r, p, t, c] = await Promise.allSettled([
       canSeeUnlocks ? listUnlockRequests('PENDING', true) : Promise.resolve([]),
       canSeeGiveaways ? listPendingGiveaways(true) : Promise.resolve([]),
       canSeeEditTabs
@@ -626,6 +639,9 @@ export function UnlockReviewModal({
       canSeeEditTabs
         ? fetchTripApprovals({ status: statusFilter || undefined, mine: onlyMine || undefined })
         : Promise.resolve({ data: [] as TripMultiCustApprovalRow[], canApproveRole: true }),
+      canSeeNativeCredit
+        ? fetchNativeCreditRequests(operationalNativeV3, true)
+        : Promise.resolve([] as NativeCreditRequestRow[]),
     ]);
 
     setReqs(u.status === 'fulfilled' ? u.value : []);
@@ -638,12 +654,18 @@ export function UnlockReviewModal({
     } else {
       setTripRows([]);
     }
+    if (c.status === 'fulfilled') {
+      setCreditRows(c.value || []);
+    } else {
+      setCreditRows([]);
+      setCreditErr(nativeCreditErrorMessage(c.reason));
+    }
     if (r.status === 'rejected' || p.status === 'rejected' || t.status === 'rejected') {
       const firstReason = [r, p, t].find(x => x.status === 'rejected') as PromiseRejectedResult | undefined;
       setErr(firstReason?.reason?.message || 'โหลดคำขอไม่สำเร็จ');
     }
     setLoading(false);
-  }, [canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, statusFilter, onlyMine]);
+  }, [canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, canSeeNativeCredit, operationalNativeV3, statusFilter, onlyMine]);
 
   useEffect(() => { reload(); }, [reload]);
 
@@ -770,6 +792,16 @@ export function UnlockReviewModal({
                   </button>
                 </>
               )}
+              {canSeeNativeCredit && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('credit')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 ${activeTab === 'credit' ? 'bg-white text-blue-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+                >
+                  <ShieldCheck size={14} /> อนุมัติเกินวงเงินใบสั่งขาย
+                  {creditRows.length > 0 && <span className="bg-red-500 text-white px-1.5 py-0.5 rounded-full text-[10px] leading-none">{creditRows.length}</span>}
+                </button>
+              )}
             </div>
           </div>
           <button type="button" onClick={onClose} className="text-gray-400 hover:text-gray-600">
@@ -778,7 +810,19 @@ export function UnlockReviewModal({
         </div>
 
         <div className="flex-1 overflow-y-auto p-3 sm:p-5 space-y-3">
-          {isEditTab ? (
+          {activeTab === 'credit' ? (
+            <NativeCreditRequestsPanel
+              rows={creditRows}
+              loading={loading}
+              error={creditErr}
+              operational={operationalNativeV3}
+              onReload={reload}
+              onApproved={async () => {
+                await reload();
+                onDone?.();
+              }}
+            />
+          ) : isEditTab ? (
             <>
               <div className="flex flex-wrap items-center gap-3">
                 <h3 className="flex items-center gap-2 text-base font-semibold" style={{ color: NAVY }}>

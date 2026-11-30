@@ -165,7 +165,101 @@ function SheetReportPreview({ layout }: { layout: SheetLayout }) {
         </div>
       </div>
 
-      {layout.mode === 'current' ? (
+      {layout.granularity === 'month' || (layout.monthGroups && layout.monthGroups.length > 0) ? (
+        <div className="border border-gray-300 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-xs">
+              <thead>
+                <tr className="bg-gray-100 text-gray-700 font-bold border-b border-gray-300">
+                  <th rowSpan={2} className="px-3 py-2.5 text-left w-28 align-middle">หมวด</th>
+                  <th rowSpan={2} className="px-2 py-2.5 text-center w-12 align-middle">ลำดับ</th>
+                  <th rowSpan={2} className="px-3 py-2.5 text-left align-middle">รายการ / สูตรปุ๋ย</th>
+                  {(layout.monthGroups || []).map(mg => (
+                    <th
+                      key={mg.periodKey}
+                      colSpan={mg.columns.length}
+                      className={`px-3 py-2 text-center border-l-2 border-gray-300 whitespace-nowrap ${
+                        mg.isCurrent ? 'bg-blue-100/80 text-[#0C447C]' : ''
+                      }`}
+                    >
+                      {layout.mode === 'compare' ? (
+                        <div>{mg.offsetLabel} · {mg.label}</div>
+                      ) : (
+                        <div>{mg.label} <span className="text-[10px] font-normal text-gray-600">({mg.bookCount} ลิสต์)</span></div>
+                      )}
+                    </th>
+                  ))}
+                </tr>
+                <tr className="bg-gray-50 text-gray-700 font-semibold border-b border-gray-300">
+                  {(layout.monthGroups || []).flatMap(mg =>
+                    mg.columns.map((mc, mIdx) => (
+                      <th
+                        key={mc.key}
+                        className={`px-2.5 py-1.5 text-right whitespace-nowrap text-[11px] ${
+                          mIdx === 0 ? 'border-l-2 border-gray-300' : 'border-l border-gray-200'
+                        } ${
+                          mc.isAverage
+                            ? 'bg-amber-50/90 text-amber-900 font-bold'
+                            : mg.isCurrent
+                            ? 'bg-blue-50/70 text-[#0C447C]'
+                            : ''
+                        }`}
+                      >
+                        {mc.label}
+                      </th>
+                    ))
+                  )}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-200">
+                {(layout.products || []).map((prod, idx) => {
+                  const monthGroups = layout.monthGroups || [];
+                  return (
+                    <tr key={`${prod.goodCode}-${idx}`} className="hover:bg-blue-50/20">
+                      <td className="px-3 py-2 text-[11px] font-medium text-gray-600 whitespace-nowrap">
+                        {prod.goodGroupName || (prod.groupType === 'SINGLE' ? 'ปุ๋ยเดี่ยว/แม่ปุ๋ย' : 'ปุ๋ยสูตร')}
+                      </td>
+                      <td className="px-2 py-2 text-center text-gray-500 tabular-nums">{idx + 1}</td>
+                      <td className="px-3 py-2 font-semibold text-gray-900">
+                        {prod.goodName}
+                        <div className="text-[10px] font-normal text-slate-500 mt-0.5">{prod.goodCode} · ID {prod.goodId}</div>
+                      </td>
+                      {monthGroups.flatMap(mg =>
+                        mg.columns.map((mc, mIdx) => (
+                          <td
+                            key={mc.key}
+                            className={`px-2.5 py-2 text-right whitespace-nowrap ${
+                              mIdx === 0 ? 'border-l-2 border-gray-200' : 'border-l border-gray-100'
+                            } ${
+                              mc.isAverage
+                                ? 'bg-amber-50/40 font-bold'
+                                : mg.isCurrent
+                                ? 'bg-blue-50/40'
+                                : ''
+                            }`}
+                          >
+                            {renderSheetPriceCell(prod.byColumn?.[mc.key])}
+                          </td>
+                        ))
+                      )}
+                    </tr>
+                  );
+                })}
+                {(layout.products || []).length === 0 && (
+                  <tr>
+                    <td
+                      colSpan={3 + (layout.monthGroups || []).reduce((s, g) => s + g.columns.length, 0)}
+                      className="py-12 text-center text-gray-400"
+                    >
+                      ไม่มีข้อมูลสินค้าในช่วงที่เลือก
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : layout.mode === 'current' ? (
         <div className="space-y-5">
           <SheetSideBySideSection
             title="ปุ๋ยสูตร (Compound Fertilizer)"
@@ -205,23 +299,11 @@ function SheetReportPreview({ layout }: { layout: SheetLayout }) {
                       <div className="text-[10px] font-normal text-gray-600">{sp.shortLabel}</div>
                     </th>
                   ))}
-                  <th className="px-3 py-2.5 text-right whitespace-nowrap bg-amber-50/70">ส่วนต่าง</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-200">
                 {(layout.products || []).map((prod, idx) => {
                   const periods = layout.selectedPeriods || [];
-                  const firstCell = periods[0] ? prod.byPeriod[periods[0].key] : null;
-                  const lastCell = periods[periods.length - 1]
-                    ? prod.byPeriod[periods[periods.length - 1].key]
-                    : null;
-                  const delta =
-                    firstCell &&
-                    lastCell &&
-                    firstCell.lineStatus !== 'SUSPENDED' &&
-                    lastCell.lineStatus !== 'SUSPENDED'
-                      ? Number((lastCell.price - firstCell.price).toFixed(2))
-                      : null;
                   return (
                     <tr key={`${prod.goodCode}-${idx}`} className="hover:bg-blue-50/20">
                       <td className="px-3 py-2 text-[11px] font-medium text-gray-600 whitespace-nowrap">
@@ -239,23 +321,12 @@ function SheetReportPreview({ layout }: { layout: SheetLayout }) {
                           {renderSheetPriceCell(prod.byPeriod[sp.key])}
                         </td>
                       ))}
-                      <td className="px-3 py-2 text-right tabular-nums font-bold bg-amber-50/30 whitespace-nowrap">
-                        {delta === null ? (
-                          <span className="text-gray-300">—</span>
-                        ) : delta === 0 ? (
-                          <span className="text-gray-500">0</span>
-                        ) : (
-                          <span className={delta > 0 ? 'text-emerald-700' : 'text-rose-700'}>
-                            {delta > 0 ? `+${formatSheetMoney(delta)}` : formatSheetMoney(delta)}
-                          </span>
-                        )}
-                      </td>
                     </tr>
                   );
                 })}
                 {(layout.products || []).length === 0 && (
                   <tr>
-                    <td colSpan={4 + (layout.selectedPeriods?.length || 0)} className="py-12 text-center text-gray-400">
+                    <td colSpan={3 + (layout.selectedPeriods?.length || 0)} className="py-12 text-center text-gray-400">
                       ไม่มีข้อมูลสินค้าในช่วงที่เลือก
                     </td>
                   </tr>
@@ -1021,6 +1092,11 @@ export function ReportsPage() {
                                 {p.offsetLabel}
                               </span>
                               <span>{p.shortLabel || p.label}</span>
+                              {sheetGranularity === 'month' && (p.books?.length || 0) > 1 && (
+                                <span className={`text-[10px] px-1 rounded ${isChecked ? 'bg-white/20' : 'bg-gray-100 text-gray-600'}`}>
+                                  ({p.books!.length})
+                                </span>
+                              )}
                             </button>
                           );
                         })

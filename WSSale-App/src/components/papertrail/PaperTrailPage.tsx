@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
-import { LayoutGrid, RefreshCw, Truck, FileText, ArrowRight, ArrowLeft, Clock, Printer, ScanLine, AlertTriangle, ShieldCheck, Unlock, X, Search, Trash2, Edit, ListOrdered, CheckCircle2, ChevronDown, SlidersHorizontal } from 'lucide-react';
-import { fetchPaperBoard, fetchTrip, fetchSalesOrder, confirmSO, confirmTrip, createTrip, moveToPicking, confirmLoading, syncImported, fetchLostPapers, verifySO, listUnlockRequests, cancelSO, deleteSO } from '../../services/api';
+import { LayoutGrid, RefreshCw, Truck, FileText, ArrowRight, ArrowLeft, Clock, Printer, ScanLine, AlertTriangle, X, Search, Trash2, Edit, ListOrdered, CheckCircle2, ChevronDown, SlidersHorizontal } from 'lucide-react';
+import { fetchPaperBoard, fetchTrip, fetchSalesOrder, confirmSO, confirmTrip, createTrip, moveToPicking, confirmLoading, syncImported, fetchLostPapers, verifySO, cancelSO, deleteSO } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
 import { DocumentDate } from '../common/DocumentDate';
@@ -9,9 +9,10 @@ import type { SalesOrder } from '../../types';
 import { fetchSalesOrders } from '../../services/api';
 import { appAlert, appConfirm, appPrompt } from '../ui/AppAlert';
 import { formatThaiDate, formatThaiShortDateTime } from '../../utils/date';
-import type { PaperBoard, PaperCard, SOStatus } from '../../types';
+import type { PaperBoard, PaperCard, PaperCopy, SOStatus } from '../../types';
 import { PaperDocModal } from './PaperDocModal';
 import { ScanModal } from './ScanModal';
+import { LostPapersModal } from './LostPapersModal';
 import { EditRequestModal } from '../sales/EditRequestModal';
 import { TripSummaryModal } from '../sales/TripSummaryModal';
 import { SOCancelDeleteModal } from '../common/SOCancelDeleteModal';
@@ -21,8 +22,6 @@ import { NativeAiApprovalButton } from '../sales/NativeAiApprovalButton';
 import { NativeDeliveryButton } from '../sales/NativeDeliveryButton';
 import { NativeManualRedemptionButton } from './NativeManualRedemptionButton';
 import { NativeInvoiceButton } from './NativeInvoiceButton';
-import { NativeCreditRequests } from './NativeCreditRequests';
-import { NativeDocPrintLauncher } from '../reports/NativeDocPrint';
 import { DocStageChip } from '../sales/DocStageChip';
 import { isDirectEditable103 } from '../../utils/doc103';
 import { formatRebateConfirmError } from '../../utils/rebateBookingErrors';
@@ -31,10 +30,7 @@ import { bangkokDate } from '../../utils/date';
 import { formatQty } from '../../utils/number';
 import { isControlTicketPlate, isRealTruckPlate as checkRealTruckPlate } from '../../utils/plate';
 
-import { UnlockReviewModal } from './UnlockReviewModal';
 import { SO_STATUS_META, SO_STATUS_ORDER } from '../../constants/soStatus';
-const CAN_REQ_UNLOCK = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'ADMIN'];
-const CAN_APPROVE_UNLOCK = ['APPROVER', 'ADMIN', 'MANAGER'];
 const CAN_PAPER_OPS = ['COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'];
 
 const STATUS_NEXT: Record<string, { label: string; roles: string[] } | undefined> = {
@@ -81,9 +77,9 @@ export function PaperTrailPage() {
   const [includeDraftsInQueue, setIncludeDraftsInQueue] = useState(false);
   const [printSoIds, setPrintSoIds] = useState<(string | number)[] | null>(null);
   const [showScan, setShowScan]   = useState(false);
-  const [lostCount, setLostCount] = useState(0);
-  const [showUnlockReview, setShowUnlockReview] = useState(false);
-  const [pendingUnlocks, setPendingUnlocks] = useState(0);
+  const [lostPapers, setLostPapers] = useState<PaperCopy[]>([]);
+  const [showLostModal, setShowLostModal] = useState(false);
+  const lostCount = lostPapers.length;
   const [searchQuery, setSearchQuery] = useState('');
   const [plateFilter, setPlateFilter] = useState<'all' | 'assigned' | 'unassigned'>('all');
   const [pickupDateFilter, setPickupDateFilter] = useState<'all' | 'scheduled' | 'unscheduled'>('all');
@@ -92,7 +88,6 @@ export function PaperTrailPage() {
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [showDateFilterBar, setShowDateFilterBar] = useState(false);
   const toolsMenuRef = useRef<HTMLDivElement | null>(null);
-  const canApproveUnlock = !!role && CAN_APPROVE_UNLOCK.includes(role);
 
   useEffect(() => {
     if (!toolsMenuOpen) return;
@@ -127,13 +122,10 @@ export function PaperTrailPage() {
         canUsePaperOps ? fetchLostPapers().catch(() => []) : Promise.resolve([]),
       ]);
       setData(board);
-      setLostCount(Array.isArray(lost) ? lost.length : 0);
-      if (canApproveUnlock) {
-        try { setPendingUnlocks((await listUnlockRequests('PENDING')).length); } catch { /* ignore */ }
-      }
+      setLostPapers(Array.isArray(lost) ? lost : []);
     } catch (e) { console.error(e); }
     setLoading(false);
-  }, [canApproveUnlock, canUsePaperOps, rangeMode]);
+  }, [canUsePaperOps, rangeMode]);
   useEffect(() => { load(); }, [load]);
   useSocketEvent('so_updated', load);
 
@@ -620,15 +612,6 @@ export function PaperTrailPage() {
                 <ScanLine size={14} /> สแกนเอกสาร
               </button>
             )}
-            {canApproveUnlock && pendingUnlocks > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowUnlockReview(true)}
-                className="h-8 whitespace-nowrap px-2.5 bg-amber-500 text-white rounded-lg text-xs font-semibold hover:opacity-90 transition-colors flex items-center gap-1"
-              >
-                <Unlock size={13} /> ปลดล็อก ({pendingUnlocks.toLocaleString('th-TH')})
-              </button>
-            )}
             <div className="relative" ref={toolsMenuRef}>
               <button
                 type="button"
@@ -649,22 +632,6 @@ export function PaperTrailPage() {
                   ? 'absolute right-0 mt-1.5 w-60 rounded-xl border border-gray-200 bg-white shadow-xl p-1.5 z-50 space-y-0.5'
                   : 'hidden'}
               >
-                <NativeCreditRequests asMenuItem onApproved={load} onOpen={() => setToolsMenuOpen(false)} />
-                <NativeDocPrintLauncher asMenuItem onOpen={() => setToolsMenuOpen(false)} />
-                {canApproveUnlock && (
-                  <button
-                    type="button"
-                    onClick={() => { setToolsMenuOpen(false); setShowUnlockReview(true); }}
-                    className="w-full text-left px-3 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-50 flex items-center justify-between gap-2 rounded-lg"
-                  >
-                    <span className="flex items-center gap-2"><Unlock size={14} className="shrink-0" /> คำขอปลดล็อก</span>
-                    {pendingUnlocks > 0 && (
-                      <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold tabular-nums">
-                        {pendingUnlocks.toLocaleString('th-TH')}
-                      </span>
-                    )}
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => { setToolsMenuOpen(false); setViewMode('cancelled'); }}
@@ -673,9 +640,16 @@ export function PaperTrailPage() {
                   <Clock size={14} className="shrink-0 text-gray-500" /> ประวัติยกเลิก
                 </button>
                 {lostCount > 0 && (
-                  <div className="mt-1 px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-[11px] font-semibold text-red-700 flex items-center gap-1.5">
-                    <AlertTriangle size={13} className="shrink-0" /> ใบค้าง/หาย {lostCount.toLocaleString('th-TH')} ใบ
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => { setToolsMenuOpen(false); setShowLostModal(true); }}
+                    className="w-full mt-1 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors flex items-center justify-between gap-1.5 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <AlertTriangle size={13} className="shrink-0" /> ใบค้าง/หาย {lostCount.toLocaleString('th-TH')} ใบ
+                    </span>
+                    <span className="text-[11px] font-bold underline">ดูรายการ</span>
+                  </button>
                 )}
               </div>
             </div>
@@ -1634,7 +1608,13 @@ export function PaperTrailPage() {
         soIds={shipModalConfig.soIds}
         onSuccess={load}
       />
-      {showUnlockReview && <UnlockReviewModal onClose={() => setShowUnlockReview(false)} onDone={load} />}
+      <LostPapersModal
+        isOpen={showLostModal}
+        items={lostPapers}
+        canManage={canUsePaperOps}
+        onClose={() => setShowLostModal(false)}
+        onChanged={load}
+      />
       <SOCancelDeleteModal
         isOpen={cancelModalConfig.isOpen}
         mode={cancelModalConfig.mode}

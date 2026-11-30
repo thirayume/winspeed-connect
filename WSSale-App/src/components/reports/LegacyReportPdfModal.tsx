@@ -2,7 +2,13 @@ import {budgetDetailPages} from '../../utils/budgetReportDetails';
 import { Fragment } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, X, FileText, AlertCircle } from 'lucide-react';
-import type { ReportData, ResolvedReportTemplateDto } from '../../services/api';
+import type {
+  ReportColumn,
+  ReportData,
+  ResolvedReportTemplateDto,
+  SheetMonthGroup,
+  SheetMonthGroupColumn,
+} from '../../services/api';
 import { formatThaiDate } from '../../utils/date';
 import { DEFAULT_WF_LOGO_DATA_URL } from '../../utils/docHeaderSettings';
 import {ReportContext} from './ReportContext';
@@ -15,6 +21,77 @@ import {
   formatReportTotal
 } from '../../utils/reportFormatter';
 
+const SHEET_HIDDEN_KEYS = new Set(['SectionLabel', 'ItemNo', 'GoodCode']);
+const SHEET_HIDDEN_LABELS = new Set(['หมวดสินค้า', 'ลำดับ', 'รหัสสินค้า']);
+
+function computeSheetPrintSpec(cols: ReportColumn[], isLandscape: boolean) {
+  const totalCols = Math.max(1, cols.length);
+  const valCols = cols.filter(c => c.type === 'money' || Boolean(c.periodKey));
+  const valCount = valCols.length;
+  const hasName = cols.some(c => c.key === 'GoodName');
+  const hasStatus = cols.some(c => c.key === 'StatusMarker');
+  const hasRemark = cols.some(c => c.key === 'Remark');
+
+  const widths: number[] = new Array(totalCols).fill(0);
+
+  if (!isLandscape && valCount <= 1 && hasRemark) {
+    const base: Record<string, number> = {
+      GoodName: 46,
+      UnitPrice: 20,
+      StatusMarker: 12,
+      Remark: 22,
+    };
+    cols.forEach((c, i) => {
+      widths[i] = base[c.key] ?? 18;
+    });
+  } else if (!isLandscape) {
+    const statusW = hasStatus ? (valCount <= 4 ? 9 : 7) : 0;
+    const remarkW = hasRemark ? 14 : 0;
+    const nameW = hasName ? (valCount <= 2 ? 42 : valCount <= 4 ? 32 : valCount <= 6 ? 26 : 22) : 0;
+    const remaining = Math.max(20, 100 - statusW - remarkW - nameW);
+    const perValW = valCount > 0 ? remaining / valCount : 0;
+    cols.forEach((c, i) => {
+      if (c.key === 'GoodName') widths[i] = nameW;
+      else if (c.key === 'StatusMarker') widths[i] = statusW;
+      else if (c.key === 'Remark') widths[i] = remarkW;
+      else if (c.type === 'money' || Boolean(c.periodKey)) widths[i] = perValW;
+      else widths[i] = 10;
+    });
+  } else {
+    const statusW = hasStatus ? (valCount <= 8 ? 7 : 5.5) : 0;
+    const remarkW = hasRemark ? 12 : 0;
+    const nameW = hasName ? (valCount <= 5 ? 34 : valCount <= 8 ? 26 : valCount <= 12 ? 21 : valCount <= 16 ? 17 : 15) : 0;
+    const remaining = Math.max(20, 100 - statusW - remarkW - nameW);
+    const perValW = valCount > 0 ? remaining / valCount : 0;
+    cols.forEach((c, i) => {
+      if (c.key === 'GoodName') widths[i] = nameW;
+      else if (c.key === 'StatusMarker') widths[i] = statusW;
+      else if (c.key === 'Remark') widths[i] = remarkW;
+      else if (c.type === 'money' || Boolean(c.periodKey)) widths[i] = perValW;
+      else widths[i] = 10;
+    });
+  }
+
+  const totalW = widths.reduce((a, b) => a + b, 0) || 100;
+  const pctWidths = widths.map(w => `${Number(((w / totalW) * 100).toFixed(2))}%`);
+
+  let thFont = '10.5px';
+  let tdFont = '10px';
+  let cellPad = '4px 6px';
+  if (!isLandscape) {
+    if (totalCols > 8) { thFont = '7.5px'; tdFont = '7px'; cellPad = '2px 2px'; }
+    else if (totalCols > 6) { thFont = '8.5px'; tdFont = '8px'; cellPad = '2.5px 3px'; }
+    else if (totalCols > 4) { thFont = '9.5px'; tdFont = '9px'; cellPad = '3px 4px'; }
+  } else {
+    if (totalCols > 18) { thFont = '6.5px'; tdFont = '6.5px'; cellPad = '1.5px 1.5px'; }
+    else if (totalCols > 14) { thFont = '7.5px'; tdFont = '7px'; cellPad = '2px 2px'; }
+    else if (totalCols > 10) { thFont = '8.5px'; tdFont = '8px'; cellPad = '2.5px 3px'; }
+    else if (totalCols > 6) { thFont = '9.5px'; tdFont = '9px'; cellPad = '3px 4px'; }
+  }
+
+  return { pctWidths, thFont, tdFont, cellPad };
+}
+
 export function LegacyReportPdfModal({
   data,
   template,
@@ -24,11 +101,18 @@ export function LegacyReportPdfModal({
   template: ResolvedReportTemplateDto | null;
   onClose: () => void;
 }) {
-  const isLandscape = template?.orientation === 'landscape';
-  const paperSize = ['A3','A4','A5','Letter','Legal'].includes(template?.paperSize || '') ? template!.paperSize : 'A4';
+  const isSheetReport = data.type === 'pricelist_sheet' || data.type === 'costlist_sheet';
+  const sheetLayout = data.meta?.sheetLayout;
+  const sheetMode = sheetLayout?.mode || data.meta?.mode || 'current';
+  const isLandscape = isSheetReport ? sheetMode === 'compare' : template?.orientation === 'landscape';
+  const paperSize = isSheetReport
+    ? 'A4'
+    : (['A3','A4','A5','Letter','Legal'].includes(template?.paperSize || '') ? template!.paperSize : 'A4');
   const [shortEdge,longEdge]=({A3:[297,420],A4:[210,297],A5:[148,210],Letter:[215.9,279.4],Legal:[215.9,355.6]} as Record<string,number[]>)[paperSize];
   const pageWidth=isLandscape?longEdge:shortEdge,pageHeight=isLandscape?shortEdge:longEdge;
-  const defaultLimit=data.meta?.groupBy?.length?(isLandscape?6:10):isLandscape?13:22;
+  const defaultLimit=isSheetReport
+    ? (isLandscape ? 20 : 32)
+    : (data.meta?.groupBy?.length?(isLandscape?6:10):isLandscape?13:22);
   const {pages,areaRef}=useReportPagination(data,template,pageHeight,defaultLimit);
   // Transport references can be long. Keep every reference in a second row
   // instead of shrinking a 21-column invoice register until it is unreadable.
@@ -39,15 +123,43 @@ export function LegacyReportPdfModal({
   };
   const referenceKeys=referencesByType[data.type]||[];
   const referenceColumns=data.columns.filter(c=>referenceKeys.includes(c.key));
-  const printColumns=data.columns.filter(c=>!(data.type==='daily-invoice'&&c.key==='DocBook')&&!referenceKeys.includes(c.key));
+  const printColumns=data.columns.filter(c=>
+    !(data.type==='daily-invoice'&&c.key==='DocBook')
+    && !referenceKeys.includes(c.key)
+    && !(isSheetReport && (SHEET_HIDDEN_KEYS.has(c.key) || SHEET_HIDDEN_LABELS.has(c.label)))
+  );
+  const monthGroups = isSheetReport ? (sheetLayout?.monthGroups || []) : [];
+  const hasMonthGroupHeader = isSheetReport && monthGroups.length > 0;
+  const mgColLookup = new Map<string, { mg: SheetMonthGroup; mc: SheetMonthGroupColumn; isFirst: boolean; mIdx: number }>();
+  if (hasMonthGroupHeader) {
+    monthGroups.forEach(mg => {
+      const visibleCols = mg.columns.filter(mc => printColumns.some(pc => pc.key === mc.key));
+      visibleCols.forEach((mc, mIdx) => {
+        mgColLookup.set(mc.key, { mg: { ...mg, columns: visibleCols }, mc, isFirst: mIdx === 0, mIdx });
+      });
+    });
+  }
+  const sheetPrintSpec = isSheetReport ? computeSheetPrintSpec(printColumns, isLandscape) : null;
+  const printMarginMm = isSheetReport ? 6 : 8;
 
   const PRINT_CSS = `
 .report-invoice-table { table-layout: fixed; width: 100%; }
 .report-invoice-table th, .report-invoice-table td { padding: 6px; font-size: 10px; overflow-wrap: anywhere; letter-spacing: normal; }
+.report-sheet-table { table-layout: fixed; width: 100%; max-width: 100%; border-collapse: collapse; }
+.report-sheet-table th, .report-sheet-table td {
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  letter-spacing: normal;
+  padding: ${sheetPrintSpec?.cellPad || '3px 4px'};
+  line-height: 1.25;
+}
+.report-sheet-table th { font-size: ${sheetPrintSpec?.thFont || '9.5px'}; }
+.report-sheet-table td { font-size: ${sheetPrintSpec?.tdFont || '9px'}; }
 @media print {
   @page { 
     size: ${paperSize} ${isLandscape ? 'landscape' : 'portrait'};
-    margin: 8mm; 
+    margin: ${printMarginMm}mm; 
   }
   body { 
     margin: 0; 
@@ -85,11 +197,11 @@ export function LegacyReportPdfModal({
     break-after: avoid !important;
   }
   .report-page { 
-    width: ${pageWidth-16}mm;
-    min-height: ${pageHeight-16}mm;
+    width: ${pageWidth - printMarginMm * 2}mm;
+    min-height: ${pageHeight - printMarginMm * 2}mm;
     box-sizing: border-box;
     margin: 0 auto !important;
-    padding: 4mm !important;
+    padding: ${isSheetReport ? '2mm' : '4mm'} !important;
     border: none !important;
     box-shadow: none !important;
   }
@@ -187,7 +299,7 @@ export function LegacyReportPdfModal({
   return createPortal(
     <div className="report-modal-root fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 print:static print:p-0 print:bg-transparent print:block" onClick={onClose}>
       <style>{PRINT_CSS}</style>
-      <div className={`bg-white rounded-2xl shadow-2xl w-full ${isLandscape ? 'max-w-6xl' : 'max-w-5xl'} max-h-[92vh] flex flex-col print:max-w-none print:max-h-none print:shadow-none print:rounded-none print:bg-transparent print:block`} onClick={e => e.stopPropagation()}>
+      <div className={`bg-white rounded-2xl shadow-2xl w-full ${isLandscape ? 'max-w-[1220px]' : 'max-w-5xl'} max-h-[92vh] flex flex-col print:max-w-none print:max-h-none print:shadow-none print:rounded-none print:bg-transparent print:block`} onClick={e => e.stopPropagation()}>
         
         {/* Modal Toolbar (No Print) */}
         <div className="report-no-print px-6 py-4 border-b border-gray-200 flex items-center justify-between shrink-0 bg-white rounded-t-2xl">
@@ -276,7 +388,10 @@ export function LegacyReportPdfModal({
 
                       {/* Report Title */}
                       <div className="mt-3 pt-2 text-center">
-                        <h2 className="text-xl font-bold text-black tracking-wide">{data.title}</h2>
+                        <h2 className="text-xl font-bold text-black tracking-wide">{sheetLayout?.title || data.title}</h2>
+                        {isSheetReport && sheetLayout?.periodSubtitle && (
+                          <p className="text-xs font-semibold text-gray-800 mt-1">{sheetLayout.periodSubtitle}</p>
+                        )}
                         <p className="text-xs text-gray-600 mt-0.5">ข้อมูลระบบสะสมและกระทบยอดรายการ WINSpeed ERP · วันที่พิมพ์: {nowStr}</p>
                       </div>
                     </div>
@@ -292,57 +407,123 @@ export function LegacyReportPdfModal({
 
                     {/* Data Table */}
                     {pageIdx===0&&<ReportContext data={data}/>}
-                    <div className="overflow-x-auto mb-4">
-                      <table data-report-rows className={`w-full text-xs text-left border-collapse border border-gray-300 ${referenceKeys.length?'report-invoice-table':''}`}>
+                    <div className="overflow-x-auto print:overflow-visible mb-4">
+                      <table data-report-rows className={`w-full text-xs text-left border-collapse border border-gray-300 ${isSheetReport ? 'report-sheet-table' : referenceKeys.length ? 'report-invoice-table' : ''}`}>
+                        {isSheetReport && sheetPrintSpec && (
+                          <colgroup>
+                            {sheetPrintSpec.pctWidths.map((w, wIdx) => (
+                              <col key={wIdx} style={{ width: w }} />
+                            ))}
+                          </colgroup>
+                        )}
                         <thead>
-                          <tr className="bg-[#1F3864] text-white text-[11px] font-semibold uppercase tracking-wider">
-                            <th className="border border-gray-400 px-2.5 py-2 text-center w-10">#</th>
-                            {printColumns.map(c => {
-                              const isNum = isColumnNumeric(c);
-                              return (
-                                <th
-                                  key={c.key}
-                                  className={`border border-gray-400 px-3 py-2 ${isNum ? 'text-right' : 'text-left'}`}
-                                >
-                                  {c.label}
-                                </th>
-                              );
-                            })}
-                          </tr>
+                          {hasMonthGroupHeader ? (
+                            <>
+                              <tr className="bg-[#1F3864] text-white text-[11px] font-semibold tracking-normal">
+                                {printColumns.map(c => {
+                                  const hit = mgColLookup.get(c.key);
+                                  if (!hit) {
+                                    return (
+                                      <th
+                                        key={c.key}
+                                        rowSpan={2}
+                                        className={`border border-gray-400 align-middle ${c.key === 'StatusMarker' ? 'text-center' : 'text-left'}`}
+                                      >
+                                        {c.label}
+                                      </th>
+                                    );
+                                  }
+                                  if (!hit.isFirst) return null;
+                                  return (
+                                    <th
+                                      key={hit.mg.periodKey}
+                                      colSpan={hit.mg.columns.length}
+                                      className={`border border-gray-400 text-center ${
+                                        hit.mg.isCurrent ? 'bg-[#2C4E8A]' : ''
+                                      }`}
+                                    >
+                                      {sheetMode === 'compare' ? `${hit.mg.offsetLabel} · ${hit.mg.label}` : hit.mg.label}
+                                    </th>
+                                  );
+                                })}
+                              </tr>
+                              <tr className="bg-[#2B4C7E] text-white text-[10px] font-semibold">
+                                {printColumns.map(c => {
+                                  const hit = mgColLookup.get(c.key);
+                                  if (!hit) return null;
+                                  return (
+                                    <th
+                                      key={c.key}
+                                      className={`border border-gray-400 text-right ${
+                                        hit.mc.isAverage ? 'bg-amber-700 text-white font-bold' : ''
+                                      }`}
+                                    >
+                                      {hit.mc.label}
+                                    </th>
+                                  );
+                                })}
+                              </tr>
+                            </>
+                          ) : (
+                            <tr className="bg-[#1F3864] text-white text-[11px] font-semibold uppercase tracking-wider">
+                              {!isSheetReport && <th className="border border-gray-400 px-2.5 py-2 text-center w-10">#</th>}
+                              {printColumns.map(c => {
+                                const isNum = isColumnNumeric(c);
+                                return (
+                                  <th
+                                    key={c.key}
+                                    className={`border border-gray-400 ${isSheetReport ? '' : 'px-3 py-2'} ${
+                                      isSheetReport && c.key === 'StatusMarker' ? 'text-center' : isNum ? 'text-right' : 'text-left'
+                                    }`}
+                                  >
+                                    {c.label}
+                                  </th>
+                                );
+                              })}
+                            </tr>
+                          )}
                         </thead>
                         <tbody>
                           {pageRows.map((row, i) => {
                             const globalRowIdx = startRowIndex + i;
                             return (
-                              <Fragment key={globalRowIdx}><ReportGroupHeading data={data} row={row} previous={pageRows[i-1]} colSpan={printColumns.length+1}/><tr className={globalRowIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/60'}>
-                                <td className="border border-gray-300 px-2.5 py-1.5 text-center text-gray-400 text-[11px]">{globalRowIdx + 1}</td>
+                              <Fragment key={globalRowIdx}><ReportGroupHeading data={data} row={row} previous={pageRows[i-1]} colSpan={printColumns.length + (isSheetReport ? 0 : 1)}/><tr className={globalRowIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/60'}>
+                                {!isSheetReport && <td className="border border-gray-300 px-2.5 py-1.5 text-center text-gray-400 text-[11px]">{globalRowIdx + 1}</td>}
                                 {printColumns.map(c => {
                                   const isNum = isColumnNumeric(c);
                                   const isIdent = c.type === 'identifier';
+                                  const isAvg = Boolean(c.isAverage);
+                                  const isStatus = isSheetReport && c.key === 'StatusMarker';
                                   return (
                                     <td
                                       key={c.key}
-                                      className={`border border-gray-300 px-3 py-1.5 ${
-                                        isNum ? 'text-right font-mono font-medium' : 'text-left'
-                                      } ${isIdent ? 'font-mono font-semibold' : ''}`}
+                                      className={`border border-gray-300 ${isSheetReport ? '' : 'px-3 py-1.5'} ${
+                                        isStatus
+                                          ? 'text-center'
+                                          : isNum
+                                          ? 'text-right font-mono tabular-nums font-medium'
+                                          : 'text-left'
+                                      } ${isIdent ? 'font-mono font-semibold' : ''} ${
+                                        isAvg ? 'bg-amber-50/60 font-bold text-gray-900' : ''
+                                      }`}
                                     >
                                       {formatReportCell(row[c.key], c)}
                                     </td>
                                   );
                                 })}
-                              </tr>{referenceColumns.length>0&&<tr><td colSpan={printColumns.length+1} className="border border-gray-300 px-3 py-2 text-[10px] leading-relaxed break-words"><div className="grid grid-cols-2 gap-x-4 gap-y-1">{referenceColumns.map(c=><div key={c.key}><strong>{c.label}: </strong>{formatReportCell(row[c.key],c)||'—'}</div>)}</div></td></tr>}</Fragment>
+                              </tr>{referenceColumns.length>0&&<tr><td colSpan={printColumns.length + (isSheetReport ? 0 : 1)} className="border border-gray-300 px-3 py-2 text-[10px] leading-relaxed break-words"><div className="grid grid-cols-2 gap-x-4 gap-y-1">{referenceColumns.map(c=><div key={c.key}><strong>{c.label}: </strong>{formatReportCell(row[c.key],c)||'—'}</div>)}</div></td></tr>}</Fragment>
                             );
                           })}
                           {data.rows.length === 0 && (
                             <tr>
-                              <td colSpan={printColumns.length + 1} className="py-10 text-center text-gray-400">
+                              <td colSpan={printColumns.length + (isSheetReport ? 0 : 1)} className="py-10 text-center text-gray-400">
                                 ไม่มีข้อมูลสำหรับรายงานนี้
                               </td>
                             </tr>
                           )}
                         </tbody>
                         {/* Table Totals Row on the Final Page */}
-                        {isLastPage && data.rows.length > 0 && (
+                        {!isSheetReport && isLastPage && data.rows.length > 0 && (
                           <tfoot>
                             <tr className="bg-gray-100 font-bold border-t-2 border-gray-400 text-gray-900 text-[11px]">
                               <td className="border border-gray-300 px-2.5 py-2 text-center" colSpan={2}>รวมทั้งสิ้น</td>
@@ -368,6 +549,11 @@ export function LegacyReportPdfModal({
                   {/* Document Footer (Rendered on Last Page) */}
                   {isLastPage && (
                     <div className="mt-4 pt-3 border-t-2 border-gray-800 space-y-3">
+                      {isSheetReport && sheetLayout?.footnote && (
+                        <div className="text-[10px] text-gray-700 bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-1.5">
+                          {sheetLayout.footnote}
+                        </div>
+                      )}
                       {/* Terms and Conditions Note */}
                       {resolvedHeader.termsAndConditions && (
                         <div className="text-[10px] text-gray-600 bg-gray-50 border border-gray-200 rounded-lg p-2 leading-relaxed">

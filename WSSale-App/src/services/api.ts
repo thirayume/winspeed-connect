@@ -1888,6 +1888,12 @@ export type ReportColumn = {
   precision?: number;
   nullable?: boolean;
   aggregation?: 'sum' | 'avg' | 'count' | 'none';
+  periodKey?: string;
+  groupKey?: string;
+  groupLabel?: string;
+  subLabel?: string;
+  isCurrent?: boolean;
+  isAverage?: boolean;
 };
 
 export type ReportTypeItem = {
@@ -1925,6 +1931,16 @@ export interface ReportPeriodItem {
   key: string;
   id: number;
   bookIds: number[];
+  books?: Array<{
+    key: string;
+    id: number;
+    name: string;
+    effectiveFrom?: string | null;
+    effectiveTo?: string | null;
+    status: string;
+    label: string;
+    shortLabel: string;
+  }>;
   name: string;
   effectiveMonth?: string | null;
   effectiveFrom?: string | null;
@@ -1981,6 +1997,27 @@ export interface SheetComparePeriodCell {
   remark: string;
 }
 
+export interface SheetMonthGroupColumn {
+  key: string;
+  bookId?: number;
+  periodKey: string;
+  label: string;
+  fullLabel: string;
+  isAverage: boolean;
+  isCurrent: boolean;
+}
+
+export interface SheetMonthGroup {
+  periodKey: string;
+  label: string;
+  shortLabel: string;
+  offset: number;
+  offsetLabel: string;
+  isCurrent: boolean;
+  bookCount: number;
+  columns: SheetMonthGroupColumn[];
+}
+
 export interface SheetCompareProduct {
   groupType: 'COMPOUND' | 'SINGLE';
   goodGroupName?: string;
@@ -1988,10 +2025,12 @@ export interface SheetCompareProduct {
   goodCode: string;
   goodName: string;
   byPeriod: Record<string, SheetComparePeriodCell>;
+  byColumn?: Record<string, SheetComparePeriodCell & { isAverage?: boolean; sampleCount?: number }>;
 }
 
 export interface SheetLayout {
   mode: 'current' | 'compare';
+  granularity?: 'week' | 'month';
   kind: 'pricelist' | 'costlist';
   title: string;
   periodSubtitle: string;
@@ -2000,6 +2039,7 @@ export interface SheetLayout {
   compoundPairs?: SheetLayoutPair[];
   singlePairs?: SheetLayoutPair[];
   selectedPeriods?: ReportPeriodItem[];
+  monthGroups?: SheetMonthGroup[];
   products?: SheetCompareProduct[];
   specialPrices: SheetSpecialPriceEntry[];
   signatures: { leftLabel: string; rightLabel: string };

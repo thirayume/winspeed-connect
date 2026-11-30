@@ -231,41 +231,80 @@ test('promotion-budget-workbook and pricelist compare export live Excel formulas
   const annTot = findCellByText(wsAnn, 'รวมทั้งสิ้น');
   assert.equal(wsAnn[XLSX.utils.encode_cell({ r: annTot.r, c: 3 })].f, `B${annTot.r + 1}-C${annTot.r + 1}`);
 
-  // Pricelist compare
+  // Pricelist monthly compare & current (AVERAGE formula, no Delta, A4 orientation)
   const { buildSheetWorkbook } = require('../services/pricelist-report');
-  const wbP = roundtrip(
-    buildSheetWorkbook({
-      reportData: {
-        columns: [
-          { key: 'SectionLabel', label: 'หมวด' },
-          { key: 'ItemNo', label: 'ที่' },
-          { key: 'GoodCode', label: 'รหัส' },
-          { key: 'GoodName', label: 'สินค้า' },
-          { key: 'p_0', label: 'รอบก่อน' },
-          { key: 'p_1', label: 'รอบนี้' },
-          { key: 'Delta', label: 'ส่วนต่าง' },
-          { key: 'StatusMarker', label: 'สถานะ' },
-        ],
-        rows: [
-          { SectionLabel: 'ปุ๋ยสูตร', ItemNo: 1, GoodCode: '16-8-8', GoodName: '16-8-8', p_0: 10000, p_1: 10500, Delta: 500, StatusMarker: 'ปกติ' },
-        ],
-        meta: {
-          sheetLayout: {
-            mode: 'compare',
-            title: 'Price Compare',
-            periodSubtitle: 'Oct - Nov',
-            generatedAt: '29/11/2569',
-            selectedPeriods: [{ key: '1' }, { key: '2' }],
-            signatures: { leftLabel: 'ฝ่ายขาย', rightLabel: 'ผู้อนุมัติ' },
-            footnote: '',
+  const monthlyReportBase = {
+    columns: [
+      { key: 'SectionLabel', label: 'หมวดสินค้า', type: 'text' },
+      { key: 'ItemNo', label: 'ลำดับ', type: 'integer' },
+      { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
+      { key: 'GoodName', label: 'รายการ / สูตรปุ๋ย', type: 'text' },
+      { key: 'm_0_b_0', periodKey: '2026-11', label: 'พ.ย. 2569 (01/11-01/11)', type: 'money', precision: 2, isAverage: false },
+      { key: 'm_0_b_1', periodKey: '2026-11', label: 'พ.ย. 2569 (02/11-02/11)', type: 'money', precision: 2, isAverage: false },
+      { key: 'm_0_b_2', periodKey: '2026-11', label: 'พ.ย. 2569 (09/11-30/11)', type: 'money', precision: 2, isAverage: false },
+      { key: 'm_0_avg', periodKey: '2026-11', label: 'พ.ย. 2569 (เฉลี่ย)', type: 'money', precision: 2, isAverage: true },
+      { key: 'StatusMarker', label: 'สถานะล่าสุด', type: 'text' },
+    ],
+    rows: [
+      {
+        SectionLabel: 'ปุ๋ยสูตร',
+        ItemNo: 1,
+        GoodCode: '16-8-8',
+        GoodName: '16-8-8',
+        m_0_b_0: 10000,
+        m_0_b_1: 10500,
+        m_0_b_2: 11000,
+        m_0_avg: 10500,
+        StatusMarker: 'ปกติ',
+      },
+    ],
+    meta: {
+      sheetLayout: {
+        mode: 'compare',
+        granularity: 'month',
+        title: 'Price Monthly Compare',
+        periodSubtitle: 'พ.ย. 2569 (3 ลิสต์)',
+        generatedAt: '30/11/2569',
+        selectedPeriods: [{ key: '2026-11', label: 'พ.ย. 2569' }],
+        monthGroups: [
+          {
+            periodKey: '2026-11',
+            label: 'พ.ย. 2569',
+            offsetLabel: 'รอบปัจจุบัน',
+            isCurrent: true,
+            bookCount: 3,
+            columns: [
+              { key: 'm_0_b_0', label: '01/11-01/11', isAverage: false },
+              { key: 'm_0_b_1', label: '02/11-02/11', isAverage: false },
+              { key: 'm_0_b_2', label: '09/11-30/11', isAverage: false },
+              { key: 'm_0_avg', label: 'เฉลี่ย', isAverage: true },
+            ],
           },
+        ],
+        signatures: { leftLabel: 'ฝ่ายขาย', rightLabel: 'ผู้อนุมัติ' },
+        footnote: '',
+      },
+    },
+  };
+  const wbPRaw = buildSheetWorkbook({ reportData: monthlyReportBase });
+  assert.equal(wbPRaw.Sheets.Comparison['!pageSetup'].orientation, 'landscape');
+  const wbP = roundtrip(wbPRaw);
+  const wsCmp = wbP.Sheets.Comparison;
+  assert.equal(wsCmp['H6'].f, 'IF(COUNT(E6:G6)>0,AVERAGE(E6:G6),"")');
+  assert.equal(wsCmp['H6'].v, 10500);
+
+  const wbCurRaw = buildSheetWorkbook({
+    reportData: {
+      ...monthlyReportBase,
+      meta: {
+        sheetLayout: {
+          ...monthlyReportBase.meta.sheetLayout,
+          mode: 'current',
         },
       },
-    }),
-  );
-  const wsCmp = wbP.Sheets.Comparison;
-  assert.equal(wsCmp['G5'].f, 'IF(AND(ISNUMBER(E5),ISNUMBER(F5)),F5-E5,"")');
-  assert.equal(wsCmp['G5'].v, 500);
+    },
+  });
+  assert.equal(wbCurRaw.Sheets.Sheet1['!pageSetup'].orientation, 'portrait');
 });
 
 test('applyReportFormulas converts calculated columns and total rows while preserving opening rows', () => {

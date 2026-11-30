@@ -763,10 +763,28 @@ test('Reports: -2..+2 contiguous window validation, BE dd/mm/yyyy format, Sheet 
   assert.equal(layout.specialPrices.length, 1);
 
   const wb = buildSheetWorkbook({ reportData: sheetReport });
+  assert.equal(wb.Sheets.Sheet1['!pageSetup'].orientation, 'portrait');
   const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
   assert.ok(Buffer.isBuffer(buf) && buf.length > 500);
   const parsed = XLSX.read(buf, { type: 'buffer' });
   assert.ok(parsed.SheetNames.includes('Sheet1'));
+
+  // Monthly current pricelist_sheet report shows all lists in Nov 2026 (Id 3 & 4) + monthly average
+  const monthlyCur = await buildSheetReport({
+    kind: 'pricelist',
+    mode: 'current',
+    hideSuspended: false,
+    granularity: 'month',
+  });
+  assert.equal(monthlyCur.columns.some(c => c.key === 'Delta'), false);
+  assert.equal(monthlyCur.meta.sheetLayout.monthGroups.length, 1);
+  assert.equal(monthlyCur.meta.sheetLayout.monthGroups[0].bookCount, 2);
+  assert.equal(monthlyCur.meta.sheetLayout.monthGroups[0].columns.length, 3);
+  const row1094 = monthlyCur.rows.find(r => r.GoodCode === '7-12044000BB');
+  // Test 4 patched Book 3 line 13 to 17400; Book 4 line 16 is 17300 -> avg = 17350
+  assert.equal(row1094.m_0_avg, 17350);
+  const monthlyCurWb = buildSheetWorkbook({ reportData: monthlyCur });
+  assert.equal(monthlyCurWb.Sheets.Sheet1['!pageSetup'].orientation, 'portrait');
 
   // Route RBAC: SALES gets 403 on costlist-periods and costlist_sheet
   const salesCostPeriods = await app.call('GET', '/api/reports/costlist-periods', { user: { sub: 10, role: 'SALES' } });
@@ -781,6 +799,9 @@ test('Reports: -2..+2 contiguous window validation, BE dd/mm/yyyy format, Sheet 
   const accCostCompare = await app.call('GET', '/api/reports/costlist_sheet?mode=compare&granularity=month&offsets=0', { user: { sub: 12, role: 'ACCOUNTING' } });
   assert.equal(accCostCompare.status, 200);
   assert.equal(accCostCompare.body.type, 'costlist_sheet');
+  assert.equal(accCostCompare.body.columns.some(c => c.key === 'Delta'), false);
+  assert.ok(accCostCompare.body.meta.sheetLayout.monthGroups.length >= 1);
+  assert.ok(accCostCompare.body.meta.sheetLayout.monthGroups[0].columns.some(c => c.isAverage));
 });
 
 // ── 7. Non-Overlapping Cycles (Future & Backdated) + WinSpeed Two-Way Auto-Sync ──

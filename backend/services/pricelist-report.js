@@ -15,7 +15,7 @@
 const XLSX = require('xlsx');
 const { sql, wfQuery } = require('../db');
 const { getBangkokDateString } = require('./so-pickup-policy');
-const { colLetter, setFormula, setNumberFormat, setLandscapePageSetup } = require('./excel-formula-utils');
+const { colLetter, setFormula, setNumberFormat, setLandscapePageSetup, setPortraitPageSetup } = require('./excel-formula-utils');
 const { formatThaiBeDate: formatThaiBeDateRaw } = require('./thai-format');
 
 const THAI_MONTHS_SHORT = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
@@ -194,15 +194,35 @@ async function listSelectablePeriods({ kind = 'pricelist', granularity = 'week',
     const byMonth = new Map();
     for (const b of books) {
       const mKey = deriveMonthKey(b);
+      const fromStr = formatThaiBeDate(b.EffectiveFrom || b.EffectiveMonth);
+      const toStr = b.EffectiveTo ? formatThaiBeDate(b.EffectiveTo) : '';
+      const rangeLabel = toStr && toStr !== '-' ? `${fromStr} – ${toStr}` : fromStr;
+      const shortRange = b.EffectiveFrom && b.EffectiveTo
+        ? `${formatThaiBeDate(b.EffectiveFrom).slice(0, 5)}-${formatThaiBeDate(b.EffectiveTo).slice(0, 5)}`
+        : fromStr;
+      const bookEntry = {
+        key: String(b.Id),
+        id: Number(b.Id),
+        nativeSetIds: b.nativeSetIds,
+        name: b.Name,
+        effectiveMonth: mKey,
+        effectiveFrom: b.EffectiveFrom || null,
+        effectiveTo: b.EffectiveTo || null,
+        status: b.Status,
+        label: rangeLabel,
+        shortLabel: shortRange,
+      };
       const prev = byMonth.get(mKey);
       const curPri = STATUS_PRIORITY[b.Status] || 0;
       const prevPri = prev ? (STATUS_PRIORITY[prev.status] || 0) : -1;
+      const allBooks = prev ? [...prev.books, bookEntry] : [bookEntry];
       if (!prev || curPri > prevPri || (curPri === prevPri && (String(b.EffectiveFrom || '') > String(prev.effectiveFrom || '') || (String(b.EffectiveFrom || '') === String(prev.effectiveFrom || '') && Number(b.Id) > Number(prev.id))))) {
         byMonth.set(mKey, {
           key: mKey,
           id: Number(b.Id),
           nativeSetIds: b.nativeSetIds,
-          bookIds: prev ? [...prev.bookIds, Number(b.Id)] : [Number(b.Id)],
+          bookIds: allBooks.map(x => x.id),
+          books: allBooks,
           name: b.Name,
           effectiveMonth: mKey,
           effectiveFrom: b.EffectiveFrom || (mKey !== '0000-00' ? `${mKey}-01` : null),
@@ -212,10 +232,24 @@ async function listSelectablePeriods({ kind = 'pricelist', granularity = 'week',
           shortLabel: formatMonthLabel(mKey),
         });
       } else if (prev) {
-        prev.bookIds.push(Number(b.Id));
+        prev.books = allBooks;
+        prev.bookIds = allBooks.map(x => x.id);
       }
     }
-    items = [...byMonth.values()].sort((a, b) => a.key.localeCompare(b.key));
+    items = [...byMonth.values()]
+      .map(item => {
+        const sortedBooks = [...item.books].sort((a, b) =>
+          String(a.effectiveFrom || '').localeCompare(String(b.effectiveFrom || ''))
+          || String(a.effectiveTo || '').localeCompare(String(b.effectiveTo || ''))
+          || Number(a.id) - Number(b.id)
+        );
+        return {
+          ...item,
+          books: sortedBooks,
+          bookIds: sortedBooks.map(x => x.id),
+        };
+      })
+      .sort((a, b) => a.key.localeCompare(b.key));
   } else {
     items = books.map(b => {
       const fromStr = formatThaiBeDate(b.EffectiveFrom || b.EffectiveMonth);
@@ -468,10 +502,15 @@ async function buildSheetReport({
     }
   }
 
-  const bookIds = selectedPeriods.filter(p => !p.nativeSetIds).map(p => p.id);
+  const isMonthly = selectable.granularity === 'month';
+  const targetBooks = isMonthly
+    ? selectedPeriods.flatMap(sp => (Array.isArray(sp.books) && sp.books.length > 0 ? sp.books : [sp]))
+    : selectedPeriods;
+
+  const bookIds = targetBooks.filter(p => !p.nativeSetIds?.length).map(p => p.id);
   let allLines = await fetchLinesForBooks(normKind, bookIds, queryFn);
-  const nativePeriods = selectedPeriods.filter(p => p.nativeSetIds?.length);
-  const setIds = [...new Set(nativePeriods.flatMap(p => p.nativeSetIds))];
+  const nativeBooks = targetBooks.filter(p => p.nativeSetIds?.length);
+  const setIds = [...new Set(nativeBooks.flatMap(p => p.nativeSetIds))];
   if (setIds.length) {
     const inputs = {};
     const ids = setIds.map((id,i) => { inputs[`sid${i}`]={type:sql.Int,value:id}; return `@sid${i}`; });
@@ -482,19 +521,20 @@ async function buildSheetReport({
       JOIN dbo.EMGood g ON g.GoodID=dt.ListID
       LEFT JOIN dbo.EMGoodGroup gg ON gg.GoodGroupID=g.GoodGroupID
       WHERE dt.SetPriceID IN (${ids.join(',')}) AND dt.GoodPriceNet>0 ORDER BY dt.SetPriceID,dt.ListID`,inputs);
-    for (const period of nativePeriods) {
-      const lines = (r?.recordset || []).filter(l => period.nativeSetIds.includes(Number(l.SetPriceID)));
+    for (const nb of nativeBooks) {
+      const lines = (r?.recordset || []).filter(l => nb.nativeSetIds.includes(Number(l.SetPriceID)));
       const seen = new Set();
       for (const line of lines) {
         const key = canonicalProductKey(line);
         if (seen.has(key)) throw Object.assign(new Error('พบราคาสินค้าซ้ำในรอบตาราง WinSpeed กรุณาตรวจชุดราคาให้เหลือรายการเดียวต่อรหัสสินค้า'),{status:409,code:'AMBIGUOUS_NATIVE_PRICE'});
-        seen.add(key);allLines.push({...line,BookId:period.id});
+        seen.add(key);allLines.push({...line,BookId:nb.id});
       }
     }
   }
   // Current sales suspension applies to both reports, even when comparing history.
   const current = selectable.periods.find(p => p.isCurrent);
-  const statusLines = normKind === 'pricelist' && current && bookIds.includes(current.id)
+  const currentRepInLoaded = current && !current.nativeSetIds?.length && bookIds.includes(current.id);
+  const statusLines = normKind === 'pricelist' && currentRepInLoaded
     ? allLines.filter(l => Number(l.BookId)===current.id)
     : await fetchCurrentSaleStatuses(queryFn);
   const suspended = new Set(statusLines.filter(l => l.LineStatus==='SUSPENDED').map(canonicalProductKey));
@@ -534,6 +574,206 @@ async function buildSheetReport({
   const titlePrefix = normKind === 'costlist'
     ? 'ตารางราคาทุน (COST LIST) — เฉพาะผู้ได้รับสิทธิ์'
     : 'ตารางราคาขาย (PRICE LIST) — ราคา NET / ตัน';
+
+  if (isMonthly) {
+    const monthGroups = selectedPeriods.map((sp, mIdx) => {
+      const mBooks = Array.isArray(sp.books) && sp.books.length > 0 ? sp.books : [sp];
+      const bookCols = mBooks.map((b, bIdx) => {
+        const subLabel = b.shortLabel || b.label || `ชุด ${bIdx + 1}`;
+        return {
+          key: `m_${mIdx}_b_${bIdx}`,
+          bookId: b.id,
+          periodKey: sp.key,
+          label: subLabel,
+          fullLabel: `${sp.label} (${subLabel})`,
+          isAverage: false,
+          isCurrent: Boolean(sp.isCurrent),
+        };
+      });
+      const avgCol = {
+        key: `m_${mIdx}_avg`,
+        periodKey: sp.key,
+        label: 'เฉลี่ย',
+        fullLabel: `${sp.label} (เฉลี่ย)`,
+        isAverage: true,
+        isCurrent: Boolean(sp.isCurrent),
+      };
+      return {
+        periodKey: sp.key,
+        label: sp.label,
+        shortLabel: sp.shortLabel || sp.label,
+        offset: sp.offset,
+        offsetLabel: sp.offsetLabel,
+        isCurrent: Boolean(sp.isCurrent),
+        bookCount: mBooks.length,
+        columns: [...bookCols, avgCol],
+      };
+    });
+
+    const productMap = new Map();
+    for (const mg of monthGroups) {
+      for (const mc of mg.columns) {
+        if (mc.isAverage) continue;
+        const bLines = linesByBook.get(mc.bookId) || [];
+        for (const l of bLines) {
+          const pk = canonicalProductKey(l);
+          if (!productMap.has(pk)) {
+            productMap.set(pk, {
+              groupType: classifyProductGroup(l),
+              GoodGroupId: l.GoodGroupId,
+              GoodId: l.GoodId,
+              GoodCode: l.GoodCode,
+              GoodName: l.GoodName,
+              goodGroupName: l.GoodGroupName || '',
+              goodId: l.GoodId ? String(l.GoodId) : '',
+              goodCode: l.GoodCode ? String(l.GoodCode) : '',
+              goodName: l.GoodName || '',
+              byPeriod: {},
+              byColumn: {},
+              latestMarker: 'ปกติ',
+            });
+          }
+          const rec = productMap.get(pk);
+          const cellObj = {
+            price: normKind === 'costlist' ? Number(l.CostPrice ?? 0) : Number(l.Price ?? 0),
+            displayPrice: formatDisplayCellPrice(l),
+            lineStatus: l.LineStatus || 'NORMAL',
+            marker: formatStatusMarker(l.LineStatus),
+            remark: l.Remark || '',
+          };
+          rec.byColumn[mc.key] = cellObj;
+          rec.byPeriod[mg.periodKey] = cellObj;
+          rec.latestMarker = cellObj.marker || 'ปกติ';
+        }
+      }
+    }
+
+    for (const rec of productMap.values()) {
+      for (const mg of monthGroups) {
+        const nums = [];
+        for (const mc of mg.columns) {
+          if (mc.isAverage) continue;
+          const cell = rec.byColumn[mc.key];
+          if (cell && cell.lineStatus !== 'SUSPENDED' && Number.isFinite(cell.price)) {
+            nums.push(cell.price);
+          }
+        }
+        const avgCol = mg.columns.find(c => c.isAverage);
+        if (avgCol && nums.length > 0) {
+          const avg = Number((nums.reduce((s, v) => s + v, 0) / nums.length).toFixed(2));
+          rec.byColumn[avgCol.key] = {
+            price: avg,
+            displayPrice: avg,
+            lineStatus: 'NORMAL',
+            marker: '',
+            remark: '',
+            isAverage: true,
+            sampleCount: nums.length,
+          };
+        }
+      }
+    }
+
+    const allProducts = [...productMap.values()].sort((a, b) => {
+      if (a.groupType !== b.groupType) return a.groupType === 'COMPOUND' ? -1 : 1;
+      return compareProducts(a, b);
+    });
+
+    const flatMonthCols = monthGroups.flatMap(mg =>
+      mg.columns.map(mc => ({
+        key: mc.key,
+        periodKey: mg.periodKey,
+        groupKey: mg.periodKey,
+        groupLabel: normMode === 'compare' ? `${mg.offsetLabel}: ${mg.label}` : mg.label,
+        subLabel: mc.label,
+        label: mc.fullLabel,
+        type: 'money',
+        precision: 2,
+        isCurrent: mg.isCurrent,
+        isAverage: Boolean(mc.isAverage),
+      }))
+    );
+
+    const columns = [
+      { key: 'SectionLabel', label: 'หมวดสินค้า', type: 'text' },
+      { key: 'ItemNo', label: 'ลำดับ', type: 'integer' },
+      { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
+      { key: 'GoodName', label: 'รายการ / สูตรปุ๋ย', type: 'text' },
+      ...flatMonthCols,
+      { key: 'StatusMarker', label: normMode === 'compare' ? 'สถานะล่าสุด' : 'สถานะ', type: 'text' },
+    ];
+
+    const rows = allProducts.map((prod, idx) => {
+      const row = {
+        SectionLabel: prod.goodGroupName || (prod.groupType === 'SINGLE' ? 'ปุ๋ยเดี่ยว/แม่ปุ๋ย' : 'ปุ๋ยสูตร'),
+        ItemNo: idx + 1,
+        GoodCode: prod.goodCode || prod.goodId,
+        GoodName: prod.goodName,
+      };
+      for (const mg of monthGroups) {
+        for (const mc of mg.columns) {
+          const cell = prod.byColumn[mc.key];
+          if (!cell) {
+            row[mc.key] = '';
+          } else if (cell.lineStatus === 'SUSPENDED') {
+            row[mc.key] = 'งดขาย';
+          } else {
+            row[mc.key] = cell.price;
+          }
+        }
+      }
+      row.StatusMarker = prod.latestMarker || 'ปกติ';
+      return row;
+    });
+
+    const monthlyTitle = normMode === 'compare'
+      ? `${titlePrefix} (เปรียบเทียบรายเดือน ${selectedPeriods.length} เดือน)`
+      : `${titlePrefix} (สรุปรายเดือน)`;
+    const monthlySubtitle = normMode === 'compare'
+      ? selectedPeriods.map(sp => `${sp.offsetLabel}: ${sp.label} (${(sp.books || [sp]).length} ลิสต์)`).join('  |  ')
+      : (selectedPeriods[0]
+        ? `เดือน ${selectedPeriods[0].label} (${(selectedPeriods[0].books || [selectedPeriods[0]]).length} ลิสต์: ${(selectedPeriods[0].books || [selectedPeriods[0]]).map(b => b.shortLabel || b.label).join(', ')})`
+        : 'ยังไม่มีข้อมูลรอบราคา');
+
+    return {
+      columns,
+      rows,
+      meta: {
+        ...selectionMeta,
+        kind: normKind,
+        mode: normMode,
+        granularity: 'month',
+        periods: selectable.periods.map(p => ({
+          ...p,
+          selected: selectedPeriods.some(sp => sp.key === p.key),
+        })),
+        selectedPeriods,
+        sheetLayout: {
+          mode: normMode,
+          granularity: 'month',
+          kind: normKind,
+          title: monthlyTitle,
+          periodSubtitle: monthlySubtitle,
+          generatedAt: formatThaiBeDate(new Date(), true),
+          selectedPeriods,
+          monthGroups,
+          products: allProducts,
+          specialPrices: specialPrices.map(sp => ({
+            custId: sp.CustId,
+            custName: sp.CustName,
+            goodName: sp.GoodName,
+            price: Number(sp.ApprovedPrice ?? sp.RequestedPrice ?? 0),
+            status: sp.Status,
+            reasonText: sp.ReasonText || '',
+          })),
+          signatures: { leftLabel: 'ฝ่ายขาย', rightLabel: 'ผู้อนุมัติ' },
+          footnote: normKind === 'costlist'
+            ? 'เอกสารลับเฉพาะผู้ได้รับสิทธิ์ — ห้ามเผยแพร่ต่อบุคคลภายนอกและฝ่ายขาย'
+            : 'หมายเหตุ: *** = สินค้ากำลังยกเลิกจำหน่าย | งดขาย = ระงับการขายชั่วคราว',
+        },
+      },
+    };
+  }
 
   if (normMode === 'current') {
     const period = selectedPeriods[0] || null;
@@ -614,6 +854,7 @@ async function buildSheetReport({
         selectedPeriods,
         sheetLayout: {
           mode: 'current',
+          granularity: 'week',
           kind: normKind,
           title: titlePrefix,
           periodSubtitle: periodDateRange,
@@ -689,7 +930,6 @@ async function buildSheetReport({
     { key: 'GoodCode', label: 'รหัสสินค้า', type: 'identifier' },
     { key: 'GoodName', label: 'รายการ / สูตรปุ๋ย', type: 'text' },
     ...periodCols,
-    { key: 'Delta', label: 'ส่วนต่าง (ล่าสุด-แรกสุด)', type: 'money', precision: 2 },
     { key: 'StatusMarker', label: 'สถานะล่าสุด', type: 'text' },
   ];
 
@@ -700,7 +940,6 @@ async function buildSheetReport({
       GoodCode: prod.goodCode || prod.goodId,
       GoodName: prod.goodName,
     };
-    const numericPrices = [];
     selectedPeriods.forEach((sp, pIdx) => {
       const cell = prod.byPeriod[sp.key];
       if (!cell) {
@@ -709,17 +948,10 @@ async function buildSheetReport({
         row[`p_${pIdx}`] = 'งดขาย';
       } else {
         row[`p_${pIdx}`] = cell.price;
-        numericPrices.push(cell.price);
       }
     });
     const lastSp = selectedPeriods[selectedPeriods.length - 1];
     const lastCell = lastSp ? prod.byPeriod[lastSp.key] : null;
-    const firstCell = selectedPeriods[0] ? prod.byPeriod[selectedPeriods[0].key] : null;
-    if (firstCell && lastCell && firstCell.lineStatus !== 'SUSPENDED' && lastCell.lineStatus !== 'SUSPENDED') {
-      row.Delta = Number((lastCell.price - firstCell.price).toFixed(2));
-    } else {
-      row.Delta = '';
-    }
     row.StatusMarker = lastCell?.marker || 'ปกติ';
     return row;
   });
@@ -739,6 +971,7 @@ async function buildSheetReport({
       selectedPeriods,
       sheetLayout: {
         mode: 'compare',
+        granularity: 'week',
         kind: normKind,
         title: `${titlePrefix} (เปรียบเทียบ ${selectedPeriods.length} รอบต่อเนื่อง)`,
         periodSubtitle: selectedPeriods.map(sp => `${sp.offsetLabel}: ${sp.label}`).join('  |  '),
@@ -778,7 +1011,9 @@ function buildSheetWorkbook({ reportData }) {
   const aoa = [];
   const merges = [];
 
-  if (layout.mode === 'current') {
+  const hasMonthGroups = layout.granularity === 'month' || (Array.isArray(layout.monthGroups) && layout.monthGroups.length > 0);
+
+  if (layout.mode === 'current' && !hasMonthGroups) {
     // Columns A..N (14 columns matching pricelist.xlsx side-by-side panels)
     aoa.push([layout.title, ...Array(13).fill('')]);
     aoa.push([`พิมพ์เมื่อ: ${layout.generatedAt}`, ...Array(13).fill('')]);
@@ -874,17 +1109,131 @@ function buildSheetWorkbook({ reportData }) {
     for (const rIdx of specialRowIndices) {
       setNumberFormat(ws, rIdx, 3, '#,##0.00');
     }
-    setLandscapePageSetup(ws);
+    setPortraitPageSetup(ws);
     XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
     return wb;
   }
 
-  // Compare sheet
-  const colsCount = Math.max(6, (reportData.columns || []).length);
+  if (hasMonthGroups) {
+    const reportCols = reportData.columns || [];
+    const colsCount = Math.max(6, reportCols.length);
+    const monthGroups = layout.monthGroups || [];
+    const colToGroup = new Map();
+    for (const mg of monthGroups) {
+      const mCols = mg.columns || [];
+      mCols.forEach((mc, idx) => {
+        colToGroup.set(mc.key, { mg, mc, isFirst: idx === 0, span: mCols.length });
+      });
+    }
+
+    aoa.push([layout.title, ...Array(colsCount - 1).fill('')]);
+    aoa.push([`${layout.periodSubtitle}  |  พิมพ์เมื่อ: ${layout.generatedAt}`, ...Array(colsCount - 1).fill('')]);
+    aoa.push(Array(colsCount).fill(''));
+    merges.push(
+      { s: { r: 0, c: 0 }, e: { r: 0, c: colsCount - 1 } },
+      { s: { r: 1, c: 0 }, e: { r: 1, c: colsCount - 1 } },
+    );
+
+    const topRow = Array(colsCount).fill('');
+    const subRow = Array(colsCount).fill('');
+    reportCols.forEach((c, cIdx) => {
+      const hit = colToGroup.get(c.key);
+      if (!hit) {
+        topRow[cIdx] = c.label;
+        subRow[cIdx] = '';
+        merges.push({ s: { r: 3, c: cIdx }, e: { r: 4, c: cIdx } });
+      } else {
+        if (hit.isFirst) {
+          topRow[cIdx] = layout.mode === 'compare'
+            ? `${hit.mg.offsetLabel}: ${hit.mg.label}`
+            : hit.mg.label;
+          if (hit.span > 1) {
+            merges.push({ s: { r: 3, c: cIdx }, e: { r: 3, c: cIdx + hit.span - 1 } });
+          }
+        }
+        subRow[cIdx] = hit.mc.label;
+      }
+    });
+    aoa.push(topRow);
+    aoa.push(subRow);
+
+    const cmpDataStart = aoa.length;
+    for (const row of reportData.rows || []) {
+      const line = reportCols.map(c => (row[c.key] ?? ''));
+      while (line.length < colsCount) line.push('');
+      aoa.push(line);
+    }
+
+    aoa.push(Array(colsCount).fill(''));
+    aoa.push(['', layout.signatures?.leftLabel || 'ฝ่ายขาย', '___________________', layout.signatures?.rightLabel || 'ผู้อนุมัติ', '___________________', ...Array(Math.max(0, colsCount - 5)).fill('')]);
+    aoa.push([[layout.footnote, reportData.meta?.comparisonNotice].filter(Boolean).join(' | '), ...Array(colsCount - 1).fill('')]);
+
+    const specialRowIndices = [];
+    if (layout.kind === 'pricelist' && layout.specialPrices && layout.specialPrices.length > 0) {
+      aoa.push(Array(colsCount).fill(''));
+      const spTitle = aoa.length;
+      aoa.push(['รายการขอราคาพิเศษรายร้านค้า', ...Array(colsCount - 1).fill('')]);
+      merges.push({ s: { r: spTitle, c: 0 }, e: { r: spTitle, c: colsCount - 1 } });
+      aoa.push(['รหัสลูกค้า', 'ชื่อร้านค้า', 'สูตรปุ๋ย', 'ราคาพิเศษ (บาท/ตัน)', 'สถานะ', 'หมายเหตุ', ...Array(Math.max(0, colsCount - 6)).fill('')]);
+      for (const sp of layout.specialPrices) {
+        specialRowIndices.push(aoa.length);
+        aoa.push([sp.custId, sp.custName, sp.goodName, sp.price, sp.status, sp.reasonText, ...Array(Math.max(0, colsCount - 6)).fill('')]);
+      }
+    }
+
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!merges'] = merges;
+    ws['!cols'] = reportCols.map((c) => ({
+      wch: c.key === 'GoodName' ? 34 : (c.isAverage || c.type === 'money') ? 14 : c.key === 'ItemNo' ? 8 : 16,
+    }));
+
+    const itemNoColIdx = reportCols.findIndex(c => c.key === 'ItemNo');
+    const colIndexMap = new Map(reportCols.map((c, idx) => [c.key, idx]));
+    const mgIndexSpecs = monthGroups.map(mg => {
+      const bookIdxs = (mg.columns || [])
+        .filter(mc => !mc.isAverage)
+        .map(mc => colIndexMap.get(mc.key))
+        .filter(idx => idx !== undefined && idx >= 0);
+      const avgMc = (mg.columns || []).find(mc => mc.isAverage);
+      const avgIdx = avgMc ? colIndexMap.get(avgMc.key) : -1;
+      return { bookIdxs, avgMc, avgIdx };
+    });
+
+    (reportData.rows || []).forEach((row, idx) => {
+      const r = cmpDataStart + idx;
+      if (itemNoColIdx >= 0) setNumberFormat(ws, r, itemNoColIdx, '#,##0');
+      reportCols.forEach((c, cIdx) => {
+        if ((c.type === 'money' || c.periodKey) && !c.isAverage) {
+          setNumberFormat(ws, r, cIdx, '#,##0.00');
+        }
+      });
+      for (const spec of mgIndexSpecs) {
+        if (spec.avgIdx >= 0 && spec.avgMc && spec.bookIdxs.length > 0) {
+          const firstCol = colLetter(Math.min(...spec.bookIdxs));
+          const lastCol = colLetter(Math.max(...spec.bookIdxs));
+          const fmla = `IF(COUNT(${firstCol}${r + 1}:${lastCol}${r + 1})>0,AVERAGE(${firstCol}${r + 1}:${lastCol}${r + 1}),"")`;
+          const rawVal = row[spec.avgMc.key];
+          setFormula(ws, r, spec.avgIdx, fmla, rawVal === '' || rawVal == null ? '' : Number(rawVal), '#,##0.00');
+        }
+      }
+    });
+
+    for (const rIdx of specialRowIndices) {
+      setNumberFormat(ws, rIdx, 3, '#,##0.00');
+    }
+    if (layout.mode === 'compare') setLandscapePageSetup(ws);
+    else setPortraitPageSetup(ws);
+    XLSX.utils.book_append_sheet(wb, ws, layout.mode === 'compare' ? 'Comparison' : 'Sheet1');
+    return wb;
+  }
+
+  // Weekly Compare sheet
+  const reportCols = reportData.columns || [];
+  const colsCount = Math.max(6, reportCols.length);
   aoa.push([layout.title, ...Array(colsCount - 1).fill('')]);
   aoa.push([`${layout.periodSubtitle}  |  พิมพ์เมื่อ: ${layout.generatedAt}`, ...Array(colsCount - 1).fill('')]);
   aoa.push(Array(colsCount).fill(''));
-  aoa.push((reportData.columns || []).map(c => c.label));
+  aoa.push(reportCols.map(c => c.label));
   merges.push(
     { s: { r: 0, c: 0 }, e: { r: 0, c: colsCount - 1 } },
     { s: { r: 1, c: 0 }, e: { r: 1, c: colsCount - 1 } },
@@ -892,7 +1241,7 @@ function buildSheetWorkbook({ reportData }) {
 
   const cmpDataStart = aoa.length;
   for (const row of reportData.rows || []) {
-    aoa.push((reportData.columns || []).map(c => (row[c.key] ?? '')));
+    aoa.push(reportCols.map(c => (row[c.key] ?? '')));
   }
   aoa.push(Array(colsCount).fill(''));
   aoa.push(['', layout.signatures?.leftLabel || 'ฝ่ายขาย', '___________________', layout.signatures?.rightLabel || 'ผู้อนุมัติ', '___________________', ...Array(Math.max(0, colsCount - 5)).fill('')]);
@@ -900,21 +1249,16 @@ function buildSheetWorkbook({ reportData }) {
 
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   ws['!merges'] = merges;
-  ws['!cols'] = (reportData.columns || []).map((c, idx) => ({ wch: idx === 3 ? 34 : 16 }));
-  const periodCount = Array.isArray(layout.selectedPeriods) ? layout.selectedPeriods.length : 0;
-  const deltaColIdx = (reportData.columns || []).findIndex(c => c.key === 'Delta');
-  const firstPCol = colLetter(4);
-  const lastPCol = periodCount >= 2 ? colLetter(4 + periodCount - 1) : firstPCol;
+  ws['!cols'] = reportCols.map((c, idx) => ({ wch: c.key === 'GoodName' || idx === 3 ? 34 : 16 }));
+  const itemNoColIdx = reportCols.findIndex(c => c.key === 'ItemNo');
   (reportData.rows || []).forEach((row, idx) => {
     const r = cmpDataStart + idx;
-    setNumberFormat(ws, r, 1, '#,##0');
-    for (let p = 0; p < periodCount; p++) {
-      setNumberFormat(ws, r, 4 + p, '#,##0.00');
-    }
-    if (periodCount >= 2 && deltaColIdx >= 0) {
-      const fmla = `IF(AND(ISNUMBER(${firstPCol}${r + 1}),ISNUMBER(${lastPCol}${r + 1})),${lastPCol}${r + 1}-${firstPCol}${r + 1},"")`;
-      setFormula(ws, r, deltaColIdx, fmla, row.Delta === '' || row.Delta == null ? '' : Number(row.Delta), '#,##0.00');
-    }
+    if (itemNoColIdx >= 0) setNumberFormat(ws, r, itemNoColIdx, '#,##0');
+    reportCols.forEach((c, cIdx) => {
+      if (c.type === 'money' || c.periodKey) {
+        setNumberFormat(ws, r, cIdx, '#,##0.00');
+      }
+    });
   });
   setLandscapePageSetup(ws);
   XLSX.utils.book_append_sheet(wb, ws, 'Comparison');
