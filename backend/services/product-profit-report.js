@@ -40,6 +40,7 @@ const DATE_OPTION_LABELS = Object.freeze(
 );
 
 const EXPENSE_SOURCES = Object.freeze(['AUTO_705_BAGGED', 'AUTO_705_ALL', 'MANUAL']);
+const EXPENSE_MODES = Object.freeze(['AUTO_GL', 'MANUAL']);
 
 const columns = Object.freeze([
   { key: 'ItemCode',          label: 'รหัสสินค้า',           type: 'identifier' },
@@ -411,6 +412,7 @@ async function readExpenseSummaryForRange(q, from, to) {
       sellingPerTon: 0,
       adminPerTon: 0,
       otherPerTon: 0,
+      expenseSyncMode: 'AUTO_GL',
       months: [],
     };
   }
@@ -421,20 +423,33 @@ async function readExpenseSummaryForRange(q, from, to) {
   const nextMonth = tm === 12 ? 1 : tm + 1;
   const toMonthExclusive = `${nextYear}-${String(nextMonth).padStart(2, '0')}-01`;
 
+  const rangeInputs = {
+    startYm: { type: sql.Int, value: months[0].year * 100 + months[0].month },
+    endYm:   { type: sql.Int, value: months[months.length - 1].year * 100 + months[months.length - 1].month },
+  };
+
   let expenseRows = [];
   try {
     expenseRows = (await q(`
       SELECT PeriodYear, PeriodMonth, SellingExpenseAmt, AdminExpenseAmt, OtherExpenseAmt,
-             ProducedTonsSource, ProducedTonsManual, Note
+             ProducedTonsSource, ProducedTonsManual, Note,
+             ExpenseSource, ExcludeRebateGl, IncludeFinanceCostGl
       FROM wf.ProfitReportExpense WITH (NOLOCK)
       WHERE (PeriodYear * 100 + PeriodMonth) >= @startYm
         AND (PeriodYear * 100 + PeriodMonth) <= @endYm
-    `, {
-      startYm: { type: sql.Int, value: months[0].year * 100 + months[0].month },
-      endYm:   { type: sql.Int, value: months[months.length - 1].year * 100 + months[months.length - 1].month },
-    })).recordset || [];
+    `, rangeInputs)).recordset || [];
   } catch {
-    expenseRows = [];
+    try {
+      expenseRows = (await q(`
+        SELECT PeriodYear, PeriodMonth, SellingExpenseAmt, AdminExpenseAmt, OtherExpenseAmt,
+               ProducedTonsSource, ProducedTonsManual, Note
+        FROM wf.ProfitReportExpense WITH (NOLOCK)
+        WHERE (PeriodYear * 100 + PeriodMonth) >= @startYm
+          AND (PeriodYear * 100 + PeriodMonth) <= @endYm
+      `, rangeInputs)).recordset || [];
+    } catch {
+      expenseRows = [];
+    }
   }
 
   let prodRows = [];
@@ -459,19 +474,51 @@ async function readExpenseSummaryForRange(q, from, to) {
     prodRows = [];
   }
 
+  let glRows = [];
+  try {
+    glRows = (await q(`
+      SELECT
+        YEAR(h.DocuDate) AS PeriodYear,
+        MONTH(h.DocuDate) AS PeriodMonth,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'53' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlSellingAll,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'53' AND RTRIM(a.AccCode) <> N'536201' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlSellingExclRebate,
+        SUM(CASE WHEN RTRIM(a.AccCode) = N'536201' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlRebate536201,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'54' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlAdmin,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'55' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlOther55,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'56' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlFinance56
+      FROM dbo.GLDT d WITH (NOLOCK)
+      JOIN dbo.GLHD h WITH (NOLOCK) ON h.GLID = d.GLID
+      JOIN dbo.EMAcc a WITH (NOLOCK) ON a.AccID = d.AccID
+      WHERE ISNULL(h.DocuStatus, N'') <> N'C'
+        AND h.DocuDate >= @fromMonthStart AND h.DocuDate < @toMonthExclusive
+        AND LEFT(RTRIM(a.AccCode), 2) IN (N'53', N'54', N'55', N'56')
+      GROUP BY YEAR(h.DocuDate), MONTH(h.DocuDate)
+    `, {
+      fromMonthStart: { type: sql.Date, value: fromMonthStart },
+      toMonthExclusive: { type: sql.Date, value: toMonthExclusive },
+    })).recordset || [];
+  } catch {
+    glRows = [];
+  }
+
   const expMap = new Map(expenseRows.map(r => [`${r.PeriodYear}-${r.PeriodMonth}`, r]));
   const prodMap = new Map(prodRows.map(r => [`${r.PeriodYear}-${r.PeriodMonth}`, r]));
+  const glMap = new Map(glRows.map(r => [`${r.PeriodYear}-${r.PeriodMonth}`, r]));
 
   let totalSellingExpense = 0;
   let totalAdminExpense = 0;
   let totalOtherExpense = 0;
   let totalProducedTons = 0;
+  let autoGlCount = 0;
+  let manualCount = 0;
   const monthBreakdown = [];
 
   for (const { year, month } of months) {
     const key = `${year}-${month}`;
     const exp = expMap.get(key);
     const prod = prodMap.get(key);
+    const gl = glMap.get(key);
+
     const baggedTons = round4(prod?.BaggedTons || 0);
     const allTons = round4(prod?.AllTons || 0);
     const source = exp?.ProducedTonsSource || 'AUTO_705_BAGGED';
@@ -483,9 +530,37 @@ async function readExpenseSummaryForRange(q, from, to) {
           ? allTons
           : baggedTons;
 
-    const selling = round2(exp?.SellingExpenseAmt || 0);
-    const admin = round2(exp?.AdminExpenseAmt || 0);
-    const other = round2(exp?.OtherExpenseAmt || 0);
+    const savedSellingExpenseAmt = round2(exp?.SellingExpenseAmt || 0);
+    const savedAdminExpenseAmt = round2(exp?.AdminExpenseAmt || 0);
+    const savedOtherExpenseAmt = round2(exp?.OtherExpenseAmt || 0);
+    const hasSavedNonZero =
+      savedSellingExpenseAmt !== 0 || savedAdminExpenseAmt !== 0 || savedOtherExpenseAmt !== 0;
+
+    const rawExpSrc = exp?.ExpenseSource != null ? String(exp.ExpenseSource).trim() : '';
+    const expenseSource = EXPENSE_MODES.includes(rawExpSrc)
+      ? rawExpSrc
+      : (hasSavedNonZero ? 'MANUAL' : 'AUTO_GL');
+
+    const excludeRebateGl = exp?.ExcludeRebateGl == null ? true : Boolean(exp.ExcludeRebateGl);
+    const includeFinanceCostGl = exp?.IncludeFinanceCostGl == null ? true : Boolean(exp.IncludeFinanceCostGl);
+
+    const glSellingAll = round2(gl?.GlSellingAll || 0);
+    const glSellingExclRebate = round2(gl?.GlSellingExclRebate || 0);
+    const glRebate536201 = round2(gl?.GlRebate536201 || 0);
+    const glAdmin = round2(gl?.GlAdmin || 0);
+    const glOther55 = round2(gl?.GlOther55 || 0);
+    const glFinance56 = round2(gl?.GlFinance56 || 0);
+
+    const glSellingEffective = round2(excludeRebateGl ? glSellingExclRebate : glSellingAll);
+    const glAdminEffective = round2(glAdmin);
+    const glOtherEffective = round2(glOther55 + (includeFinanceCostGl ? glFinance56 : 0));
+
+    if (expenseSource === 'AUTO_GL') autoGlCount += 1;
+    else manualCount += 1;
+
+    const selling = expenseSource === 'AUTO_GL' ? glSellingEffective : savedSellingExpenseAmt;
+    const admin = expenseSource === 'AUTO_GL' ? glAdminEffective : savedAdminExpenseAmt;
+    const other = expenseSource === 'AUTO_GL' ? glOtherEffective : savedOtherExpenseAmt;
 
     totalSellingExpense = round2(totalSellingExpense + selling);
     totalAdminExpense = round2(totalAdminExpense + admin);
@@ -498,6 +573,21 @@ async function readExpenseSummaryForRange(q, from, to) {
       sellingExpenseAmt: selling,
       adminExpenseAmt: admin,
       otherExpenseAmt: other,
+      savedSellingExpenseAmt,
+      savedAdminExpenseAmt,
+      savedOtherExpenseAmt,
+      expenseSource,
+      excludeRebateGl,
+      includeFinanceCostGl,
+      glSellingAll,
+      glSellingExclRebate,
+      glRebate536201,
+      glAdmin,
+      glOther55,
+      glFinance56,
+      glSellingEffective,
+      glAdminEffective,
+      glOtherEffective,
       producedTonsSource: source,
       baggedTons,
       allTons,
@@ -508,6 +598,12 @@ async function readExpenseSummaryForRange(q, from, to) {
   const sellingPerTon = totalProducedTons > 0 ? totalSellingExpense / totalProducedTons : 0;
   const adminPerTon = totalProducedTons > 0 ? totalAdminExpense / totalProducedTons : 0;
   const otherPerTon = totalProducedTons > 0 ? totalOtherExpense / totalProducedTons : 0;
+  const expenseSyncMode =
+    autoGlCount > 0 && manualCount > 0
+      ? 'MIXED'
+      : manualCount > 0
+        ? 'MANUAL'
+        : 'AUTO_GL';
 
   return {
     totalSellingExpense,
@@ -517,6 +613,7 @@ async function readExpenseSummaryForRange(q, from, to) {
     sellingPerTon: round4(sellingPerTon),
     adminPerTon: round4(adminPerTon),
     otherPerTon: round4(otherPerTon),
+    expenseSyncMode,
     rawRates: { sellingPerTon, adminPerTon, otherPerTon },
     months: monthBreakdown,
   };
@@ -782,6 +879,7 @@ async function run(params = {}, options = {}) {
         sellingPerTon: expenseSummary.sellingPerTon,
         adminPerTon: expenseSummary.adminPerTon,
         otherPerTon: expenseSummary.otherPerTon,
+        expenseSyncMode: expenseSummary.expenseSyncMode,
         months: expenseSummary.months,
       },
       groupBy: f.reportOption === 'good_code' ? [] : ['_groupKey'],
@@ -871,6 +969,19 @@ async function saveMonthlyExpense(payload = {}, user, reqInfo = {}, deps = {}) {
   const sellingExpenseAmt = nonNegMoney(payload.sellingExpenseAmt, 'ค่าใช้จ่ายในการขาย');
   const adminExpenseAmt = nonNegMoney(payload.adminExpenseAmt, 'ค่าใช้จ่ายในการบริหาร');
   const otherExpenseAmt = nonNegMoney(payload.otherExpenseAmt, 'ค่าใช้จ่ายอื่น');
+  const hasExplicitMode =
+    payload.expenseSource !== undefined &&
+    payload.expenseSource !== null &&
+    String(payload.expenseSource).trim() !== '';
+  const expenseSource = hasExplicitMode
+    ? String(payload.expenseSource).trim()
+    : (sellingExpenseAmt !== 0 || adminExpenseAmt !== 0 || otherExpenseAmt !== 0 ? 'MANUAL' : 'AUTO_GL');
+  if (!EXPENSE_MODES.includes(expenseSource)) {
+    throw fail('โหมดแหล่งข้อมูลค่าใช้จ่ายไม่ถูกต้อง');
+  }
+  const excludeRebateGl = payload.excludeRebateGl == null ? true : Boolean(payload.excludeRebateGl);
+  const includeFinanceCostGl = payload.includeFinanceCostGl == null ? true : Boolean(payload.includeFinanceCostGl);
+
   const producedTonsSource = String(payload.producedTonsSource || 'AUTO_705_BAGGED').trim();
   if (!EXPENSE_SOURCES.includes(producedTonsSource)) {
     throw fail('แหล่งข้อมูลจำนวนตันที่ผลิตไม่ถูกต้อง');
@@ -920,6 +1031,9 @@ async function saveMonthlyExpense(payload = {}, user, reqInfo = {}, deps = {}) {
       selling: { type: sql.Decimal(18, 2), value: sellingExpenseAmt },
       admin: { type: sql.Decimal(18, 2), value: adminExpenseAmt },
       other: { type: sql.Decimal(18, 2), value: otherExpenseAmt },
+      expSrc: { type: sql.VarChar(20), value: expenseSource },
+      exclReb: { type: sql.Bit, value: excludeRebateGl ? 1 : 0 },
+      inclFin: { type: sql.Bit, value: includeFinanceCostGl ? 1 : 0 },
       src: { type: sql.VarChar(30), value: producedTonsSource },
       manualTons: { type: sql.Decimal(18, 4), value: producedTonsManual },
       note: { type: sql.NVarChar(500), value: note },
@@ -932,6 +1046,9 @@ async function saveMonthlyExpense(payload = {}, user, reqInfo = {}, deps = {}) {
         SET SellingExpenseAmt = @selling,
             AdminExpenseAmt = @admin,
             OtherExpenseAmt = @other,
+            ExpenseSource = @expSrc,
+            ExcludeRebateGl = @exclReb,
+            IncludeFinanceCostGl = @inclFin,
             ProducedTonsSource = @src,
             ProducedTonsManual = @manualTons,
             Note = @note,
@@ -943,9 +1060,10 @@ async function saveMonthlyExpense(payload = {}, user, reqInfo = {}, deps = {}) {
       await queryFn(`
         INSERT INTO wf.ProfitReportExpense (
           PeriodYear, PeriodMonth, SellingExpenseAmt, AdminExpenseAmt, OtherExpenseAmt,
+          ExpenseSource, ExcludeRebateGl, IncludeFinanceCostGl,
           ProducedTonsSource, ProducedTonsManual, Note, UpdatedBy, UpdatedAt
         )
-        VALUES (@yr, @mo, @selling, @admin, @other, @src, @manualTons, @note, @uid, GETUTCDATE())
+        VALUES (@yr, @mo, @selling, @admin, @other, @expSrc, @exclReb, @inclFin, @src, @manualTons, @note, @uid, GETUTCDATE())
       `, params);
     }
 
