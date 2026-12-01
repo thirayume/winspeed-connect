@@ -1,11 +1,12 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import { Calculator, SlidersHorizontal, ChevronDown, ChevronUp } from 'lucide-react';
+import { Calculator, SlidersHorizontal, ChevronDown, ChevronUp, X } from 'lucide-react';
 import {
   fetchProductProfitOptions,
   type ProductProfitOptionsResponse,
   type ReportColumn,
   type ReportData,
 } from '../../services/api';
+import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableSelect';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { ProductProfitExpenseModal } from './ProductProfitExpenseModal';
 import { formatReportCell } from '../../utils/reportFormatter';
@@ -89,53 +90,90 @@ function fmtMoney(n: unknown): string {
   return num.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-type RangeInputRowProps = {
+function toSelectOptions(
+  items?: Array<{ code?: string; name?: string; value?: string; label?: string }> | null
+): SearchableSelectOption[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const seen = new Set<string>();
+  const out: SearchableSelectOption[] = [];
+  for (const item of items) {
+    const code = String(item.code ?? item.value ?? '').trim();
+    if (!code || seen.has(code)) continue;
+    const rawName = String(item.name ?? item.label ?? '').trim();
+    if (!rawName && item.name === '') continue;
+    seen.add(code);
+    const label = rawName || code;
+    out.push({
+      value: code,
+      label,
+      sublabel: rawName && rawName !== code ? code : undefined,
+      keywords: `${code} ${rawName}`,
+    });
+  }
+  return out;
+}
+
+type RangeSelectRowProps = {
   label: string;
   fromVal: string;
   toVal: string;
   onChangeFrom: (v: string) => void;
   onChangeTo: (v: string) => void;
-  listId?: string;
-  options?: Array<{ code: string; name: string }>;
+  options: SearchableSelectOption[];
+  alignToDropdownRight?: boolean;
 };
 
-function RangeInputRow({ label, fromVal, toVal, onChangeFrom, onChangeTo, listId, options }: RangeInputRowProps) {
+function RangeSelectRow({
+  label,
+  fromVal,
+  toVal,
+  onChangeFrom,
+  onChangeTo,
+  options,
+  alignToDropdownRight = false,
+}: RangeSelectRowProps) {
   return (
-    <div className="grid grid-cols-12 gap-2 items-center text-xs">
-      <div className="col-span-4 text-gray-700 font-medium truncate">{label}</div>
-      <div className="col-span-3">
-        <input
-          type="text"
-          list={listId}
+    <div className="flex items-center gap-2 text-xs">
+      <div className="w-32 shrink-0 text-gray-700 font-medium truncate" title={label}>{label}</div>
+      <div className="flex-1 min-w-0">
+        <SearchableSelect
+          options={options}
           value={fromVal}
-          onChange={e => onChangeFrom(e.target.value)}
+          onChange={v => onChangeFrom(v)}
           placeholder="ทั้งหมด"
-          className="w-full h-8 px-2 border border-gray-300 rounded-lg bg-white text-xs"
+          searchPlaceholder="ค้นหารหัสหรือชื่อ..."
+          allowClear
+          ariaLabel={`${label} ตั้งแต่`}
+          dropdownClassName="w-72"
         />
       </div>
-      <div className="col-span-2 text-center text-gray-500">ถึง</div>
-      <div className="col-span-3">
-        <input
-          type="text"
-          list={listId}
+      <span className="text-gray-400 shrink-0">ถึง</span>
+      <div className="flex-1 min-w-0">
+        <SearchableSelect
+          options={options}
           value={toVal}
-          onChange={e => onChangeTo(e.target.value)}
+          onChange={v => onChangeTo(v)}
           placeholder="ทั้งหมด"
-          className="w-full h-8 px-2 border border-gray-300 rounded-lg bg-white text-xs"
+          searchPlaceholder="ค้นหารหัสหรือชื่อ..."
+          allowClear
+          ariaLabel={`${label} ถึง`}
+          dropdownClassName={alignToDropdownRight ? 'w-72 right-0 left-auto' : 'w-72'}
         />
       </div>
-      {listId && options && options.length > 0 && (
-        <datalist id={listId}>
-          {options.map(o => (
-            <option key={o.code} value={o.code}>
-              {o.code} — {o.name}
-            </option>
-          ))}
-        </datalist>
-      )}
     </div>
   );
 }
+
+const RANGE_FILTER_KEYS: Array<keyof ProductProfitFilterState> = [
+  'custFrom', 'custTo',
+  'goodFrom', 'goodTo',
+  'inveFrom', 'inveTo',
+  'goodTypeFrom', 'goodTypeTo',
+  'goodCateFrom', 'goodCateTo',
+  'goodGroupFrom', 'goodGroupTo',
+  'goodBrandFrom', 'goodBrandTo',
+  'empFrom', 'empTo',
+];
 
 export function ProductProfitFiltersBar({
   from,
@@ -176,22 +214,60 @@ export function ProductProfitFiltersBar({
     return () => { alive = false; };
   }, []);
 
-  const reportOptions = opts?.reportOptions || FALLBACK_REPORT_OPTIONS;
-  const dateOptions = opts?.dateOptions || FALLBACK_DATE_OPTIONS;
+  const reportSelectOptions = useMemo<SearchableSelectOption[]>(
+    () => (opts?.reportOptions || FALLBACK_REPORT_OPTIONS).map(o => ({ value: o.key, label: o.label })),
+    [opts]
+  );
+  const dateSelectOptions = useMemo<SearchableSelectOption[]>(
+    () => (opts?.dateOptions || FALLBACK_DATE_OPTIONS).map(o => ({ value: o.key, label: o.label })),
+    [opts]
+  );
   const initialYear = Number((from || '').slice(0, 4)) || new Date().getFullYear();
 
   const custOptions = useMemo(
-    () => customers.map(c => ({ code: c.value, name: c.label })),
+    () => toSelectOptions(customers.map(c => ({ code: c.value, name: c.label }))),
     [customers]
   );
   const goodOptions = useMemo(
-    () => goods.map(g => ({ code: g.value, name: g.label })),
+    () => toSelectOptions(goods.map(g => ({ code: g.value, name: g.label }))),
     [goods]
   );
   const empOptions = useMemo(
-    () => salespeople.map(s => ({ code: s.value, name: s.label })),
+    () => toSelectOptions(salespeople.map(s => ({ code: s.value, name: s.label }))),
     [salespeople]
   );
+  const warehouseOptions = useMemo(() => toSelectOptions(opts?.warehouses), [opts?.warehouses]);
+  const goodTypeOptions = useMemo(() => toSelectOptions(opts?.goodTypes), [opts?.goodTypes]);
+  const goodCateOptions = useMemo(() => toSelectOptions(opts?.goodCategories), [opts?.goodCategories]);
+  const goodGroupOptions = useMemo(() => toSelectOptions(opts?.goodGroups), [opts?.goodGroups]);
+  const goodBrandOptions = useMemo(() => toSelectOptions(opts?.goodBrands), [opts?.goodBrands]);
+
+  const hasRangeFilter = useMemo(
+    () => RANGE_FILTER_KEYS.some(k => Boolean(String(filters[k] || '').trim())),
+    [filters]
+  );
+
+  const clearRangeFilters = () => {
+    onChangeFilters(prev => ({
+      ...prev,
+      custFrom: '',
+      custTo: '',
+      goodFrom: '',
+      goodTo: '',
+      inveFrom: '',
+      inveTo: '',
+      goodTypeFrom: '',
+      goodTypeTo: '',
+      goodCateFrom: '',
+      goodCateTo: '',
+      goodGroupFrom: '',
+      goodGroupTo: '',
+      goodBrandFrom: '',
+      goodBrandTo: '',
+      empFrom: '',
+      empTo: '',
+    }));
+  };
 
   return (
     <div className="px-5 py-4 bg-slate-50/90 border-b border-gray-200 space-y-3">
@@ -205,33 +281,33 @@ export function ProductProfitFiltersBar({
       {/* Top row: Report Option, Date Option, Date Range, Buttons */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex flex-wrap items-end gap-3">
-          <label className="text-xs font-semibold text-gray-700">
-            รูปแบบรายงาน (Report Options)
-            <select
-              aria-label="Report Options"
+          <div className="text-xs font-semibold text-gray-700">
+            <div>รูปแบบรายงาน (Report Options)</div>
+            <SearchableSelect
+              ariaLabel="Report Options"
+              options={reportSelectOptions}
               value={filters.reportOption}
-              onChange={e => onChangeFilters(p => ({ ...p, reportOption: e.target.value }))}
-              className="mt-1 block h-9 px-2.5 rounded-lg border border-gray-300 bg-white text-xs font-medium min-w-[230px]"
-            >
-              {reportOptions.map(o => (
-                <option key={o.key} value={o.key}>{o.label}</option>
-              ))}
-            </select>
-          </label>
+              onChange={val => { if (val) onChangeFilters(p => ({ ...p, reportOption: val })); }}
+              placeholder="เลือกรูปแบบรายงาน"
+              searchPlaceholder="ค้นหารูปแบบรายงาน..."
+              allowClear={false}
+              className="mt-1 min-w-[250px]"
+            />
+          </div>
 
-          <label className="text-xs font-semibold text-gray-700">
-            อ้างอิงวันที่ (Date Options)
-            <select
-              aria-label="Date Options"
+          <div className="text-xs font-semibold text-gray-700">
+            <div>อ้างอิงวันที่ (Date Options)</div>
+            <SearchableSelect
+              ariaLabel="Date Options"
+              options={dateSelectOptions}
               value={filters.dateOption}
-              onChange={e => onChangeFilters(p => ({ ...p, dateOption: e.target.value }))}
-              className="mt-1 block h-9 px-2.5 rounded-lg border border-gray-300 bg-white text-xs font-medium"
-            >
-              {dateOptions.map(o => (
-                <option key={o.key} value={o.key}>{o.label}</option>
-              ))}
-            </select>
-          </label>
+              onChange={val => { if (val) onChangeFilters(p => ({ ...p, dateOption: val })); }}
+              placeholder="เลือกตัวเลือกวันที่"
+              searchPlaceholder="ค้นหาตัวเลือกวันที่..."
+              allowClear={false}
+              className="mt-1 min-w-[210px]"
+            />
+          </div>
 
           <div className="text-xs font-semibold text-gray-700">
             <div>จากวันที่ – ถึงวันที่</div>
@@ -241,7 +317,7 @@ export function ProductProfitFiltersBar({
                   value={from}
                   max={to}
                   onChange={onChangeFrom}
-                  className="h-9 px-2 rounded-lg border border-gray-300 bg-white text-xs w-full"
+                  className="h-8 px-2 rounded-lg border border-gray-300 bg-white text-xs w-full"
                 />
               </div>
               <span className="text-gray-400">ถึง</span>
@@ -250,7 +326,7 @@ export function ProductProfitFiltersBar({
                   value={to}
                   min={from}
                   onChange={onChangeTo}
-                  className="h-9 px-2 rounded-lg border border-gray-300 bg-white text-xs w-full"
+                  className="h-8 px-2 rounded-lg border border-gray-300 bg-white text-xs w-full"
                 />
               </div>
             </div>
@@ -265,6 +341,15 @@ export function ProductProfitFiltersBar({
               className="h-9 px-3 rounded-lg bg-amber-500 hover:bg-amber-600 text-amber-950 font-bold text-xs flex items-center gap-1.5 shadow-2xs cursor-pointer"
             >
               <Calculator size={14} /> ตั้งค่าค่าใช้จ่ายรายงวด (ขาย / บริหาร / อื่น)
+            </button>
+          )}
+          {hasRangeFilter && (
+            <button
+              type="button"
+              onClick={clearRangeFilters}
+              className="h-9 px-3 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-xs flex items-center gap-1 cursor-pointer"
+            >
+              <X size={14} /> ล้างตัวกรอง
             </button>
           )}
           <button
@@ -301,78 +386,74 @@ export function ProductProfitFiltersBar({
       {/* WinSpeed Image 1 Range Filters & Net Sales Radio Options */}
       {showAdvanced && (
         <div className="bg-white rounded-xl border border-gray-200 p-3.5 grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-8 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2">
-            <RangeInputRow
+          <div className="lg:col-span-8 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2.5">
+            <RangeSelectRow
               label="จากรหัสลูกค้า"
               fromVal={filters.custFrom}
               toVal={filters.custTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, custFrom: v }))}
               onChangeTo={v => onChangeFilters(p => ({ ...p, custTo: v }))}
-              listId="profit-cust-list"
               options={custOptions}
             />
-            <RangeInputRow
+            <RangeSelectRow
               label="จากรหัสสินค้า"
               fromVal={filters.goodFrom}
               toVal={filters.goodTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodFrom: v }))}
               onChangeTo={v => onChangeFilters(p => ({ ...p, goodTo: v }))}
-              listId="profit-good-list"
               options={goodOptions}
+              alignToDropdownRight
             />
-            <RangeInputRow
+            <RangeSelectRow
               label="จากรหัสคลังสินค้า"
               fromVal={filters.inveFrom}
               toVal={filters.inveTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, inveFrom: v }))}
               onChangeTo={v => onChangeFilters(p => ({ ...p, inveTo: v }))}
-              listId="profit-inve-list"
-              options={opts?.warehouses}
+              options={warehouseOptions}
             />
-            <RangeInputRow
+            <RangeSelectRow
               label="จากรหัสประเภทสินค้า"
               fromVal={filters.goodTypeFrom}
               toVal={filters.goodTypeTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodTypeFrom: v }))}
               onChangeTo={v => onChangeFilters(p => ({ ...p, goodTypeTo: v }))}
-              listId="profit-type-list"
-              options={opts?.goodTypes}
+              options={goodTypeOptions}
+              alignToDropdownRight
             />
-            <RangeInputRow
+            <RangeSelectRow
               label="จากรหัสหมวดสินค้า"
               fromVal={filters.goodCateFrom}
               toVal={filters.goodCateTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodCateFrom: v }))}
               onChangeTo={v => onChangeFilters(p => ({ ...p, goodCateTo: v }))}
-              listId="profit-cate-list"
-              options={opts?.goodCategories}
+              options={goodCateOptions}
             />
-            <RangeInputRow
+            <RangeSelectRow
               label="จากรหัสกลุ่มสินค้า"
               fromVal={filters.goodGroupFrom}
               toVal={filters.goodGroupTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodGroupFrom: v }))}
               onChangeTo={v => onChangeFilters(p => ({ ...p, goodGroupTo: v }))}
-              listId="profit-group-list"
-              options={opts?.goodGroups}
+              options={goodGroupOptions}
+              alignToDropdownRight
             />
-            <RangeInputRow
+            <RangeSelectRow
               label="จากรหัสยี่ห้อสินค้า"
               fromVal={filters.goodBrandFrom}
               toVal={filters.goodBrandTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodBrandFrom: v }))}
               onChangeTo={v => onChangeFilters(p => ({ ...p, goodBrandTo: v }))}
-              listId="profit-brand-list"
-              options={opts?.goodBrands}
+              options={goodBrandOptions}
             />
-            <RangeInputRow
+            <RangeSelectRow
               label="จากรหัสพนักงานขาย"
               fromVal={filters.empFrom}
               toVal={filters.empTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, empFrom: v }))}
               onChangeTo={v => onChangeFilters(p => ({ ...p, empTo: v }))}
-              listId="profit-emp-list"
               options={empOptions}
+              alignToDropdownRight
             />
           </div>
 

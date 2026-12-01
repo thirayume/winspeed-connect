@@ -18,17 +18,17 @@ export function isActiveUserOption(
 }
 
 export function isActiveCustomerOption(c: Partial<EMCust> | null | undefined): boolean {
-  if (!c?.CustName) return false;
-  const flag = String(c.Inactive ?? 'A').trim().toUpperCase();
+  if (!String(c?.CustName ?? '').trim()) return false;
+  const flag = String(c?.Inactive ?? 'A').trim().toUpperCase();
   if (flag === 'I' || flag === 'Y' || flag === '1') return false;
-  if (c.CustName.includes('ไม่ใช้') || c.CustName.includes('ยกเลิก')) return false;
+  if (String(c?.CustName).includes('ไม่ใช้') || String(c?.CustName).includes('ยกเลิก')) return false;
   return true;
 }
 
 export function isActiveGoodOption(g: Partial<EMGood> | null | undefined): boolean {
-  if (!g?.GoodName) return false;
-  const flag = String(g.Inactive ?? 'A').trim().toUpperCase();
+  if (!String(g?.GoodName ?? '').trim()) return false;
+  const flag = String(g?.Inactive ?? 'A').trim().toUpperCase();
   if (flag !== '' && flag !== 'A') return false;
-  if (g.GoodName.includes('ไม่ใช้') || g.GoodName.includes('ยกเลิก')) return false;
+  if (String(g?.GoodName).includes('ไม่ใช้') || String(g?.GoodName).includes('ยกเลิก')) return false;
   return true;
 }

@@ -10,6 +10,8 @@ export interface SearchableSelectOption {
   keywords?: string;
 }
 
+const MAX_VISIBLE_OPTIONS = 120;
+
 interface SearchableSelectProps {
   options: SearchableSelectOption[];
   value: string;
@@ -21,6 +23,7 @@ interface SearchableSelectProps {
   disabled?: boolean;
   className?: string;
   dropdownClassName?: string;
+  ariaLabel?: string;
 }
 
 export const SearchableSelect: React.FC<SearchableSelectProps> = ({
@@ -34,6 +37,7 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
   disabled = false,
   className = '',
   dropdownClassName = '',
+  ariaLabel,
 }) => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -54,6 +58,11 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
       return hay.includes(q);
     });
   }, [options, query]);
+
+  const visibleOptions = useMemo(
+    () => filtered.slice(0, MAX_VISIBLE_OPTIONS),
+    [filtered]
+  );
 
   useEffect(() => {
     setHighlightIdx(0);
@@ -96,21 +105,24 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
       setOpen(false);
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setHighlightIdx(i => Math.min(filtered.length - 1, i + 1));
+      setHighlightIdx(i => Math.min(Math.max(0, visibleOptions.length - 1), i + 1));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       setHighlightIdx(i => Math.max(0, i - 1));
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      const target = filtered[highlightIdx];
+      const target = visibleOptions[highlightIdx];
       if (target) handleSelect(target);
     }
   };
+
+  const hasCustomAlign = dropdownClassName.includes('left-auto') || dropdownClassName.includes('right-0');
 
   return (
     <div className={`relative ${className}`} ref={rootRef}>
       <button
         type="button"
+        aria-label={ariaLabel}
         disabled={disabled}
         onClick={() => !disabled && setOpen(o => !o)}
         onKeyDown={handleKeyDown}
@@ -141,7 +153,7 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
       </button>
 
       {open && !disabled && (
-        <div className={`absolute z-50 left-0 right-0 mt-1 min-w-[240px] bg-white border border-gray-200 rounded-xl shadow-xl overflow-hidden ${dropdownClassName}`}>
+        <div className={`absolute z-50 ${hasCustomAlign ? '' : 'left-0 right-0'} mt-1 min-w-[240px] bg-white border border-gray-200 rounded-xl shadow-xl overflow-hidden ${dropdownClassName}`}>
           <div className="p-2 border-b border-gray-100 bg-gray-50/60">
             <div className="relative">
               <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
@@ -167,41 +179,52 @@ export const SearchableSelect: React.FC<SearchableSelectProps> = ({
           </div>
 
           <div className="max-h-60 overflow-y-auto divide-y divide-gray-50">
-            {filtered.length === 0 ? (
+            {visibleOptions.length === 0 ? (
               <div className="px-3 py-4 text-center text-xs text-gray-400">{emptyText}</div>
             ) : (
-              filtered.map((opt, idx) => {
-                const isSelected = opt.value === value;
-                const isActive = idx === highlightIdx;
-                return (
-                  <button
-                    key={`${opt.value}-${idx}`}
-                    type="button"
-                    disabled={opt.disabled}
-                    onMouseEnter={() => setHighlightIdx(idx)}
-                    onClick={() => handleSelect(opt)}
-                    className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 transition-colors ${
-                      opt.disabled
-                        ? 'opacity-50 cursor-not-allowed bg-gray-50'
-                        : isSelected
-                          ? 'bg-blue-50 text-[#0C447C] font-semibold'
-                          : isActive
-                            ? 'bg-gray-100 text-gray-900'
-                            : 'text-gray-700 hover:bg-gray-50'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate">{opt.label}</div>
-                      {opt.sublabel && <div className="text-[10px] text-gray-400 truncate">{opt.sublabel}</div>}
-                    </div>
-                    {opt.badge && (
-                      <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 font-medium">
-                        {opt.badge}
-                      </span>
-                    )}
-                  </button>
-                );
-              })
+              <>
+                {visibleOptions.map((opt, idx) => {
+                  const isSelected = opt.value === value;
+                  const isActive = idx === highlightIdx;
+                  return (
+                    <button
+                      key={`${opt.value}-${idx}`}
+                      type="button"
+                      disabled={opt.disabled}
+                      onMouseEnter={() => setHighlightIdx(idx)}
+                      onClick={() => handleSelect(opt)}
+                      className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 transition-colors ${
+                        opt.disabled
+                          ? 'opacity-50 cursor-not-allowed bg-gray-50'
+                          : isSelected
+                            ? 'bg-blue-50 text-[#0C447C] font-semibold'
+                            : isActive
+                              ? 'bg-blue-50/80 text-[#0C447C]'
+                              : 'text-gray-700 hover:bg-blue-50'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className={`truncate ${opt.sublabel && !opt.disabled ? 'font-bold text-[#0C447C]' : ''}`}>
+                          {opt.label}
+                        </div>
+                        {opt.sublabel && (
+                          <div className="text-[10px] text-gray-400 font-normal truncate">{opt.sublabel}</div>
+                        )}
+                      </div>
+                      {opt.badge && (
+                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 font-medium">
+                          {opt.badge}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+                {filtered.length > visibleOptions.length && (
+                  <div className="px-3 py-2 text-center text-[11px] text-gray-400 bg-gray-50/70">
+                    แสดง {visibleOptions.length} จาก {filtered.length} รายการ — พิมพ์ค้นหาเพื่อกรองเพิ่มเติม
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
