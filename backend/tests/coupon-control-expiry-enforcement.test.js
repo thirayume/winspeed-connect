@@ -30,9 +30,9 @@ test('owner policy: an expired control-ticket date no longer blocks; the use is 
  existing=false;incidents=[];expiry=today;r=await reserve();assert.equal(r.expiryWarning,undefined);assert.equal(incidents.length,0);
  expiry=undefined;r=await reserve();assert.equal(r.expiryWarning,undefined);assert.equal(incidents.length,0);
 });
-test('without a set date the standard life counts from the sales order: 90 days, or the configured value',async()=>{
- issueDate=addBangkokCalendarDays(today,-91);let r=await reserve();assert.match(r.expiryWarning,/อายุมาตรฐาน 90 วัน/);assert.equal(incidents.length,1);
- incidents=[];issueDate=addBangkokCalendarDays(today,-89);r=await reserve();assert.equal(r.expiryWarning,undefined);assert.equal(incidents.length,0);
+test('without a set date the standard life counts from the sales order: 180 days, or the configured value',async()=>{
+ issueDate=addBangkokCalendarDays(today,-181);let r=await reserve();assert.match(r.expiryWarning,/อายุมาตรฐาน 180 วัน/);assert.equal(incidents.length,1);
+ incidents=[];issueDate=addBangkokCalendarDays(today,-179);r=await reserve();assert.equal(r.expiryWarning,undefined);assert.equal(incidents.length,0);
  issueDate=addBangkokCalendarDays(today,-31);lifeDays='30';r=await reserve();assert.match(r.expiryWarning,/อายุมาตรฐาน 30 วัน/);
  incidents=[];lifeDays=undefined;ticketDate=addBangkokCalendarDays(today,5);r=await reserve();assert.equal(r.expiryWarning,undefined);assert.equal(incidents.length,0);
  ticketDate=addBangkokCalendarDays(today,-2);r=await reserve();assert.match(r.expiryWarning,/วันที่กำหนดบนตั๋ว\)/);

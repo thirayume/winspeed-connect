@@ -755,7 +755,7 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
               )}
 
               <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/50 text-xs text-amber-900">
-                ตั๋วที่พ้นวันหมดอายุยังใช้ได้ แต่ระบบจะแจ้งเตือนและบันทึกเป็นเหตุการณ์ผิดปกติทุกครั้งที่ใช้ (นโยบาย 17/11/2569) · ถ้าไม่กำหนดวัน ใช้อายุมาตรฐาน 90 วันนับจากวันที่ใบสั่งขาย
+                ตั๋วที่พ้นวันหมดอายุยังใช้ได้ แต่ระบบจะแจ้งเตือนและบันทึกเป็นเหตุการณ์ผิดปกติทุกครั้งที่ใช้ (นโยบาย 17/11/2569) · ถ้าไม่กำหนดวัน ใช้อายุมาตรฐาน {expiryPolicy.lifeDays} วันนับจากวันที่ใบสั่งขาย
               </div>
 
               {/* Reason Code from Active Master */}

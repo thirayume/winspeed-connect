@@ -929,7 +929,7 @@ function EnabledRebatePoolPanel({ activeTab, onTabChange, refreshSignal = 0 }: R
                 <ThaiDatePicker min={bangkokDate()} value={convExpiryDate} disabled={!canConvert}
                   onChange={setConvExpiryDate}
                   className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm disabled:bg-gray-50" />
-                <p className="text-[11px] text-gray-500 mt-1">เว้นว่างเพื่อใช้ค่าเริ่มต้นของระบบ (เริ่มต้น 90 วันนับจากวันแปลง)</p>
+                <p className="text-[11px] text-gray-500 mt-1">เว้นว่างเพื่อใช้ค่าเริ่มต้นของระบบ (ตามอายุมาตรฐานตั๋วปุ๋ยที่ตั้งค่าไว้ในระบบ)</p>
               </div>
 
               <div>

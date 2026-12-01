@@ -37,10 +37,13 @@ async function resolveTicketPolicy(asOfDate = null) {
     ? JSON.parse(snapshot.SnapshotJson)
     : (snapshot?.SnapshotJson || {});
 
-  // Admin alert lead days (can be 0)
+  // Standard life & admin alert lead days (can be 0 for alert lead)
+  let lifeDays = snapJson.TICKET_EXPIRY_DEFAULT_DAYS !== undefined && Number.isSafeInteger(Number(snapJson.TICKET_EXPIRY_DEFAULT_DAYS)) && Number(snapJson.TICKET_EXPIRY_DEFAULT_DAYS) > 0
+    ? parseInt(snapJson.TICKET_EXPIRY_DEFAULT_DAYS, 10)
+    : 180;
   let alertDays = snapJson.CONTROL_TICKET_ALERT_DAYS !== undefined && !isNaN(Number(snapJson.CONTROL_TICKET_ALERT_DAYS))
     ? Math.max(0, parseInt(snapJson.CONTROL_TICKET_ALERT_DAYS, 10))
-    : 7;
+    : 30;
 
   // Owner policy 17 Nov 2026: expiry never blocks; an expired ticket is warned and recorded as an incident.
   const strictMode = false;
@@ -51,18 +54,23 @@ async function resolveTicketPolicy(asOfDate = null) {
       const rows = await wfQuery(`
         SELECT SettingKey, SettingValue 
         FROM wf.SystemSetting 
-        WHERE SettingKey = 'CONTROL_TICKET_ALERT_DAYS'
+        WHERE SettingKey IN ('CONTROL_TICKET_ALERT_DAYS', 'TICKET_EXPIRY_DEFAULT_DAYS')
       `);
       const list = rows.recordset || rows || [];
       for (const r of list) {
         if (r.SettingKey === 'CONTROL_TICKET_ALERT_DAYS' && !isNaN(Number(r.SettingValue))) {
           alertDays = Math.max(0, parseInt(r.SettingValue, 10));
         }
+        if (r.SettingKey === 'TICKET_EXPIRY_DEFAULT_DAYS') {
+          const parsedLife = parseInt(r.SettingValue, 10);
+          if (Number.isSafeInteger(parsedLife) && parsedLife > 0) lifeDays = parsedLife;
+        }
       }
     } catch (_) {}
   }
 
   return {
+    lifeDays,
     alertDays,
     strictMode,
     snapshotId: snapshot ? snapshot.SnapshotId : null,
@@ -79,7 +87,7 @@ async function resolveTicketPolicy(asOfDate = null) {
  * - If today <= expiryDate <= today + alertDays -> NEAR_EXPIRY (warning, not blocked)
  * - If expiryDate > today + alertDays -> VALID
  */
-function evaluateTicketExpiry(expiryDate, asOfDate = null, alertDays = 7, strictMode = false, strictOverride = false) {
+function evaluateTicketExpiry(expiryDate, asOfDate = null, alertDays = 30, strictMode = false, strictOverride = false) {
   const normExpiry = normalizeDateString(expiryDate, { isWallClock: true });
   if (!normExpiry || !isValidDateString(normExpiry)) {
     return {

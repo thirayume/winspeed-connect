@@ -45,8 +45,10 @@ function normalize(payload) {
 }
 
 async function readTicketValidityDays(query) {
-  const row = (await query("SELECT SettingValue FROM wf.SystemSetting WITH (UPDLOCK,HOLDLOCK) WHERE SettingKey='TICKET_VALIDITY_DAYS'", {})).recordset?.[0];
-  const value = row?.SettingValue == null ? 90 : Number(row.SettingValue);
+  const rows = (await query("SELECT SettingKey, SettingValue FROM wf.SystemSetting WITH (UPDLOCK,HOLDLOCK) WHERE SettingKey IN ('TICKET_EXPIRY_DEFAULT_DAYS','TICKET_VALIDITY_DAYS')", {})).recordset || [];
+  const map = Object.fromEntries(rows.filter(r => r && r.SettingKey).map(r => [r.SettingKey, r.SettingValue]));
+  const raw = map.TICKET_EXPIRY_DEFAULT_DAYS ?? map.TICKET_VALIDITY_DAYS ?? rows[0]?.SettingValue;
+  const value = raw == null ? 180 : Number(raw);
   if (!Number.isSafeInteger(value) || value < 1 || value > 36500) fail('INVALID_TICKET_VALIDITY', 503);
   return value;
 }

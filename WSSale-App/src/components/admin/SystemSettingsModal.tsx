@@ -72,7 +72,8 @@ export function SystemSettingsModal({
   const [pickupStrictMode, setPickupStrictMode] = useState<boolean>(false);
   const [pickupLeadTimeDays, setPickupLeadTimeDays] = useState<string>('1');
 
-  const [ticketAlertDays, setTicketAlertDays] = useState<string>('7');
+  const [ticketLifeDays, setTicketLifeDays] = useState<string>('180');
+  const [ticketAlertDays, setTicketAlertDays] = useState<string>('30');
   const [shipDatePolicy, setShipDatePolicy] = useState<string>('1');
 
   const [customerRatio, setCustomerRatio] = useState<string>('100');
@@ -182,7 +183,8 @@ export function SystemSettingsModal({
             setPickupStrictMode(String(raw.PICKUP_STRICT_MODE ?? set.PICKUP_STRICT_MODE) === 'true');
             setPickupLeadTimeDays(String(raw.PICKUP_LEAD_TIME_DAYS ?? set.PICKUP_LEAD_TIME_DAYS ?? '1'));
 
-            setTicketAlertDays(String(raw.CONTROL_TICKET_ALERT_DAYS ?? set.CONTROL_TICKET_ALERT_DAYS ?? '7'));
+            setTicketLifeDays(String(raw.TICKET_EXPIRY_DEFAULT_DAYS ?? set.TICKET_EXPIRY_DEFAULT_DAYS ?? '180'));
+            setTicketAlertDays(String(raw.CONTROL_TICKET_ALERT_DAYS ?? set.CONTROL_TICKET_ALERT_DAYS ?? '30'));
             setShipDatePolicy(String(raw.NATIVE_116_SHIPDATE_POLICY ?? set.NATIVE_116_SHIPDATE_POLICY ?? '1'));
 
             setCustomerRatio(String(raw.CUSTOMER_RATIO ?? set.CUSTOMER_RATIO ?? '100'));
@@ -294,9 +296,13 @@ export function SystemSettingsModal({
       if (leadTime < 0) {
         throw new Error('Lead Time การนัดหมายรถต้องไม่ติดลบ');
       }
-      const alertDays = parseStrictInt(ticketAlertDays, 0);
-      if (alertDays < 0) {
-        throw new Error('วันแจ้งเตือนตั๋วคุมหมดอายุต้องไม่ติดลบ');
+      const lifeDays = parseStrictInt(ticketLifeDays, 180);
+      if (lifeDays < 1 || lifeDays > 3650) {
+        throw new Error('อายุมาตรฐานตั๋วปุ๋ยต้องอยู่ระหว่าง 1 ถึง 3,650 วัน');
+      }
+      const alertDays = parseStrictInt(ticketAlertDays, 30);
+      if (alertDays < 0 || alertDays > 365) {
+        throw new Error('วันแจ้งเตือนตั๋วคุมหมดอายุต้องอยู่ระหว่าง 0 ถึง 365 วัน');
       }
       const windowDays = parseStrictInt(settleWindowDays, 3);
       if (windowDays < 0 || windowDays > 60) {
@@ -359,6 +365,7 @@ export function SystemSettingsModal({
         PICKUP_DUE_OPTIONS: pickupDueOptions.trim(),
         PICKUP_STRICT_MODE: pickupStrictMode ? 'true' : 'false',
         PICKUP_LEAD_TIME_DAYS: leadTime,
+        TICKET_EXPIRY_DEFAULT_DAYS: lifeDays,
         CONTROL_TICKET_ALERT_DAYS: alertDays,
         NATIVE_116_SHIPDATE_POLICY: parseStrictInt(shipDatePolicy, 1),
         CUSTOMER_RATIO: cRatio,
@@ -1124,20 +1131,37 @@ export function SystemSettingsModal({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                       <div>
-                        <label className="block font-bold text-gray-700 mb-1">
+                        <label htmlFor="ticket-life-days" className="block font-bold text-gray-700 mb-1">
+                          อายุมาตรฐานตั๋วปุ๋ย (วัน)
+                        </label>
+                        <input
+                          id="ticket-life-days"
+                          type="number"
+                          min="1"
+                          max="3650"
+                          value={ticketLifeDays}
+                          onChange={e => setTicketLifeDays(e.target.value)}
+                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none"
+                        />
+                        <p className="text-[11px] text-gray-500 mt-1">นับจากวันที่ใบสั่งขาย 104 (ปัจจุบัน {ticketLifeDays || '180'} วัน · ปรับเปลี่ยนได้ตลอดเวลา)</p>
+                      </div>
+
+                      <div>
+                        <label htmlFor="ticket-alert-days" className="block font-bold text-gray-700 mb-1">
                           แจ้งเตือนล่วงหน้าก่อนตั๋วคุมหมดอายุ (วัน)
                         </label>
                         <input
+                          id="ticket-alert-days"
                           type="number"
                           min="0"
-                          max="90"
+                          max="365"
                           value={ticketAlertDays}
                           onChange={e => setTicketAlertDays(e.target.value)}
                           className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none"
                         />
-                        <p className="text-[11px] text-gray-500 mt-1">อายุมาตรฐาน 90 วัน · หมดอายุแล้วยังใช้ได้พร้อมแจ้งเตือนและบันทึกเหตุการณ์ผิดกฎ</p>
+                        <p className="text-[11px] text-gray-500 mt-1">อายุมาตรฐาน {ticketLifeDays || '180'} วัน · หมดอายุแล้วยังใช้ได้พร้อมแจ้งเตือนและบันทึกเหตุการณ์ผิดกฎ</p>
                       </div>
 
                       <div>

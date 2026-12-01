@@ -34,6 +34,12 @@ const INCIDENT_TYPES = Object.freeze({
   REBATE_TICKET_DOCUMENT_MISMATCH: { label: 'บรรทัดตั๋ว Rebate ไม่ตรงกับเอกสาร WinSpeed (ยังไม่ตัดตั๋วเป็นที่สุด)', severity: 'HIGH' },
   // Owner, 27 Nov 2026: confirming a trip/bill without specifying a pickup date is warned and recorded as a rule incident.
   CONFIRM_WITHOUT_PICKUP_DATE: { label: 'ยืนยันบิล/เที่ยวรถโดยไม่กำหนดวันนัดรับสินค้า', severity: 'WARN' },
+  // Owner, 1 Dec 2026 (Migration 302): WinSpeed direct 116 remains flexible from 2026-12-01 onward and records rule deviations here.
+  NATIVE_116_BACKDATED_BEFORE_104: { label: 'ตัดตั๋ว 116 ใน WinSpeed วันที่ใบขนก่อนวันที่ใบสั่งขาย 104', severity: 'WARN' },
+  NATIVE_116_FUTURE_DATED: { label: 'ตัดตั๋ว 116 ใน WinSpeed ลงวันที่ล่วงหน้าเกินวันปัจจุบัน', severity: 'WARN' },
+  NATIVE_116_MISSING_OR_INACTIVE_RECORDER: { label: 'ตัดตั๋ว 116 ใน WinSpeed โดยไม่ระบุผู้บันทึกหรือผู้บันทึกไม่ Active', severity: 'WARN' },
+  NATIVE_116_UNMAPPED_OPERATOR: { label: 'ตัดตั๋ว 116 ใน WinSpeed ด้วยผู้ใช้ที่ยังไม่ผูก EMEmp/AppUser', severity: 'WARN' },
+  NATIVE_116_OUTSIDE_ORG_SCOPE: { label: 'ตัดตั๋ว 116 ใน WinSpeed นอกขอบเขตสาขาของบัญชีที่ผูก', severity: 'WARN' },
 });
 
 const INSERT_INCIDENT_SQL = `

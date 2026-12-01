@@ -35,7 +35,7 @@ test('source precedence matches transactional checks, expired stays usable and u
 test('opening ticket derives expiry before source metadata is redacted and shares native/held/available quantities',async()=>{
  const r=await readControlTickets(user,{paginated:'true'}),item=r.data[0];
  assert.equal(item.AvailableQtyTon,2);assert.equal(item.ReservedQtyTon,1);assert.equal(item.NativeRemainingQtyTon,3);
- assert.equal(item.expiryDate,'2025-04-01');assert.equal(item.expirySource,'DEFAULT');assert.equal(item.isBlocked,false);
+ assert.equal(item.expiryDate,'2025-06-30');assert.equal(item.expirySource,'DEFAULT');assert.equal(item.isBlocked,false);
  assert.equal(item.DocuDate,null);assert.equal(item.DeliveryDocuNo,null);
  for(const key of ['ExpiryIssueDate','ControlExpiryDate','TicketExpiryDate','ControlExpiryRows'])assert.equal(key in item,false,key);
 });
