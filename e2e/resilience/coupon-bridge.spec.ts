@@ -21,7 +21,7 @@ for(const [code,message] of [
 test('native application action explains a changed total without offering a write',async({page})=>{
  await page.route('**/api/**',route=>route.fulfill({status:409,json:{code:'NATIVE_116_TOTAL_QUANTITY_MISMATCH_RECHECK_TRANSPORT'}}));
  await page.goto('/tests/coupon-bridge.html');
- await page.getByRole('button',{name:'ขอตัดตั๋ว / บันทึกใบขน (116)'}).click();
+ await page.getByRole('button',{name:'ขอตัดตั๋ว / บันทึกใบขน'}).click();
  await expect(page.getByText('ยอดรวมใบขนไม่ตรงกับจำนวนขนรายบรรทัด กรุณาตรวจและยืนยันช่องจำนวนอีกครั้ง',{exact:true})).toBeVisible();
 });
 test('bridge disabled renders no action and issues no Pool/bridge request',async({page})=>{
@@ -76,7 +76,7 @@ test('a late native bill response cannot restore another Access As session data'
    gross:'0',discount:'0',tax:'0',amount:'0',orderLines:[],deliveries:[],coupons:[],requests:[],cuts:[],permissions:{}}});
  });
  await page.goto('/tests/coupon-bridge.html');
- await page.getByRole('button',{name:'ขอตัดตั๋ว / บันทึกใบขน (116)'}).click();
+ await page.getByRole('button',{name:'ขอตัดตั๋ว / บันทึกใบขน'}).click();
  await expect(page.getByRole('dialog')).toBeVisible();await expect.poll(()=>started).toBeTruthy();
  await page.getByRole('button',{name:'Change session'}).click();release();
  await expect(page.getByRole('dialog')).toHaveCount(0);await expect(page.getByText('PRIVATE-OLD-SESSION',{exact:false})).toHaveCount(0);

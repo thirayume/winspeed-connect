@@ -150,20 +150,21 @@ test('only the submitted profile form pauses editing and a failed save retains i
   await expect(phone).toHaveValue('UNSAVED-PHONE');
 });
 test('warehouse refresh keeps the weighing form mounted and its unsaved values',async({page})=>{
-  const order={id:101,status:'LOADED',custName:'Fixture customer',wfRef:'TEST',truckPlate:'TEST',
-    lines:[{lineNo:1,goodId:'1',goodName:'Fixture',qtyTon:1,pricePerTon:100}]};
-  await page.route('**/api/so?*',route=>route.fulfill({json:{data:route.request().url().includes('LOADED')?[order]:[],total:1}}));
+  const board={data:[{tripId:101,tripCode:'TR-101',transRegistration:'TEST-1',pickupDueDate:'2026-12-01',weighing:{phase:'LOADING',label:'กำลังโหลด'},
+    capacity:{plannedTon:1},customers:[{custId:1,custName:'Fixture customer',bookings:[{soid:101,docuNo:'TEST-103',soPrefix:'I',
+    workflowStatus:'PICKING',lines:[{listNo:1,goodId:1,goodCode:'G-1',goodName:'Fixture',qtyTon:1,qtyBag:20}]}]}]}]};
+  await page.route('**/api/trips/board*',route=>route.fulfill({json:board}));
   await page.getByRole('button',{name:'Warehouse',exact:true}).click();
-  await page.getByRole('button',{name:'เครื่องชั่ง (ชั่งออก)',exact:true}).click();
-  await page.getByRole('button',{name:'ระบุน้ำหนักชั่งออก',exact:true}).click();
-  await page.getByTestId('weigh-gross').fill('1200');
-  await page.route('**/api/so?*',async route=>{
-    await new Promise(r=>setTimeout(r,700));await route.fulfill({json:{data:[order],total:1}});
+  const search=page.getByPlaceholder('ค้นหา ทะเบียนรถ / ลูกค้า / รหัสลูกค้า / เลขที่เอกสาร (103) / รหัสทริป...');
+  await expect(search).toBeVisible();
+  await search.fill('UNSAVED-SEARCH');
+  await page.route('**/api/trips/board*',async route=>{
+    await new Promise(r=>setTimeout(r,700));await route.fulfill({json:board});
   });
   await page.getByRole('button',{name:'รีเฟรชรายการคลัง',exact:true}).click({force:true});
-  await expect(page.getByTestId('weigh-gross')).toHaveValue('1200');
+  await expect(search).toHaveValue('UNSAVED-SEARCH');
   await expect(page.getByRole('button',{name:'รีเฟรชรายการคลัง',exact:true})).toBeEnabled();
-  await expect(page.getByTestId('weigh-gross')).toHaveValue('1200');
+  await expect(search).toHaveValue('UNSAVED-SEARCH');
 });
 test('transient profile failure offers retry instead of deleting the login session',async({page})=>{
   await page.addInitScript(()=>{

@@ -266,19 +266,19 @@ test("App Settings switches tabs, retires acceptance, preserves menu controls, a
 }) => {
   await page.getByRole("button", { name: "settings", exact: true }).click();
   const tabs = page.getByRole("tablist", { name: "หัวข้อการตั้งค่า" });
-  await expect(tabs.getByRole("tab", { name: "กำหนดรับสินค้า" })).toHaveAttribute("aria-selected", "true");
+  await expect(tabs.getByRole("tab", { name: "ขาย · ราคา · เครดิต" })).toHaveAttribute("aria-selected", "true");
   await expect(tabs.getByRole("tab", { name: "ผลตรวจรับงาน" })).toHaveCount(0);
-  await tabs.getByRole("tab", { name: "เปิด/ปิดเมนูและรายงาน" }).click();
+  await tabs.getByRole("tab", { name: "ระบบ · ฐานข้อมูล · ประวัติ" }).click();
+  await page.getByRole("button", { name: "เปิด/ปิดเมนูและรายงาน", exact: true }).click();
   const quotation = page.getByLabel("เปิดเมนู เสนอราคา", { exact: true });
   await expect(quotation).toBeChecked();
   await quotation.uncheck();
   const saved = page.waitForRequest((r) => r.method() === "PUT" && r.url().endsWith("/menu-switches"));
   await page.getByRole("button", { name: "บันทึกการเปิด/ปิดเมนู", exact: true }).click();
   expect((await saved).postDataJSON()).toEqual({ disabled: ["quotation"] });
-  await tabs.getByRole("tab", { name: "ประวัติ Version" }).click();
-  await expect(tabs.getByRole("tab", { name: "ประวัติ Version" })).toHaveAttribute("aria-selected", "true");
-  await tabs.getByRole("tab", { name: "กำหนดรับสินค้า" }).click();
-  await expect(tabs.getByRole("tab", { name: "กำหนดรับสินค้า" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("button", { name: "ประวัติ Version นโยบาย", exact: true }).click();
+  await tabs.getByRole("tab", { name: "ขาย · ราคา · เครดิต" }).click();
+  await expect(tabs.getByRole("tab", { name: "ขาย · ราคา · เครดิต" })).toHaveAttribute("aria-selected", "true");
   await page.screenshot({
     path: "test-results/admin-management/settings-desktop.png",
   });

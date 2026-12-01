@@ -11,7 +11,7 @@ test('native recovery waits for connection closure, reviews both balances and cl
  await page.goto('/tests/coupon-bridge.html');
  const panel=page.getByRole('region',{name:'กู้รายการ WinSpeed ค้าง'});
  await panel.getByRole('button',{name:'ตรวจรายการค้าง WinSpeed'}).click();
- await expect(panel.getByText('DocuDate: 27/11/2569 พ.ศ.')).toBeVisible();
+ await expect(panel.getByText('27/11/2569',{exact:true})).toBeVisible();
  await panel.getByRole('button',{name:'ตรวจภาพล่าสุดก่อนกู้'}).click();
  await expect(panel.getByText('QA-C · ยอดปัจจุบัน 0.95 → คืนเป็น 0.90 ตัน')).toBeVisible();
  await expect(panel.getByText('QA-D · ยอดปัจจุบัน 1.10 → คืนเป็น 1.00 ตัน')).toBeVisible();
