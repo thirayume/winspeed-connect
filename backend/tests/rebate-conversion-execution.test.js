@@ -116,8 +116,8 @@ test('chosen ticket expiry is honoured and invalid expiry does not reserve any b
   assert.equal(state.runs, 1); assert.equal(state.balance, 500);
 });
 
-test('default validity is 90 days, configured value is honoured, invalid settings fail closed', async () => {
-  assert.equal(await readTicketValidityDays(async () => ({ recordset: [] })), 90);
+test('default validity is 180 days, configured value is honoured, invalid settings fail closed', async () => {
+  assert.equal(await readTicketValidityDays(async () => ({ recordset: [] })), 180);
   assert.equal(await readTicketValidityDays(async () => ({ recordset: [{ SettingValue: '120' }] })), 120);
   for (const value of ['0', 'bad', '2.5']) {
     await assert.rejects(readTicketValidityDays(async () => ({ recordset: [{ SettingValue: value }] })), { code: 'INVALID_TICKET_VALIDITY' });

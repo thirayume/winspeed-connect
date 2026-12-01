@@ -333,7 +333,7 @@ test('assertAgingNotBlocked throws AGING_BLOCKED when overdue > 60 days', async 
 
 // ─── Ticket Issuance Tests ──────────────────────────────────────────────────
 
-test('issueTicketFromConversion creates ticket with 90-day validity', async () => {
+test('issueTicketFromConversion creates ticket with 180-day validity', async () => {
   const db = createInMemoryTicketDb();
   const actorUser = { id: 901, role: 'ACCOUNTING' };
 
@@ -355,7 +355,7 @@ test('issueTicketFromConversion creates ticket with 90-day validity', async () =
   assert.equal(ticket.issuedTonnage, 2);
   assert.equal(ticket.remainingTonnage, 2);
   assert.equal(ticket.issuedDate, '2026-11-01');
-  assert.equal(ticket.expiryDate, '2027-01-30'); // 90 days
+  assert.equal(ticket.expiryDate, '2027-04-30'); // 180 days
   assert.equal(ticket.oct31ReferencePrice, 18000);
   assert.equal(ticket.convertedRebateAmount, 36000);
   assert.equal(db.state.audits.length, 1);
@@ -693,7 +693,7 @@ test('Full lifecycle: issue → redeem partially → expire → extend → redee
   const exec = { id: 999, role: 'C_LEVEL' };
   const sales = { id: 101, role: 'COUNTER_SALES' };
 
-  // 1) Issue a ticket: 5 tons, valid from 2026-11-01 to 2027-01-30
+  // 1) Issue a ticket: 5 tons, valid from 2026-11-01 to 2027-04-30 (180 days)
   const ticket = await issueTicketFromConversion(db.query, {
     custId: 1500,
     goodId: 1094,
@@ -721,16 +721,16 @@ test('Full lifecycle: issue → redeem partially → expire → extend → redee
   assert.equal(r1.allocations[0].remainingAfter, 3);
   assert.equal(r1.allocations[0].resultingStatus, TICKET_STATUS.PARTIALLY_USED);
 
-  // 3) Expire (ticket still valid until 2027-01-30)
-  const expire1 = await expireOverdueTickets(db.query, '2027-01-15');
+  // 3) Expire (ticket still valid until 2027-04-30)
+  const expire1 = await expireOverdueTickets(db.query, '2027-04-15');
   assert.equal(expire1.expiredCount, 0);
 
-  // 4) Time passes: ticket expires on 2027-01-31
-  const expire2 = await expireOverdueTickets(db.query, '2027-01-31');
+  // 4) Time passes: ticket expires on 2027-05-01
+  const expire2 = await expireOverdueTickets(db.query, '2027-05-01');
   assert.equal(expire2.expiredCount, 1);
   assert.equal(db.state.tickets[0].Status, 'EXPIRED');
 
-  // 5) Executive extends by 30 days (new expiry: 2027-03-01)
+  // 5) Executive extends by 30 days (new expiry: 2027-05-30)
   const extended = await extendExpiredTicket(db.query, {
     ticketId: ticket.id,
     additionalDays: 30,
@@ -738,7 +738,7 @@ test('Full lifecycle: issue → redeem partially → expire → extend → redee
     actorUser: exec,
   });
   assert.equal(extended.status, TICKET_STATUS.EXTENDED_ACTIVE);
-  assert.equal(extended.extendedExpiryDate, '2027-03-01'); // 2027-01-30 + 30 days
+  assert.equal(extended.extendedExpiryDate, '2027-05-30'); // 2027-04-30 + 30 days
 
   // 6) Redeem remaining 3 tons
   const r2 = await redeemTickets(db.query, {
@@ -747,7 +747,7 @@ test('Full lifecycle: issue → redeem partially → expire → extend → redee
     soId: 9002,
     docNo: 'SO-002',
     actorUser: sales,
-    asOfDate: '2027-02-15',
+    asOfDate: '2027-05-15',
   });
   assert.equal(r2.totalRedeemed, 3);
   assert.equal(r2.allocations[0].remainingAfter, 0);

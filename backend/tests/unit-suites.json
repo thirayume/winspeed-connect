@@ -1,6 +1,7 @@
 {
   "test": [
     "tests/cors-preflight.test.js",
+    "tests/native-116-flexible-and-ticket-expiry.test.js",
     "tests/company-service.test.js",
     "tests/credit-service.test.js",
     "tests/customer-access-primary.test.js",
@@ -271,6 +272,7 @@
   "test:unit": [
     "tests/cors-preflight.test.js",
     "tests/policy-contract.test.js",
+    "tests/native-116-flexible-and-ticket-expiry.test.js",
     "tests/db-target-policy.test.js",
     "tests/rebate.test.js",
     "tests/weight-reconciliation.test.js",

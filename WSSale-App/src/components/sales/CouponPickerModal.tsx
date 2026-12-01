@@ -259,7 +259,7 @@ export const CouponPickerModal: React.FC<CouponPickerModalProps> = ({
                 const expiryDate = c.useExpiryDate ?? c.controlExpiryDate ?? c.expiryDate ?? null;
                 const expired = c.useExpired ?? (c.controlExpiryExpired || c.isExpired);
                 const expirySourceLabel = (c.useExpirySource ?? (c.controlExpiryDate ? 'CONTROL_TICKET' : 'DEFAULT')) === 'CONTROL_TICKET'
-                  ? 'กำหนดบนตั๋วคุม' : (c.useExpirySource === 'MANUAL' ? 'กำหนดบนตั๋ว' : `อายุมาตรฐาน ${c.ticketLifeDays ?? 90} วัน`);
+                  ? 'กำหนดบนตั๋วคุม' : (c.useExpirySource === 'MANUAL' ? 'กำหนดบนตั๋ว' : `อายุมาตรฐาน ${c.ticketLifeDays ?? 180} วัน`);
 
                 return (
                   <div
