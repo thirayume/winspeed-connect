@@ -24,7 +24,7 @@ import {
 const SHEET_HIDDEN_KEYS = new Set(['SectionLabel', 'ItemNo', 'GoodCode']);
 const SHEET_HIDDEN_LABELS = new Set(['หมวดสินค้า', 'ลำดับ', 'รหัสสินค้า']);
 const GLOBAL_HIDDEN_CODE_KEYS = new Set([
-  'CustCode', 'CustId', 'EmpCode', 'GoodCode', 'GoodId',
+  'ItemCode', 'CustCode', 'CustId', 'EmpCode', 'GoodCode', 'GoodId',
   'VendorId', 'BankCode', 'StatusCode', 'BranchPositionCode',
   'ReasonCode', 'GLID', 'AccountCode',
 ]);
@@ -520,7 +520,7 @@ export function LegacyReportPdfModal({
                       {/* Report Title */}
                       <div className="mt-3 pt-2 text-center">
                         <h2 className="text-xl font-bold text-black tracking-wide">
-                          {sheetLayout?.title || (isProfitReport && data.meta?.reportOptionLabel ? `${data.title} - ${data.meta.reportOptionLabel}` : data.title)}
+                          {sheetLayout?.title || (isProfitReport && data.meta?.reportOptionLabel ? `${data.title} - ${data.meta.reportOptionLabel.replace(/รหัส/g, '').trim()}` : data.title)}
                         </h2>
                         {isSheetReport && sheetLayout?.periodSubtitle && (
                           <p className="text-xs font-semibold text-gray-800 mt-1">{sheetLayout.periodSubtitle}</p>
@@ -690,8 +690,7 @@ export function LegacyReportPdfModal({
                               <Fragment key={globalRowIdx}>
                                 {showProfitGroupHeader && profitGroupInfo && (
                                   <tr className="bg-slate-200 font-bold text-gray-900">
-                                    <td className="border border-gray-300 font-mono">{profitGroupInfo.code || '—'}</td>
-                                    <td colSpan={printColumns.length - 1} className="border border-gray-300">
+                                    <td colSpan={printColumns.length} className="border border-gray-300">
                                       {profitGroupInfo.name}
                                     </td>
                                   </tr>
@@ -753,7 +752,7 @@ export function LegacyReportPdfModal({
                                 <tr className="bg-gray-200/80 font-bold text-gray-900 border-b-2 border-gray-400">
                                   {printColumns.map((c, idx) => {
                                     if (idx === 0) return <td key={c.key} className="border border-gray-300">รวม {profitGroupInfo.itemCount ?? ''} รายการ</td>;
-                                    if (idx === 1 || idx === 2) return <td key={c.key} className="border border-gray-300" />;
+                                    if (idx === 1) return <td key={c.key} className="border border-gray-300" />;
                                     return (
                                       <td key={c.key} className={`border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap ${c.accent ? 'bg-[#FFF2A6]' : ''}`}>
                                         {formatReportCell(profitGroupInfo.totals?.[c.key] ?? 0, c)}
@@ -779,12 +778,12 @@ export function LegacyReportPdfModal({
                             {isProfitReport && data.meta?.grandTotal ? (
                               <tr className="bg-amber-100 font-bold border-t-2 border-gray-500 text-gray-950">
                                 {printColumns.map((c, idx) => {
-                                  if (idx === 0) return <td key={c.key} className="border border-gray-300">รวมทั้งสิ้น</td>;
-                                  if (idx === 1) {
+                                  if (idx === 0) {
                                     const gt = data.meta!.grandTotal!;
-                                    return <td key={c.key} className="border border-gray-300">{isProfitFlat ? `${gt.itemCount} รายการ` : `${gt.groupCount} กลุ่ม (${gt.itemCount} รายการ)`}</td>;
+                                    const gtLabel = isProfitFlat ? `${gt.itemCount} รายการ` : `${gt.groupCount} กลุ่ม · ${gt.itemCount} รายการ`;
+                                    return <td key={c.key} className="border border-gray-300">รวมทั้งสิ้น ({gtLabel})</td>;
                                   }
-                                  if (idx === 2) return <td key={c.key} className="border border-gray-300" />;
+                                  if (idx === 1) return <td key={c.key} className="border border-gray-300" />;
                                   return (
                                     <td key={c.key} className={`border border-gray-300 text-right font-mono font-bold whitespace-nowrap ${c.accent ? 'bg-[#FFE675]' : 'text-blue-950'}`}>
                                       {formatReportCell(data.meta!.grandTotal!.totals?.[c.key] ?? 0, c)}
