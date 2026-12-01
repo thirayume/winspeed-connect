@@ -833,8 +833,20 @@ export function ReportsPage() {
       out.sales = resolvedSalespersonName;
       out.empCode = resolvedSalespersonName;
     }
+    const mapFilterVal = (key: string, list: Array<{ value: string; label: string }>) => {
+      const raw = String(data?.meta?.filters?.[key] || '').trim();
+      if (!raw) return;
+      const found = list.find(o => o.value === raw || o.label === raw)?.label?.trim();
+      if (found) out[key] = found;
+    };
+    mapFilterVal('custFrom', filterCustomers);
+    mapFilterVal('custTo', filterCustomers);
+    mapFilterVal('goodFrom', filterGoods);
+    mapFilterVal('goodTo', filterGoods);
+    mapFilterVal('empFrom', filterSalespeople);
+    mapFilterVal('empTo', filterSalespeople);
     return out;
-  }, [data, invoiceFilters.custCode, invoiceFilters.goodCode, unbilled103Filters.custCode, financeFilters.custCode, custCode, filterCustomers, filterGoods, resolvedSalespersonName]);
+  }, [data, invoiceFilters.custCode, invoiceFilters.goodCode, unbilled103Filters.custCode, financeFilters.custCode, custCode, filterCustomers, filterGoods, filterSalespeople, resolvedSalespersonName]);
 
   const hideSalesColumn = Boolean(resolvedSalespersonName)
     && active !== 'sales-target-comparison'
@@ -1264,7 +1276,6 @@ export function ReportsPage() {
               <div className="px-5 py-4 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-r from-gray-50 to-white sm:rounded-t-2xl">
                 <div>
                   <h2 className="text-base font-bold text-gray-800">{data.title}</h2>
-                  <span className="text-xs text-gray-400">รหัสรายงาน: <code className="font-mono">{data.type}</code></span>
                 </div>
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   {resolvedSalespersonName && (
