@@ -10,7 +10,7 @@ test('the Rebate reset tab follows the Rebate Pool switch', async ({ page }) => 
   });
   await page.goto('/tests/app-settings-tabs.html');
   const tab = page.getByRole('tab', { name: 'เริ่มยอด Rebate ใหม่' });
-  await expect(page.getByRole('tab', { name: 'กำหนดรับสินค้า' })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'ขาย · ราคา · เครดิต' })).toBeVisible();
   await expect(tab).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Pool on', exact: true }).click();
@@ -21,5 +21,5 @@ test('the Rebate reset tab follows the Rebate Pool switch', async ({ page }) => 
   // Switching the pool off while on the tab falls back to the first tab instead of an empty page.
   await page.getByRole('button', { name: 'Pool off', exact: true }).click();
   await expect(tab).toHaveCount(0);
-  await expect(page.getByRole('tab', { name: 'กำหนดรับสินค้า' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: 'ขาย · ราคา · เครดิต' })).toHaveAttribute('aria-selected', 'true');
 });

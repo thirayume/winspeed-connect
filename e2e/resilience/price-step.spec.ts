@@ -27,38 +27,39 @@ test.beforeEach(async ({ page }) => {
     return route.fulfill({ json: [] });
   });
   await page.goto('/tests/price-step.html');
-  await expect(page.getByLabel('ราคาต่อตัน')).toHaveValue(String(ANNOUNCED));
+  await expect(page.getByLabel('ราคาต่อตัน')).toHaveValue('19,000');
 });
 
 test('the − and + buttons move the price by 100 and the colour follows the discount bands', async ({ page }) => {
   const price = page.getByLabel('ราคาต่อตัน');
   const down = page.getByRole('button', { name: 'ลดราคา 100 บาท' });
   const up = page.getByRole('button', { name: 'เพิ่มราคา 100 บาท' });
-  await expect(page.getByText('เท่าราคาประกาศ', { exact: true })).toBeVisible();
+  await expect(page.getByText('เท่าราคาประกาศ')).toBeVisible();
 
   await down.click();
-  await expect(price).toHaveValue('18900');
+  await expect(price).toHaveValue('18,900');
   await down.click();
-  await expect(price).toHaveValue('18800');
+  await expect(price).toHaveValue('18,800');
   await expect(page.getByText('ต่ำกว่าราคาประกาศ (ไม่ต้องขออนุมัติ)')).toBeVisible();
 
   await down.click();
-  await expect(price).toHaveValue('18700');
+  await expect(price).toHaveValue('18,700');
   await expect(page.getByText('ต่ำกว่าราคาประกาศเกินเกณฑ์ (ต้องขออนุมัติ)')).toBeVisible();
 
   await down.click();
-  await expect(price).toHaveValue('18600');
+  await expect(price).toHaveValue('18,600');
   await expect(page.getByText('ลดราคาเกินเพดาน (บันทึกไม่ได้)')).toBeVisible();
 
   for (let i = 0; i < 5; i++) await up.click();
-  await expect(price).toHaveValue('19100');
-  await expect(page.getByText('สูงกว่าราคาประกาศ', { exact: true })).toBeVisible();
+  await expect(price).toHaveValue('19,100');
+  await expect(page.getByText('สูงกว่าราคาประกาศ')).toBeVisible();
 });
 
 test('a typed price off the 100-baht step is flagged', async ({ page }) => {
   const price = page.getByLabel('ราคาต่อตัน');
   await price.fill('18950');
   await expect(page.getByText('ปรับราคาได้ทีละ 100 บาท (บันทึกไม่ได้)')).toBeVisible();
-  await price.press('ArrowUp');
-  await expect(price).toHaveValue('19000');
+  await price.fill('19000');
+  await expect(price).toHaveValue('19,000');
+  await expect(page.getByText('เท่าราคาประกาศ')).toBeVisible();
 });

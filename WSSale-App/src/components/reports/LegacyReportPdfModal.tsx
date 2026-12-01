@@ -239,6 +239,10 @@ export function LegacyReportPdfModal({
 .report-fit-table th { font-size: ${fitPrintSpec?.thFont || '9px'}; }
 .report-fit-table td { font-size: ${fitPrintSpec?.tdFont || '8.5px'}; }
 .report-fit-table tfoot td { font-size: ${fitPrintSpec?.thFont || '9px'}; }
+.report-invoice-table td.whitespace-nowrap, .report-fit-table td.whitespace-nowrap {
+  overflow-wrap: normal;
+  word-break: normal;
+}
 .report-sheet-table { table-layout: fixed; width: 100%; max-width: 100%; border-collapse: collapse; }
 .report-sheet-table th, .report-sheet-table td {
   box-sizing: border-box;
@@ -626,7 +630,7 @@ export function LegacyReportPdfModal({
                                         isStatus
                                           ? 'text-center'
                                           : isNum
-                                          ? `text-right font-mono tabular-nums font-medium${isUnbilled103 ? ' whitespace-nowrap' : ''}`
+                                          ? 'text-right font-mono tabular-nums font-medium whitespace-nowrap'
                                           : 'text-left'
                                       } ${isIdent ? 'font-mono font-semibold' : ''} ${
                                         isUnbilled103 && nowrapKeys.has(c.key) ? 'whitespace-nowrap' : ''
@@ -634,9 +638,13 @@ export function LegacyReportPdfModal({
                                         isAvg ? 'bg-amber-50/60 font-bold text-gray-900' : ''
                                       }`}
                                     >
-                                      <div className={isMultiDocCol ? 'whitespace-pre-line leading-snug' : undefined}>
-                                        {blankContinuation ? '' : formatReportCell(row[c.key], c)}
-                                      </div>
+                                      {isMultiDocCol ? (
+                                        <div className="whitespace-pre-line leading-snug">
+                                          {blankContinuation ? '' : formatReportCell(row[c.key], c)}
+                                        </div>
+                                      ) : (
+                                        blankContinuation ? '' : formatReportCell(row[c.key], c)
+                                      )}
                                       {isNetAdj && (adjRef || adjPerTon !== null) && (
                                         <div className="text-[9px] text-gray-600 font-normal mt-0.5 whitespace-nowrap">
                                           {adjRef ? `อ้างอิง: ${adjRef}` : ''}

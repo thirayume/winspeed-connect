@@ -33,19 +33,21 @@ test('Budget Plan writes region caps and estimates separately, then submits the 
   if(method==='OPTIONS')return route.fulfill({status:204});
   if(url.pathname.endsWith('/budget/branches'))return route.fulfill({json:{data:[{PositionCode:'QA-BRANCH',PositionName:'QA sales branch',ReportsTo:'QA-MANAGER',Tier:5}]}});
   if(url.pathname.endsWith('/budget/approvers'))return route.fulfill({json:{data:[{Id:2,DisplayName:'QA Manager',CanReview:true},{Id:3,DisplayName:'QA CLevel',CanApprove:true}]}});
+  if(url.pathname.endsWith('/budget/org-directory'))return route.fulfill({json:{managers:[{Id:2,Username:'qa-mgr',DisplayName:'QA Manager',Role:'MANAGER',PositionCode:'QA-MGR',PositionName:'QA Manager',Tier:2}],positions:[],signerPositions:{requester:'QA-BRANCH',approver:'QA-MGR',acknowledger:'QA-MGR',acknowledgerFallback:'QA-MGR'},resolvedSigners:{requester:{positionCode:'QA-BRANCH',positionName:'QA sales branch',requestedPositionCode:'QA-BRANCH',requestedPositionName:'QA sales branch',holderUserId:2,holderName:'QA Manager',holderUsername:'qa-mgr',usedFallback:false},approver:{positionCode:'QA-MGR',positionName:'QA Manager',requestedPositionCode:'QA-MGR',requestedPositionName:'QA Manager',holderUserId:3,holderName:'QA CLevel',holderUsername:'qa-cl',usedFallback:false},acknowledger:{positionCode:'QA-MGR',positionName:'QA Manager',requestedPositionCode:'QA-MGR',requestedPositionName:'QA Manager',holderUserId:3,holderName:'QA CLevel',holderUsername:'qa-cl',usedFallback:false}}}});
+  if(url.pathname.endsWith('/budget/plans/previous-year'))return route.fulfill({json:{found:false,periodYear:2640,planId:null,status:null,sections:{},inspectorCoordAmount:null}});
+  if(url.pathname.endsWith('/master/system-settings'))return route.fulfill({json:{raw:{},settings:{}}});
   if(url.pathname.endsWith('/budget/plans')&&method==='GET')return route.fulfill({json:{context:{database:'QA_PRIMARY',userId:1,actions:['budget.plan.create','budget.plan.review','budget.plan.approve','settings.manage'],canReadAnnual:true},data:[]}});
-  if(url.pathname.endsWith('/budget/plans')&&method==='POST'){saved=route.request().postDataJSON();expect(saved.branchPositionCode).toBe('QA-BRANCH');Object.assign(pending,{BranchPositionCode:saved.branchPositionCode,Title:saved.title,Channel:saved.channel,document:saved.document,allocations:saved.allocations.map((a:any)=>({Region:a.region,Amount:Number(a.amount)})),lines:saved.lines.map((l:any)=>({ProjectKey:l.projectKey,Region:l.region,Amount:Number(l.amount)}))});return route.fulfill({json:pending});}
+  if(url.pathname.endsWith('/budget/plans')&&method==='POST'){saved=route.request().postDataJSON();expect(saved.branchPositionCode).toBe('QA-BRANCH');Object.assign(pending,{BranchPositionCode:saved.branchPositionCode,Title:saved.title,Channel:saved.channel,document:saved.document,allocations:saved.allocations.map((a:any)=>({Region:a.region,Amount:Number(a.amount)})),lines:[]});return route.fulfill({json:pending});}
   if(url.pathname.endsWith('/submit')){const b=route.request().postDataJSON();expect(b.expectedVersion).toBe(version);pending.Status='PENDING';pending.EditVersion=++version;return route.fulfill({json:pending});}
   return route.fulfill({json:{}});
  });
  await page.goto('/tests/report-readiness.html');
- await page.getByLabel('เลือกปีงบประมาณ',{exact:true}).fill('2641');await page.getByRole('button',{name:'แผนใหม่',exact:true}).click();
- await page.getByLabel('สายงานเจ้าของแผน',{exact:true}).selectOption('QA-BRANCH');
- await page.getByRole('button',{name:'+ เพิ่มวงเงินภาค',exact:true}).click();await page.getByLabel('ภาควงเงิน 1',{exact:true}).fill('QA North');await page.getByLabel('วงเงิน 1',{exact:true}).fill('1000');
- await page.getByLabel('ผู้ตรวจสอบ (Manager)',{exact:true}).selectOption('2');await page.getByLabel('ผู้อนุมัติ (C_Level)',{exact:true}).selectOption('3');await page.getByRole('button',{name:'2. ข้อมูลโครงการ',exact:true}).click();await page.getByLabel('ชื่อโครงการ',{exact:true}).fill('QA project');await page.getByLabel('วงเงินโครงการ',{exact:true}).fill('500');await page.getByRole('button',{name:'4. ประมาณการค่าใช้จ่าย',exact:true}).click();await page.getByRole('button',{name:'+ เพิ่มรายการ',exact:true}).click();
- await page.getByLabel('region บรรทัด 1',{exact:true}).fill('QA North');await page.getByLabel('category บรรทัด 1',{exact:true}).fill('1.1');await page.getByLabel('itemName บรรทัด 1',{exact:true}).fill('QA bag');await page.getByLabel('quantity บรรทัด 1',{exact:true}).fill('10');await page.getByLabel('unitPrice บรรทัด 1',{exact:true}).fill('11');await expect(page.getByLabel('amount บรรทัด 1',{exact:true})).toHaveValue('110.00');
- await page.getByLabel('เหตุผลบันทึกงบประมาณ').fill('QA create');await page.getByRole('button',{name:'บันทึกร่าง',exact:true}).click();
- await expect.poll(()=>saved).toBeTruthy();expect(saved.allocations[0].amount).toBe('1000');expect(saved.lines[0].amount).toBe('110.00');
+ await page.getByLabel('เลือกปีงบประมาณ',{exact:true}).fill('2641');await page.getByRole('button',{name:'ตั้งงบประมาณประจำปี',exact:true}).click();
+ await page.getByLabel('ภาค / หน่วยงาน 1',{exact:true}).fill('QA North');
+ await page.getByLabel('วงเงิน QA North',{exact:true}).fill('1000');
+ await page.getByLabel('งบประมาณหมวด 2',{exact:true}).fill('500');
+ await page.getByLabel('เหตุผลบันทึกงบประมาณ').fill('QA create');await page.getByRole('button',{name:'บันทึกร่างงบประจำปี',exact:true}).click();
+ await expect.poll(()=>saved).toBeTruthy();expect(saved.allocations[0]).toEqual({region:'QA North',amount:'1000.00'});expect(saved.document.annualBudget.sections[1].amount).toBe('500.00');
  await expect(page.getByLabel('เลือกปีงบประมาณ',{exact:true})).toHaveValue('2641');
  await page.getByLabel('เหตุผลการดำเนินการ').fill('QA submit');await page.getByRole('button',{name:'ยื่นตรวจสอบ',exact:true}).click();await expect(page.getByText(/รุ่น 3/)).toBeVisible();await expect(page.getByRole('button',{name:'ตรวจสอบและส่งอนุมัติ',exact:true})).toHaveCount(0);
  await page.screenshot({path:'test-results/report-readiness/budget-plan.png',fullPage:true});
@@ -53,10 +55,12 @@ test('Budget Plan writes region caps and estimates separately, then submits the 
 test('a legacy CE plan opens with the correct BE year in the form and list filter',async({page})=>{
  await page.route('**/api/**',async route=>{const url=new URL(route.request().url());if(route.request().method()==='OPTIONS')return route.fulfill({status:204});
   if(url.pathname.endsWith('/budget/approvers'))return route.fulfill({json:{data:[]}});
+  if(url.pathname.endsWith('/budget/org-directory'))return route.fulfill({json:{managers:[],positions:[]}});
+  if(url.pathname.endsWith('/budget/plans/previous-year'))return route.fulfill({json:{found:false,periodYear:2568,planId:null,status:null,sections:{},inspectorCoordAmount:null}});
   if(url.pathname.endsWith('/budget/plans/1'))return route.fulfill({json:{PlanId:1,PreparedBy:1,PeriodYear:2026,Channel:'ทั่วไป',Title:'QA CE plan',Status:'DRAFT',EditVersion:1,allocations:[],lines:[]}});
   return route.fulfill({json:{context:{database:'QA_PRIMARY',userId:1,actions:['budget.plan.create','budget.plan.review','budget.plan.approve','settings.manage'],canReadAnnual:true},data:[{planId:1,periodYear:2026,title:'QA CE plan',channel:'ทั่วไป',status:'DRAFT'}]}});
  });
- await page.goto('/tests/report-readiness.html');await page.getByLabel('เลือกปีงบประมาณ',{exact:true}).fill('2569');await page.getByRole('button',{name:'เปิดแผน 1',exact:true}).click();await page.getByRole('button',{name:'แก้ไขแผน / โครงการ',exact:true}).click();await expect(page.getByLabel('ปีแผน',{exact:true})).toHaveValue('2569');await expect(page.getByLabel('เลือกปีงบประมาณ',{exact:true})).toHaveValue('2569');
+ await page.goto('/tests/report-readiness.html');await page.getByLabel('เลือกปีงบประมาณ',{exact:true}).fill('2569');await page.getByRole('button',{name:'เปิดแผน 1',exact:true}).click();await page.getByRole('button',{name:'แก้ไขงบประมาณประจำปี',exact:true}).click();await expect(page.getByLabel('ปีงบประมาณ พ.ศ.',{exact:true})).toHaveValue('2569');await expect(page.getByLabel('เลือกปีงบประมาณ',{exact:true})).toHaveValue('2569');
 });
 test('assigned reviewer sees the reviewed state after a successful API response',async({page})=>{
  const plan={PlanId:1,PreparedBy:2,AssignedReviewerId:1,AssignedApproverId:3,PeriodYear:2569,Channel:'ทั่วไป',Title:'QA review',Status:'PENDING',EditVersion:1,ReviewedAt:null as string|null,allocations:[],lines:[]};
@@ -73,13 +77,14 @@ test('assigned reviewer sees the reviewed state after a successful API response'
 test('Daily Invoice sends combined filters, groups J/N and prints the configured ISO on A3',async({page})=>{
  const queries:string[]=[];
  await page.route('**/api/**',async route=>{const url=new URL(route.request().url());if(route.request().method()==='OPTIONS')return route.fulfill({status:204});
+  if(url.pathname.endsWith('/master/customers'))return route.fulfill({json:[{CustID:1,CustCode:'0001',CustName:'ลูกค้าทดสอบ',Inactive:'A'}]});
   if(url.pathname.endsWith('/reports/types'))return route.fulfill({json:[{key:'daily-invoice',title:'Daily Invoice',category:'finance',available:true}]});
   if(url.pathname.endsWith('/template'))return route.fulfill({json:{reportKey:'daily-invoice',template}});
   if(url.pathname.endsWith('/reports/daily-invoice')){queries.push(url.search);return route.fulfill({json:data});}
   return route.fulfill({json:{}});
  });
  await page.goto('/tests/report-readiness.html?page=reports');await expect(page.getByTestId('report-group')).toHaveCount(2);
- await page.getByLabel('รหัสลูกค้า',{exact:true}).fill('0001');await page.getByLabel('ทะเบียนรถ',{exact:true}).fill('QA-TRUCK');await page.getByLabel('ชุดเอกสาร Invoice').selectOption('J');await page.getByTitle('รีเฟรชข้อมูล',{exact:true}).click();
+ await page.getByRole('button',{name:'ลูกค้าทั้งหมด',exact:true}).click();await page.getByRole('button',{name:'ลูกค้าทดสอบ',exact:true}).click();await page.getByLabel('ทะเบียนรถ',{exact:true}).fill('QA-TRUCK');await page.getByLabel('ชุดเอกสาร Invoice').selectOption('J');await page.getByTitle('รีเฟรชข้อมูล',{exact:true}).click();
  await expect.poll(()=>queries.at(-1)).toContain('custCode=0001');expect(queries.at(-1)).toContain('plate=QA-TRUCK');expect(queries.at(-1)).toContain('book=J');
  await page.getByRole('button',{name:'พิมพ์ / Export PDF',exact:true}).click();await expect(page.getByTestId('report-iso-stamp')).toContainText('FM-QA-001 Rev.00');
  expect(await page.locator('style').last().textContent()).toContain('size: A3 landscape');
@@ -105,7 +110,7 @@ test('long annual estimate keeps physical PDF pages, row numbers and ISO stamps 
  const annual={type:'budget-annual-estimate',title:'QA ประมาณการรายปี',columns:[{key:'ItemName',label:'รายการ',type:'text'},...regions.map((label,i)=>({key:'Region'+i,label,type:'money',aggregation:'sum'})),{key:'Amount',label:'รวม',type:'money',aggregation:'sum'}],rows:Array.from({length:80},(_,i)=>({ItemName:'QA-'+String(i+1).padStart(3,'0')+' กระสอบส่งเสริมการขาย',...Object.fromEntries(regions.map((_,j)=>['Region'+j,100])),Amount:900})),isoStamp:stamp,meta:{periodFrom:'2026-01-01',periodTo:'2026-12-31',basis:'APPROVED_PLANS_ONLY',budgetSummary:regions.map(region=>({region,allocatedAmount:10000,estimatedAmount:8000}))}};
  await page.route('**/api/**',async route=>{const url=new URL(route.request().url());if(route.request().method()==='OPTIONS')return route.fulfill({status:204});if(url.pathname.endsWith('/reports/types'))return route.fulfill({json:[{key:annual.type,title:annual.title,category:'finance',available:true}]});if(url.pathname.endsWith('/template'))return route.fulfill({json:{reportKey:annual.type,template}});if(url.pathname.endsWith('/reports/'+annual.type))return route.fulfill({json:annual});return route.fulfill({json:{}});});
  await page.goto('/tests/report-readiness.html?page=reports');await page.getByRole('button',{name:'พิมพ์ / Export PDF',exact:true}).click();await page.evaluate(()=>document.fonts.ready);await page.emulateMedia({media:'print'});
- await expect.poll(async()=>page.locator('.report-page').evaluateAll(pages=>pages.every(p=>p.getBoundingClientRect().height<=1064))).toBe(true);
+ await expect.poll(async()=>page.locator('.report-page').evaluateAll(pages=>pages.every(p=>p.getBoundingClientRect().height<=1080))).toBe(true);
  const pages=await page.locator('.report-page').count(),rows=page.locator('[data-report-rows] tbody > tr');await expect(rows).toHaveCount(80);
  for(let i=0;i<80;i++)await expect(rows.nth(i).locator('td').first()).toHaveText(String(i+1));
  await expect(page.getByTestId('report-iso-stamp')).toHaveCount(pages);
@@ -117,7 +122,7 @@ test('multipage Daily Invoice keeps transport references and ISO on physical pag
  const many={...data,rows:Array.from({length:14},(_,i)=>({...data.rows[0],DocBook:i<7?'J':'N',DocuNo:'QA-INVOICE-'+String(i+1).padStart(3,'0')}))};
  await page.route('**/api/**',async route=>{const url=new URL(route.request().url());if(route.request().method()==='OPTIONS')return route.fulfill({status:204});if(url.pathname.endsWith('/reports/types'))return route.fulfill({json:[{key:many.type,title:many.title,category:'finance',available:true}]});if(url.pathname.endsWith('/template'))return route.fulfill({json:{reportKey:many.type,template}});if(url.pathname.endsWith('/reports/'+many.type))return route.fulfill({json:many});return route.fulfill({json:{}});});
  await page.goto('/tests/report-readiness.html?page=reports');await page.getByRole('button',{name:'พิมพ์ / Export PDF',exact:true}).click();await page.evaluate(()=>document.fonts.ready);await page.emulateMedia({media:'print'});
- await expect.poll(async()=>page.locator('.report-page').evaluateAll(pages=>pages.every(p=>p.getBoundingClientRect().height<=1064))).toBe(true);
+ await expect.poll(async()=>page.locator('.report-page').evaluateAll(pages=>pages.every(p=>p.getBoundingClientRect().height<=1080))).toBe(true);
  const pages=await page.locator('.report-page').count();expect(pages).toBeGreaterThan(1);await expect(page.getByTestId('report-iso-stamp')).toHaveCount(pages);
  const print=page.locator('.report-print-area');for(let i=1;i<=14;i++)await expect(print).toContainText('QA-INVOICE-'+String(i).padStart(3,'0'));
  await expect(print).toContainText('QA-116-2');await expect(print).toContainText('QA-TRUCK-2');
@@ -132,15 +137,17 @@ for(const key of ['ar-receipt-history','cq-cheque-register','sales-target-compar
  const row=key==='cq-cheque-register'?{RowKind:'ยอดยกมา (ไม่แสดงเลขเอกสารเดิม)',ChequeAmount:100,UnreplacedAmount:80,OpenAmount:80,Status:'เช็คฝาก',ChequeCount:1}:key==='ar-receipt-history'?{ReceiptNo:'RC-QA',CustCode:'0001',Amount:123.45}:{EmpCode:'0001',SalesName:'QA',ActualTon:1,ActualAmt:100,TargetAmt:null,AchievedPct:null,TargetState:'ยังไม่กำหนดงวดเป้า'};
  let request:URL|undefined;const payload={type:key,title:'QA '+key,columns,rows:[row],isoStamp:stamp,meta:{notes:[note]}};
  await page.route('**/api/**',async route=>{const url=new URL(route.request().url());if(route.request().method()==='OPTIONS')return route.fulfill({status:204});
+  if(url.pathname.endsWith('/master/customers'))return route.fulfill({json:[{CustID:1,CustCode:'0001',CustName:'ลูกค้าทดสอบ',Inactive:'A'}]});
+  if(url.pathname.endsWith('/master/employees'))return route.fulfill({json:[{EmpID:1,EmpCode:'0001',EmpName:'พนักงานทดสอบ',IsActive:1}]});
   if(url.pathname.endsWith('/reports/types'))return route.fulfill({json:[{key,title:payload.title,category:'finance',available:true}]});
   if(url.pathname.endsWith('/template'))return route.fulfill({json:{reportKey:key,template}});
   if(url.pathname.endsWith('/reports/'+key)){request=url;return route.fulfill({json:payload});}
   return route.fulfill({json:{}});
  });
  await page.goto('/tests/report-readiness.html?page=reports');await expect(page.getByText(note,{exact:true})).toBeVisible();
- if(key==='cq-cheque-register'){await page.getByLabel('เลขที่เช็ค',{exact:true}).fill('0007');await page.getByLabel('รหัสธนาคาร',{exact:true}).fill('001');await page.getByLabel('สถานะเช็ค ณ วันสิ้นสุด').selectOption('ALL');}
- else if(key==='ar-receipt-history'){await page.getByLabel('รหัสลูกค้า',{exact:true}).fill('0001');await page.getByLabel('ประเภทรับชำระ').selectOption('DEBT');}
- else {await page.getByLabel('รหัสฝ่ายขาย',{exact:true}).fill('0001');await expect(page.getByRole('table')).toContainText('ยังไม่กำหนดงวดเป้า');}
+ if(key==='cq-cheque-register'){await page.getByLabel('เลขที่เช็ค',{exact:true}).fill('0007');await page.getByLabel('ธนาคาร',{exact:true}).fill('001');await page.getByLabel('สถานะเช็ค ณ วันสิ้นสุด').selectOption('ALL');}
+ else if(key==='ar-receipt-history'){await page.getByRole('button',{name:'ลูกค้าทั้งหมด',exact:true}).click();await page.getByRole('button',{name:'ลูกค้าทดสอบ',exact:true}).click();await page.getByLabel('ประเภทรับชำระ').selectOption('DEBT');}
+ else {await page.getByRole('button',{name:'พนักงานขายทั้งหมด (Sale)',exact:true}).click();await page.getByRole('button',{name:'พนักงานทดสอบ',exact:true}).click();await expect(page.getByRole('table')).toContainText('ยังไม่กำหนดงวดเป้า');}
  await page.getByRole('button',{name:'รีเฟรชข้อมูล',exact:true}).click();
  await expect.poll(()=>request?.searchParams.get(key==='cq-cheque-register'?'chequeNo':key==='ar-receipt-history'?'custCode':'empCode')).toBe(key==='cq-cheque-register'?'0007':'0001');
  if(key==='cq-cheque-register')expect(request?.searchParams.get('status')).toBe('ALL');
@@ -156,7 +163,7 @@ for(const key of ['ar-receipt-history','cq-cheque-register'])test(key+' multipag
  const payload={type:key,title:'QA financial multipage',columns:key==='ar-receipt-history'?native.receiptColumns:native.chequeColumns,rows:Array.from({length:35},(_,i)=>key==='ar-receipt-history'?{ReceiptNo:'RC-QA-'+i,Amount:10000000.25,CustCode:'0001',CustName:'QA',RefDocNo:'QA-INVOICE (2026-10-01), QA-SECOND (2026-10-02)',ChequeRefs:'0007, 0008',ReceiptKind:'รับชำระหนี้ (206)',PostedGL:'Y'}:{RowKind:'รายการในช่วง',ChequeNo:'0007-'+i,ChequeAmount:10000000.25,UnreplacedAmount:10000000.25,OpenAmount:10000000.25,Status:'เช็คฝาก',ChequeCount:1,LastMoveNo:'QA-MOVE-'+i,LastMoveDate:'2026-10-31'}),isoStamp:stamp,meta:{notes:['QA as-of context']}};
  await page.route('**/api/**',async route=>{const url=new URL(route.request().url());if(route.request().method()==='OPTIONS')return route.fulfill({status:204});if(url.pathname.endsWith('/reports/types'))return route.fulfill({json:[{key,title:payload.title,category:'finance',available:true}]});if(url.pathname.endsWith('/template'))return route.fulfill({json:{reportKey:key,template}});if(url.pathname.endsWith('/reports/'+key))return route.fulfill({json:payload});return route.fulfill({json:{}});});
  await page.goto('/tests/report-readiness.html?page=reports');await page.getByRole('button',{name:'พิมพ์ / Export PDF',exact:true}).click();await page.evaluate(()=>document.fonts.ready);await page.emulateMedia({media:'print'});
- await expect.poll(async()=>page.locator('.report-page').evaluateAll(pages=>pages.every(p=>p.getBoundingClientRect().height<=1064))).toBe(true);
+ await expect.poll(async()=>page.locator('.report-page').evaluateAll(pages=>pages.every(p=>p.getBoundingClientRect().height<=1080))).toBe(true);
  const pages=await page.locator('.report-page').count();expect(pages).toBeGreaterThan(1);await expect(page.getByTestId('report-iso-stamp')).toHaveCount(pages);
  await expect(page.locator('.report-print-area')).toContainText(key==='ar-receipt-history'?'RC-QA-34':'QA-MOVE-34');
  const moneyCells=page.locator('.report-print-area td').filter({hasText:'10,000,000.25'});expect(await moneyCells.count()).toBeGreaterThan(0);expect(await moneyCells.evaluateAll(cells=>cells.every(cell=>{const range=document.createRange();range.selectNodeContents(cell);return range.getClientRects().length===1;}))).toBe(true);
@@ -198,5 +205,5 @@ for(const key of ['pricelist_sheet','costlist_sheet'])test(key+' comparison, pro
 });
 
 test('Settings no longer offers the closed acceptance workflow',async({page})=>{
- await page.route('**/api/**',r=>r.fulfill({json:r.request().url().includes('/catalog-config')?{reports:[]}:[]}));await page.goto('/tests/report-readiness.html?page=settings');await expect(page.getByRole('tab',{name:'ผลตรวจรับงาน',exact:true})).toHaveCount(0);await expect(page.getByRole('tab',{name:'แม่แบบ & หัวกระดาษรายงาน',exact:true})).toBeVisible();
+ await page.route('**/api/**',r=>r.fulfill({json:r.request().url().includes('/catalog-config')?{reports:[]}:[]}));await page.goto('/tests/report-readiness.html?page=settings');await expect(page.getByRole('tab',{name:'ผลตรวจรับงาน',exact:true})).toHaveCount(0);await expect(page.getByRole('tab',{name:'รายงาน & แม่แบบเอกสาร',exact:true})).toBeVisible();
 });

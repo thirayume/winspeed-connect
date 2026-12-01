@@ -3,7 +3,7 @@ test('edit keeps state across parent renders, updates existing trip and resets o
  const errors:string[]=[],writes:any[]=[];page.on('pageerror',e=>errors.push(e.message));
  await page.route('**/api/**',async route=>{
   const request=route.request();
-  if(request.url().includes('/master/trucks-stats')) return route.fulfill({json:[]});
+  if(request.url().includes('/master/trucks-stats')||request.url().includes('/master/truck-types')) return route.fulfill({json:[]});
   if(request.method()==='PUT' && request.url().endsWith('/trips/42')){
     writes.push(request.postDataJSON());return route.fulfill({json:{tripId:42,tripCode:'TEST-42',documentRevision:8}});
   }
@@ -29,7 +29,7 @@ test('summary uses independent load-plan revision and trip-owned metadata',async
  const r=route.request(),url=r.url();
  if(url.endsWith('/loading-plan'))return route.fulfill({json:{trip:{loadPlanRevision:3,loadPlanStatus:'DRAFT'},plan:[]}});
  if(url.endsWith('/trips/42')&&r.method()==='GET')return route.fulfill({json:{tripId:42,transRegistration:'SERVER-42',documentRevision:7,tripRemark:'TRIP-ONLY',preSlingRequired:true,pickupDueDate:'2026-10-08',orders:[]}});
- if(url.includes('/master/trucks-stats'))return route.fulfill({json:[]});
+ if(url.includes('/master/trucks-stats')||url.includes('/master/truck-plates'))return route.fulfill({json:[]});
  if(url.endsWith('/master/truck-types'))return route.fulfill({json:[]});
  if(url.includes('/master/system-settings'))return route.fulfill({json:{raw:{},settings:{}}});
  if(url.includes('/master/goods'))return route.fulfill({json:[]});
@@ -43,7 +43,7 @@ test('summary uses independent load-plan revision and trip-owned metadata',async
  await expect(page.getByLabel('ใช้ Pre-Sling')).toBeChecked();
  await page.getByRole('button',{name:'ยกเลิก',exact:true}).click();
  await page.getByRole('button',{name:/ยืนยัน 1 บิล/}).click();
- await page.getByRole('button',{name:'ยืนยันลำดับ',exact:true}).click();
+ await page.getByRole('button',{name:'ตกลง',exact:true}).click();
  await expect.poll(()=>writes.length).toBe(2);
  expect(writes[0].expectedPlanRevision).toBe(3);expect(writes[1].expectedRevision).toBe(7);expect(writes[1].transRegistration).toBe('SERVER-42');expect(errors).toEqual([]);
 });
@@ -51,8 +51,9 @@ test('summary uses independent load-plan revision and trip-owned metadata',async
 test('trip note shows length/hint and blocks non-874 input before API',async({page})=>{
  const writes:any[]=[];
  await page.route('**/api/**',async route=>{
-  if(route.request().url().includes('/master/trucks-stats'))return route.fulfill({json:[]});
-  writes.push(route.request().postDataJSON());return route.fulfill({json:{tripId:42,tripCode:'TEST-42',documentRevision:8}});
+  if(route.request().url().includes('/master/trucks-stats')||route.request().url().includes('/master/truck-types'))return route.fulfill({json:[]});
+  if(route.request().method()!=='GET')writes.push(route.request().postDataJSON());
+  return route.fulfill({json:{tripId:42,tripCode:'TEST-42',documentRevision:8}});
  });
  await page.goto('/test-harnesses/trip-setup.html');
  await page.getByText('Open editor',{exact:true}).click();
@@ -68,7 +69,7 @@ test('flat API metadata survives unchanged save; intentional clear is allowed',a
  await page.route('**/api/**',async route=>{
   const r=route.request(),u=r.url();
   if(u.endsWith('/loading-plan'))return route.fulfill({json:{trip:{loadPlanRevision:3},plan:[]}});
-  if(u.includes('/master/trucks-stats'))return route.fulfill({json:[]});
+  if(u.includes('/master/trucks-stats')||u.includes('/master/truck-types')||u.includes('/master/truck-plates'))return route.fulfill({json:[]});
   if(r.method()==='GET')return route.fulfill({json:{tripId:42,transRegistration:'SERVER-42',documentRevision:7,tripRemark:'KEEP-NOTE',preSlingRequired:true,pickupDueDate:'2026-10-12',orders:[]}});
   writes.push(r.postDataJSON());return route.fulfill({json:{tripId:42,tripCode:'TEST-42',documentRevision:8}});
  });
@@ -80,7 +81,7 @@ test('flat API metadata survives unchanged save; intentional clear is allowed',a
  const save=page.getByRole('button',{name:'บันทึกการแก้ไขเที่ยวรถ'}),editor=page.getByTestId('trip-setup-dialog');
  await save.click();
  await expect.poll(()=>writes.length).toBe(1);await expect(editor).toBeHidden();
- expect(writes[0]).toMatchObject({remark:'KEEP-NOTE',pSling:true,transRegistration:'SERVER-42',expectedRevision:7,deliveryDate:'2026-10-12'});
+ expect(writes[0]).toMatchObject({remark:'KEEP-NOTE',pSling:true,transRegistration:'SERVER-42',expectedRevision:7,pickupDueDate:'2026-10-12'});
  await page.getByRole('button',{name:'แก้ไขข้อมูลเที่ยวรถ',exact:true}).click();
  // The reopened editor's first frame still holds the finished save (fields inert); type once it is ready.
  await expect(save).toBeEnabled();
