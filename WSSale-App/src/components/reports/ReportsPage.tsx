@@ -1259,9 +1259,9 @@ export function ReportsPage() {
           ) : !data ? (
             <div className="py-20 text-center text-sm text-gray-400">เลือกรายงานที่ต้องการดูจากเมนูด้านซ้าย</div>
           ) : (
-            <div className="bg-white rounded-none sm:rounded-2xl border border-gray-200 shadow-sm overflow-hidden flex flex-col">
+            <div className="bg-white rounded-none sm:rounded-2xl border border-gray-200 shadow-sm overflow-visible flex flex-col">
               {/* Report Header Card */}
-              <div className="px-5 py-4 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-r from-gray-50 to-white">
+              <div className="px-5 py-4 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-r from-gray-50 to-white sm:rounded-t-2xl">
                 <div>
                   <h2 className="text-base font-bold text-gray-800">{data.title}</h2>
                   <span className="text-xs text-gray-400">รหัสรายงาน: <code className="font-mono">{data.type}</code></span>
