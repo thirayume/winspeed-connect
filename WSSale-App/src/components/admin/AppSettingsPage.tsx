@@ -10,18 +10,20 @@ import {
   ToggleLeft,
   History,
   KeyRound,
+  RotateCcw,
 } from 'lucide-react';
 import { SystemSettingsModal, type TabKey } from './SystemSettingsModal';
 import { AdminReportTemplateModal } from './AdminReportTemplateModal';
 import { GlobalDataWindowSetting } from './GlobalDataWindowSetting';
 import { SystemDatabaseSetting } from './SystemDatabaseSetting';
 import { MenuSwitchesSetting } from './MenuSwitchesSetting';
+import { ResetRebateSetting } from './ResetRebateSetting';
 import { ApiKeysManager } from './ApiKeysManager';
 import { useAuthStore } from '../../store/auth-store';
-import { canDo, hasFeature } from '../../utils/capabilities';
+import { canDo, hasFeature, useFeature } from '../../utils/capabilities';
 import { confirmLeaveEditors } from '../../utils/unsaved-changes';
 
-export type SettingsTabKey = 'sales-credit' | 'ops-logistics' | 'budget' | 'reports' | 'system';
+export type SettingsTabKey = 'sales-credit' | 'ops-logistics' | 'budget' | 'reports' | 'system' | 'rebate-reset';
 type SystemSubTabKey = 'data-window' | 'database' | 'menus' | 'api-keys' | 'history';
 
 const TABS: { key: SettingsTabKey; name: string; Icon: any; reqAction: 'settings.manage' | 'reports.manage' }[] = [
@@ -43,6 +45,7 @@ export function AppSettingsPage() {
   const authUser = useAuthStore(s => s.user);
   const canManageSettings = canDo(authUser, 'settings.manage');
   const canManageReports = canDo(authUser, 'reports.manage');
+  const rebatePoolOn = useFeature()('rebate-pool-103');
   const canManageApiKeys = canDo(authUser, 'api-keys.manage') && hasFeature(authUser, 'external-api-v1');
   const systemSubTabs = canManageApiKeys
     ? [
@@ -56,7 +59,11 @@ export function AppSettingsPage() {
   const [systemSubTab, setSystemSubTab] = useState<SystemSubTabKey>('data-window');
   const [revision, setRevision] = useState<number | undefined>(undefined);
 
-  const tabs = TABS.filter(t => (t.reqAction === 'settings.manage' ? canManageSettings : canManageReports));
+  const baseTabs = TABS.filter(t => (t.reqAction === 'settings.manage' ? canManageSettings : canManageReports));
+  const tabs: { key: SettingsTabKey; name: string; Icon: any; reqAction: 'settings.manage' | 'reports.manage' }[] =
+    rebatePoolOn && canManageSettings
+      ? [...baseTabs, { key: 'rebate-reset', name: 'เริ่มยอด Rebate ใหม่', Icon: RotateCcw, reqAction: 'settings.manage' }]
+      : baseTabs;
   const shownTab: SettingsTabKey = tabs.some(t => t.key === activeTab) ? activeTab : tabs[0]?.key || 'reports';
 
   const showPolicyModal =
@@ -190,6 +197,11 @@ export function AppSettingsPage() {
         {shownTab === 'system' && canManageApiKeys && systemSubTab === 'api-keys' && (
           <div role="tabpanel" id="tabpanel-system-api-keys" aria-labelledby="tab-system">
             <ApiKeysManager />
+          </div>
+        )}
+        {shownTab === 'rebate-reset' && canManageSettings && rebatePoolOn && (
+          <div role="tabpanel" id="tabpanel-rebate-reset" aria-labelledby="tab-rebate-reset">
+            <ResetRebateSetting />
           </div>
         )}
 
