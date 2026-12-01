@@ -3,6 +3,8 @@
 คู่มือการเชื่อมต่อ **External Orders API v1** สำหรับดึงข้อมูล **ใบสั่งจอง (`DocuType 103`)** และ **ใบสั่งขาย (`DocuType 104`)** แบบอ่านอย่างเดียว (`GET` Only)
 
 - **OpenAPI 3.0.3 Spec:** [external-orders-v1.openapi.yaml](./external-orders-v1.openapi.yaml) *(สามารถ Import เข้า Postman, Insomnia หรือ Swagger UI ได้ทันที)*
+- **Postman Collection (UAT Ready):** [worldfert-external-orders-v1.postman_collection.json](./worldfert-external-orders-v1.postman_collection.json)
+- **Postman Environment (UAT):** [worldfert-external-orders-v1.uat.postman_environment.json](./worldfert-external-orders-v1.uat.postman_environment.json)
 
 ---
 
