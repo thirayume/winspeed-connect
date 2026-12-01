@@ -76,6 +76,7 @@ const names: Record<string, string> = {
   "giveaway.budget": "จัดการงบของแถม",
   "roles.manage": "จัดการ Role และสมาชิก",
   "settings.manage": "ตั้งค่าแอปและแม่แบบรายงาน",
+  "policy.manage": "จัดการนโยบายการอนุมัติ (ข้ามเครดิต / ทริปหลายลูกค้า)",
   "users.manage": "จัดการผู้ใช้",
   "access-as": "ทำรายการแทน",
   "database.switch": "สลับฐานใน session",
@@ -162,6 +163,7 @@ const PERMISSION_GROUPS: { title: string; keys: string[] }[] = [
     title: "รายงาน · ผู้ใช้งาน & ตั้งค่าระบบ",
     keys: [
       "reports.manage",
+      "policy.manage",
       "users.manage",
       "roles.manage",
       "settings.manage",
@@ -215,7 +217,6 @@ const SIDEBAR_MENU_GROUPS: {
     groupLabel: "ข้อมูลหลัก & ราคา",
     items: [
       { key: "master", label: "ข้อมูลหลัก", sub: "สินค้า · ลูกค้า · ต้นทุน & ราคาขาย" },
-      { key: "policy", label: "นโยบายอนุมัติ", sub: "อำนาจอนุมัติ · วงเงิน" },
     ],
   },
   {

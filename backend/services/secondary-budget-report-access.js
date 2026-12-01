@@ -12,7 +12,7 @@ function classify(req){
   if(method==='POST'&&(/^\/(plans|promo-templates)$/.test(path)||/^\/plans\/[1-9]\d*\/disbursements$/.test(path)||/^\/plans\/[1-9]\d*\/(submit|review|approve|reject|cancel|restore)$/.test(path))||method==='PUT'&&(/^\/plans\/[1-9]\d*(\/(promo-breakdown|disbursements\/[1-9]\d*))?$/.test(path)||/^\/promo-templates\/[1-9]\d*$/.test(path))||method==='DELETE'&&(/^\/plans\/[1-9]\d*(\/disbursements\/[1-9]\d*)?$/.test(path)||/^\/promo-templates\/[1-9]\d*$/.test(path)))return 'budget-write';
  }
  if(req.baseUrl==='/api/reports'&&method==='GET'){
-  if(['/types','/catalog-config','/pricelist-periods','/costlist-periods'].includes(path))return 'report-read';
+  if(['/types','/catalog-config','/pricelist-periods','/costlist-periods','/product-profit-analysis/options','/product-profit-analysis/expenses'].includes(path))return 'report-read';
   const match=/^\/([a-z0-9_-]+)(\/(template|export))?$/.exec(path);
   if(match&&Object.hasOwn(require('../routes/reports').__testing.REPORTS,match[1]))return 'report-read';
  }

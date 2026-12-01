@@ -2,6 +2,7 @@
   "test": [
     "tests/cors-preflight.test.js",
     "tests/native-116-flexible-and-ticket-expiry.test.js",
+    "tests/product-profit-and-policy-consolidation.test.js",
     "tests/company-service.test.js",
     "tests/credit-service.test.js",
     "tests/customer-access-primary.test.js",
@@ -223,6 +224,7 @@
     "tests/rebate-ticket-booking-proof.test.js",
     "tests/rebate-ticket-treatment-proposal.test.js",
     "tests/rebate-ticket-preview-route.test.js",
+    "tests/product-profit-and-policy-consolidation.test.js",
     "tests/ticket-sales-policy.test.js",
     "tests/giveaway-quota-loans.test.js",
     "tests/giveaway-loan-organization.test.js",

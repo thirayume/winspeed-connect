@@ -14,6 +14,8 @@ const { hasPermission } = require('../services/role-capabilities');
 const nativeFinanceReports = require('../services/native-finance-reports');
 const salesTargetReport = require('../services/sales-target-report');
 const { resolveSalespersonName } = require('../services/invoice-register-report');
+const productProfitReport = require('../services/product-profit-report');
+const { buildProfitAnalysisWorkbook } = require('../services/product-profit-workbook');
 const {
   listSelectablePeriods,
   buildSheetReport,
@@ -881,9 +883,17 @@ REPORTS['unbilled-103-by-trip'] = {
   ],
   run: (params, options) => runUnbilled103ByTripReport(params, options),
 };
+REPORTS['product-profit-analysis'] = {
+  title: 'รายงานวิเคราะห์กำไรของสินค้า',
+  category: 'finance',
+  organizationScope: true,
+  columns: productProfitReport.columns,
+  run: (params, options) => productProfitReport.run(params, options),
+};
 
 const REPORT_ROLES = {
   'unbilled-103-by-trip': null,
+  'product-profit-analysis': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'daily-invoice': ['ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
   'net-sales-detail': ['ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
   'budget-annual-estimate': ['ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
@@ -969,6 +979,7 @@ const DEFAULT_REPORT_ORDER = [
   'ar-aging-summary',
   'net-sales-detail',
   'unbilled-103-by-trip',
+  'product-profit-analysis',
   // Sales, orders, rebates & promotions
   'so-backlog',
   'sales-order-detail',
@@ -1158,6 +1169,45 @@ router.get('/costlist-periods', async (req, res) => {
   }
 });
 
+router.get('/product-profit-analysis/options', async (req, res) => {
+  try {
+    if (!canRunReport(req, 'product-profit-analysis')) {
+      return res.status(403).json({ message: 'ไม่มีสิทธิ์เข้าถึงตัวกรองรายงานวิเคราะห์กำไรของสินค้า' });
+    }
+    const opts = await productProfitReport.getFilterOptions();
+    res.json(opts);
+  } catch (e) {
+    console.error('[reports/product-profit-analysis/options]', e);
+    res.status(e.status || 500).json({ message: e.message });
+  }
+});
+
+router.get('/product-profit-analysis/expenses', async (req, res) => {
+  try {
+    if (!canRunReport(req, 'product-profit-analysis')) {
+      return res.status(403).json({ message: 'ไม่มีสิทธิ์เข้าถึงข้อมูลค่าใช้จ่ายของรายงานวิเคราะห์กำไร' });
+    }
+    const data = await productProfitReport.listMonthlyExpenses(req.query.year);
+    res.json(data);
+  } catch (e) {
+    console.error('[reports/product-profit-analysis/expenses]', e);
+    res.status(e.status || 500).json({ message: e.message });
+  }
+});
+
+router.put('/product-profit-analysis/expenses', async (req, res) => {
+  try {
+    if (!canRunReport(req, 'product-profit-analysis') || !canManageReports(req.user)) {
+      return res.status(403).json({ message: 'ไม่มีสิทธิ์บันทึกข้อมูลค่าใช้จ่ายรายงานวิเคราะห์กำไรของสินค้า' });
+    }
+    const saved = await productProfitReport.saveMonthlyExpense(req.body || {}, req.user, { ip: req.ip });
+    res.json({ ok: true, row: saved });
+  } catch (e) {
+    if ((e.status || 500) >= 500) console.error('[reports/product-profit-analysis/expenses PUT]', e);
+    res.status(e.status || 500).json({ message: e.message, code: e.code || 'PROFIT_EXPENSE_ERROR' });
+  }
+});
+
 router.get('/:type', async (req, res) => {
   try {
     if (!canRunReport(req, req.params.type)) {
@@ -1302,7 +1352,7 @@ router.get('/:type/export', async (req, res) => {
     if (config.visibility[req.params.type] === false && !isUserAdmin(req.user)) {
       return res.status(403).json({ message: 'รายงานนี้ถูกปิดการแสดงผลโดยผู้ดูแลระบบ' });
     }
-    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-target-comparison','unbilled-103-by-trip'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes});
+    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-target-comparison','unbilled-103-by-trip','product-profit-analysis'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes});
     if (!data) return res.status(404).json({ message: 'ไม่พบรายงาน' });
     data.isoStamp = config.isoStamps?.[req.params.type] || null;
 
@@ -1474,12 +1524,14 @@ router.get('/:type/export', async (req, res) => {
 
     const wb = (req.params.type === 'pricelist_sheet' || req.params.type === 'costlist_sheet')
       ? buildSheetWorkbook({ reportData: data })
-      : data.type.startsWith('budget-') ? require('../services/promotion-budget-workbook').workbook(data)
-      : (() => {
-          const book = XLSX.utils.book_new();
-          XLSX.utils.book_append_sheet(book, ws, 'Report');
-          return book;
-        })();
+      : req.params.type === 'product-profit-analysis'
+        ? buildProfitAnalysisWorkbook(data, header)
+        : data.type.startsWith('budget-') ? require('../services/promotion-budget-workbook').workbook(data)
+        : (() => {
+            const book = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(book, ws, 'Report');
+            return book;
+          })();
     if (data.isoStamp && (data.type === 'pricelist_sheet' || data.type === 'costlist_sheet')) {
       for (const name of wb.SheetNames) XLSX.utils.sheet_add_aoa(wb.Sheets[name],[[`${data.isoStamp.code} Rev.${data.isoStamp.revision} ${formatThaiBeDate(data.isoStamp.effectiveDate, false) || ''}`.trim()]],{origin:-1});
     }

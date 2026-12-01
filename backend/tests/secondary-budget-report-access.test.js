@@ -53,8 +53,8 @@ test('stale database, missing binding, inactive target and attempt audit failure
  failAudit=true;assert.equal((await call('/api/budget/plans','POST',{expectedDatabase:'secondary'})).status,503);
 });
 test('report list and financial report require both company roles and all-record scopes',async()=>{
- let r=await call('/api/reports/types');assert.equal(r.status,200);assert.equal(r.body.length,37);assert.ok(!r.body.some(v=>v.key==='sequence-counters'||v.key==='budget-plan-approval'));assert.ok(r.body.some(v=>v.key==='unbilled-103-by-trip'));
- targetRole='SALES';r=await call('/api/reports/types');assert.equal(r.status,200);assert.ok(r.body.some(v=>v.key==='so-status'));assert.ok(!r.body.some(v=>v.key==='daily-invoice'));assert.equal((await call('/api/reports/daily-invoice/export')).status,403);
+ let r=await call('/api/reports/types');assert.equal(r.status,200);assert.equal(r.body.length,38);assert.ok(!r.body.some(v=>v.key==='sequence-counters'||v.key==='budget-plan-approval'));assert.ok(r.body.some(v=>v.key==='unbilled-103-by-trip'));assert.ok(r.body.some(v=>v.key==='product-profit-analysis'));
+ targetRole='SALES';r=await call('/api/reports/types');assert.equal(r.status,200);assert.ok(r.body.some(v=>v.key==='so-status'));assert.ok(!r.body.some(v=>v.key==='daily-invoice'));assert.ok(!r.body.some(v=>v.key==='product-profit-analysis'));assert.equal((await call('/api/reports/daily-invoice/export')).status,403);assert.equal((await call('/api/reports/product-profit-analysis')).status,403);
  targetRole='ACCOUNTING';targetPermissions=[];assert.equal((await call('/api/reports/costlist_sheet')).status,403);assert.equal((await call('/api/reports/daily-invoice/template')).status,503,'allowed role reaches native template resolution; none is seeded in this fixture');
 });
 test('different permitted roles retain budget read while target cannot acquire admin create rights',async()=>{

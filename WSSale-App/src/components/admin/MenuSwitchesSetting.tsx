@@ -32,7 +32,6 @@ const MENU_META: Record<string, MenuMeta> = {
   incidents: { label: 'เหตุการณ์ผิดกฎ', sub: 'งานที่ไม่เป็นไปตามขั้นตอน · ผู้เกี่ยวข้อง' },
   reports: { label: 'รายงาน', sub: 'ศูนย์รายงาน · Export Excel / PDF' },
   master: { label: 'ข้อมูลหลัก', sub: 'สินค้า · ลูกค้า · ต้นทุน & ราคาขาย' },
-  policy: { label: 'นโยบายอนุมัติ', sub: 'อำนาจอนุมัติ · วงเงิน' },
   ops: { label: 'สถานะระบบ', sub: 'Health · Watchdog · Alert' },
   org: { label: 'ผังองค์กร', sub: 'แท็บในเมนูผู้ใช้งานและสิทธิ์' },
   beneficiaries: { label: 'จัดการสิทธิ์ตั๋วร่วม', sub: 'แท็บในเมนูผู้ใช้งานและสิทธิ์' },
@@ -53,7 +52,7 @@ const SIDEBAR_GROUPS: {
   },
   { label: 'คลัง / ขนส่ง / ชั่ง', color: 'text-orange-700', Icon: Warehouse, keys: ['store', 'stock', 'aging'] },
   { label: 'บัญชี & ตรวจสอบ', color: 'text-emerald-700', Icon: BarChart3, keys: ['accounting', 'recon', 'incidents', 'reports'] },
-  { label: 'ข้อมูลหลัก & ราคา', color: 'text-purple-700', Icon: Database, keys: ['master', 'policy'] },
+  { label: 'ข้อมูลหลัก & ราคา', color: 'text-purple-700', Icon: Database, keys: ['master'] },
   { label: 'ผู้ดูแลระบบ & ตั้งค่า', color: 'text-slate-700', Icon: Settings, keys: ['ops', 'org', 'beneficiaries'] },
 ];
 

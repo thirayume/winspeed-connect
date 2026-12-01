@@ -123,14 +123,15 @@ test('Report Catalog - removes sequence-counters, hides budget-plan-approval, an
   assert.equal(REPORTS['net-sales-detail'].columns.some(c => c.key === 'RefNo'), true);
 });
 
-test('Report Catalog - places 6 priority reports first and emphasizes sales reports before logistics/audit', () => {
-  assert.deepEqual(ORDERED_REPORT_KEYS.slice(0, 6), [
+test('Report Catalog - places 6 priority reports first, places product-profit-analysis after unbilled-103-by-trip, and emphasizes sales reports before logistics/audit', () => {
+  assert.deepEqual(ORDERED_REPORT_KEYS.slice(0, 7), [
     'pricelist_sheet',
     'costlist_sheet',
     'ar-receipt-history',
     'ar-aging-summary',
     'net-sales-detail',
     'unbilled-103-by-trip',
+    'product-profit-analysis',
   ]);
   for (const key of Object.keys(REPORTS)) {
     assert.equal(ORDERED_REPORT_KEYS.includes(key), true, `Missing report ${key} in ORDERED_REPORT_KEYS`);

@@ -57,7 +57,6 @@ const MENUS = Object.freeze({
   reports: ['APPROVER', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'budget-plan': ['SALES','COUNTER_SALES','ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
   master: ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
-  policy: ['MANAGER', 'C_LEVEL', 'ADMIN'],
   ops: ['MANAGER', 'C_LEVEL', 'ADMIN'],
   'app-settings': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'roles': ['ADMIN'],
@@ -124,6 +123,7 @@ const ACTIONS = Object.freeze({
   'rebate.ticket-redeem': ['COUNTER_SALES', 'SALES', 'ACCOUNTING', 'ADMIN'],
   'rebate.ticket-extend': ['C_LEVEL', 'ADMIN'],
   'rebate.aging-override': ['MANAGER', 'C_LEVEL', 'ADMIN'],
+  'policy.manage': ['MANAGER', 'C_LEVEL', 'ADMIN'],
 });
 
 function capabilitiesFor(role, { positionCode = null } = {}) {

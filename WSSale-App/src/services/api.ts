@@ -1912,6 +1912,8 @@ export type ReportColumn = {
   periodKey?: string;
   groupKey?: string;
   groupLabel?: string;
+  groupHeader?: string;
+  accent?: string;
   subLabel?: string;
   isCurrent?: boolean;
   isAverage?: boolean;
@@ -2113,7 +2115,43 @@ export type ReportMeta = {
   periods?: ReportPeriodItem[];
   selectedPeriods?: ReportPeriodItem[];
   sheetLayout?: SheetLayout;
-  groups?: Array<{id:string;name:string}>;
+  groups?: Array<{
+    id: string;
+    name: string;
+    key?: string;
+    code?: string;
+    title?: string;
+    itemCount?: number;
+    totals?: Record<string, number>;
+  }>;
+  grandTotal?: {
+    groupCount: number;
+    itemCount: number;
+    summaryCount: number;
+    totals: Record<string, number>;
+  };
+  profitExpenseSummary?: {
+    totalSellingExpense: number;
+    totalAdminExpense: number;
+    totalOtherExpense: number;
+    totalProducedTons: number;
+    sellingPerTon: number;
+    adminPerTon: number;
+    otherPerTon: number;
+    months?: Array<{
+      year: number;
+      month: number;
+      sellingExpenseAmt: number;
+      adminExpenseAmt: number;
+      otherExpenseAmt: number;
+      producedTonsSource: string;
+      baggedTons: number;
+      allTons: number;
+      effectiveProducedTons: number;
+    }>;
+  };
+  reportOptionLabel?: string;
+  dateOptionLabel?: string;
   comparisonNotice?: string | null;
 };
 
@@ -2149,6 +2187,48 @@ export const fetchDeliveryNote = (sequence: string) =>
   req<DeliveryNote>(`/truckscale/delivery-note/${encodeURIComponent(sequence)}`);
 
 export const fetchReportTypes = () => req<ReportTypeItem[]>('/reports/types');
+export interface ProductProfitOptionsResponse {
+  reportOptions: Array<{ key: string; label: string }>;
+  dateOptions: Array<{ key: string; label: string }>;
+  warehouses: Array<{ code: string; name: string }>;
+  goodTypes: Array<{ code: string; name: string }>;
+  goodCategories: Array<{ code: string; name: string }>;
+  goodGroups: Array<{ code: string; name: string }>;
+  goodBrands: Array<{ code: string; name: string }>;
+}
+export interface ProductProfitExpenseMonth {
+  year: number;
+  month: number;
+  sellingExpenseAmt: number;
+  adminExpenseAmt: number;
+  otherExpenseAmt: number;
+  producedTonsSource: 'AUTO_705_BAGGED' | 'AUTO_705_ALL' | 'MANUAL';
+  producedTonsManual: number | null;
+  baggedTons: number;
+  allTons: number;
+  effectiveProducedTons: number;
+  note: string;
+  updatedAt: string | null;
+  updatedByName: string | null;
+}
+export const fetchProductProfitOptions = () =>
+  req<ProductProfitOptionsResponse>('/reports/product-profit-analysis/options');
+export const fetchProductProfitExpenses = (year: number) =>
+  req<{ year: number; months: ProductProfitExpenseMonth[] }>(`/reports/product-profit-analysis/expenses?year=${encodeURIComponent(String(year))}`);
+export const saveProductProfitExpense = (payload: {
+  periodYear: number;
+  periodMonth: number;
+  sellingExpenseAmt: number;
+  adminExpenseAmt: number;
+  otherExpenseAmt: number;
+  producedTonsSource: 'AUTO_705_BAGGED' | 'AUTO_705_ALL' | 'MANUAL';
+  producedTonsManual?: number | null;
+  note?: string;
+}) =>
+  req<{ ok: boolean; row: unknown }>('/reports/product-profit-analysis/expenses', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
 export const fetchReportPeriods = (kind: 'pricelist' | 'costlist', granularity: 'week' | 'month' = 'week') =>
   req<SelectablePeriodsResponse>(`/reports/${kind}-periods?granularity=${encodeURIComponent(granularity)}`);
 export const fetchReportCatalogConfig = () => req<ReportCatalogConfigResponse>('/reports/catalog-config');

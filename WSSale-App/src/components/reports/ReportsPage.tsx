@@ -11,6 +11,12 @@ import type {
   SheetLayoutLineEntry,
 } from '../../services/api';
 import { LegacyReportPdfModal } from './LegacyReportPdfModal';
+import {
+  ProductProfitFiltersBar,
+  ProductProfitTable,
+  DEFAULT_PROFIT_FILTERS,
+  type ProductProfitFilterState,
+} from './ProductProfitView';
 import {ReportContext} from './ReportContext';
 import {ReportGroupHeading} from './ReportGroupHeading';
 import { useAuthStore } from '../../store/auth-store';
@@ -471,6 +477,14 @@ export function ReportsPage() {
   const isUnbilled103Report = active === 'unbilled-103-by-trip';
   const isFinanceReport = ['ar-receipt-history','cq-cheque-register'].includes(active);
   const isTargetReport = active==='sales-target-comparison';
+  const isProductProfitReport = active === 'product-profit-analysis';
+  const [profitFilters, setProfitFilters] = useState<ProductProfitFilterState>(DEFAULT_PROFIT_FILTERS);
+  const canEditProfitExpenses = Boolean(
+    currentUser && (
+      ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'].includes(currentUser.role) ||
+      currentUser.capabilities?.actions?.includes('reports.manage')
+    )
+  );
   const [invoiceFilters,setInvoiceFilters] = useState<Record<string,string>>({});
   const [arSalesFilter, setArSalesFilter] = useState('');
   const [unbilled103Filters, setUnbilled103Filters] = useState<{ custCode: string; sales: string }>({ custCode: '', sales: '' });
@@ -483,9 +497,9 @@ export function ReportsPage() {
   const [budgetPlanId,setBudgetPlanId] = useState('');
   const [budgetBranches,setBudgetBranches]=useState<{PositionCode:string;PositionName:string}[]>([]);
   useEffect(()=>{let active=true;if(isBudgetReport)req<{data:{PositionCode:string;PositionName:string}[]}>('/budget/branches').then(r=>{if(active)setBudgetBranches(r.data||[]);}).catch(()=>{if(active)setBudgetBranches([]);});return()=>{active=false;};},[isBudgetReport]);
-  const needsSalesOptions = isArAgingReport || isNetSalesReport || isUnbilled103Report || isTargetReport || active === 'ar-receipt-history' || active === 'daily-invoice';
-  const needsCustomerOptions = isNetSalesReport || isUnbilled103Report || isFinanceReport || needsCustFilter || active === 'daily-invoice';
-  const needsGoodOptions = isNetSalesReport || active === 'daily-invoice';
+  const needsSalesOptions = isArAgingReport || isNetSalesReport || isUnbilled103Report || isTargetReport || isProductProfitReport || active === 'ar-receipt-history' || active === 'daily-invoice';
+  const needsCustomerOptions = isNetSalesReport || isUnbilled103Report || isFinanceReport || needsCustFilter || isProductProfitReport || active === 'daily-invoice';
+  const needsGoodOptions = isNetSalesReport || isProductProfitReport || active === 'daily-invoice';
   useEffect(() => {
     if (!needsSalesOptions && !needsCustomerOptions && !needsGoodOptions) return;
     let alive = true;
@@ -646,8 +660,13 @@ export function ReportsPage() {
       }
     }
     if (isBudgetReport){Object.assign(p,budgetFilters);p.year=String(budgetYear);if(active==='budget-plan-approval'&&budgetPlanId)p.planId=budgetPlanId;}
+    if (isProductProfitReport) {
+      Object.entries(profitFilters).forEach(([k, v]) => {
+        if (String(v ?? '').trim()) p[k] = String(v).trim();
+      });
+    }
     return Object.keys(p).length ? p : undefined;
-  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isInvoiceReport, isNetSalesReport, invoiceFilters,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,isTargetReport,financeFilters, filterSalespeople]);
+  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isInvoiceReport, isNetSalesReport, invoiceFilters,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,isTargetReport,financeFilters, isProductProfitReport, profitFilters, filterSalespeople]);
 
   const load = useCallback(async (type: string, range?: Record<string, string>) => {
     if (!type) return;
@@ -900,7 +919,7 @@ export function ReportsPage() {
             </select>
           )}
 
-          {needsDateRange && !isBudgetReport && (
+          {needsDateRange && !isBudgetReport && !isProductProfitReport && (
             <div className="flex items-center gap-1.5">
               <div className="w-[8.5rem]">
                 <ThaiDatePicker
@@ -1441,9 +1460,28 @@ export function ReportsPage() {
                 </div>
               )}
 
-              {/* Sheet Layout Preview OR Standard Data Table */}
+              {isProductProfitReport && (
+                <ProductProfitFiltersBar
+                  from={from}
+                  to={to}
+                  onChangeFrom={setFrom}
+                  onChangeTo={setTo}
+                  filters={profitFilters}
+                  onChangeFilters={setProfitFilters}
+                  customers={filterCustomers}
+                  goods={filterGoods}
+                  salespeople={filterSalespeople}
+                  canEditExpenses={canEditProfitExpenses}
+                  expenseSummary={data.meta?.profitExpenseSummary}
+                  onExpensesSaved={() => { void load(active, reportParams()); }}
+                />
+              )}
+
+              {/* Sheet Layout Preview OR Profit Table OR Standard Data Table */}
               {data.meta?.sheetLayout ? (
                 <SheetReportPreview layout={data.meta.sheetLayout} />
+              ) : isProductProfitReport ? (
+                <ProductProfitTable data={data} />
               ) : (
                 <div className="overflow-x-auto custom-scrollbar">
                   <table className="w-full text-sm min-w-full">
