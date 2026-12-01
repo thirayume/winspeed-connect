@@ -1,0 +1,376 @@
+{
+  "info": {
+    "_postman_id": "a7f3c812-4b06-4e92-9c1d-300e1a7f9001",
+    "name": "WorldFert External Orders API v1 (UAT)",
+    "description": "Read-only External Orders API v1 (DocuType 103 Bookings & 104 Sales Orders) — ready for UAT testing on https://wfuat.duckdns.org.\n\nQuick Start:\n1. Import this collection AND 'worldfert-external-orders-v1.uat.postman_environment.json'.\n2. Select environment 'WorldFert External Orders API v1 — UAT'.\n3. Log in to UAT Web (https://wfuat.duckdns.org) -> ตั้งค่าระบบ (App Settings) -> External API Keys -> สร้างคีย์ใหม่ (prefix wf_uat_) แล้ววางค่าลงในตัวแปร 'apiKey'.\n4. Run 'Health Check (UAT)' -> 'Check API Key & Scopes (/me)' -> 'List Orders (103 + 104 with lines)' (ซึ่งจะบันทึก sampleSoid และ sampleDocuNo ให้อัตโนมัติสำหรับยิงดูรายละเอียด).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      { "key": "key", "value": "X-API-Key", "type": "string" },
+      { "key": "value", "value": "{{apiKey}}", "type": "string" },
+      { "key": "in", "value": "header", "type": "string" }
+    ]
+  },
+  "item": [
+    {
+      "name": "1. Health & Auth Check",
+      "item": [
+        {
+          "name": "Health Check (UAT)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Service and SQL Server are up', () => {",
+                  "  const j = pm.response.json();",
+                  "  pm.expect(j.ok).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "health"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Check API Key & Scopes (/me)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('API v1 metadata & rate limit headers returned', () => {",
+                  "  const j = pm.response.json();",
+                  "  pm.expect(j.apiVersion).to.eql('v1');",
+                  "  pm.expect(j.boundDatabase).to.be.a('string');",
+                  "  pm.expect(pm.response.headers.has('RateLimit-Limit')).to.eql(true);",
+                  "  pm.expect(pm.response.headers.has('X-Daily-Quota-Limit')).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/external/me",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "external", "me"]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "2. Orders / Bookings (103) / Sales Orders (104)",
+      "item": [
+        {
+          "name": "List Orders (103 + 104 with lines)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 OK', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('Valid orders envelope returned', () => {",
+                  "  pm.expect(j.data).to.be.an('array');",
+                  "  pm.expect(j.meta && j.meta.apiVersion).to.eql('v1');",
+                  "});",
+                  "if (Array.isArray(j.data) && j.data.length > 0) {",
+                  "  pm.environment.set('sampleSoid', String(j.data[0].soId || ''));",
+                  "  pm.environment.set('sampleDocuNo', String(j.data[0].docuNo || ''));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/external/orders?docuDateFrom={{docuDateFrom}}&docuDateTo={{docuDateTo}}&includeLines=true&limit=10&page=1&sort=docuDate:desc",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "external", "orders"],
+              "query": [
+                { "key": "docuDateFrom", "value": "{{docuDateFrom}}" },
+                { "key": "docuDateTo", "value": "{{docuDateTo}}" },
+                { "key": "includeLines", "value": "true" },
+                { "key": "limit", "value": "10" },
+                { "key": "page", "value": "1" },
+                { "key": "sort", "value": "docuDate:desc" }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "List Bookings (DocuType 103)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 OK', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('docuType 103 returned', () => {",
+                  "  pm.expect(j.meta && j.meta.docuType).to.eql(103);",
+                  "  pm.expect(j.data).to.be.an('array');",
+                  "});",
+                  "if (Array.isArray(j.data) && j.data.length > 0) {",
+                  "  if (!pm.environment.get('sampleSoid')) pm.environment.set('sampleSoid', String(j.data[0].soId || ''));",
+                  "  if (!pm.environment.get('sampleDocuNo')) pm.environment.set('sampleDocuNo', String(j.data[0].docuNo || ''));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/external/bookings?docuDateFrom={{docuDateFrom}}&docuDateTo={{docuDateTo}}&limit=10&page=1&sort=docuDate:desc",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "external", "bookings"],
+              "query": [
+                { "key": "docuDateFrom", "value": "{{docuDateFrom}}" },
+                { "key": "docuDateTo", "value": "{{docuDateTo}}" },
+                { "key": "limit", "value": "10" },
+                { "key": "page", "value": "1" },
+                { "key": "sort", "value": "docuDate:desc" }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "List Sales Orders (DocuType 104)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 OK', () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test('docuType 104 returned', () => {",
+                  "  pm.expect(j.meta && j.meta.docuType).to.eql(104);",
+                  "  pm.expect(j.data).to.be.an('array');",
+                  "});",
+                  "if (Array.isArray(j.data) && j.data.length > 0) {",
+                  "  if (!pm.environment.get('sampleSoid')) pm.environment.set('sampleSoid', String(j.data[0].soId || ''));",
+                  "  if (!pm.environment.get('sampleDocuNo')) pm.environment.set('sampleDocuNo', String(j.data[0].docuNo || ''));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/external/sales-orders?docuDateFrom={{docuDateFrom}}&docuDateTo={{docuDateTo}}&limit=10&page=1&sort=docuDate:desc",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "external", "sales-orders"],
+              "query": [
+                { "key": "docuDateFrom", "value": "{{docuDateFrom}}" },
+                { "key": "docuDateTo", "value": "{{docuDateTo}}" },
+                { "key": "limit", "value": "10" },
+                { "key": "page", "value": "1" },
+                { "key": "sort", "value": "docuDate:desc" }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Get Order by DocuNo",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Exact DocuNo document returned', () => {",
+                  "  const j = pm.response.json();",
+                  "  pm.expect(j.data && j.data.docuNo).to.be.a('string');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/external/orders/by-docuno/{{sampleDocuNo}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "external", "orders", "by-docuno", "{{sampleDocuNo}}"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Get Order Detail by SOID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('SOID detail returned', () => {",
+                  "  const j = pm.response.json();",
+                  "  pm.expect(j.data && j.data.soId).to.be.a('number');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/external/orders/{{sampleSoid}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "external", "orders", "{{sampleSoid}}"]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "3. Security & Guardrail Tests",
+      "item": [
+        {
+          "name": "No API Key (Expect 401)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 401 Unauthorized', () => pm.response.to.have.status(401));",
+                  "pm.test('Error code is API_KEY_REQUIRED', () => {",
+                  "  pm.expect(pm.response.json().code).to.eql('API_KEY_REQUIRED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/external/me",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "external", "me"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "API Key in Query String (Expect 400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 400 Bad Request', () => pm.response.to.have.status(400));",
+                  "pm.test('Error code is API_KEY_IN_QUERY_FORBIDDEN', () => {",
+                  "  pm.expect(pm.response.json().code).to.eql('API_KEY_IN_QUERY_FORBIDDEN');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/external/orders?apiKey=forbidden_in_query",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "external", "orders"],
+              "query": [
+                { "key": "apiKey", "value": "forbidden_in_query" }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Non-GET Method POST (Expect 405)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 405 Method Not Allowed', () => pm.response.to.have.status(405));",
+                  "pm.test('Error code is METHOD_NOT_ALLOWED', () => {",
+                  "  pm.expect(pm.response.json().code).to.eql('METHOD_NOT_ALLOWED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Accept", "value": "application/json", "type": "text" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/external/orders",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "external", "orders"]
+            }
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}

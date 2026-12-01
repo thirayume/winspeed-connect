@@ -209,6 +209,8 @@ docs/deploy/r740/host/tests/*
 docs/api/*
 !docs/api/external-orders-v1.openapi.yaml
 !docs/api/EXTERNAL-ORDERS-API-V1.md
+!docs/api/worldfert-external-orders-v1.postman_collection.json
+!docs/api/worldfert-external-orders-v1.uat.postman_environment.json
 
 # Host-local database connection secrets must never enter Git.
 *.connections.enc
