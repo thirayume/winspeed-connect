@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { ResetRebateSetting } from './ResetRebateSetting';
+import { useFeature } from '../../utils/capabilities';
 import {
   Settings,
   RotateCcw,
@@ -12,7 +14,6 @@ import {
   History,
   KeyRound,
 } from 'lucide-react';
-import { ResetRebateSetting } from './ResetRebateSetting';
 import { SystemSettingsModal, type TabKey } from './SystemSettingsModal';
 import { AdminReportTemplateModal } from './AdminReportTemplateModal';
 import { GlobalDataWindowSetting } from './GlobalDataWindowSetting';
@@ -22,9 +23,8 @@ import { ApiKeysManager } from './ApiKeysManager';
 import { useAuthStore } from '../../store/auth-store';
 import { canDo, hasFeature } from '../../utils/capabilities';
 import { confirmLeaveEditors } from '../../utils/unsaved-changes';
-import { useFeature } from '../../utils/capabilities';
 
-export type SettingsTabKey = 'sales-credit' | 'ops-logistics' | 'budget' | 'reports' | 'system' | 'rebate-reset';
+export type SettingsTabKey = 'sales-credit' | 'ops-logistics' | 'budget' | 'reports' | 'system';
 type SystemSubTabKey = 'data-window' | 'database' | 'menus' | 'api-keys' | 'history';
 
 const TABS: { key: SettingsTabKey; name: string; Icon: any; reqAction: 'settings.manage' | 'reports.manage' }[] = [
@@ -58,13 +58,8 @@ export function AppSettingsPage() {
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(() => (canManageSettings ? 'sales-credit' : 'reports'));
   const [systemSubTab, setSystemSubTab] = useState<SystemSubTabKey>('data-window');
   const [revision, setRevision] = useState<number | undefined>(undefined);
-  const rebatePoolOn = useFeature()('rebate-pool-103');
 
-  const baseTabs = TABS.filter(t => (t.reqAction === 'settings.manage' ? canManageSettings : canManageReports));
-  const tabs: { key: SettingsTabKey; name: string; Icon: any; reqAction: 'settings.manage' | 'reports.manage' }[] =
-    rebatePoolOn && canManageSettings
-      ? [...baseTabs, { key: 'rebate-reset', name: 'เริ่มยอด Rebate ใหม่', Icon: RotateCcw, reqAction: 'settings.manage' }]
-      : baseTabs;
+  const tabs = TABS.filter(t => (t.reqAction === 'settings.manage' ? canManageSettings : canManageReports));
   const shownTab: SettingsTabKey = tabs.some(t => t.key === activeTab) ? activeTab : tabs[0]?.key || 'reports';
 
   const showPolicyModal =
@@ -81,6 +76,9 @@ export function AppSettingsPage() {
         : 'sales-credit';
 
   const isReportOnlyMode = !canManageSettings && canManageReports;
+  const rebatePoolOn = useFeature()('rebate-pool-103');
+  const [rebateResetOpen, setRebateResetOpen] = useState(false);
+  const showRebateReset = rebatePoolOn && canManageSettings && rebateResetOpen;
 
   return (
     <div className="h-full flex flex-col bg-[#F1EFE8] overflow-hidden">
@@ -116,14 +114,17 @@ export function AppSettingsPage() {
           <button
             key={key}
             role="tab"
-            aria-selected={shownTab === key}
+            aria-selected={!showRebateReset && shownTab === key}
             aria-controls={'tabpanel-' + key}
             id={'tab-' + key}
             onClick={async () => {
-              if (key === shownTab || (await confirmLeaveEditors())) setActiveTab(key);
+              if ((!showRebateReset && key === shownTab) || (await confirmLeaveEditors())) {
+                setRebateResetOpen(false);
+                setActiveTab(key);
+              }
             }}
             className={`py-3 px-1 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors whitespace-nowrap ${
-              shownTab === key
+              !showRebateReset && shownTab === key
                 ? 'border-[#0C447C] text-[#0C447C] font-bold'
                 : 'border-transparent text-gray-500 hover:text-gray-800'
             }`}
@@ -132,15 +133,32 @@ export function AppSettingsPage() {
             <span>{name}</span>
           </button>
         ))}
+        {rebatePoolOn && canManageSettings && (
+          <button
+            role="tab"
+            aria-selected={showRebateReset}
+            aria-controls="tabpanel-rebate-reset"
+            id="tab-rebate-reset"
+            onClick={async () => {
+              if (showRebateReset || (await confirmLeaveEditors())) {
+                if (shownTab === 'system') setActiveTab('sales-credit');
+                setRebateResetOpen(true);
+              }
+            }}
+            className={`py-3 px-1 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors whitespace-nowrap ${
+              showRebateReset
+                ? 'border-[#0C447C] text-[#0C447C] font-bold'
+                : 'border-transparent text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            <RotateCcw size={16} />
+            <span>เริ่มยอด Rebate ใหม่</span>
+          </button>
+        )}
       </nav>
 
       {/* Main Content Area */}
       <main className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 space-y-4">
-        {shownTab === 'rebate-reset' && canManageSettings && rebatePoolOn && (
-          <div role="tabpanel" id="tabpanel-rebate-reset" aria-labelledby="tab-rebate-reset">
-            <ResetRebateSetting />
-          </div>
-        )}
         {shownTab === 'system' && canManageSettings && (
           <div className="flex flex-wrap items-center gap-2 bg-white border border-gray-200 rounded-2xl p-2 shadow-2xs">
             {systemSubTabs.map(({ key, label, Icon }) => {
@@ -172,7 +190,7 @@ export function AppSettingsPage() {
             role="tabpanel"
             id={'tabpanel-' + shownTab}
             aria-labelledby={'tab-' + shownTab}
-            hidden={!showPolicyModal}
+            hidden={!showPolicyModal || showRebateReset}
             className="w-full"
           >
             <SystemSettingsModal
@@ -212,10 +230,15 @@ export function AppSettingsPage() {
             role="tabpanel"
             id="tabpanel-reports"
             aria-labelledby="tab-reports"
-            hidden={shownTab !== 'reports'}
+            hidden={shownTab !== 'reports' || showRebateReset}
             className="w-full"
           >
             <AdminReportTemplateModal isOpen={true} embedded={true} onClose={() => {}} />
+          </div>
+        )}
+        {showRebateReset && (
+          <div role="tabpanel" id="tabpanel-rebate-reset" aria-labelledby="tab-rebate-reset">
+            <ResetRebateSetting />
           </div>
         )}
       </main>
