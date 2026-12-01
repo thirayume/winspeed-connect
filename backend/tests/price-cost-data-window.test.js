@@ -9,8 +9,8 @@ require.cache[authPath]={id:authPath,filename:authPath,loaded:true,exports:{
   requireCapability:()=> (_req,_res,next)=>next(), requireRole:()=> (_req,_res,next)=>next(),
 }};
 const db=h.installDbStub(({text,inputs})=>{
-  if (/FROM wf\.PriceBook WHERE Id=@id/.test(text)) return [{Id:inputs.id,Name:'active',Status:'ACTIVE'}];
-  if (/FROM wf\.CostBook WHERE Id = @id/.test(text)) return [{Id:inputs.id,Name:'active',Status:'ACTIVE'}];
+  if (/FROM wf\.PriceBook b\b/.test(text) && /WHERE b\.Id\s*=\s*@id/.test(text)) return [{Id:inputs.id,Name:'active',Status:'ACTIVE'}];
+  if (/FROM wf\.CostBook cb\b/.test(text) && /WHERE cb\.Id\s*=\s*@id/.test(text)) return [{Id:inputs.id,Name:'active',Status:'ACTIVE'}];
   if (/FROM wf\.PriceBookLine l|FROM wf\.CostBookLine l/.test(text)) return [{Id:7}];
   if (/FROM wf\.(PriceBookAudit|CostBookAudit) a/.test(text)) {
     const events=[{Action:'OLD',At:new Date('2025-12-31T16:59:59Z')},{Action:'NEW',At:new Date('2025-12-31T17:00:00Z')}];
