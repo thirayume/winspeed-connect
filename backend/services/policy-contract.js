@@ -53,12 +53,20 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 1,
     description: 'ตัดตั๋ว 116 หลังวันส่งของของใบสั่งขาย: 0 ไม่ตรวจ, 1 เตือนและบันทึกเหตุการณ์ผิดกฎ, 2 ไม่ให้ตัด (20 พ.ย. 2569)',
   },
+  TICKET_EXPIRY_DEFAULT_DAYS: {
+    policyName: 'TICKET_EXPIRY_POLICY',
+    type: 'INT',
+    min: 1,
+    max: 3650,
+    default: 180,
+    description: 'อายุมาตรฐานของตั๋วปุ๋ยนับจากวันที่ใบสั่งขาย (วัน)',
+  },
   CONTROL_TICKET_ALERT_DAYS: {
     policyName: 'TICKET_EXPIRY_POLICY',
     type: 'INT',
     min: 0,
-    max: 90,
-    default: 7,
+    max: 365,
+    default: 30,
     description: 'จำนวนวันแจ้งเตือนล่วงหน้าก่อนตั๋วคุมหมดอายุ (วัน)',
   },
   CONTROL_TICKET_BLOCK_EXPIRED: {
@@ -843,7 +851,7 @@ async function updatePolicySettings({ updates, expectedRevision, userId, reasonC
     throw { status: 400, message: 'ไม่มีข้อมูลการตั้งค่าที่จะปรับปรุง' };
   }
 
-  return await wfTransaction(async (tx) => {
+  const result = await wfTransaction(async (tx) => {
     // 1. Validate Reason Code against wf.EditReason master
     const reasonCheck = await validateReasonCode(tx, reasonCode, reasonText, 'POLICY');
     if (!reasonCheck.valid) {
@@ -942,6 +950,28 @@ async function updatePolicySettings({ updates, expectedRevision, userId, reasonC
           WHEN NOT MATCHED THEN
             INSERT (SettingKey, SettingValue, Description) VALUES (@k, @v, @desc);
         `);
+
+        // Keep legacy companion settings in sync when ticket life or warning lead changes
+        const companionKeys = key === 'TICKET_EXPIRY_DEFAULT_DAYS'
+          ? [{ key: 'TICKET_VALIDITY_DAYS', desc: 'จำนวนวันอายุการใช้งานตั๋วปุ๋ย (ซิงก์กับ TICKET_EXPIRY_DEFAULT_DAYS)' }]
+          : key === 'CONTROL_TICKET_ALERT_DAYS'
+            ? [
+                { key: 'TICKET_EXPIRY_WARNING_LEAD_DAYS', desc: 'จำนวนวันแจ้งเตือนล่วงหน้าก่อนตั๋วปุ๋ยหมดอายุ (วัน)' },
+                { key: 'TICKET_EXPIRY_WARNING_DAYS', desc: 'จำนวนวันก่อนหมดอายุตั๋วปุ๋ยที่จะแจ้งเตือน (วัน)' },
+              ]
+            : [];
+        for (const comp of companionKeys) {
+          await tx.request()
+            .input('ck', sql.NVarChar(50), comp.key)
+            .input('cv', sql.NVarChar(500), newVal)
+            .input('cdesc', sql.NVarChar(500), comp.desc)
+            .query(`
+              IF EXISTS (SELECT 1 FROM wf.SystemSetting WITH (UPDLOCK, HOLDLOCK) WHERE SettingKey = @ck)
+                UPDATE wf.SystemSetting SET SettingValue = @cv, UpdatedAt = SYSUTCDATETIME() WHERE SettingKey = @ck;
+              ELSE
+                INSERT INTO wf.SystemSetting (SettingKey, SettingValue, Description) VALUES (@ck, @cv, @cdesc);
+            `);
+        }
       }
 
       // 5.2 Determine next version number for this policy (wf.PolicyVersion)
@@ -979,6 +1009,13 @@ async function updatePolicySettings({ updates, expectedRevision, userId, reasonC
       const mergedMap = { ...currentMap };
       for (const [k, v] of Object.entries(afterSnapshots)) {
         mergedMap[k] = v;
+      }
+      if (afterSnapshots.TICKET_EXPIRY_DEFAULT_DAYS !== undefined) {
+        mergedMap.TICKET_VALIDITY_DAYS = afterSnapshots.TICKET_EXPIRY_DEFAULT_DAYS;
+      }
+      if (afterSnapshots.CONTROL_TICKET_ALERT_DAYS !== undefined) {
+        mergedMap.TICKET_EXPIRY_WARNING_LEAD_DAYS = afterSnapshots.CONTROL_TICKET_ALERT_DAYS;
+        mergedMap.TICKET_EXPIRY_WARNING_DAYS = afterSnapshots.CONTROL_TICKET_ALERT_DAYS;
       }
 
       const isImmediate = (!effectiveDate || effectiveDate <= new Date());
@@ -1103,6 +1140,8 @@ async function updatePolicySettings({ updates, expectedRevision, userId, reasonC
       after: afterSnapshots,
     };
   });
+  clearSettingCache();
+  return result;
 }
 
 /**

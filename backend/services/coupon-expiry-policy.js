@@ -3,7 +3,7 @@
 const { normalizeDateString, isValidDateString, addBangkokCalendarDays, getBangkokDateString,
   diffBangkokCalendarDays } = require('./so-pickup-policy');
 
-const DEFAULT_LIFE_DAYS = 90;
+const DEFAULT_LIFE_DAYS = 180;
 const DEFAULT_WARNING_DAYS = 30;
 function positiveDays(value, fallback) {
   const n=Number(value);return Number.isSafeInteger(n)&&n>0 ? n : fallback;
@@ -29,10 +29,11 @@ function couponExpiry({controlDate,ticketDate,issueDate,lifeDays,warningDays,con
     expired:status==='EXPIRED',isToday:status==='TODAY',isExpiringSoon:status==='NEAR_EXPIRY',blocked:false};
 }
 async function readCouponExpirySettings(query) {
-  const result=await query("SELECT SettingKey,SettingValue FROM wf.SystemSetting WHERE SettingKey IN ('TICKET_EXPIRY_DEFAULT_DAYS','TICKET_EXPIRY_WARNING_LEAD_DAYS')");
+  const result=await query("SELECT SettingKey,SettingValue FROM wf.SystemSetting WHERE SettingKey IN ('TICKET_EXPIRY_DEFAULT_DAYS','TICKET_EXPIRY_WARNING_LEAD_DAYS','CONTROL_TICKET_ALERT_DAYS')");
   const settings=Object.fromEntries((result.recordset||result||[]).map(r=>[r.SettingKey,r.SettingValue]));
-  const lead=Number(settings.TICKET_EXPIRY_WARNING_LEAD_DAYS);
+  const rawLead = settings.CONTROL_TICKET_ALERT_DAYS != null ? settings.CONTROL_TICKET_ALERT_DAYS : settings.TICKET_EXPIRY_WARNING_LEAD_DAYS;
+  const lead=Number(rawLead);
   return {lifeDays:positiveDays(settings.TICKET_EXPIRY_DEFAULT_DAYS,DEFAULT_LIFE_DAYS),
-    warningDays:settings.TICKET_EXPIRY_WARNING_LEAD_DAYS!=null&&Number.isSafeInteger(lead)&&lead>=0?lead:DEFAULT_WARNING_DAYS};
+    warningDays:rawLead!=null&&String(rawLead).trim()!==''&&Number.isSafeInteger(lead)&&lead>=0?lead:DEFAULT_WARNING_DAYS};
 }
 module.exports={couponExpiry,readCouponExpirySettings,DEFAULT_LIFE_DAYS,DEFAULT_WARNING_DAYS};

@@ -29,7 +29,7 @@ const LINE_EXPIRY_ALERT_TARGET_ID = process.env.LINE_EXPIRY_ALERT_TARGET_ID || '
 /**
  * Fetch list of coupons that are either expired or expiring within warning lead days (default 30).
  */
-async function getExpiringCoupons(warningDays = 30) {
+async function getExpiringCoupons(warningDays = null) {
   try {
     const r = await wfQuery(`
       SELECT 
@@ -51,12 +51,27 @@ async function getExpiringCoupons(warningDays = 30) {
 
     const now = Date.now();
     const results = [];
-    // Standard ticket life from the setting (owner policy 17 Nov 2026: 90 days).
-    let lifeDays = 90;
+    // Configurable ticket life & warning lead from SystemSetting (defaults: 180 / 30 days).
+    let lifeDays = 180;
+    let resolvedWarningDays = warningDays != null && Number.isSafeInteger(Number(warningDays)) && Number(warningDays) >= 0
+      ? Number(warningDays)
+      : 30;
     try {
-      const st = await wfQuery(`SELECT TOP 1 SettingValue FROM wf.SystemSetting WITH (NOLOCK) WHERE SettingKey = 'TICKET_EXPIRY_DEFAULT_DAYS'`);
-      const v = Number(st.recordset?.[0]?.SettingValue);
+      const st = await wfQuery(`
+        SELECT SettingKey, SettingValue
+        FROM wf.SystemSetting WITH (NOLOCK)
+        WHERE SettingKey IN ('TICKET_EXPIRY_DEFAULT_DAYS', 'CONTROL_TICKET_ALERT_DAYS', 'TICKET_EXPIRY_WARNING_LEAD_DAYS')
+      `);
+      const map = Object.fromEntries((st.recordset || []).map(row => [row.SettingKey, row.SettingValue]));
+      const v = Number(map.TICKET_EXPIRY_DEFAULT_DAYS);
       if (Number.isSafeInteger(v) && v > 0) lifeDays = v;
+      if (warningDays == null) {
+        const rawLead = map.CONTROL_TICKET_ALERT_DAYS ?? map.TICKET_EXPIRY_WARNING_LEAD_DAYS;
+        const lead = Number(rawLead);
+        if (rawLead != null && String(rawLead).trim() !== '' && Number.isSafeInteger(lead) && lead >= 0) {
+          resolvedWarningDays = lead;
+        }
+      }
     } catch { /* keep the standard */ }
 
     for (const row of r.recordset || []) {
@@ -72,7 +87,7 @@ async function getExpiringCoupons(warningDays = 30) {
 
       const daysLeft = Math.ceil((expiryDate.getTime() - now) / (24 * 60 * 60 * 1000));
       const isExpired = daysLeft < 0;
-      const isExpiringSoon = daysLeft >= 0 && daysLeft <= warningDays;
+      const isExpiringSoon = daysLeft >= 0 && daysLeft <= resolvedWarningDays;
 
       if (isExpired || isExpiringSoon) {
         results.push({
