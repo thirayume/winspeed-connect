@@ -76,7 +76,7 @@ BEGIN
     Path NVARCHAR(500) NOT NULL,
     BoundDatabase NVARCHAR(128) NULL,
     StatusCode INT NOT NULL,
-    RowCount INT NULL,
+    ResultRows INT NULL,
     DurationMs INT NOT NULL,
     IpAddress NVARCHAR(80) NULL,
     UserAgent NVARCHAR(300) NULL,

@@ -783,7 +783,7 @@ function recordExternalAudit(entry, { queryFn = db.wfQuery } = {}) {
     .then(() => runOnIdentityDatabase(() => queryFn(
       `INSERT INTO wf.ApiClientAuditLog (
          KeyId, KeyPrefix, EndpointCode, Method, Path, BoundDatabase,
-         StatusCode, RowCount, DurationMs, IpAddress, UserAgent, DeniedReason, CreatedAt
+         StatusCode, ResultRows, DurationMs, IpAddress, UserAgent, DeniedReason, CreatedAt
        )
        VALUES (
          @keyId, @keyPrefix, @endpointCode, @method, @path, @boundDatabase,
@@ -828,7 +828,7 @@ async function listAuditLogs({ keyId, statusCode, deniedOnly, limit = 100 } = {}
   const r = await runOnIdentityDatabase(() => queryFn(
     `SELECT TOP (@limit)
        l.Id, l.KeyId, l.KeyPrefix, k.ClientName, l.EndpointCode, l.Method, l.Path,
-       l.BoundDatabase, l.StatusCode, l.RowCount, l.DurationMs, l.IpAddress,
+       l.BoundDatabase, l.StatusCode, l.ResultRows, l.DurationMs, l.IpAddress,
        l.UserAgent, l.DeniedReason, l.CreatedAt
      FROM wf.ApiClientAuditLog l WITH (NOLOCK)
      LEFT JOIN wf.ApiClientKey k WITH (NOLOCK) ON k.Id = l.KeyId
@@ -846,7 +846,7 @@ async function listAuditLogs({ keyId, statusCode, deniedOnly, limit = 100 } = {}
     path: row.Path,
     boundDatabase: row.BoundDatabase || null,
     statusCode: Number(row.StatusCode),
-    rowCount: row.RowCount ?? null,
+    rowCount: row.ResultRows ?? null,
     durationMs: Number(row.DurationMs),
     ipAddress: row.IpAddress || null,
     userAgent: row.UserAgent || null,
