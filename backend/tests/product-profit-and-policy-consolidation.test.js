@@ -364,3 +364,136 @@ test('Migration 303 up and down scripts exist and contain zero SQL 2012+ / unsaf
   assert.match(upSql, /policy\.manage/);
   assert.match(downSql, /wf\.RolePermissionGrant303/);
 });
+
+test('Real-time WinSpeed GL Sync respects AUTO_GL toggles (536201 / 56xxxx) and MANUAL override variance', async () => {
+  const glSample = [{
+    PeriodYear: 2026,
+    PeriodMonth: 12,
+    GlSellingAll: 5000,
+    GlSellingExclRebate: 4000,
+    GlRebate536201: 1000,
+    GlAdmin: 2000,
+    GlOther55: 300,
+    GlFinance56: 700,
+  }];
+
+  const mkQuery = (expRows) => async (text) => {
+    if (text.includes('FROM dbo.SOInvHD h WITH (NOLOCK)')) return { recordset: buildSampleSalesLines() };
+    if (text.includes('ICCostDetail')) return { recordset: [
+      { SOInvID: 1001, DocuType: 107, ListNo: 1, PayCost: 7000, ReceCost: 0 },
+      { SOInvID: 1001, DocuType: 107, ListNo: 2, PayCost: 4800, ReceCost: 0 },
+      { SOInvID: 1002, DocuType: 109, ListNo: 1, PayCost: 0, ReceCost: 1400 },
+    ] };
+    if (text.includes('wf.RebateShipmentAccrual')) return { recordset: [] };
+    if (text.includes('FROM dbo.GLDT')) return { recordset: glSample };
+    if (text.includes('wf.ProfitReportExpense')) return { recordset: expRows };
+    if (text.includes('DocuType = 705')) return { recordset: [{ PeriodYear: 2026, PeriodMonth: 12, BaggedTons: 100, AllTons: 100 }] };
+    return { recordset: [] };
+  };
+
+  // Default AUTO_GL with no saved row => excludes 536201 (4000) & includes 56xxxx (300+700=1000)
+  const autoDefault = await productProfit.run(
+    { from: '2026-12-01', to: '2026-12-31' },
+    { readGlobalDataWindow: mockWindow, queryFn: mkQuery([]) }
+  );
+  assert.equal(autoDefault.meta.profitExpenseSummary.expenseSyncMode, 'AUTO_GL');
+  assert.equal(autoDefault.meta.profitExpenseSummary.totalSellingExpense, 4000);
+  assert.equal(autoDefault.meta.profitExpenseSummary.totalAdminExpense, 2000);
+  assert.equal(autoDefault.meta.profitExpenseSummary.totalOtherExpense, 1000);
+
+  // AUTO_GL with ExcludeRebateGl = false & IncludeFinanceCostGl = false => includes 536201 (5000) & excludes 56xxxx (300)
+  const autoToggled = await productProfit.run(
+    { from: '2026-12-01', to: '2026-12-31' },
+    {
+      readGlobalDataWindow: mockWindow,
+      queryFn: mkQuery([{
+        PeriodYear: 2026,
+        PeriodMonth: 12,
+        SellingExpenseAmt: 0,
+        AdminExpenseAmt: 0,
+        OtherExpenseAmt: 0,
+        ExpenseSource: 'AUTO_GL',
+        ExcludeRebateGl: false,
+        IncludeFinanceCostGl: false,
+        ProducedTonsSource: 'AUTO_705_BAGGED',
+        ProducedTonsManual: null,
+      }]),
+    }
+  );
+  assert.equal(autoToggled.meta.profitExpenseSummary.totalSellingExpense, 5000);
+  assert.equal(autoToggled.meta.profitExpenseSummary.totalOtherExpense, 300);
+
+  // MANUAL override takes precedence over live GL while preserving GL effective fields for variance UI
+  const manualRes = await productProfit.run(
+    { from: '2026-12-01', to: '2026-12-31' },
+    {
+      readGlobalDataWindow: mockWindow,
+      queryFn: mkQuery([{
+        PeriodYear: 2026,
+        PeriodMonth: 12,
+        SellingExpenseAmt: 9000,
+        AdminExpenseAmt: 3500,
+        OtherExpenseAmt: 500,
+        ExpenseSource: 'MANUAL',
+        ExcludeRebateGl: true,
+        IncludeFinanceCostGl: true,
+        ProducedTonsSource: 'AUTO_705_BAGGED',
+        ProducedTonsManual: null,
+      }]),
+    }
+  );
+  assert.equal(manualRes.meta.profitExpenseSummary.expenseSyncMode, 'MANUAL');
+  assert.equal(manualRes.meta.profitExpenseSummary.totalSellingExpense, 9000);
+  assert.equal(manualRes.meta.profitExpenseSummary.totalAdminExpense, 3500);
+  assert.equal(manualRes.meta.profitExpenseSummary.totalOtherExpense, 500);
+  assert.equal(manualRes.meta.profitExpenseSummary.months[0].glSellingEffective, 4000);
+  assert.equal(manualRes.meta.profitExpenseSummary.months[0].glAdminEffective, 2000);
+  assert.equal(manualRes.meta.profitExpenseSummary.months[0].glOtherEffective, 1000);
+});
+
+test('PUT expenses persists expenseSource, excludeRebateGl, and includeFinanceCostGl and validates Migration 304', async () => {
+  currentRole = 'ACCOUNTING';
+  const accToken = h.token({ sub: 3, role: 'ACCOUNTING' });
+  capturedSql.length = 0;
+
+  const saveGlMode = await fetch(base + '/api/reports/product-profit-analysis/expenses', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${accToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      periodYear: 2026,
+      periodMonth: 11,
+      sellingExpenseAmt: 0,
+      adminExpenseAmt: 0,
+      otherExpenseAmt: 0,
+      expenseSource: 'AUTO_GL',
+      excludeRebateGl: false,
+      includeFinanceCostGl: true,
+      producedTonsSource: 'AUTO_705_BAGGED',
+      note: 'ซิงค์ GL รวมรีเบท',
+    }),
+  });
+  assert.equal(saveGlMode.status, 200);
+  const insertOrUpdate = capturedSql.find(s => s.text.includes('wf.ProfitReportExpense') && (s.text.includes('INSERT') || s.text.includes('UPDATE')));
+  assert.ok(insertOrUpdate, 'Expected INSERT/UPDATE on wf.ProfitReportExpense');
+  assert.equal(insertOrUpdate.inputs.expSrc, 'AUTO_GL');
+  assert.equal(insertOrUpdate.inputs.exclReb, 0);
+  assert.equal(insertOrUpdate.inputs.inclFin, 1);
+
+  const upSql304 = fs.readFileSync(
+    path.join(__dirname, '..', 'migrations', '304_profit_report_gl_sync_columns.sql'),
+    'utf8'
+  );
+  const downSql304 = fs.readFileSync(
+    path.join(__dirname, '..', 'migrations', 'down', '304_profit_report_gl_sync_columns.down.sql'),
+    'utf8'
+  );
+  for (const sqlText of [upSql304, downSql304]) {
+    assert.doesNotMatch(sqlText, /\b(TRY_CAST|TRY_CONVERT|STRING_AGG|FORMAT|IIF|CONCAT)\s*\(/i);
+    assert.doesNotMatch(sqlText, /\bDROP\s+TABLE\s+IF\s+EXISTS\b/i);
+    assert.doesNotMatch(sqlText, /\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE)\s+(?:INTO\s+)?dbo\./i);
+  }
+  assert.match(upSql304, /ExpenseSource/);
+  assert.match(upSql304, /ExcludeRebateGl/);
+  assert.match(upSql304, /IncludeFinanceCostGl/);
+  assert.match(downSql304, /DROP CONSTRAINT CK_ProfitReportExpense_ExpSrc/);
+});
