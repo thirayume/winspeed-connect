@@ -106,7 +106,7 @@ function toSelectOptions(
     out.push({
       value: code,
       label,
-      sublabel: rawName && rawName !== code ? code : undefined,
+      sublabel: undefined,
       keywords: `${code} ${rawName}`,
     });
   }
@@ -141,7 +141,7 @@ function RangeSelectRow({
           value={fromVal}
           onChange={v => onChangeFrom(v)}
           placeholder="ทั้งหมด"
-          searchPlaceholder="ค้นหารหัสหรือชื่อ..."
+          searchPlaceholder="ค้นหา..."
           allowClear
           ariaLabel={`${label} ตั้งแต่`}
           dropdownClassName="w-72"
@@ -154,7 +154,7 @@ function RangeSelectRow({
           value={toVal}
           onChange={v => onChangeTo(v)}
           placeholder="ทั้งหมด"
-          searchPlaceholder="ค้นหารหัสหรือชื่อ..."
+          searchPlaceholder="ค้นหา..."
           allowClear
           ariaLabel={`${label} ถึง`}
           dropdownClassName={alignToDropdownRight ? 'w-72 right-0 left-auto' : 'w-72'}
@@ -215,11 +215,17 @@ export function ProductProfitFiltersBar({
   }, []);
 
   const reportSelectOptions = useMemo<SearchableSelectOption[]>(
-    () => (opts?.reportOptions || FALLBACK_REPORT_OPTIONS).map(o => ({ value: o.key, label: o.label })),
+    () => (opts?.reportOptions || FALLBACK_REPORT_OPTIONS).map(o => ({
+      value: o.key,
+      label: o.label.replace(/รหัส/g, '').trim(),
+    })),
     [opts]
   );
   const dateSelectOptions = useMemo<SearchableSelectOption[]>(
-    () => (opts?.dateOptions || FALLBACK_DATE_OPTIONS).map(o => ({ value: o.key, label: o.label })),
+    () => (opts?.dateOptions || FALLBACK_DATE_OPTIONS).map(o => ({
+      value: o.key,
+      label: o.label.replace(/\s*\([^)]*\)\s*$/, '').trim(),
+    })),
     [opts]
   );
   const initialYear = Number((from || '').slice(0, 4)) || new Date().getFullYear();
@@ -282,7 +288,7 @@ export function ProductProfitFiltersBar({
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex flex-wrap items-end gap-3">
           <div className="text-xs font-semibold text-gray-700">
-            <div>รูปแบบรายงาน (Report Options)</div>
+            <div>รูปแบบรายงาน</div>
             <SearchableSelect
               ariaLabel="Report Options"
               options={reportSelectOptions}
@@ -296,7 +302,7 @@ export function ProductProfitFiltersBar({
           </div>
 
           <div className="text-xs font-semibold text-gray-700">
-            <div>อ้างอิงวันที่ (Date Options)</div>
+            <div>อ้างอิงวันที่</div>
             <SearchableSelect
               ariaLabel="Date Options"
               options={dateSelectOptions}
@@ -368,7 +374,7 @@ export function ProductProfitFiltersBar({
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50/90 border border-amber-200 text-xs text-amber-950">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <span>
-              <b>ตันที่ผลิตทั้งหมด (DocuType 705/กำหนด):</b> {fmtMoney(expenseSummary.totalProducedTons)} ตัน
+              <b>ตันที่ผลิตทั้งหมด:</b> {fmtMoney(expenseSummary.totalProducedTons)} ตัน
             </span>
             <span>
               <b>ค่าใช้จ่ายขาย:</b> {fmtMoney(expenseSummary.totalSellingExpense)} บ. ({fmtMoney(expenseSummary.sellingPerTon)}/ตัน)
@@ -388,7 +394,7 @@ export function ProductProfitFiltersBar({
         <div className="bg-white rounded-xl border border-gray-200 p-3.5 grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-8 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2.5">
             <RangeSelectRow
-              label="จากรหัสลูกค้า"
+              label="จากลูกค้า"
               fromVal={filters.custFrom}
               toVal={filters.custTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, custFrom: v }))}
@@ -396,7 +402,7 @@ export function ProductProfitFiltersBar({
               options={custOptions}
             />
             <RangeSelectRow
-              label="จากรหัสสินค้า"
+              label="จากสินค้า"
               fromVal={filters.goodFrom}
               toVal={filters.goodTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodFrom: v }))}
@@ -405,7 +411,7 @@ export function ProductProfitFiltersBar({
               alignToDropdownRight
             />
             <RangeSelectRow
-              label="จากรหัสคลังสินค้า"
+              label="จากคลังสินค้า"
               fromVal={filters.inveFrom}
               toVal={filters.inveTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, inveFrom: v }))}
@@ -413,7 +419,7 @@ export function ProductProfitFiltersBar({
               options={warehouseOptions}
             />
             <RangeSelectRow
-              label="จากรหัสประเภทสินค้า"
+              label="จากประเภทสินค้า"
               fromVal={filters.goodTypeFrom}
               toVal={filters.goodTypeTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodTypeFrom: v }))}
@@ -422,7 +428,7 @@ export function ProductProfitFiltersBar({
               alignToDropdownRight
             />
             <RangeSelectRow
-              label="จากรหัสหมวดสินค้า"
+              label="จากหมวดสินค้า"
               fromVal={filters.goodCateFrom}
               toVal={filters.goodCateTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodCateFrom: v }))}
@@ -430,7 +436,7 @@ export function ProductProfitFiltersBar({
               options={goodCateOptions}
             />
             <RangeSelectRow
-              label="จากรหัสกลุ่มสินค้า"
+              label="จากกลุ่มสินค้า"
               fromVal={filters.goodGroupFrom}
               toVal={filters.goodGroupTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodGroupFrom: v }))}
@@ -439,7 +445,7 @@ export function ProductProfitFiltersBar({
               alignToDropdownRight
             />
             <RangeSelectRow
-              label="จากรหัสยี่ห้อสินค้า"
+              label="จากยี่ห้อสินค้า"
               fromVal={filters.goodBrandFrom}
               toVal={filters.goodBrandTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, goodBrandFrom: v }))}
@@ -447,7 +453,7 @@ export function ProductProfitFiltersBar({
               options={goodBrandOptions}
             />
             <RangeSelectRow
-              label="จากรหัสพนักงานขาย"
+              label="จากพนักงานขาย"
               fromVal={filters.empFrom}
               toVal={filters.empTo}
               onChangeFrom={v => onChangeFilters(p => ({ ...p, empFrom: v }))}
@@ -524,7 +530,10 @@ export function ProductProfitFiltersBar({
 
 /** Two-tier grouped table view matching Image 2 + App-So extension columns. */
 export function ProductProfitTable({ data }: { data: ReportData }) {
-  const cols = data.columns || [];
+  const cols = useMemo(
+    () => (data.columns || []).filter(c => c.key !== 'ItemCode'),
+    [data.columns]
+  );
   const meta = data.meta || {};
   const groups = meta.groups || [];
   const isFlat = meta.filters?.reportOption === 'good_code' || (groups.length <= 1 && groups[0]?.key === 'ALL');
@@ -607,8 +616,7 @@ export function ProductProfitTable({ data }: { data: ReportData }) {
                 <Fragment key={`${gKey}_${gIdx}`}>
                   {!isFlat && gKey !== 'ALL' && (
                     <tr className="bg-slate-100 font-bold text-slate-900">
-                      <td className="px-3 py-2 border-x border-gray-200 font-mono">{grp.code || '—'}</td>
-                      <td colSpan={cols.length - 1} className="px-3 py-2 border-x border-gray-200">
+                      <td colSpan={cols.length} className="px-3 py-2 border-x border-gray-200">
                         {grp.name}
                       </td>
                     </tr>
@@ -623,9 +631,7 @@ export function ProductProfitTable({ data }: { data: ReportData }) {
                             key={c.key}
                             className={`px-2.5 py-1.5 border-x border-gray-100 ${
                               isNum ? 'text-right tabular-nums whitespace-nowrap' : 'text-left'
-                            } ${c.key === 'ItemCode' ? 'font-mono text-gray-900 whitespace-nowrap' : ''} ${
-                              accentBgClass(c.accent, false)
-                            }`}
+                            } ${accentBgClass(c.accent, false)}`}
                           >
                             {formatReportCell(row[c.key], c)}
                           </td>
@@ -644,7 +650,7 @@ export function ProductProfitTable({ data }: { data: ReportData }) {
                             </td>
                           );
                         }
-                        if (idx === 1 || idx === 2) {
+                        if (idx === 1) {
                           return <td key={c.key} className="px-2.5 py-2 border-x border-gray-200" />;
                         }
                         return (
@@ -669,23 +675,16 @@ export function ProductProfitTable({ data }: { data: ReportData }) {
             <tr>
               {cols.map((c, idx) => {
                 if (idx === 0) {
-                  return (
-                    <td key={c.key} className="px-2.5 py-2.5 border-x border-amber-200 whitespace-nowrap">
-                      รวมทั้งสิ้น
-                    </td>
-                  );
-                }
-                if (idx === 1) {
                   const summaryLabel = isFlat
                     ? `${meta.grandTotal!.itemCount} รายการ`
                     : `${meta.grandTotal!.groupCount} กลุ่ม · ${meta.grandTotal!.itemCount} รายการ`;
                   return (
                     <td key={c.key} className="px-2.5 py-2.5 border-x border-amber-200 whitespace-nowrap">
-                      {summaryLabel}
+                      รวมทั้งสิ้น ({summaryLabel})
                     </td>
                   );
                 }
-                if (idx === 2) {
+                if (idx === 1) {
                   return <td key={c.key} className="px-2.5 py-2.5 border-x border-amber-200" />;
                 }
                 return (

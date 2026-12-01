@@ -11,7 +11,10 @@ export function ReportContext({
 }) {
   const meta = data.meta;
   const visibleFilters = Object.entries(meta?.filters || {}).filter(
-    ([k, v]) => Boolean(v) && !(hideSalesFilter && (k === 'sales' || k === 'empCode'))
+    ([k, v]) =>
+      Boolean(v)
+      && !(hideSalesFilter && (k === 'sales' || k === 'empCode'))
+      && !((k === 'stockEffect' || k === 'refOriginalInv') && String(v).trim() === 'all')
   );
   const filterLabelsMap: Record<string, string> = {
     from: 'เริ่ม',
@@ -29,6 +32,46 @@ export function ReportContext({
     bankCode: 'ธนาคาร',
     status: 'สถานะ',
     receiptType: 'ชนิดรับชำระ',
+    reportOption: 'รูปแบบ',
+    dateOption: 'อ้างอิงวันที่',
+    tradeDiscount: 'ส่วนลดการค้า',
+    stockEffect: 'ผลต่อสต็อค',
+    refOriginalInv: 'อ้างอิงใบกำกับเดิม',
+    custFrom: 'จากลูกค้า',
+    custTo: 'ถึงลูกค้า',
+    goodFrom: 'จากสินค้า',
+    goodTo: 'ถึงสินค้า',
+    inveFrom: 'จากคลังสินค้า',
+    inveTo: 'ถึงคลังสินค้า',
+    goodTypeFrom: 'จากประเภทสินค้า',
+    goodTypeTo: 'ถึงประเภทสินค้า',
+    goodCateFrom: 'จากหมวดสินค้า',
+    goodCateTo: 'ถึงหมวดสินค้า',
+    goodGroupFrom: 'จากกลุ่มสินค้า',
+    goodGroupTo: 'ถึงกลุ่มสินค้า',
+    goodBrandFrom: 'จากยี่ห้อสินค้า',
+    goodBrandTo: 'ถึงยี่ห้อสินค้า',
+    empFrom: 'จากพนักงานขาย',
+    empTo: 'ถึงพนักงานขาย',
+  };
+  const dateOptionLabelMap: Record<string, string> = {
+    docu_date: 'วันที่เอกสาร',
+    inv_date: 'วันที่ใบกำกับ',
+    ship_date: 'วันที่ส่งสินค้า',
+  };
+  const tradeDiscountLabelMap: Record<string, string> = {
+    include: 'หักส่วนลด',
+    exclude: 'ไม่หักส่วนลด',
+  };
+  const stockEffectLabelMap: Record<string, string> = {
+    yes: 'มีผล',
+    no: 'ไม่มีผล',
+    all: 'ทั้งหมด',
+  };
+  const refOriginalInvLabelMap: Record<string, string> = {
+    yes: 'อ้างอิง',
+    no: 'ไม่อ้างอิง',
+    all: 'ทั้งหมด',
   };
   const hasContent = Boolean(
     meta?.notes?.length ||
@@ -58,8 +101,26 @@ export function ReportContext({
       เงื่อนไข:{' '}
       {visibleFilters
         .map(([k, v]) => {
+          const rawStr = String(v).trim();
           const mapped = filterLabels?.[k]?.trim();
-          const formatted = mapped || (/^\d{4}-\d{2}-\d{2}$/.test(String(v).trim()) ? (formatThaiDate(v) || v) : v);
+          let formatted: unknown = mapped;
+          if (!formatted) {
+            if (k === 'reportOption') {
+              formatted = String(meta?.reportOptionLabel || rawStr).replace(/รหัส/g, '').trim();
+            } else if (k === 'dateOption') {
+              formatted = dateOptionLabelMap[rawStr] || rawStr;
+            } else if (k === 'tradeDiscount') {
+              formatted = tradeDiscountLabelMap[rawStr] || rawStr;
+            } else if (k === 'stockEffect') {
+              formatted = stockEffectLabelMap[rawStr] || rawStr;
+            } else if (k === 'refOriginalInv') {
+              formatted = refOriginalInvLabelMap[rawStr] || rawStr;
+            } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawStr)) {
+              formatted = formatThaiDate(v) || v;
+            } else {
+              formatted = v;
+            }
+          }
           return `${filterLabelsMap[k] || k}: ${formatted}`;
         })
         .join(' · ')}
