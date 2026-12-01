@@ -5,7 +5,11 @@
 const router = require('express').Router();
 const { sql, wfQuery, wfTransaction } = require('../db');
 const { resolveApprovalPolicy } = require('../services/approval');
-const { requireAuth, requireRole } = require('../middleware/auth');
+const { requireAuth, requireRole, requireCapability } = require('../middleware/auth');
+const { hasPermission } = require('../services/role-capabilities');
+const guardPolicyManage = typeof requireCapability === 'function'
+  ? requireCapability('policy.manage')
+  : (req, res, next) => (hasPermission(req.user, 'policy.manage') ? next() : res.status(403).json({ message: 'ไม่มีสิทธิ์จัดการนโยบายการอนุมัติ' }));
 const { logChangeEvent } = require('../services/policy-contract');
 const { businessIds } = require('../services/business-identity');
 const { hasColumn, currentActorId } = require('../services/request-context');
@@ -52,8 +56,8 @@ router.get('/resolve', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
-// POST /api/policy — สร้างนโยบาย (ADMIN/MANAGER)
-router.post('/', requireRole('ADMIN', 'MANAGER', 'C_LEVEL'), async (req, res) => {
+// POST /api/policy — สร้างนโยบาย (policy.manage: ADMIN/MANAGER/C_LEVEL หรือสิทธิ์ที่กำหนด)
+router.post('/', guardPolicyManage, async (req, res) => {
   try {
     const { caseType, minAmount, maxAmount, requiredRole, effectiveFrom, effectiveTo, note } = req.body || {};
     if (!caseType || !requiredRole) return res.status(400).json({ message: 'caseType และ requiredRole จำเป็น' });
@@ -83,8 +87,8 @@ router.post('/', requireRole('ADMIN', 'MANAGER', 'C_LEVEL'), async (req, res) =>
   } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
 });
 
-// PUT /api/policy/:id — แก้ไข (ADMIN/MANAGER)
-router.put('/:id', requireRole('ADMIN', 'MANAGER', 'C_LEVEL'), async (req, res) => {
+// PUT /api/policy/:id — แก้ไข (policy.manage: ADMIN/MANAGER/C_LEVEL หรือสิทธิ์ที่กำหนด)
+router.put('/:id', guardPolicyManage, async (req, res) => {
   try {
     const { minAmount, maxAmount, requiredRole, effectiveTo, isActive, note } = req.body || {};
     const __r = await wfTransaction(async tx => {

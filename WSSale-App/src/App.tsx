@@ -1,7 +1,7 @@
 import { ticketMenuAccess } from './utils/ticketNavigation';
 import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { confirmLeaveEditors } from './utils/unsaved-changes';
-import { AlertTriangle, Boxes, ShoppingCart, Warehouse, ChevronLeft, ChevronRight, Bell, LogOut, Users, LayoutDashboard, Coins, FileCheck, Gift, FileText, LayoutGrid, Database, Clock, ClipboardList, Stamp, BarChart3, ShieldCheck, Activity, ScrollText, Menu, ChevronDown, Settings, Wallet, Truck, Unlock } from 'lucide-react';
+import { AlertTriangle, Boxes, ShoppingCart, Warehouse, ChevronLeft, ChevronRight, Bell, LogOut, Users, LayoutDashboard, Coins, FileCheck, Gift, FileText, LayoutGrid, Database, Clock, ClipboardList, Stamp, BarChart3, ShieldCheck, Activity, Menu, ChevronDown, Settings, Wallet, Truck, Unlock } from 'lucide-react';
 
 import { useErpStore } from './store/erp-store';
 import { useAuthStore } from './store/auth-store';
@@ -58,7 +58,6 @@ const AgingPage = lazy(() => import('./components/aging/AgingPage').then(m => ({
 const IncidentsPage = lazy(() => import('./components/ops/IncidentsPage').then(m => ({ default: m.IncidentsPage })));
 const ReconciliationPage = lazy(() => import('./components/recon/ReconciliationPage').then(m => ({ default: m.ReconciliationPage })));
 const OpsStatusPage = lazy(() => import('./components/ops/OpsStatusPage').then(m => ({ default: m.OpsStatusPage })));
-const ApprovalPolicyPage = lazy(() => import('./components/policy/ApprovalPolicyPage').then(m => ({ default: m.ApprovalPolicyPage })));
 const OperationalStockPage = lazy(() => import('./components/governance/OperationalStockPage').then(m => ({ default: m.OperationalStockPage })));
 
 const STOCK_ROLES: UserRole[] = ['C_LEVEL', 'ADMIN', 'MANAGER', 'WAREHOUSE'];
@@ -114,7 +113,6 @@ const NAV_GROUPS: NavGroup[] = [
     color: 'text-purple-600',
     items: [
       { key: 'master',     label: 'ข้อมูลหลัก',  sub: 'สินค้า · ลูกค้า · ต้นทุน & ราคาขาย', icon: Database, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING'] },
-      { key: 'policy',     label: 'นโยบายอนุมัติ', sub: 'อำนาจอนุมัติ · วงเงิน', icon: ScrollText, roles: ['C_LEVEL', 'ADMIN', 'MANAGER'] },
     ],
   },
   {
@@ -293,6 +291,8 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
     if (activePortal === 'edit-requests') {
       setShowUnlockReview(true);
       navigate('dashboard');
+    } else if (activePortal === 'policy') {
+      navigate('app-settings');
     }
   }, [activePortal, navigate]);
 
@@ -352,11 +352,12 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
     : ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING'].includes(role || '');
   const hasSettingsManage = capActions ? capActions.includes('settings.manage') : role === 'ADMIN';
   const hasReportsManage = capActions ? capActions.includes('reports.manage') : ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'].includes(role || '');
+  const hasPolicyManage = capActions ? capActions.includes('policy.manage') : ['MANAGER', 'C_LEVEL', 'ADMIN'].includes(role || '');
   const ticketMenus=ticketMenuAccess(capMenus,role);
   const getVisibleItems = (items: NavItem[]) =>
     items.filter(n => {
       if (n.key === 'control-ticket') return ticketMenus.control || ticketMenus.hierarchy;
-      if (n.key === 'app-settings' && (user?.isImpersonating || (!hasSettingsManage && !hasReportsManage))) return false;
+      if (n.key === 'app-settings' && (user?.isImpersonating || (!hasSettingsManage && !hasReportsManage && !hasPolicyManage))) return false;
       return capMenus ? capMenus.includes(n.key) : (!n.roles || (role && n.roles.includes(role)));
     });
   const displayNavLabel = (n: NavItem) => {
@@ -631,13 +632,12 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
                 {activePortal === 'recon'      && <ReconciliationPage />}
                 {activePortal === 'incidents'  && <IncidentsPage />}
 
-                {activePortal === 'policy'     && <ApprovalPolicyPage />}
                 {activePortal === 'stock'      && !!role && STOCK_ROLES.includes(role) && <OperationalStockPage />}
                 {activePortal === 'ops'        && <OpsStatusPage />}
                 {activePortal === 'giveaway'   && <GiveawayPage />}
                 {activePortal === 'aging'      && <AgingPage />}
                 {activePortal === 'profile'    && <ProfilePage />}
-                {activePortal === 'app-settings' && (hasSettingsManage || hasReportsManage) && !user?.isImpersonating && <AppSettingsPage />}
+                {activePortal === 'app-settings' && (hasSettingsManage || hasReportsManage || hasPolicyManage) && !user?.isImpersonating && <AppSettingsPage />}
                 {(activePortal === 'admin' || activePortal === 'roles' || activePortal === 'org' || activePortal === 'approvers') &&
                   (
                     user?.capabilities?.actions.includes('users.manage') ||

@@ -1,3 +1,5 @@
+import { ShieldCheck } from 'lucide-react';
+import { ApprovalPolicyPage } from '../policy/ApprovalPolicyPage';
 import { useState } from 'react';
 import { ResetRebateSetting } from './ResetRebateSetting';
 import { useFeature } from '../../utils/capabilities';
@@ -55,12 +57,24 @@ export function AppSettingsPage() {
       ]
     : SYSTEM_SUB_TABS;
 
-  const [activeTab, setActiveTab] = useState<SettingsTabKey>(() => (canManageSettings ? 'sales-credit' : 'reports'));
+  const [activeTab, setActiveTab] = useState<string>(() => (canManageSettings ? 'sales-credit' : 'reports'));
   const [systemSubTab, setSystemSubTab] = useState<SystemSubTabKey>('data-window');
   const [revision, setRevision] = useState<number | undefined>(undefined);
 
-  const tabs = TABS.filter(t => (t.reqAction === 'settings.manage' ? canManageSettings : canManageReports));
-  const shownTab: SettingsTabKey = tabs.some(t => t.key === activeTab) ? activeTab : tabs[0]?.key || 'reports';
+  const canManagePolicy = canDo(authUser, 'policy.manage');
+  const allTabs: { key: string; name: string; Icon: any; reqAction: 'settings.manage' | 'reports.manage' | 'policy.manage' }[] = [
+    ...TABS.slice(0, 3),
+    { key: 'approval-policy', name: 'นโยบายการอนุมัติ', Icon: ShieldCheck, reqAction: 'policy.manage' },
+    ...TABS.slice(3),
+  ];
+  const tabs = allTabs.filter(t =>
+    t.reqAction === 'settings.manage'
+      ? canManageSettings
+      : t.reqAction === 'policy.manage'
+        ? canManagePolicy
+        : canManageReports
+  );
+  const shownTab = tabs.some(t => t.key === activeTab) ? activeTab : tabs[0]?.key || 'reports';
 
   const showPolicyModal =
     shownTab === 'sales-credit' ||
@@ -75,7 +89,7 @@ export function AppSettingsPage() {
         ? shownTab
         : 'sales-credit';
 
-  const isReportOnlyMode = !canManageSettings && canManageReports;
+  const isReportOnlyMode = !canManageSettings && !canManagePolicy && canManageReports;
   const rebatePoolOn = useFeature()('rebate-pool-103');
   const [rebateResetOpen, setRebateResetOpen] = useState(false);
   const showRebateReset = rebatePoolOn && canManageSettings && rebateResetOpen;
@@ -234,6 +248,16 @@ export function AppSettingsPage() {
             className="w-full"
           >
             <AdminReportTemplateModal isOpen={true} embedded={true} onClose={() => {}} />
+          </div>
+        )}
+        {canManagePolicy && shownTab === 'approval-policy' && !showRebateReset && (
+          <div
+            role="tabpanel"
+            id="tabpanel-approval-policy"
+            aria-labelledby="tab-approval-policy"
+            className="w-full"
+          >
+            <ApprovalPolicyPage embedded={true} />
           </div>
         )}
         {showRebateReset && (

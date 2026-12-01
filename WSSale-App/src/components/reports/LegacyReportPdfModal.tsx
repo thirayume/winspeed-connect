@@ -108,14 +108,17 @@ const WIDE_LANDSCAPE_REPORTS = new Set([
   'native-documents',
   'customer-dispatch',
   'rebate-claim-detail',
+  'product-profit-analysis',
 ]);
 
 function weightForFitColumn(col: ReportColumn): number {
   const k = col.key;
   if (k === 'RefDocNo') return 22;
   if (k === 'ChequeRefs') return 16;
+  if (k === 'ItemCode') return 10;
   if (['CustName', 'VendorName'].includes(k)) return 20;
-  if (['GoodName', 'ItemName'].includes(k)) return 21;
+  if (['GoodName', 'ItemName'].includes(k)) return 16;
+  if (k === 'UnitName') return 5;
   if (['Detail', 'Remark', 'Note', 'HeaderGLDesc', 'DetailGLDesc'].includes(k)) return 16;
   if (['SalesName', 'SalesEmpName', 'DocType', 'IncidentType'].includes(k)) return 11;
   if (['ReceiptKind', 'Status'].includes(k)) return 9;
@@ -146,7 +149,8 @@ function computeFitTablePrintSpec(cols: ReportColumn[], isLandscape: boolean) {
   let tdFont = '9.5px';
   let cellPad = '4px 5px';
   if (isLandscape) {
-    if (totalCols >= 14) { thFont = '8px'; tdFont = '7.5px'; cellPad = '2.5px 3px'; }
+    if (totalCols >= 18) { thFont = '6.5px'; tdFont = '6.5px'; cellPad = '2px 2px'; }
+    else if (totalCols >= 14) { thFont = '8px'; tdFont = '7.5px'; cellPad = '2.5px 3px'; }
     else if (totalCols >= 11) { thFont = '8.5px'; tdFont = '8px'; cellPad = '3px 3.5px'; }
     else if (totalCols >= 8) { thFont = '9px'; tdFont = '8.5px'; cellPad = '3.5px 4px'; }
   } else {
@@ -177,6 +181,7 @@ export function LegacyReportPdfModal({
     && data.columns.length > 1
     && data.columns[0]?.key !== 'SalesName';
   const isSheetReport = data.type === 'pricelist_sheet' || data.type === 'costlist_sheet';
+  const isProfitReport = data.type === 'product-profit-analysis';
   const sheetLayout = data.meta?.sheetLayout;
   const sheetMode = sheetLayout?.mode || data.meta?.mode || 'current';
   // Transport references can be long. Keep every reference in a second row
@@ -222,6 +227,29 @@ export function LegacyReportPdfModal({
   const sheetPrintSpec = isSheetReport ? computeSheetPrintSpec(printColumns, isLandscape) : null;
   const useFitTable = !isSheetReport && referenceKeys.length === 0;
   const fitPrintSpec = useFitTable ? computeFitTablePrintSpec(printColumns, isLandscape) : null;
+
+  const profitHeaderSpans = (() => {
+    if (!isProfitReport) return [];
+    const spans: Array<{ key: string; label: string; colSpan: number; rowSpan: number; accent?: string }> = [];
+    let idx = 0;
+    while (idx < printColumns.length) {
+      const gh = printColumns[idx].groupHeader;
+      if (!gh) {
+        spans.push({ key: printColumns[idx].key, label: printColumns[idx].label, colSpan: 1, rowSpan: 2, accent: printColumns[idx].accent });
+        idx += 1;
+        continue;
+      }
+      let endIdx = idx;
+      while (endIdx + 1 < printColumns.length && printColumns[endIdx + 1].groupHeader === gh) endIdx += 1;
+      spans.push({ key: `ph_${idx}_${gh}`, label: gh, colSpan: endIdx - idx + 1, rowSpan: 1, accent: printColumns[idx].accent });
+      idx = endIdx + 1;
+    }
+    return spans;
+  })();
+  const profitGroupByKey = new Map(
+    (data.meta?.groups || []).map(g => [String(g.key || g.id), g])
+  );
+  const isProfitFlat = isProfitReport && (data.meta?.filters?.reportOption === 'good_code' || ((data.meta?.groups?.length || 0) <= 1 && (data.meta?.groups?.[0]?.key === 'ALL')));
   const printMarginMm = (isSheetReport || isLandscape) ? 6 : 8;
 
   const PRINT_CSS = `
@@ -491,9 +519,16 @@ export function LegacyReportPdfModal({
 
                       {/* Report Title */}
                       <div className="mt-3 pt-2 text-center">
-                        <h2 className="text-xl font-bold text-black tracking-wide">{sheetLayout?.title || data.title}</h2>
+                        <h2 className="text-xl font-bold text-black tracking-wide">
+                          {sheetLayout?.title || (isProfitReport && data.meta?.reportOptionLabel ? `${data.title} - ${data.meta.reportOptionLabel}` : data.title)}
+                        </h2>
                         {isSheetReport && sheetLayout?.periodSubtitle && (
                           <p className="text-xs font-semibold text-gray-800 mt-1">{sheetLayout.periodSubtitle}</p>
+                        )}
+                        {isProfitReport && data.meta?.filters?.from && data.meta?.filters?.to && (
+                          <p className="text-xs font-semibold text-gray-800 mt-1">
+                            จากวันที่ {formatThaiDate(data.meta.filters.from)} ถึง {formatThaiDate(data.meta.filters.to)}
+                          </p>
                         )}
                         <p className="text-xs text-gray-600 mt-0.5">ข้อมูลระบบสะสมและกระทบยอดรายการ WINSpeed ERP · วันที่พิมพ์: {nowStr}</p>
                       </div>
@@ -521,14 +556,43 @@ export function LegacyReportPdfModal({
                         )}
                         {useFitTable && fitPrintSpec && (
                           <colgroup>
-                            <col style={{ width: fitPrintSpec.indexWidthPct }} />
+                            {!isProfitReport && <col style={{ width: fitPrintSpec.indexWidthPct }} />}
                             {fitPrintSpec.colWidthsPct.map((w, wIdx) => (
                               <col key={wIdx} style={{ width: w }} />
                             ))}
                           </colgroup>
                         )}
                         <thead>
-                          {hasMonthGroupHeader ? (
+                          {isProfitReport ? (
+                            <>
+                              <tr className="bg-[#1F3864] text-white font-semibold tracking-normal">
+                                {profitHeaderSpans.map(s => (
+                                  <th
+                                    key={s.key}
+                                    colSpan={s.colSpan}
+                                    rowSpan={s.rowSpan}
+                                    className={`border border-gray-400 text-center align-middle ${
+                                      s.accent ? 'bg-[#FFF2A6] text-gray-950 font-bold' : ''
+                                    }`}
+                                  >
+                                    {s.label}
+                                  </th>
+                                ))}
+                              </tr>
+                              <tr className="bg-[#2B4C7E] text-white font-semibold tracking-normal">
+                                {printColumns.filter(c => Boolean(c.groupHeader)).map(c => (
+                                  <th
+                                    key={c.key}
+                                    className={`border border-gray-400 text-right ${
+                                      c.accent ? 'bg-[#FFE675] text-gray-950 font-bold' : ''
+                                    }`}
+                                  >
+                                    {c.label}
+                                  </th>
+                                ))}
+                              </tr>
+                            </>
+                          ) : hasMonthGroupHeader ? (
                             <>
                               <tr className="bg-[#1F3864] text-white text-[11px] font-semibold tracking-normal">
                                 {printColumns.map(c => {
@@ -606,13 +670,42 @@ export function LegacyReportPdfModal({
                               prevPageRow.TripGroup === row.TripGroup;
                             const headerOnlyKeys = new Set(['DocuNo', 'AppvDocuNo', 'DocuDate', 'CustName', 'SalesName', 'TruckPlate', 'Status']);
                             const nowrapKeys = new Set(['DocuNo', 'AppvDocuNo', 'DocuDate', 'TruckPlate', 'Status']);
+                            const prevGlobalRow = globalRowIdx > 0 ? data.rows[globalRowIdx - 1] : undefined;
+                            const nextGlobalRow = data.rows[globalRowIdx + 1];
+                            const profitGroupKey = String(row._groupKey || '');
+                            const showProfitGroupHeader =
+                              isProfitReport &&
+                              !isProfitFlat &&
+                              profitGroupKey &&
+                              profitGroupKey !== 'ALL' &&
+                              (i === 0 || String(prevGlobalRow?._groupKey || '') !== profitGroupKey);
+                            const showProfitSubtotal =
+                              isProfitReport &&
+                              !isProfitFlat &&
+                              profitGroupKey &&
+                              profitGroupKey !== 'ALL' &&
+                              String(nextGlobalRow?._groupKey || '') !== profitGroupKey;
+                            const profitGroupInfo = showProfitGroupHeader || showProfitSubtotal ? profitGroupByKey.get(profitGroupKey) : undefined;
                             return (
-                              <Fragment key={globalRowIdx}><ReportGroupHeading data={data} row={row} previous={prevPageRow} colSpan={printColumns.length + (isSheetReport ? 0 : 1)} compact={useFitTable}/><tr className={globalRowIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/60'}>
-                                {!isSheetReport && <td className={`border border-gray-300 text-center text-gray-400 ${useFitTable ? '' : 'px-2.5 py-1.5 text-[11px]'}`}>{globalRowIdx + 1}</td>}
+                              <Fragment key={globalRowIdx}>
+                                {showProfitGroupHeader && profitGroupInfo && (
+                                  <tr className="bg-slate-200 font-bold text-gray-900">
+                                    <td className="border border-gray-300 font-mono">{profitGroupInfo.code || '—'}</td>
+                                    <td colSpan={printColumns.length - 1} className="border border-gray-300">
+                                      {profitGroupInfo.name}
+                                    </td>
+                                  </tr>
+                                )}
+                                {!isProfitReport && (
+                                  <ReportGroupHeading data={data} row={row} previous={prevPageRow} colSpan={printColumns.length + (isSheetReport ? 0 : 1)} compact={useFitTable}/>
+                                )}
+                                <tr className={globalRowIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/60'}>
+                                {!isSheetReport && !isProfitReport && <td className={`border border-gray-300 text-center text-gray-400 ${useFitTable ? '' : 'px-2.5 py-1.5 text-[11px]'}`}>{globalRowIdx + 1}</td>}
                                 {printColumns.map(c => {
                                   const isNum = isColumnNumeric(c);
                                   const isIdent = c.type === 'identifier';
                                   const isAvg = Boolean(c.isAverage);
+                                  const isProfitAccent = isProfitReport && Boolean(c.accent);
                                   const isStatus = isSheetReport && c.key === 'StatusMarker';
                                   const isMultiDocCol = c.key === 'CreditDocNo' || c.key === 'DebitDocNo' || c.key === 'RefDocNo' || c.key === 'ChequeRefs';
                                   const blankContinuation = isSameBookingContinuation && headerOnlyKeys.has(c.key);
@@ -635,7 +728,7 @@ export function LegacyReportPdfModal({
                                       } ${isIdent ? 'font-mono font-semibold' : ''} ${
                                         isUnbilled103 && nowrapKeys.has(c.key) ? 'whitespace-nowrap' : ''
                                       } ${
-                                        isAvg ? 'bg-amber-50/60 font-bold text-gray-900' : ''
+                                        isAvg ? 'bg-amber-50/60 font-bold text-gray-900' : isProfitAccent ? 'bg-[#FFF9CC] text-gray-950' : ''
                                       }`}
                                     >
                                       {isMultiDocCol ? (
@@ -655,7 +748,21 @@ export function LegacyReportPdfModal({
                                     </td>
                                   );
                                 })}
-                              </tr>{referenceColumns.length>0&&<tr><td colSpan={printColumns.length + (isSheetReport ? 0 : 1)} className="border border-gray-300 px-3 py-2 text-[10px] leading-relaxed break-words"><div className="grid grid-cols-2 gap-x-4 gap-y-1">{referenceColumns.map(c=><div key={c.key}><strong>{c.label}: </strong>{formatReportCell(row[c.key],c)||'—'}</div>)}</div></td></tr>}</Fragment>
+                              </tr>
+                              {showProfitSubtotal && profitGroupInfo && (
+                                <tr className="bg-gray-200/80 font-bold text-gray-900 border-b-2 border-gray-400">
+                                  {printColumns.map((c, idx) => {
+                                    if (idx === 0) return <td key={c.key} className="border border-gray-300">รวม {profitGroupInfo.itemCount ?? ''} รายการ</td>;
+                                    if (idx === 1 || idx === 2) return <td key={c.key} className="border border-gray-300" />;
+                                    return (
+                                      <td key={c.key} className={`border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap ${c.accent ? 'bg-[#FFF2A6]' : ''}`}>
+                                        {formatReportCell(profitGroupInfo.totals?.[c.key] ?? 0, c)}
+                                      </td>
+                                    );
+                                  })}
+                                </tr>
+                              )}
+                              {referenceColumns.length>0&&<tr><td colSpan={printColumns.length + (isSheetReport ? 0 : 1)} className="border border-gray-300 px-3 py-2 text-[10px] leading-relaxed break-words"><div className="grid grid-cols-2 gap-x-4 gap-y-1">{referenceColumns.map(c=><div key={c.key}><strong>{c.label}: </strong>{formatReportCell(row[c.key],c)||'—'}</div>)}</div></td></tr>}</Fragment>
                             );
                           })}
                           {data.rows.length === 0 && (
@@ -669,21 +776,39 @@ export function LegacyReportPdfModal({
                         {/* Table Totals Row on the Final Page */}
                         {!isSheetReport && isLastPage && data.rows.length > 0 && (
                           <tfoot>
-                            <tr className={`bg-gray-100 font-bold border-t-2 border-gray-400 text-gray-900 ${useFitTable ? '' : 'text-[11px]'}`}>
-                              <td className={`border border-gray-300 text-center ${useFitTable ? '' : 'px-2.5 py-2'}`} colSpan={2}>รวมทั้งสิ้น</td>
-                              {printColumns.slice(1).map(c => {
-                                const isNum = isColumnNumeric(c);
-                                const hasTotal = totals[c.key] !== undefined;
-                                return (
-                                  <td
-                                    key={c.key}
-                                    className={`border border-gray-300 ${useFitTable ? '' : 'px-3 py-2'} ${hasTotal && isNum ? 'text-right font-mono font-bold text-blue-900' : 'text-left'}`}
-                                  >
-                                    {hasTotal ? formatReportTotal(totals[c.key], c) : ''}
-                                  </td>
-                                );
-                              })}
-                            </tr>
+                            {isProfitReport && data.meta?.grandTotal ? (
+                              <tr className="bg-amber-100 font-bold border-t-2 border-gray-500 text-gray-950">
+                                {printColumns.map((c, idx) => {
+                                  if (idx === 0) return <td key={c.key} className="border border-gray-300">รวมทั้งสิ้น</td>;
+                                  if (idx === 1) {
+                                    const gt = data.meta!.grandTotal!;
+                                    return <td key={c.key} className="border border-gray-300">{isProfitFlat ? `${gt.itemCount} รายการ` : `${gt.groupCount} กลุ่ม (${gt.itemCount} รายการ)`}</td>;
+                                  }
+                                  if (idx === 2) return <td key={c.key} className="border border-gray-300" />;
+                                  return (
+                                    <td key={c.key} className={`border border-gray-300 text-right font-mono font-bold whitespace-nowrap ${c.accent ? 'bg-[#FFE675]' : 'text-blue-950'}`}>
+                                      {formatReportCell(data.meta!.grandTotal!.totals?.[c.key] ?? 0, c)}
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            ) : (
+                              <tr className={`bg-gray-100 font-bold border-t-2 border-gray-400 text-gray-900 ${useFitTable ? '' : 'text-[11px]'}`}>
+                                <td className={`border border-gray-300 text-center ${useFitTable ? '' : 'px-2.5 py-2'}`} colSpan={2}>รวมทั้งสิ้น</td>
+                                {printColumns.slice(1).map(c => {
+                                  const isNum = isColumnNumeric(c);
+                                  const hasTotal = totals[c.key] !== undefined;
+                                  return (
+                                    <td
+                                      key={c.key}
+                                      className={`border border-gray-300 ${useFitTable ? '' : 'px-3 py-2'} ${hasTotal && isNum ? 'text-right font-mono font-bold text-blue-900' : 'text-left'}`}
+                                    >
+                                      {hasTotal ? formatReportTotal(totals[c.key], c) : ''}
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            )}
                           </tfoot>
                         )}
                       </table>
@@ -696,6 +821,14 @@ export function LegacyReportPdfModal({
                       {isSheetReport && sheetLayout?.footnote && (
                         <div className="text-[10px] text-gray-700 bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-1.5">
                           {sheetLayout.footnote}
+                        </div>
+                      )}
+                      {isProfitReport && data.meta?.profitExpenseSummary && (
+                        <div className="text-[10px] text-gray-800 bg-amber-50 border border-amber-300 rounded-lg px-2.5 py-1.5">
+                          <b>ข้อมูลจาก App-So:</b> ส่วนต่างราคา Rebate · ค่าใช้จ่ายขาย {Number(data.meta.profitExpenseSummary.totalSellingExpense || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท,
+                          บริหาร {Number(data.meta.profitExpenseSummary.totalAdminExpense || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท,
+                          อื่นๆ {Number(data.meta.profitExpenseSummary.totalOtherExpense || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท
+                          {' '}÷ ตันผลิต {Number(data.meta.profitExpenseSummary.totalProducedTons || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} ตัน
                         </div>
                       )}
                       {/* Terms and Conditions Note */}
