@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { sql } = require('../db');
-const { splitBatches } = require('../safety-validator');
+const { splitBatches, assertNoCrossDbWrite } = require('../safety-validator');
 
 function makeMockTx({ hasProcs = true, reservedSoid = 99001, execLog = [], queryLog = [] } = {}) {
   return {
@@ -198,7 +198,10 @@ test('confirmDraft preserves WfRef when ReservedSOID is present and active, and 
 
   let docuStatus = 'N';
   let hasAiProc = false;
+  let aiResult = 'AI69-09999';
   let writeAuditCalls = [];
+  let queryTexts = [];
+  let execCalls = [];
   const mockSql = {
     ...realDb.sql,
     Request: function MockRequest(tx) { return tx.request(); },
@@ -232,6 +235,7 @@ test('confirmDraft preserves WfRef when ReservedSOID is present and active, and 
         input(k, t, v) { inputs[k] = v; return r; },
         output() { return r; },
         async query(text) {
+          queryTexts.push(text);
           if (text.includes('sp_getapplock')) return { recordset: [{ LockResult: 0 }] };
           if (text.includes('FROM wf.SalesOrder ')) {
             return {
@@ -247,11 +251,8 @@ test('confirmDraft preserves WfRef when ReservedSOID is present and active, and 
           if (text.includes('wf.QuotationSourceSO')) return { recordset: [] };
           if (text.includes('wf.SalesOrderLine ')) return { recordset: [{ LineNum: 1, GoodId: '1', QtyTon: 5, PricePerTon: 15000, IsGiveaway: false }] };
           if (text.includes('wf.CreditMaster')) return { recordset: [{ CreditHold: false }] };
-          if (text.includes('HasProc')) {
+          if (text.includes("OBJECT_ID('wf.usp_AutoIssueBookingAI', 'P')") && text.includes('HasProc')) {
             return { recordset: [{ HasProc: hasAiProc ? 1 : 0 }] };
-          }
-          if (text.includes("EXEC wf.usp_AllocateNativeDocumentNo '119', 'AI'")) {
-            return { recordset: [{ AiNo: 'AI69-09999' }] };
           }
           if (text.includes('FROM dbo.SOHD')) {
             return { recordset: [{ SOID: 88103, DocuNo: 'I69-09999', DocuStatus: docuStatus }] };
@@ -259,8 +260,17 @@ test('confirmDraft preserves WfRef when ReservedSOID is present and active, and 
           return { recordset: [] };
         },
         async execute(name) {
-          assert.equal(name, 'wf.sp_ConfirmSalesOrder');
-          return { output: { NewSoid: '88103' } };
+          execCalls.push({ name, inputs: { ...inputs } });
+          if (name === 'wf.sp_ConfirmSalesOrder') {
+            return { output: { NewSoid: '88103' } };
+          }
+          if (name === 'wf.usp_AutoIssueBookingAI') {
+            assert.equal(inputs.SOID, 88103);
+            assert.equal(inputs.UserId, 1);
+            assert.equal(inputs.AuditUser, 'u1');
+            return { output: { AiNo: aiResult }, recordset: [{ AiNo: aiResult }] };
+          }
+          assert.fail(`Unexpected stored procedure call: ${name}`);
         },
       };
       return r;
@@ -280,6 +290,8 @@ test('confirmDraft preserves WfRef when ReservedSOID is present and active, and 
     docuStatus = 'N';
     hasAiProc = false;
     writeAuditCalls = [];
+    queryTexts = [];
+    execCalls = [];
     const res = await confirmDraft({ tx: makeConfirmTx(), draftId: 44, user: { sub: 1, role: 'ADMIN' }, ip: '127.0.0.1', explicitPickup: '2026-11-28' });
     assert.equal(res.id, '88103');
     assert.equal(res.status, 'CONFIRMED');
@@ -288,14 +300,36 @@ test('confirmDraft preserves WfRef when ReservedSOID is present and active, and 
     assert.equal(writeAuditCalls[0].action, 'U');
     assert.equal(writeAuditCalls[0].docuNo, 'I69-09999');
 
-    // When native allocator proc exists, confirmDraft auto-issues AI (119) atomically
+    // When wf.usp_AutoIssueBookingAI exists, confirmDraft invokes it via ownership chaining (no ad-hoc UPDATE dbo.SOHD)
     hasAiProc = true;
+    aiResult = 'AI69-09999';
     writeAuditCalls = [];
+    queryTexts = [];
+    execCalls = [];
     const resWithAi = await confirmDraft({ tx: makeConfirmTx(), draftId: 44, user: { sub: 1, role: 'ADMIN' }, ip: '127.0.0.1', explicitPickup: '2026-11-28' });
     assert.equal(resWithAi.id, '88103');
     assert.equal(resWithAi.status, 'CONFIRMED');
     assert.equal(resWithAi.aiNo, 'AI69-09999');
     assert.match(writeAuditCalls[0].note, /ออก AI AI69-09999/);
+    assert.equal(execCalls.some(c => c.name === 'wf.usp_AutoIssueBookingAI'), true);
+    assert.equal(
+      queryTexts.some(t => /UPDATE\s+dbo\.SOHD\b/i.test(t) || /\bAppvDocuNo\b/i.test(t) || /\bAppvFlag\b/i.test(t) || /\bAppvid\b/i.test(t) || /\bAppvDate\b/i.test(t)),
+      false,
+      'confirmDraft must not issue ad-hoc UPDATE dbo.SOHD for AI columns'
+    );
+
+    // Non-native target (e.g. Company 2): proc returns AiNo=null and confirmation still succeeds
+    hasAiProc = true;
+    aiResult = null;
+    writeAuditCalls = [];
+    queryTexts = [];
+    execCalls = [];
+    const resNoAi = await confirmDraft({ tx: makeConfirmTx(), draftId: 44, user: { sub: 1, role: 'ADMIN' }, ip: '127.0.0.1', explicitPickup: '2026-11-28' });
+    assert.equal(resNoAi.id, '88103');
+    assert.equal(resNoAi.status, 'CONFIRMED');
+    assert.equal(resNoAi.aiNo, null);
+    assert.doesNotMatch(writeAuditCalls[0].note, /ออก AI/);
+    assert.equal(execCalls.some(c => c.name === 'wf.usp_AutoIssueBookingAI'), true);
   } finally {
     for (const [p, v] of backups) {
       if (v) require.cache[p] = v; else delete require.cache[p];
@@ -326,4 +360,39 @@ test('Migration 292 and rollback SQL are SQL Server 2008 R2 compatible with vali
       }
     }
   }
+});
+
+test('Migration 305 and rollback SQL are SQL Server 2008 R2 compatible and encapsulate auto-AI SOHD update in wf proc', () => {
+  const upPath = path.resolve(__dirname, '../migrations/305_confirm_auto_ai_procedure.sql');
+  const downPath = path.resolve(__dirname, '../migrations/down/305_confirm_auto_ai_procedure.down.sql');
+  const forbidden = [
+    /\bCREATE\s+OR\s+ALTER\b/i,
+    /(?:^|[;\s])THROW(?:\s*;|\s+\d+|\s+@\w+)/i,
+    /\bTRY_CAST\s*\(/i,
+    /\bTRY_CONVERT\s*\(/i,
+    /\bCONCAT\s*\(/i,
+    /\bIIF\s*\(/i,
+    /\bDROP\s+(?:TABLE|VIEW|PROCEDURE|PROC|FUNCTION|TRIGGER|INDEX)\s+IF\s+EXISTS\b/i,
+  ];
+  for (const filePath of [upPath, downPath]) {
+    const content = fs.readFileSync(filePath, 'utf8');
+    assert.match(content, /^--\s*@transaction/m, `${path.basename(filePath)} must declare -- @transaction`);
+    assert.ok(splitBatches(content).length >= 2, `${path.basename(filePath)} must have valid GO batches`);
+    assert.doesNotThrow(() => assertNoCrossDbWrite(content));
+    for (const line of content.split(/\r?\n/)) {
+      const clean = line.replace(/--.*$/, '');
+      for (const re of forbidden) {
+        assert.equal(re.test(clean), false, `Forbidden SQL2008 pattern ${re} in ${path.basename(filePath)}: ${line}`);
+      }
+    }
+  }
+
+  const upSql = fs.readFileSync(upPath, 'utf8');
+  assert.match(upSql, /ALTER PROCEDURE wf\.usp_AutoIssueBookingAI/i);
+  assert.match(upSql, /wf\.fn_IsNativeDocumentTarget\(\)\s*<>\s*1/i);
+  assert.match(upSql, /EXEC wf\.usp_AllocateNativeDocumentNo\s+'119',\s*'AI'/i);
+  assert.match(upSql, /UPDATE dbo\.SOHD[\s\S]*AppvFlag\s*=\s*'Y'[\s\S]*AppvDocuNo\s*=\s*@AiNo/i);
+
+  const downSql = fs.readFileSync(downPath, 'utf8');
+  assert.match(downSql, /DROP PROCEDURE wf\.usp_AutoIssueBookingAI/i);
 });
