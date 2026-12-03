@@ -3148,6 +3148,34 @@ export type RebateBookingPricePreview = {
 export const previewRebateBookingPricing = (draftId: number) =>
   req<RebateBookingPricePreview>(`/so/${draftId}/rebate-pricing-preview`);
 
+export type PendingRebateBookingApproval = {
+  draftId: number;
+  wfRef: string | null;
+  custId: string | null;
+  custName: string | null;
+  truckPlate: string | null;
+  tripId: number | null;
+  salesUserId: number;
+  salesName: string | null;
+  revision: number;
+  saleDate: string;
+  lines: Array<{
+    lineNo: number;
+    goodId: number;
+    goodName?: string | null;
+    quantityTon: string;
+    basePrice: string;
+    sellingPrice: string;
+    invoicePrice: number;
+    rebatePerTon: number;
+    requiresManagerApproval: boolean;
+    fingerprint: string;
+  }>;
+};
+
+export const fetchPendingRebateBookingPricing = () =>
+  req<{ enabled: boolean; data: PendingRebateBookingApproval[] }>('/so/rebate-pricing-pending');
+
 export const approveRebateBookingPricing = (draftId: number, input: {
   lineNo: number; expectedRevision: number; expectedFingerprint: string; reason: string;
 }) => req<{ id: number; fingerprint: string; saleDate: string; replayed: boolean }>(

@@ -1480,6 +1480,24 @@ router.patch('/unlock-requests/:reqId/resolve', requireRole('APPROVER', 'ADMIN',
 
 // Rebate Pool price decisions stay disabled until the booking, shipment and
 // reset workflows have all passed UAT together. Never accept a client price.
+router.get('/rebate-pricing-pending', requireCapability('rebate.approve-over-limit'), requireRebateAmountAccess, async (req, res) => {
+  if (process.env.REBATE_POOL_103_ENABLED !== 'true') {
+    return res.json({ enabled: false, data: [] });
+  }
+  try {
+    const window = await require('../services/global-data-window-store').readGlobalDataWindow();
+    const { defaultRebateQuery } = require('../services/rebate-sql');
+    const { listPendingBookingPricing } = require('../services/rebate-booking-approval');
+    const data = await listPendingBookingPricing(defaultRebateQuery, {
+      user: req.user,
+      windowStartUtc: window.utcInstant,
+    });
+    res.json({ enabled: true, data });
+  } catch (e) {
+    res.status(e.status || 500).json({ code: e.code || 'REBATE_PRICE_ERROR', message: e.message });
+  }
+});
+
 router.get('/:id/rebate-pricing-preview', requireCapability('rebate.approve-over-limit'), requireRebateAmountAccess, async (req,res) => {
   if(process.env.REBATE_POOL_103_ENABLED!=='true') return res.status(503).json({code:'REBATE_POOL_103_UNAVAILABLE',message:'การอนุมัติราคา Rebate ยังไม่เปิดใช้งาน'});
   try {
@@ -1501,6 +1519,7 @@ router.post('/:id/rebate-pricing-approval', requireCapability('rebate.approve-ov
     const result=await wfTransaction(tx=>reviewBookingPricing(transactionQuery(tx,sql),{
       user:req.user,draftId:Number(req.params.id),lineNo:Number(req.body?.lineNo),expectedRevision:Number(req.body?.expectedRevision),
       expectedFingerprint:req.body?.expectedFingerprint,reason:req.body?.reason,windowStartUtc:window.utcInstant}));
+    broadcast('price_approval', { draftId: Number(req.params.id), action: 'rebate_approved' });
     res.json(result);
   } catch(e) {res.status(e.status||500).json({code:e.code||'REBATE_PRICE_ERROR',message:e.message});}
 });

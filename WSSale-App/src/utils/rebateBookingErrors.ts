@@ -20,8 +20,18 @@ const REBATE_CONFIRM_ERRORS: Record<string, string> = {
 };
 
 export function formatRebateConfirmError(err: unknown): string {
-  const e = err as { data?: { code?: string; message?: string }; code?: string; message?: string } | null | undefined;
+  const e = err as {
+    data?: { code?: string; message?: string; draftId?: number; wfRef?: string };
+    code?: string;
+    message?: string;
+  } | null | undefined;
   const code = String(e?.data?.code || e?.code || '').trim();
+  if (code === 'REBATE_PRICE_APPROVAL_REQUIRED') {
+    const ref = e?.data?.wfRef || (e?.data?.draftId != null ? `#${e.data.draftId}` : '');
+    const idNote = e?.data?.wfRef && e?.data?.draftId != null ? ` (ID #${e.data.draftId})` : '';
+    const refSuffix = ref ? `\nบิล: ${ref}${idNote} — กดอนุมัติได้ที่ "ศูนย์รวมการอนุมัติ → ขออนุมัติราคาต่ำกว่าประกาศ"` : '';
+    return `${REBATE_CONFIRM_ERRORS.REBATE_PRICE_APPROVAL_REQUIRED}${refSuffix}`;
+  }
   if (code && REBATE_CONFIRM_ERRORS[code]) return REBATE_CONFIRM_ERRORS[code];
 
   const msg = String(e?.message || e?.data?.message || '').trim();

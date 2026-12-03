@@ -7,6 +7,7 @@ import {
   listUnlockRequests, resolveUnlockReq, fetchSalesOrder, listPendingGiveaways, approveGiveawayLine,
   fetchEditRequests, approveEditRequest, rejectEditRequest, cancelEditRequest,
   fetchPriceApprovals, approvePriceApproval, rejectPriceApproval,
+  fetchPendingRebateBookingPricing,
   fetchTripApprovals, approveTripApproval, rejectTripApproval, cancelTripMultiCustApproval,
   type EditRequestRow, type PriceApprovalRow, type TripMultiCustApprovalRow, type HoldCapability,
 } from '../../services/api';
@@ -20,6 +21,7 @@ import {
   useHoldCapability, HoldCapabilityBanner, HoldScopeChip,
 } from '../common/HoldCapabilityBanner';
 import { canDo, hasFeature } from '../../utils/capabilities';
+import { canViewRebateAmounts } from '../../utils/permissions';
 import { RebateBookingApproval } from '../sales/RebateBookingApproval';
 import {
   NativeCreditRequestsPanel,
@@ -590,6 +592,7 @@ export function UnlockReviewModal({
   const canSeeGiveaways = GIVEAWAY_ROLES.includes(role);
   const canSeeEditTabs = EDIT_REQUEST_ROLES.includes(role);
   const canSeeNativeCredit = canDo(user, 'credit.approve-native');
+  const canSeeRebatePriceQueue = canDo(user, 'rebate.approve-over-limit') && canViewRebateAmounts(user);
   const operationalNativeV3 = hasFeature(user, 'native-documents-v3');
 
   const defaultTab: TabKey = useMemo(() => {
@@ -607,6 +610,7 @@ export function UnlockReviewModal({
   const [giveaways, setGiveaways] = useState<PendingGiveaway[]>([]);
   const [rows, setRows] = useState<EditRequestRow[]>([]);
   const [priceRows, setPriceRows] = useState<PriceApprovalRow[]>([]);
+  const [rebatePricePendingCount, setRebatePricePendingCount] = useState(0);
   const [tripRows, setTripRows] = useState<TripMultiCustApprovalRow[]>([]);
   const [creditRows, setCreditRows] = useState<NativeCreditRequestRow[]>([]);
   const [creditErr, setCreditErr] = useState<string | null>(null);
@@ -628,7 +632,7 @@ export function UnlockReviewModal({
     setLoading(true);
     setErr(null);
     setCreditErr(null);
-    const [u, g, r, p, t, c] = await Promise.allSettled([
+    const [u, g, r, p, t, c, rb] = await Promise.allSettled([
       canSeeUnlocks ? listUnlockRequests('PENDING', true) : Promise.resolve([]),
       canSeeGiveaways ? listPendingGiveaways(true) : Promise.resolve([]),
       canSeeEditTabs
@@ -643,12 +647,17 @@ export function UnlockReviewModal({
       canSeeNativeCredit
         ? fetchNativeCreditRequests(operationalNativeV3, true)
         : Promise.resolve([] as NativeCreditRequestRow[]),
+      canSeeRebatePriceQueue
+        ? fetchPendingRebateBookingPricing()
+        : Promise.resolve({ enabled: false, data: [] }),
     ]);
 
     setReqs(u.status === 'fulfilled' ? u.value : []);
     setGiveaways(g.status === 'fulfilled' ? g.value : []);
     setRows(r.status === 'fulfilled' ? (r.value.data || []) : []);
     setPriceRows(p.status === 'fulfilled' ? (p.value.data || []) : []);
+    const rbPending = rb.status === 'fulfilled' ? (rb.value.data?.length || 0) : 0;
+    setRebatePricePendingCount(rbPending);
     if (t.status === 'fulfilled') {
       setTripRows(t.value.data || []);
       setCanApproveTripRole(t.value.canApproveRole ?? true);
@@ -667,11 +676,14 @@ export function UnlockReviewModal({
     }
     if (!initialTab && !didAutoSwitchRef.current) {
       didAutoSwitchRef.current = true;
+      const legacyPriceCount = canSeeEditTabs && p.status === 'fulfilled'
+        ? (p.value.data || []).filter(x => x.status === 'PENDING').length
+        : 0;
       const tabCounts: [TabKey, number][] = [
         ['unlocks', canSeeUnlocks && u.status === 'fulfilled' ? (u.value || []).length : 0],
         ['giveaways', canSeeGiveaways && g.status === 'fulfilled' ? (g.value || []).length : 0],
         ['stage', canSeeEditTabs && r.status === 'fulfilled' ? (r.value.data || []).filter(x => x.status === 'PENDING').length : 0],
-        ['price', canSeeEditTabs && p.status === 'fulfilled' ? (p.value.data || []).filter(x => x.status === 'PENDING').length : 0],
+        ['price', legacyPriceCount + (canSeeRebatePriceQueue ? rbPending : 0)],
         ['trip', canSeeEditTabs && t.status === 'fulfilled' ? (t.value.data || []).filter(x => x.status === 'PENDING').length : 0],
         ['credit', canSeeNativeCredit && c.status === 'fulfilled' ? (c.value || []).length : 0],
       ];
@@ -682,7 +694,7 @@ export function UnlockReviewModal({
       });
     }
     setLoading(false);
-  }, [initialTab, canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, canSeeNativeCredit, operationalNativeV3, statusFilter, onlyMine]);
+  }, [initialTab, canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, canSeeNativeCredit, canSeeRebatePriceQueue, operationalNativeV3, statusFilter, onlyMine]);
 
   useEffect(() => { reload(); }, [reload]);
 
@@ -695,7 +707,7 @@ export function UnlockReviewModal({
 
   const heldCount = rows.filter(r => r.status === 'PENDING' && r.holdTruck).length;
   const pendingCount = rows.filter(r => r.status === 'PENDING').length;
-  const pricePendingCount = priceRows.filter(r => r.status === 'PENDING').length;
+  const pricePendingCount = priceRows.filter(r => r.status === 'PENDING').length + rebatePricePendingCount;
   const tripPendingCount = tripRows.filter(r => r.status === 'PENDING').length;
 
   async function submitResolve(r: UnlockReq, approve: boolean) {
@@ -915,8 +927,10 @@ export function UnlockReviewModal({
 
               {activeTab === 'price' && (
                 <>
-                  {canDo(user, 'rebate.approve-over-limit') && <RebateBookingApproval />}
-                  {!loading && priceRows.length === 0 && !err && (
+                  {canSeeRebatePriceQueue && (
+                    <RebateBookingApproval onApproved={() => { void reload(); onDone?.(); }} />
+                  )}
+                  {!loading && priceRows.length === 0 && rebatePricePendingCount === 0 && !err && (
                     <div className="rounded border border-dashed border-gray-300 bg-white px-4 py-10 text-center">
                       <ClipboardCheck size={26} className="mx-auto mb-2 text-gray-300" />
                       <p className="text-sm text-gray-500">ไม่มีคำขออนุมัติราคาที่ตรงกับเงื่อนไข</p>

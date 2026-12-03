@@ -5,7 +5,7 @@
 // It is deliberately not mounted until the complete shipment/claim path is ready.
 const {prepareRebateBookingDecisions}=require('./rebate-booking-decisions');
 const {saveBookingPriceSnapshots}=require('./rebate-booking-snapshot');
-function fail(code) {throw Object.assign(new Error(code),{code,status:409});}
+function fail(code, extra = {}) {throw Object.assign(new Error(code),{code,status:409,...extra});}
 
 async function stageBookingInvoicePrices(query,{draft,lines,saleDate}={}) {
   const decisions=await prepareRebateBookingDecisions(query,{draft,lines,saleDate});
@@ -16,7 +16,7 @@ async function stageBookingInvoicePrices(query,{draft,lines,saleDate}={}) {
       WHERE DecisionFingerprint=@fingerprint AND DraftId=@draftId AND [LineNo]=@lineNo AND DocumentRevision=@revision`,
     {fingerprint:d.fingerprint,draftId:d.draftId,lineNo:d.lineNo,revision:d.revision})).recordset || [];
     if(rows.length!==1 || rows[0].Decision!=='APPROVED' || !Number.isSafeInteger(Number(rows[0].Id)) || Number(rows[0].Id)<=0)
-      fail('REBATE_PRICE_APPROVAL_REQUIRED');
+      fail('REBATE_PRICE_APPROVAL_REQUIRED', { draftId: d.draftId, lineNo: d.lineNo });
   }
   for(const d of decisions) {
     const r=await query(`UPDATE wf.SalesOrderLine SET PricePerTon=CAST(@invoice AS decimal(12,2))

@@ -166,8 +166,16 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
    const {transactionQuery:rebateTransactionQuery}=require('./rebate-sql');
    const {stageBookingInvoicePrices}=require('./rebate-booking-transaction');
    rebateQuery=rebateTransactionQuery(confirmationTx,sql);
-   rebatePriceDecisions=await stageBookingInvoicePrices(rebateQuery,{draft:so,lines,
-     saleDate:getBangkokDateString(pickupResult.confirmedAt)});
+   try {
+     rebatePriceDecisions=await stageBookingInvoicePrices(rebateQuery,{draft:so,lines,
+       saleDate:getBangkokDateString(pickupResult.confirmedAt)});
+   } catch (err) {
+     if (err && typeof err === 'object') {
+       if (err.draftId == null) err.draftId = Number(so.Id);
+       if (err.wfRef == null && so.WfRef) err.wfRef = so.WfRef;
+     }
+     throw err;
+   }
  }
  let newSoid=null;
       // 1. Persist pickup due date to draft before conversion
@@ -212,9 +220,9 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
       }
       if(rebatePriceDecisions && rebatePriceDecisions.length) {
         const {finalizeBookingPriceSnapshots}=require('./rebate-booking-transaction');
-        // Rebate ticket lines (price 0) have no price decision; the 103 numbers its sale lines 1..n in draft order.
+        // Ticket / drawn lines (price 0) have no price decision; the 103 numbers its sale lines 1..n in draft order.
         const ticketLineNos=lines.filter(l=>!l.IsGiveaway).sort((a,b)=>Number(a.LineNum)-Number(b.LineNum))
-          .map((l,i)=>l.IsRebateTicket?i+1:null).filter(Boolean);
+          .map((l,i)=>(l.IsRebateTicket||l.IsCouponDrawn||l.IsControlTicketDrawn)?i+1:null).filter(Boolean);
         await finalizeBookingPriceSnapshots(rebateQuery,{bookingId:newSoid,decisions:rebatePriceDecisions,ticketLineNos});
       }
       // Owner, 22 Nov 2026: a Rebate ticket line deducts its tickets when the 103 is issued (migration 258).

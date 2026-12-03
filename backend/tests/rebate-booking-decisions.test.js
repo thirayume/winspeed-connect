@@ -60,3 +60,20 @@ test('Rebate ticket lines get no decision; a ticket-only bill is valid, a gift-o
     await assert.rejects(prepareRebateBookingDecisions(query, { draft, lines: [line, { ...ticket, ...bad }], saleDate: '2026-11-13' }),
       { code: 'REBATE_NONCOMMERCIAL_PROOF_UNAVAILABLE' });
 });
+
+test('zero-priced drawn fertilizer/control ticket lines are skipped both in mixed and ticket-only bills', async () => {
+  const couponDraw = { SoId: 51, LineNum: 2, GoodId: 12, QtyTon: 5, PricePerTon: 0, IsCouponDrawn: 1, RebatePricingMode: null };
+  const ctrlDraw = { SoId: 51, LineNum: 3, GoodId: 14, QtyTon: 2, PricePerTon: 0, IsControlTicketDrawn: 1, RebatePricingMode: null };
+  const mixed = await prepareRebateBookingDecisions(query, { draft, lines: [line, couponDraw, ctrlDraw], saleDate: '2026-11-13' });
+  assert.deepEqual(mixed.map(d => d.lineNo), [1]);
+
+  assert.deepEqual(await prepareRebateBookingDecisions(query, { draft, lines: [{ ...couponDraw, LineNum: 1 }], saleDate: '2026-11-13' }), []);
+  assert.deepEqual(await prepareRebateBookingDecisions(query, { draft, lines: [{ ...ctrlDraw, LineNum: 1 }], saleDate: '2026-11-13' }), []);
+
+  for (const bad of [{ PricePerTon: 100 }, { RebatePricingMode: 'POOL' }, { IsControlTicketDrawn: 1 }]) {
+    await assert.rejects(
+      prepareRebateBookingDecisions(query, { draft, lines: [line, { ...couponDraw, ...bad }], saleDate: '2026-11-13' }),
+      { code: 'REBATE_NONCOMMERCIAL_PROOF_UNAVAILABLE' }
+    );
+  }
+});

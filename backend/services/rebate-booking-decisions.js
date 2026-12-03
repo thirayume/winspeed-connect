@@ -38,9 +38,18 @@ async function prepareRebateBookingDecisions(query, { draft, lines, saleDate, li
         fail('REBATE_NONCOMMERCIAL_PROOF_UNAVAILABLE');
       continue;
     }
-    // Drawn tickets remain held until their native 103 contract is verified.
-    if (line.IsCouponDrawn || line.IsControlTicketDrawn)
-      fail('REBATE_NONCOMMERCIAL_PROOF_UNAVAILABLE');
+    // Drawn fertilizer tickets (IsCouponDrawn) and control-ticket draws (IsControlTicketDrawn)
+    // are zero-priced non-commercial redemptions: no Rebate price decision, no snapshot.
+    if (line.IsCouponDrawn) {
+      if (line.IsGiveaway || line.IsRebateTicket || line.IsControlTicketDrawn || line.RebatePricingMode || Number(line.PricePerTon) !== 0)
+        fail('REBATE_NONCOMMERCIAL_PROOF_UNAVAILABLE');
+      continue;
+    }
+    if (line.IsControlTicketDrawn) {
+      if (line.IsGiveaway || line.IsRebateTicket || line.IsCouponDrawn || line.RebatePricingMode || Number(line.PricePerTon) !== 0)
+        fail('REBATE_NONCOMMERCIAL_PROOF_UNAVAILABLE');
+      continue;
+    }
     if (!['POOL', 'CASH'].includes(line.RebatePricingMode)) fail('REBATE_PRICING_MODE_REQUIRED');
     if (!used) used = await readDecisionLimits();
     if (custId === undefined) custId = await resolveRebateCustomer(query, draft.CustId);
@@ -50,8 +59,9 @@ async function prepareRebateBookingDecisions(query, { draft, lines, saleDate, li
       isCashDiscount: line.RebatePricingMode === 'CASH', limits: used, custId,
     }));
   }
-  // A bill of Rebate ticket lines only (migration 258) has no price decision; any other empty bill is invalid.
-  if (!decisions.length && !(lines.some(l => l.IsRebateTicket) && lines.every(l => l.IsRebateTicket || l.IsGiveaway)))
+  // A bill of non-commercial ticket lines only (Rebate tickets / coupon draws / control tickets) has no price decision; any other empty bill is invalid.
+  const isNonCommercialTicket = l => Boolean(l.IsRebateTicket || l.IsCouponDrawn || l.IsControlTicketDrawn);
+  if (!decisions.length && !(lines.some(isNonCommercialTicket) && lines.every(l => isNonCommercialTicket(l) || l.IsGiveaway)))
     fail('REBATE_DRAFT_INVALID');
   return decisions;
 }

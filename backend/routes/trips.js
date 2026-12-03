@@ -2497,6 +2497,8 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
       code: err.code,
       currentRevision: err.currentRevision,
       multiCustApproval: err.multiCustApproval,
+      ...(err.draftId != null ? { draftId: err.draftId } : {}),
+      ...(err.wfRef ? { wfRef: err.wfRef } : {}),
     });
   }
 });
