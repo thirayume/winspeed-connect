@@ -85,7 +85,8 @@ def main():
         if str(app.get(key, "")).strip().upper() in PLACEHOLDERS:
             stop(key + " is blank or a placeholder in config/.env.")
     for key in ("NATIVE_BOOKING_AI_ENABLED", "NATIVE_DELIVERY_104_ENABLED", "NATIVE_MANUAL_116_ENABLED",
-                "NATIVE_INVOICE_107_ENABLED", "NATIVE_COUPON_BRIDGE_ENABLED", "NATIVE_COUPON_BRIDGE_DIRECT_ENABLED", "DISABLE_BACKGROUND_WORKERS"):
+                "NATIVE_INVOICE_107_ENABLED", "NATIVE_COUPON_BRIDGE_ENABLED", "NATIVE_COUPON_BRIDGE_DIRECT_ENABLED",
+                "EXTERNAL_API_ENABLED", "DISABLE_BACKGROUND_WORKERS"):
         if target.get(key, "").lower() not in ("true", "false"):
             stop("target file must set " + key + " to true or false.")
         if str(app.get(key, "")).lower() != target[key].lower():
@@ -122,7 +123,8 @@ def main():
     for key in TARGET_KEYS:
         if str(migration.get(key, "")) != str(app.get(key, "")):
             stop("migrate and API target setting " + key + " differ.")
-    if {"ONPREM_DB_USER", "ONPREM_DB_PASSWORD", "JWT_SECRET", "MIGRATE_SECRET"} & set(migration):
+    if {"ONPREM_DB_USER", "ONPREM_DB_PASSWORD", "JWT_SECRET", "MIGRATE_SECRET",
+        "EXTERNAL_API_KEY_PEPPER", "EXTERNAL_API_UAT_BOOTSTRAP_KEY_HASH"} & set(migration):
         stop("the migrate service must not receive application credentials or secrets.")
     if migrate.get("profiles", []) != ["migrate"]:
         stop("the migrate service must stay behind the migrate profile.")

@@ -27,6 +27,7 @@ const FALLBACK_ACTIONS: Record<string, string[]> = {
   'rebate.convert': ['ACCOUNTING', 'ADMIN'],
   'rebate.evidence.verify': ['ADMIN'],
   'users.manage': ['ACCOUNTING', 'MANAGER', 'ADMIN'],
+  'api-keys.manage': ['ADMIN'],
   'access-as': ['ADMIN', 'C_LEVEL', 'MANAGER', 'ACCOUNTING', 'APPROVER', 'COUNTER_SALES'],
 };
 

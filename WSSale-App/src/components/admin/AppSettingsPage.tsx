@@ -14,18 +14,20 @@ import {
   Calendar,
   ToggleLeft,
   History,
+  KeyRound,
 } from 'lucide-react';
 import { SystemSettingsModal, type TabKey } from './SystemSettingsModal';
 import { AdminReportTemplateModal } from './AdminReportTemplateModal';
 import { GlobalDataWindowSetting } from './GlobalDataWindowSetting';
 import { SystemDatabaseSetting } from './SystemDatabaseSetting';
 import { MenuSwitchesSetting } from './MenuSwitchesSetting';
+import { ApiKeysManager } from './ApiKeysManager';
 import { useAuthStore } from '../../store/auth-store';
-import { canDo } from '../../utils/capabilities';
+import { canDo, hasFeature } from '../../utils/capabilities';
 import { confirmLeaveEditors } from '../../utils/unsaved-changes';
 
 export type SettingsTabKey = 'sales-credit' | 'ops-logistics' | 'budget' | 'reports' | 'system';
-type SystemSubTabKey = 'data-window' | 'database' | 'menus' | 'history';
+type SystemSubTabKey = 'data-window' | 'database' | 'menus' | 'api-keys' | 'history';
 
 const TABS: { key: SettingsTabKey; name: string; Icon: any; reqAction: 'settings.manage' | 'reports.manage' }[] = [
   { key: 'sales-credit', name: 'ขาย · ราคา · เครดิต', Icon: Tag, reqAction: 'settings.manage' },
@@ -46,6 +48,14 @@ export function AppSettingsPage() {
   const authUser = useAuthStore(s => s.user);
   const canManageSettings = canDo(authUser, 'settings.manage');
   const canManageReports = canDo(authUser, 'reports.manage');
+  const canManageApiKeys = canDo(authUser, 'api-keys.manage') && hasFeature(authUser, 'external-api-v1');
+  const systemSubTabs = canManageApiKeys
+    ? [
+        ...SYSTEM_SUB_TABS.slice(0, 3),
+        { key: 'api-keys' as SystemSubTabKey, label: 'API Keys ภายนอก', Icon: KeyRound },
+        ...SYSTEM_SUB_TABS.slice(3),
+      ]
+    : SYSTEM_SUB_TABS;
 
   const [activeTab, setActiveTab] = useState<string>(() => (canManageSettings ? 'sales-credit' : 'reports'));
   const [systemSubTab, setSystemSubTab] = useState<SystemSubTabKey>('data-window');
@@ -165,7 +175,7 @@ export function AppSettingsPage() {
       <main className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 space-y-4">
         {shownTab === 'system' && canManageSettings && (
           <div className="flex flex-wrap items-center gap-2 bg-white border border-gray-200 rounded-2xl p-2 shadow-2xs">
-            {SYSTEM_SUB_TABS.map(({ key, label, Icon }) => {
+            {systemSubTabs.map(({ key, label, Icon }) => {
               const active = systemSubTab === key;
               return (
                 <button
@@ -220,6 +230,11 @@ export function AppSettingsPage() {
         {shownTab === 'system' && canManageSettings && systemSubTab === 'menus' && (
           <div role="tabpanel" id="tabpanel-system-menus" aria-labelledby="tab-system">
             <MenuSwitchesSetting />
+          </div>
+        )}
+        {shownTab === 'system' && canManageApiKeys && systemSubTab === 'api-keys' && (
+          <div role="tabpanel" id="tabpanel-system-api-keys" aria-labelledby="tab-system">
+            <ApiKeysManager />
           </div>
         )}
 

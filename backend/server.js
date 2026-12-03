@@ -104,9 +104,9 @@ app.use((req, res, next) => {
   // onprem starts each request on the admin-set system default database; requireAuth may then
   // switch it to the signed-in user's chosen database. Other targets keep their single database.
   if (target !== 'onprem') return runWithTarget(target, next);
-  // Authentication and user administration always belong to the identity
-  // database, even when the system's business database has been switched.
-  if (/^\/api\/(?:auth|admin-management)(?:\/|$)/.test(req.path)) {
+  // Authentication, user administration, and external API key lookups always belong
+  // to the identity database, even when the system's business database has been switched.
+  if (/^\/api\/(?:auth|admin-management|admin\/api-keys|v1\/external)(?:\/|$)/.test(req.path)) {
     const primary = activeDb.primaryDatabase();
     if (!primary) return res.status(503).json({ code: 'PRIMARY_DATABASE_REQUIRED', message: 'ไม่สามารถตรวจสอบฐานข้อมูลผู้ใช้งานได้' });
     return runWithTarget(target, next, primary);
@@ -151,7 +151,9 @@ app.use('/api/native-print', require('./routes/native-print'));
 app.use('/api/native-documents', require('./routes/native-documents'));
 app.use('/api/reports', require('./routes/reports'));
 app.use('/api/admin/reports', require('./routes/admin-reports'));
+app.use('/api/admin/api-keys', require('./routes/admin-api-keys'));
 app.use('/api/admin', require('./routes/admin-reports'));
+app.use('/api/v1/external', require('./routes/external-v1'));
 // เอกสารชั่งเข้า/ชั่งออก อ่านจาก WINSpeed (WGHD/WGDT) — แหล่งเดียวตั้งแต่ 04/09/2569
 app.use('/api/weighing', require('./routes/weighing'));
 app.use('/api/recon', require('./routes/recon'));

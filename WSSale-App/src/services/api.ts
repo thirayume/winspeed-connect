@@ -3604,3 +3604,150 @@ export async function exportBudget(path:string,filename:string){
  const url=URL.createObjectURL(await res.blob()),a=document.createElement('a');a.href=url;a.download=filename;
  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+
+// ── External API Keys Management (Admin + EXTERNAL_API_ENABLED) ──
+export interface ExternalEndpointDef {
+  code: string;
+  method: string;
+  path: string;
+  label: string;
+  requiredScopes: string[];
+  defaultEnabled: boolean;
+}
+
+export interface ExternalScopeDef {
+  code: string;
+  label: string;
+  description: string;
+  defaultEnabled: boolean;
+}
+
+export interface ExternalPresetDef {
+  code: string;
+  label: string;
+  endpoints: string[];
+  scopes: string[];
+}
+
+export interface ExternalApiKeyMeta {
+  environment: 'uat' | 'live';
+  endpoints: ExternalEndpointDef[];
+  scopes: ExternalScopeDef[];
+  presets: ExternalPresetDef[];
+  boundDatabases: string[];
+}
+
+export interface ApiClientKeyRecord {
+  id: number;
+  keyPrefix: string;
+  clientName: string;
+  description: string | null;
+  allowedEndpoints: string[];
+  scopes: string[];
+  boundDatabase: string;
+  allowedIps: string | null;
+  rateLimitPerMin: number;
+  dailyQuota: number;
+  maxConcurrency: number;
+  maxPageSize: number;
+  maxDateRangeDays: number;
+  minDocuDate: string | null;
+  isActive: boolean;
+  status: 'ACTIVE' | 'DISABLED' | 'EXPIRED' | 'REVOKED';
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  lastUsedIp: string | null;
+  revokedAt: string | null;
+  revokedReason: string | null;
+  rotatedFromId: number | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ApiClientKeyPayload {
+  clientName: string;
+  description?: string | null;
+  allowedEndpoints: string[];
+  scopes: string[];
+  boundDatabase?: string;
+  allowedIps?: string | null;
+  rateLimitPerMin?: number;
+  dailyQuota?: number;
+  maxConcurrency?: number;
+  maxPageSize?: number;
+  maxDateRangeDays?: number;
+  minDocuDate?: string | null;
+  expiresAt?: string | null;
+}
+
+export interface ApiClientAuditLogRow {
+  id: number;
+  keyId: number | null;
+  keyPrefix: string | null;
+  clientName: string | null;
+  endpointCode: string | null;
+  method: string;
+  path: string;
+  boundDatabase: string | null;
+  statusCode: number;
+  rowCount: number | null;
+  durationMs: number;
+  ipAddress: string | null;
+  userAgent: string | null;
+  deniedReason: string | null;
+  createdAt: string | null;
+}
+
+export const getApiKeyMeta = () => req<ExternalApiKeyMeta>('/admin/api-keys/meta');
+export const listApiKeys = () => req<{ items: ApiClientKeyRecord[] }>('/admin/api-keys');
+export const createApiKey = (payload: ApiClientKeyPayload) =>
+  req<{ item: ApiClientKeyRecord; plainTextKey: string }>('/admin/api-keys', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+export const updateApiKey = (id: number, payload: Partial<ApiClientKeyPayload>) =>
+  req<{ item: ApiClientKeyRecord }>(`/admin/api-keys/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+export const toggleApiKeyStatus = (id: number, isActive: boolean) =>
+  req<{ item: ApiClientKeyRecord }>(`/admin/api-keys/${id}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ isActive }),
+  });
+export const rotateApiKey = (id: number, graceHours = 24) =>
+  req<{ item: ApiClientKeyRecord; plainTextKey: string; previousKeyExpiresAt: string | null }>(
+    `/admin/api-keys/${id}/rotate`,
+    { method: 'POST', body: JSON.stringify({ graceHours }) }
+  );
+export const revokeApiKey = (id: number, reason?: string) =>
+  req<{ item: ApiClientKeyRecord }>(`/admin/api-keys/${id}/revoke`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+export const listApiKeyAuditLogs = (params?: { keyId?: number; deniedOnly?: boolean; limit?: number }) => {
+  const qs = new URLSearchParams();
+  if (params?.keyId) qs.set('keyId', String(params.keyId));
+  if (params?.deniedOnly) qs.set('deniedOnly', 'true');
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return req<{ items: ApiClientAuditLogRow[] }>(`/admin/api-keys/audit-logs${suffix}`);
+};
+
+export async function downloadExternalOpenApiSpec(format: 'yaml' | 'json' = 'yaml') {
+  const res = await fetch(`${API_BASE}/admin/api-keys/openapi?format=${format}`, {
+    headers: { ...authHeaders(), ...dbTargetHeader() },
+  });
+  if (!res.ok) {
+    const e = await res.json().catch(() => null);
+    throw Error(e?.message || 'ดาวน์โหลด OpenAPI Spec ไม่สำเร็จ');
+  }
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = format === 'json' ? 'external-orders-v1.openapi.json' : 'external-orders-v1.openapi.yaml';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
