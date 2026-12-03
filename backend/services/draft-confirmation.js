@@ -195,62 +195,20 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
       newSoid = spRes.output.NewSoid;
       if (!newSoid) throw new Error('ย้ายข้อมูลไปยัง Winspeed ไม่สำเร็จ (ไม่ได้ SOID กลับมา)');
 
-      // Auto-issue AI (119) approval atomically inside confirmation when WinSpeed doc allocator is present
+      // Auto-issue AI (119) approval atomically inside confirmation via wf stored procedure (ownership chaining)
       let issuedAiNo = null;
       const aiProcCheck = (await confirmationQuery(
-        `SELECT CASE WHEN OBJECT_ID('wf.usp_AllocateNativeDocumentNo', 'P') IS NOT NULL THEN 1 ELSE 0 END AS HasProc`
+        `SELECT CASE WHEN OBJECT_ID('wf.usp_AutoIssueBookingAI', 'P') IS NOT NULL THEN 1 ELSE 0 END AS HasProc`
       )).recordset?.[0];
       if (Number(aiProcCheck?.HasProc || 0) === 1) {
-        const aiRes = (await confirmationQuery(`
-          DECLARE @aiNo varchar(30), @appvFlag char(1), @soEmp int, @soDocNo varchar(30), @emp int, @date datetime, @auditAi int;
-          SELECT TOP 1
-            @appvFlag = ISNULL(AppvFlag, 'W'),
-            @aiNo = NULLIF(RTRIM(ISNULL(AppvDocuNo, '')), ''),
-            @soEmp = EmpID,
-            @soDocNo = RTRIM(DocuNo)
-          FROM dbo.SOHD WITH (UPDLOCK, HOLDLOCK)
-          WHERE SOID = @soid AND DocuType = 103 AND ISNULL(DocuStatus, 'N') = 'N';
-
-          IF @soDocNo IS NOT NULL AND (@appvFlag <> 'Y' OR @aiNo IS NULL)
-          BEGIN
-            SELECT TOP 1 @emp = e.EmpID
-            FROM wf.AppUser u WITH (NOLOCK)
-            JOIN dbo.EMEmp e WITH (NOLOCK) ON CONVERT(varchar(30), e.EmpID) = u.EmpId
-            WHERE u.Id = @uid AND u.IsActive = 1;
-            SET @emp = COALESCE(@emp, @soEmp);
-            SET @date = CONVERT(datetime, CONVERT(varchar(10), DATEADD(hour, 7, GETUTCDATE()), 120), 120);
-
-            EXEC wf.usp_AllocateNativeDocumentNo '119', 'AI', @date, @aiNo OUTPUT;
-
-            UPDATE dbo.SOHD
-            SET AppvFlag = 'Y',
-                AppvDocuNo = @aiNo,
-                Appvid = @emp,
-                AppvDate = @date
-            WHERE SOID = @soid AND DocuType = 103 AND ISNULL(DocuStatus, 'N') = 'N';
-
-            IF OBJECT_ID('wf.usp_AllocateWinspeedId', 'P') IS NOT NULL
-            BEGIN
-              EXEC wf.usp_AllocateWinspeedId @TableName = 'SMAudit', @NewId = @auditAi OUTPUT;
-              INSERT dbo.SMAudit(
-                audit_id, audit_system, audit_screen, audit_datetime, audit_username,
-                audit_action, audit_docuno, audit_docudate, audit_columnid, brchid,
-                audit_computername, audit_query, Version
-              )
-              VALUES(
-                @auditAi, 990, 990000005, GETDATE(), LEFT(N'wf:' + @auditUser, 100),
-                'APPROVE', @soDocNo, @date, @soid, 1,
-                HOST_NAME(), N'CONFIRM_AUTO_AI', 'WF CONFIRM AI'
-              );
-            END;
-          END;
-          SELECT @aiNo AS AiNo;
-        `, {
-          soid: { type: sql.Int, value: Number(newSoid) },
-          uid: { type: sql.Int, value: Number(req.user?.sub || req.user?.id || 0) },
-          auditUser: { type: sql.NVarChar(80), value: auditUser(req.user) },
-        })).recordset?.[0];
-        issuedAiNo = aiRes?.AiNo ? String(aiRes.AiNo).trim() : null;
+        const aiReq = new sql.Request(confirmationTx);
+        aiReq.input('SOID', sql.Int, Number(newSoid));
+        aiReq.input('UserId', sql.Int, Number(req.user?.sub || req.user?.id || 0));
+        aiReq.input('AuditUser', sql.NVarChar(100), auditUser(req.user));
+        aiReq.output('AiNo', sql.VarChar(30));
+        const aiRes = await aiReq.execute('wf.usp_AutoIssueBookingAI');
+        const rawAi = aiRes?.output?.AiNo ?? aiRes?.recordset?.[0]?.AiNo ?? null;
+        issuedAiNo = rawAi ? String(rawAi).trim() : null;
       }
       if(rebatePriceDecisions && rebatePriceDecisions.length) {
         const {finalizeBookingPriceSnapshots}=require('./rebate-booking-transaction');
