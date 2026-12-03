@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   X, Check, Unlock, RefreshCw, Eye, ClipboardCheck,
   AlertTriangle, Clock, PauseOctagon, Truck, Undo2, Filter, Users, ShieldCheck,
@@ -602,6 +602,7 @@ export function UnlockReviewModal({
   }, [initialTab, canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, canSeeNativeCredit]);
 
   const [activeTab, setActiveTab] = useState<TabKey>(defaultTab);
+  const didAutoSwitchRef = useRef(false);
   const [reqs, setReqs] = useState<UnlockReq[]>([]);
   const [giveaways, setGiveaways] = useState<PendingGiveaway[]>([]);
   const [rows, setRows] = useState<EditRequestRow[]>([]);
@@ -664,8 +665,24 @@ export function UnlockReviewModal({
       const firstReason = [r, p, t].find(x => x.status === 'rejected') as PromiseRejectedResult | undefined;
       setErr(firstReason?.reason?.message || 'โหลดคำขอไม่สำเร็จ');
     }
+    if (!initialTab && !didAutoSwitchRef.current) {
+      didAutoSwitchRef.current = true;
+      const tabCounts: [TabKey, number][] = [
+        ['unlocks', canSeeUnlocks && u.status === 'fulfilled' ? (u.value || []).length : 0],
+        ['giveaways', canSeeGiveaways && g.status === 'fulfilled' ? (g.value || []).length : 0],
+        ['stage', canSeeEditTabs && r.status === 'fulfilled' ? (r.value.data || []).filter(x => x.status === 'PENDING').length : 0],
+        ['price', canSeeEditTabs && p.status === 'fulfilled' ? (p.value.data || []).filter(x => x.status === 'PENDING').length : 0],
+        ['trip', canSeeEditTabs && t.status === 'fulfilled' ? (t.value.data || []).filter(x => x.status === 'PENDING').length : 0],
+        ['credit', canSeeNativeCredit && c.status === 'fulfilled' ? (c.value || []).length : 0],
+      ];
+      setActiveTab(curr => {
+        const curCount = tabCounts.find(([k]) => k === curr)?.[1] ?? 0;
+        if (curCount > 0) return curr;
+        return tabCounts.find(([, cnt]) => cnt > 0)?.[0] ?? curr;
+      });
+    }
     setLoading(false);
-  }, [canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, canSeeNativeCredit, operationalNativeV3, statusFilter, onlyMine]);
+  }, [initialTab, canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, canSeeNativeCredit, operationalNativeV3, statusFilter, onlyMine]);
 
   useEffect(() => { reload(); }, [reload]);
 

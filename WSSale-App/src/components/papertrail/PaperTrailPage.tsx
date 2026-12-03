@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { LayoutGrid, RefreshCw, Truck, FileText, ArrowRight, ArrowLeft, Clock, Printer, ScanLine, AlertTriangle, X, Search, Trash2, Edit, ListOrdered, CheckCircle2, ChevronDown, SlidersHorizontal } from 'lucide-react';
-import { fetchPaperBoard, fetchTrip, fetchSalesOrder, confirmSO, confirmTrip, createTrip, moveToPicking, confirmLoading, syncImported, fetchLostPapers, verifySO, cancelSO, deleteSO } from '../../services/api';
+import { fetchPaperBoard, fetchTrip, fetchSalesOrder, confirmSO, confirmTrip, createTrip, requestTripMultiCustApproval, moveToPicking, confirmLoading, syncImported, fetchLostPapers, verifySO, cancelSO, deleteSO } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
 import { DocumentDate } from '../common/DocumentDate';
@@ -230,22 +230,56 @@ export function PaperTrailPage() {
   ) {
     if (busyId || draftCards.length === 0) return;
     const tripId = group.cards.map(c => Number(c.tripId || 0)).find(n => n > 0) || 0;
+    let effectiveTripId = tripId;
+    const promptAndRequestMultiCust = async (
+      tid: number,
+      mc?: { customerCount?: number; minCustomers?: number; approvalStatus?: string },
+    ) => {
+      if (mc?.approvalStatus === 'PENDING') {
+        await appAlert(
+          'คำขออนุมัติทริปหลายลูกค้าถูกส่งไว้แล้ว และกำลังรอผู้มีอำนาจพิจารณา\n\nสามารถอนุมัติได้ที่ "ศูนย์รวมการอนุมัติ → อนุมัติทริปหลายลูกค้า" หรือคลิกที่การ์ดทริปนี้',
+          'info',
+        );
+        return;
+      }
+      const countText = mc?.customerCount ? `${mc.customerCount} ราย` : 'หลายราย';
+      const minText = mc?.minCustomers ? ` (ตั้งแต่ ${mc.minCustomers} รายขึ้นไป)` : '';
+      const ok = await appConfirm(
+        `ทริปนี้มีลูกค้า ${countText}${minText} ต้องส่งขออนุมัติทริปหลายลูกค้าก่อนยืนยันการสั่งซื้อ\n\nต้องการส่งคำขออนุมัติทริปหลายลูกค้าตอนนี้เลยหรือไม่?\n(หลังส่งแล้วคำขอจะแสดงใน "ศูนย์รวมการอนุมัติ → อนุมัติทริปหลายลูกค้า")`,
+      );
+      if (!ok) return;
+      const reqRes = await requestTripMultiCustApproval(tid, {
+        reason: 'ส่งขออนุมัติทริปหลายลูกค้าจากหน้า Paper Trail',
+      });
+      await load();
+      await appAlert(
+        `${reqRes.message || 'ส่งคำขออนุมัติทริปหลายลูกค้าเรียบร้อยแล้ว'}\n\nสามารถกดอนุมัติได้ที่ "ศูนย์รวมการอนุมัติ → อนุมัติทริปหลายลูกค้า" หรือคลิกที่การ์ดทริปนี้`,
+        'success',
+      );
+    };
+
     setBusyId(groupKey);
     try {
-      let effectiveTripId = tripId;
       let serverPlate = isRealTruckPlate(group.truck) ? group.truck.trim() : '';
       let tripPickupDueDate: string | null = null;
       let expectedRevision = 1;
+      let multiCustApproval: { requiresApproval?: boolean; isApproved?: boolean; customerCount?: number; minCustomers?: number; approvalStatus?: string } | null = null;
 
       if (effectiveTripId > 0) {
         const tripRes = await fetchTrip(effectiveTripId);
         expectedRevision = tripRes.documentRevision || 1;
+        multiCustApproval = (tripRes as any).multiCustApproval || null;
         if (isRealTruckPlate(tripRes.transRegistration)) {
           serverPlate = String(tripRes.transRegistration).trim();
         }
         if (tripRes.pickupDueDate) {
           tripPickupDueDate = String(tripRes.pickupDueDate).slice(0, 10);
         }
+      }
+
+      if (effectiveTripId > 0 && multiCustApproval?.requiresApproval && !multiCustApproval?.isApproved) {
+        await promptAndRequestMultiCust(effectiveTripId, multiCustApproval);
+        return;
       }
 
       const isControlTicketOnly = draftCards.every(c => isControlTicketPurchase(c) || Boolean(c.noTruckRequired));
@@ -292,6 +326,26 @@ export function PaperTrailPage() {
       }
       await load();
     } catch (e: unknown) {
+      const errData = (e as any)?.data;
+      const errCode = errData?.code;
+      if (errCode === 'MULTI_CUST_TRIP_APPROVAL_PENDING') {
+        await appAlert(
+          'คำขออนุมัติทริปหลายลูกค้าถูกส่งไว้แล้ว และกำลังรอผู้มีอำนาจพิจารณา\n\nสามารถอนุมัติได้ที่ "ศูนย์รวมการอนุมัติ → อนุมัติทริปหลายลูกค้า" หรือคลิกที่การ์ดทริปนี้',
+          'info',
+        );
+        return;
+      }
+      if (
+        effectiveTripId > 0 &&
+        ['MULTI_CUST_TRIP_APPROVAL_REQUIRED', 'MULTI_CUST_TRIP_APPROVAL_STALE', 'MULTI_CUST_TRIP_APPROVAL_REJECTED'].includes(String(errCode || ''))
+      ) {
+        try {
+          await promptAndRequestMultiCust(effectiveTripId, errData?.multiCustApproval);
+        } catch (reqErr: unknown) {
+          void appAlert('ส่งคำขออนุมัติไม่สำเร็จ: ' + ((reqErr as Error)?.message || 'เกิดข้อผิดพลาด'), 'error');
+        }
+        return;
+      }
       void appAlert('ยืนยันล้มเหลว: ' + formatRebateConfirmError(e), 'error');
     } finally {
       setBusyId(null);
