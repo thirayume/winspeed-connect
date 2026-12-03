@@ -2,7 +2,7 @@ import { useCan } from '../../utils/capabilities';
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
-import { FileText, RefreshCw, Plus, X, ArrowRightCircle, AlertTriangle, Package, Send, Clock, User, Printer, Sparkles } from 'lucide-react';
+import { FileText, RefreshCw, Plus, X, ArrowRightCircle, AlertTriangle, Package, Send, Clock, User, Printer, Sparkles, Lock } from 'lucide-react';
 import { fetchQuotations, createQuotation, updateQuotationStatus, extendQuotationValidity, fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, listUsers, fetchCustomerTopGoods, fetchCustomerCreditStatus, fetchSystemSettings, fetchQuotationPriceCoverage, type CustomerTopGood } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { useAppStore } from '../../store/app-store';
@@ -21,6 +21,7 @@ import { QuotationPrintModal } from './QuotationPrintModal';
 import { ExtendMaePuiQuoteModal } from './ExtendMaePuiQuoteModal';
 import { isMaePuiGood, getLocalDateStr, parseMaePuiMaxValidDays, formatThaiShortDate } from '../../utils/quotation-policy';
 import { isActiveUserOption } from '../../utils/activeRecords';
+import { resolveCustomerBillType } from '../../utils/customer-bill-type';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
 const STATUS_STYLE: Record<QuoteStatus, string> = {
@@ -537,6 +538,8 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
   const [goods, setGoods]   = useState<EMGood[]>([]);
   const [prices, setPrices] = useState<CurrentPrice[]>([]);
   const [custId, setCustId] = useState('');
+  const [selectedCust, setSelectedCust] = useState<EMCust | null>(null);
+  const [soPrefix, setSoPrefix] = useState<'I' | 'K'>('I');
   const [maePuiMaxDays, setMaePuiMaxDays] = useState<number>(3);
   const [initialValidUntil] = useState(() => getLocalDateStr(7));
   const [validUntil, setValidUntil] = useState(initialValidUntil);
@@ -628,7 +631,7 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
     fetchSystemSettings()
       .then(res => setMaePuiMaxDays(parseMaePuiMaxValidDays(res.raw, res.settings)))
       .catch(() => {});
-    if (userRole === 'ADMIN') {
+    if (['ADMIN', 'C_LEVEL', 'MANAGER', 'COUNTER_SALES'].includes(String(userRole || '').toUpperCase())) {
       listUsers({ activeOnly: true }).then(u => setSalesUsers((u || []).filter(isActiveUserOption))).catch(()=>{});
     }
   }, [userRole]);
@@ -703,7 +706,11 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
   function upd(id: string, patch: Partial<DraftLine>) { setLines(prev => prev.map(l => l.tempId === id ? { ...l, ...patch } : l)); }
   function rm(id: string) { setLines(prev => prev.filter(l => l.tempId !== id)); }
 
-  const cust = custs.find(c => c.CustID === custId);
+  const cust = selectedCust && String(selectedCust.CustID) === String(custId)
+    ? selectedCust
+    : custs.find(c => String(c.CustID) === String(custId));
+  const custBillType = useMemo(() => resolveCustomerBillType(cust), [cust]);
+  const isSoPrefixLocked = Boolean(custBillType.locked && custBillType.defaultBillPrefix);
   const total = lines.reduce((sum, l) => sum + (Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0), 0);
   const hasMaePui = lines.some(l => {
     if (l.isGiveaway) return false;
@@ -764,7 +771,11 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
     }
     setBusy(true); setErr('');
     try {
+      const effectiveSoPrefix = custBillType.locked && custBillType.defaultBillPrefix
+        ? custBillType.defaultBillPrefix
+        : soPrefix;
       const r = await createQuotation({ custId, custName: cust?.CustName || custId, validUntil: validUntil || undefined,
+        soPrefix: effectiveSoPrefix,
         lines: lines.map(({ tempId, ...l }) => ({
           ...l,
           qtyTon: Number(l.qtyTon) || 0,
@@ -912,13 +923,13 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
             {/* Right: Order Summary */}
             <div className="lg:col-span-4 p-4 flex flex-col h-full overflow-hidden bg-white">
               <div className="flex-1 overflow-y-auto pr-2 space-y-4">
-                {userRole === 'ADMIN' && (
+                {salesUsers.length > 0 && ['ADMIN', 'C_LEVEL', 'MANAGER', 'COUNTER_SALES'].includes(String(userRole || '').toUpperCase()) && (
                   <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 mb-2">
-                    <label className="text-xs font-bold text-amber-800 block mb-1">ทำรายการแทน (Admin Only)</label>
+                    <label className="text-xs font-bold text-amber-800 block mb-1">ทำรายการแทน (ตามสายงาน)</label>
                     <SearchableSelect
                       value={String(salesUserId || '')}
                       onChange={(val) => setSalesUserId(val)}
-                      placeholder="-- เป็นตัวเอง (Admin) --"
+                      placeholder="-- เป็นตัวเอง --"
                       searchPlaceholder="ค้นหาผู้ขาย..."
                       allowClear
                       options={salesUsers.map(u => ({
@@ -936,7 +947,10 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                       value={custSearch}
                       onChange={e => {
                         setCustSearch(e.target.value);
-                        if (custId) setCustId('');
+                        if (custId) {
+                          setCustId('');
+                          setSelectedCust(null);
+                        }
                       }}
                       onFocus={() => setIsCustOpen(true)}
                       onBlur={() => setTimeout(() => setIsCustOpen(false), 200)}
@@ -945,7 +959,7 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                     />
                     {custSearch && (
                       <button 
-                        onMouseDown={(e) => { e.preventDefault(); setCustSearch(''); setCustId(''); }} 
+                        onMouseDown={(e) => { e.preventDefault(); setCustSearch(''); setCustId(''); setSelectedCust(null); }} 
                         className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 z-20"
                       >
                         <X size={14} />
@@ -960,21 +974,69 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                         <div className="px-3 py-4 text-sm text-center text-gray-400">พิมพ์อย่างน้อย 2 ตัวอักษรเพื่อค้นหา</div>
                       ) : custs.length === 0 ? (
                         <div className="px-3 py-4 text-sm text-center text-gray-400">ไม่พบลูกค้า</div>
-                      ) : custs.map(c => (
+                      ) : custs.map(c => {
+                        const rowBillType = resolveCustomerBillType(c);
+                        return (
                         <div
                           key={c.CustID}
                           className="px-3 py-2 text-sm hover:bg-blue-50 cursor-pointer border-b border-gray-50 last:border-0"
-                          onClick={() => { setCustId(c.CustID); setCustSearch(c.CustName); setIsCustOpen(false); }}
+                          onClick={() => {
+                            setCustId(c.CustID);
+                            setSelectedCust(c);
+                            setCustSearch(c.CustName);
+                            setIsCustOpen(false);
+                            if (rowBillType.locked && rowBillType.defaultBillPrefix) {
+                              setSoPrefix(rowBillType.defaultBillPrefix);
+                            }
+                          }}
                         >
                           <div className="font-bold text-gray-800">{c.CustName}</div>
-                          <div className="text-[10px] text-gray-500"><span className="font-mono font-semibold text-[#0C447C]">{c.CustCode}</span> · {c.CustID}</div>
+                          <div className="text-[10px] text-gray-500 flex items-center gap-1.5">
+                            <span><span className="font-mono font-semibold text-[#0C447C]">{c.CustCode}</span> · {c.CustID}</span>
+                            {rowBillType.custTypeName && (
+                              <span className={`px-1.5 py-0.2 rounded font-semibold ${rowBillType.locked ? 'bg-blue-50 text-[#0C447C]' : 'bg-gray-100 text-gray-600'}`}>
+                                {rowBillType.custTypeName}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                   {custId && (
                     <CustomerCreditAlertBanner creditStatus={creditStatus} loading={creditLoading} />
                   )}
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-semibold text-gray-500">ประเภทบิล</label>
+                    {isSoPrefixLocked ? (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[#0C447C] bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5">
+                        <Lock size={10} />
+                        กำหนดอัตโนมัติตามประเภทลูกค้า ({custBillType.custTypeName || `บัญชี-(${custBillType.defaultBillPrefix})`})
+                      </span>
+                    ) : custId ? (
+                      <span className="text-[10px] text-gray-500">
+                        {custBillType.custTypeName ? `${custBillType.custTypeName} · เลือก I หรือ K ได้` : 'ไม่พบข้อมูลประเภทลูกค้า · เลือก I หรือ K ได้'}
+                      </span>
+                    ) : null}
+                  </div>
+                  <select
+                    data-testid="quotation-select-bill-prefix"
+                    value={isSoPrefixLocked && custBillType.defaultBillPrefix ? custBillType.defaultBillPrefix : soPrefix}
+                    disabled={isSoPrefixLocked}
+                    onChange={e => setSoPrefix(e.target.value as 'I' | 'K')}
+                    className={`w-full border rounded-lg px-3 py-2 text-sm font-bold outline-none ${
+                      isSoPrefixLocked
+                        ? 'bg-blue-50/70 text-[#0C447C] border-blue-200 cursor-not-allowed'
+                        : 'border-gray-200 bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500'
+                    }`}
+                  >
+                    <option value="I">I - บัญชี 1</option>
+                    <option value="K">K - บัญชี 2</option>
+                  </select>
                 </div>
                 <div>
                   <label className="text-xs font-semibold text-gray-500 block mb-1">ใช้ได้ถึง</label>

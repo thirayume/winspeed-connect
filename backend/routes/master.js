@@ -23,6 +23,7 @@ const { withActorScope } = require('../services/secondary-read-scope');
 const { currentActorId, hasColumn } = require('../services/request-context');
 const { logChangeEvent } = require('../services/policy-contract');
 const { notControlTicketPlateSql } = require('../services/plate-utils');
+const { resolveCustomerBillPrefix } = require('../services/customer-bill-type');
 const {
   activeCustomerSql,
   activeGoodSql,
@@ -326,15 +327,34 @@ router.get('/customer-filters', async (req, res) => {
     const customer=await require('../services/secondary-customer-scope').customerPredicate(req.user,{scopes});
     const staffFilters=scopes.map((scope,i)=>require('../services/visible-scope').scopeFilter(scope,{userCol:'u.Id',empCol:'u.EmpId',prefix:'customerFilterStaff'+i}));
     const staffWhere=staffFilters.map(f=>'('+f.sql+')').join(' AND ')||'1=0';
-    const visibleCustomers=`;WITH visibleCustomers AS (
-      SELECT c.CustID,c.SaleAreaID,c.CustGroupID,cx.SalespersonUserId,cx.RegionCode
+    const visibleCustomers=`;WITH visibleCustomersBase AS (
+      SELECT c.CustID,c.SaleAreaID,c.CustGroupID,c.BillEmp,cx.SalespersonUserId,cx.RegionCode
       FROM dbo.EMCust c LEFT JOIN wf.CustomerExt cx ON cx.CustId=c.CustID
-      WHERE ${activeCustomerSql('c')} AND ${customer.sql})`;
+      WHERE ${activeCustomerSql('c')} AND ${customer.sql}
+    ), visibleCustomers AS (
+      SELECT c.CustID,c.SaleAreaID,c.CustGroupID,c.SalespersonUserId,c.RegionCode,
+             c.SalespersonUserId AS MatchUserId,
+             CASE WHEN c.BillEmp IS NOT NULL THEN CAST(c.BillEmp AS VARCHAR(20)) ELSE NULL END AS MatchEmpId
+      FROM visibleCustomersBase c
+      UNION ALL
+      SELECT c.CustID,c.SaleAreaID,c.CustGroupID,c.SalespersonUserId,c.RegionCode,
+             NULL AS MatchUserId,
+             CAST(cme.EmpID AS VARCHAR(20)) AS MatchEmpId
+      FROM visibleCustomersBase c
+      JOIN dbo.EMCustMultiEmp cme WITH (NOLOCK) ON cme.CustID=c.CustID AND cme.EmpID IS NOT NULL
+    )`;
     const salesperson=await query(`${visibleCustomers}
       SELECT CONVERT(NVARCHAR(50),u.Id) value,u.DisplayName+' (@'+u.Username+')' label,COUNT(DISTINCT c.CustID) count
-      FROM wf.AppUser u LEFT JOIN visibleCustomers c ON c.SalespersonUserId=u.Id
-      WHERE ${activeAppUserSql('u')} AND ${staffWhere} AND (u.Role IN('SALES','COUNTER_SALES','MANAGER')
-       OR u.RoleCode IN('SALES','COUNTER_SALES','MANAGER') OR EXISTS(SELECT 1 FROM wf.UserRole ur WHERE ur.UserId=u.Id AND ur.RoleCode IN('SALES','COUNTER_SALES','MANAGER')))
+      FROM wf.AppUser u LEFT JOIN visibleCustomers c ON (
+        c.MatchUserId=u.Id
+        OR (c.MatchEmpId IS NOT NULL AND u.EmpId IS NOT NULL AND c.MatchEmpId=CAST(u.EmpId AS VARCHAR(20)))
+      )
+      WHERE ${activeAppUserSql('u')} AND ${staffWhere} AND (
+        u.Role IN('SALES','COUNTER_SALES','MANAGER','APPROVER')
+        OR u.RoleCode IN('SALES','COUNTER_SALES','MANAGER','APPROVER')
+        OR EXISTS(SELECT 1 FROM wf.UserRole ur WHERE ur.UserId=u.Id AND ur.RoleCode IN('SALES','COUNTER_SALES','MANAGER','APPROVER'))
+        OR (u.EmpId IS NOT NULL AND EXISTS(SELECT 1 FROM dbo.EMCustMultiEmp cmeU WITH (NOLOCK) WHERE cmeU.EmpID IS NOT NULL AND CAST(cmeU.EmpID AS VARCHAR(20))=CAST(u.EmpId AS VARCHAR(20))))
+      )
       GROUP BY u.Id,u.DisplayName,u.Username ORDER BY u.DisplayName,u.Id`,{...customer.inputs,...Object.assign({},...staffFilters.map(f=>f.inputs))});
     const area=await query(`${visibleCustomers}
       SELECT r.RegionCode value,r.RegionCode+' '+r.RegionName label,r.RegionCode regionCode,r.RegionName regionName,COUNT(DISTINCT c.CustID) count
@@ -378,7 +398,14 @@ router.get('/customers', async (req, res) => {
     }
     if (salesperson || employee) {
       const spVal = salesperson || employee;
-      conditions.push(`(CONVERT(NVARCHAR(50), cx.SalespersonUserId) = @salesperson OR CONVERT(NVARCHAR(50), c.BillEmp) = @salesperson)`);
+      conditions.push(`(CONVERT(NVARCHAR(50), cx.SalespersonUserId) = @salesperson
+        OR CONVERT(NVARCHAR(50), c.BillEmp) = @salesperson
+        OR EXISTS (
+          SELECT 1 FROM dbo.EMCustMultiEmp cmeF WITH (NOLOCK)
+          LEFT JOIN wf.AppUser cmeU WITH (NOLOCK) ON CAST(cmeU.EmpId AS VARCHAR(20)) = CAST(cmeF.EmpID AS VARCHAR(20))
+          WHERE cmeF.CustID = c.CustID AND cmeF.EmpID IS NOT NULL
+            AND (CONVERT(NVARCHAR(50), cmeF.EmpID) = @salesperson OR CONVERT(NVARCHAR(50), cmeU.Id) = @salesperson)
+        ))`);
       inputs.salesperson = { type: sql.NVarChar(50), value: String(spVal) };
     }
     if (area || region) {
@@ -396,32 +423,77 @@ router.get('/customers', async (req, res) => {
 
     const rows = await query(
       `SELECT TOP (@limit)
-              c.CustID, c.CustCode, c.CustName, 
-              COALESCE(cx.PrimaryPhone, c.ContTel) AS Tel, 
+              c.CustID, c.CustCode, c.CustName,
+              c.CustTypeID,
+              ct.CustTypeCode,
+              ct.CustTypeName,
+              ct.Remark AS CustTypeRemark,
+              COALESCE(cx.PrimaryPhone, c.ContTel) AS Tel,
               COALESCE(cx.SecondaryPhone, c.ContTel1) AS Mobile,
               cx.PrimaryPhone, cx.SecondaryPhone, cx.Email, cx.LineId,
-              ISNULL(cx.Remark, '') AS Remark, c.Inactive, 
+              ISNULL(cx.Remark, '') AS Remark, c.Inactive,
               COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays) AS RawAgingDays,
               COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays, @defaultAgingDays) AS AgingDays,
               COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays, @defaultAgingDays) AS CreditDays,
               CASE WHEN COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays) IS NULL THEN 1 ELSE 0 END AS IsDefaultAging,
               COALESCE(cx.CreditLimit, cm.CreditLimit, c.CreditAmnt, 0) AS CreditLimit,
               ISNULL(cm.CreditHold, 0) AS CreditHold,
-              CONVERT(NVARCHAR(50), COALESCE(cx.SalespersonUserId, c.BillEmp)) AS salespersonId,
-              COALESCE(salesUser.DisplayName, cx.SalespersonName, salesEmp.EmpName) AS salespersonName,
+              CONVERT(NVARCHAR(50), COALESCE(cx.SalespersonUserId, primaryCme.UserId, primaryCme.EmpID, c.BillEmp)) AS salespersonId,
+              COALESCE(salesUser.DisplayName, cx.SalespersonName, multiSales.Names, primaryCme.DisplayName, primaryCme.EmpName, salesEmp.EmpName) AS salespersonName,
               CONVERT(NVARCHAR(50), COALESCE(c.SaleAreaID, cx.SaleAreaId)) AS areaId,
+              area.SaleAreaCode AS areaCode,
               area.SaleAreaName AS areaName,
               COALESCE(cx.RegionCode, SUBSTRING(area.SaleAreaCode, 1, 2)) AS regionCode,
               r.RegionName AS regionName,
               CONVERT(NVARCHAR(50), COALESCE(c.CustGroupID, cx.CustGroupId)) AS groupId,
               cg.CustGroupName AS groupName,
-              CONVERT(NVARCHAR(50), COALESCE(cx.SalespersonUserId, c.BillEmp)) AS employeeId,
-              COALESCE(salesUser.DisplayName, cx.SalespersonName, salesEmp.EmpName) AS employeeName
-       FROM dbo.EMCust c WITH (NOLOCK) 
+              CONVERT(NVARCHAR(50), COALESCE(cx.SalespersonUserId, primaryCme.UserId, primaryCme.EmpID, c.BillEmp)) AS employeeId,
+              COALESCE(salesUser.DisplayName, cx.SalespersonName, multiSales.Names, primaryCme.DisplayName, primaryCme.EmpName, salesEmp.EmpName) AS employeeName
+       FROM dbo.EMCust c WITH (NOLOCK)
+       LEFT JOIN dbo.EMCustType ct WITH (NOLOCK) ON ct.CustTypeID = c.CustTypeID
        LEFT JOIN wf.CustomerExt cx WITH (NOLOCK) ON cx.CustId = c.CustID
        LEFT JOIN wf.CreditMaster cm WITH (NOLOCK) ON cm.CustId = c.CustID
        LEFT JOIN wf.AppUser salesUser WITH (NOLOCK) ON salesUser.Id = cx.SalespersonUserId
        LEFT JOIN dbo.EMEmp salesEmp WITH (NOLOCK) ON salesEmp.EmpID = c.BillEmp
+       OUTER APPLY (
+         SELECT TOP 1
+                cme.EmpID,
+                cmeU.Id AS UserId,
+                cmeU.DisplayName,
+                cmeE.EmpName
+         FROM dbo.EMCustMultiEmp cme WITH (NOLOCK)
+         LEFT JOIN dbo.EMEmp cmeE WITH (NOLOCK) ON cmeE.EmpID = cme.EmpID
+         OUTER APPLY (
+           SELECT TOP 1 u1.Id, u1.DisplayName
+           FROM wf.AppUser u1 WITH (NOLOCK)
+           WHERE CAST(u1.EmpId AS VARCHAR(20)) = CAST(cme.EmpID AS VARCHAR(20))
+             AND ISNULL(u1.IsActive, 1) = 1
+           ORDER BY u1.Id
+         ) cmeU
+         WHERE cme.CustID = c.CustID AND cme.EmpID IS NOT NULL
+         ORDER BY CASE WHEN ISNULL(cme.IsDefault, 'N') = 'Y' THEN 0 ELSE 1 END, cme.ListNo
+       ) primaryCme
+       OUTER APPLY (
+         SELECT STUFF((
+           SELECT N', ' + COALESCE(
+             NULLIF(LTRIM(RTRIM(u2.DisplayName)), N''),
+             NULLIF(LTRIM(RTRIM(e2.EmpName)), N''),
+             CAST(cme2.EmpID AS NVARCHAR(20))
+           )
+           FROM dbo.EMCustMultiEmp cme2 WITH (NOLOCK)
+           LEFT JOIN dbo.EMEmp e2 WITH (NOLOCK) ON e2.EmpID = cme2.EmpID
+           OUTER APPLY (
+             SELECT TOP 1 u2x.DisplayName
+             FROM wf.AppUser u2x WITH (NOLOCK)
+             WHERE CAST(u2x.EmpId AS VARCHAR(20)) = CAST(cme2.EmpID AS VARCHAR(20))
+               AND ISNULL(u2x.IsActive, 1) = 1
+             ORDER BY u2x.Id
+           ) u2
+           WHERE cme2.CustID = c.CustID AND cme2.EmpID IS NOT NULL
+           ORDER BY CASE WHEN ISNULL(cme2.IsDefault, 'N') = 'Y' THEN 0 ELSE 1 END, cme2.ListNo
+           FOR XML PATH(''), TYPE
+         ).value('.', 'NVARCHAR(MAX)'), 1, 2, N'') AS Names
+       ) multiSales
        LEFT JOIN dbo.EMSaleArea area WITH (NOLOCK) ON area.SaleAreaID = COALESCE(c.SaleAreaID, cx.SaleAreaId)
        LEFT JOIN wf.SaleRegion r WITH (NOLOCK) ON r.RegionCode = COALESCE(cx.RegionCode, SUBSTRING(area.SaleAreaCode, 1, 2))
        LEFT JOIN dbo.EMCustGroup cg WITH (NOLOCK) ON cg.CustGroupID = COALESCE(c.CustGroupID, cx.CustGroupId)
@@ -429,7 +501,10 @@ router.get('/customers', async (req, res) => {
        ORDER BY c.CustName`,
       inputs
     );
-    res.json(rows);
+    res.json((rows || []).map(row => ({
+      ...row,
+      DefaultBillPrefix: resolveCustomerBillPrefix(row),
+    })));
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 

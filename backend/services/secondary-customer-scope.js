@@ -17,18 +17,20 @@ async function customerPredicate(user,options={}) {
   for (const [index, scope] of scopes.entries()) {
     if (scope.all) continue;
     const assigned = scopeFilter(scope, { userCol: 'cx.SalespersonUserId', empCol: 'c.BillEmp', prefix: `customerScope${index}` });
+    const multiEmp = scopeFilter(scope, { empCol: 'cme.EmpID', prefix: `customerMultiEmp${index}` });
     const sold = scopeFilter(scope, { userCol: 'salesExt.SalesUserId', empCol: 'salesBooking.EmpID', prefix: `customerBooking${index}` });
     // Unassigned customers belong to a territory, not every user's list.
     // Sales and promotion territories are separate and may cover the same province.
     const territory = scopeFilter(scope,{userCol:'territory.OwnerUserId',prefix:`customerTerritory${index}`});
-    conditions.push(`(${assigned.sql} OR EXISTS (SELECT 1 FROM wf.SalesTerritory territory
+    conditions.push(`(${assigned.sql} OR EXISTS (SELECT 1 FROM dbo.EMCustMultiEmp cme WITH (NOLOCK)
+      WHERE cme.CustID=c.CustID AND cme.EmpID IS NOT NULL AND ${multiEmp.sql}) OR EXISTS (SELECT 1 FROM wf.SalesTerritory territory
       JOIN wf.SalesTerritoryProvince province ON province.TerritoryCode=territory.TerritoryCode
       WHERE territory.IsActive=1 AND ${territory.sql}
         AND province.Province=LTRIM(RTRIM(REPLACE(REPLACE(c.Province,N'จังหวัด',N''),N'จ.',N'')))) OR EXISTS (SELECT 1 FROM dbo.SOHD salesBooking
       LEFT JOIN wf.SalesOrderExt salesExt ON salesExt.SOID=CONVERT(VARCHAR(50),salesBooking.SOID)
       WHERE salesBooking.CustID=c.CustID AND salesBooking.DocuType=103
         AND salesBooking.DocuDate >= @customerStartDate AND ${sold.sql}))`);
-    Object.assign(inputs, assigned.inputs, sold.inputs,territory.inputs);
+    Object.assign(inputs, assigned.inputs, multiEmp.inputs, sold.inputs, territory.inputs);
   }
   return { sql: conditions.length ? conditions.map(c => `(${c})`).join(' AND ') : '1=1', inputs };
 }

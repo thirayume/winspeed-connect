@@ -9,7 +9,8 @@
 const router = require('express').Router();
 const { sql, wfQuery, wfTransaction, pools, getTarget } = require('../db');
 const { requireAuth, requireRole, requireCapability } = require('../middleware/auth');
-const { getVisibleScope, scopeFilter, inScope } = require('../services/visible-scope');
+const { getVisibleScope, scopeFilter, inScope, ENTER_FOR_OTHERS_ROLES } = require('../services/visible-scope');
+const { resolveCustomerBillPrefix } = require('../services/customer-bill-type');
 const { broadcast } = require('../services/socket');
 const { advanceRunCounter, RUN_CODE_BY_DOC_KIND } = require('../services/winspeed-counter');
 const { toBangkokDateString } = require('../services/coupon-settlement-matcher');
@@ -137,6 +138,36 @@ async function hasQuoteSourceTable() {
 async function hasQuoteLineGiveawayColumn() {
   const r = await wfQuery(`SELECT CASE WHEN COL_LENGTH('wf.QuotationLine', 'IsGiveaway') IS NULL THEN 0 ELSE 1 END AS HasColumn`);
   return Number(r.recordset?.[0]?.HasColumn || 0) === 1;
+}
+
+async function hasQuoteSoPrefixColumn() {
+  const r = await wfQuery(`SELECT CASE WHEN COL_LENGTH('wf.Quotation', 'SoPrefix') IS NULL THEN 0 ELSE 1 END AS HasColumn`);
+  return Number(r.recordset?.[0]?.HasColumn || 0) === 1;
+}
+
+async function lookupCustomerBillType(queryFn, custId) {
+  const raw = String(custId || '').trim();
+  if (!/^\d+$/.test(raw)) {
+    return { CustTypeID: null, CustTypeCode: null, CustTypeName: null, DefaultBillPrefix: null };
+  }
+  try {
+    const r = await queryFn(`
+      SELECT c.CustTypeID, ct.CustTypeCode, ct.CustTypeName
+      FROM dbo.EMCust c WITH (NOLOCK)
+      LEFT JOIN dbo.EMCustType ct WITH (NOLOCK) ON ct.CustTypeID = c.CustTypeID
+      WHERE c.CustID = @cid
+    `, { cid: { type: sql.Int, value: Number(raw) } });
+    const row = r?.recordset?.[0] || null;
+    if (!row) return { CustTypeID: null, CustTypeCode: null, CustTypeName: null, DefaultBillPrefix: null };
+    return {
+      CustTypeID: row.CustTypeID ?? null,
+      CustTypeCode: row.CustTypeCode ?? null,
+      CustTypeName: row.CustTypeName ?? null,
+      DefaultBillPrefix: resolveCustomerBillPrefix(row),
+    };
+  } catch {
+    return { CustTypeID: null, CustTypeCode: null, CustTypeName: null, DefaultBillPrefix: null };
+  }
 }
 
 async function getNativeQuotationReadiness() {
@@ -1604,9 +1635,13 @@ router.get('/:id', async (req, res) => {
       }
       const nativeMaePui = await inspectMaePuiGoods(native.lines);
       const nativeLines = enrichLinesWithGroupInfo(native.lines, nativeMaePui.groupByGoodKey);
+      const custBillType = await lookupCustomerBillType(wfQuery, native.CustId);
+      const resolvedPrefix = custBillType.DefaultBillPrefix || 'I';
       return res.json({
         ...native,
         ...(await quotationParty(native.CustId, null, Math.abs(id))),
+        ...custBillType,
+        SoPrefix: resolvedPrefix,
         lines: nativeLines,
         HasMaePui: nativeMaePui.hasMaePui,
         MaePuiMaxValidDays: maePuiMaxValidDays,
@@ -1623,7 +1658,7 @@ router.get('/:id', async (req, res) => {
     }
     const sourceSos = hasSource
       ? (await wfQuery(`
-          SELECT src.SoId, src.SourceWfRef, so.Status, so.CustId, so.CustName, so.TruckPlate, so.TranspId, so.CreditDays, so.IsOwnTruck, so.NoTruckRequired, so.PSling, so.DeliveryDate, so.TruckRemark, so.BillRemark
+          SELECT src.SoId, src.SourceWfRef, so.Status, so.SoPrefix, so.CustId, so.CustName, so.TruckPlate, so.TranspId, so.CreditDays, so.IsOwnTruck, so.NoTruckRequired, so.PSling, so.DeliveryDate, so.TruckRemark, so.BillRemark
           FROM wf.QuotationSourceSO src
           LEFT JOIN wf.SalesOrder so ON so.Id = src.SoId
           WHERE src.QuoteId=@id
@@ -1638,6 +1673,8 @@ router.get('/:id', async (req, res) => {
       })).recordset?.[0];
       q.CreditDays = cust?.CreditDays ?? 0;
     }
+
+    const custBillType = await lookupCustomerBillType(wfQuery, q.CustId);
 
     if (sourceSos.length > 0) {
       const firstSo = sourceSos[0];
@@ -1674,9 +1711,12 @@ router.get('/:id', async (req, res) => {
     const totalTon = enrichedLines.reduce((sum, line) => sum + Number(line.QtyTon || 0), 0);
     const totalAmount = enrichedLines.reduce((sum, line) => sum + Number(line.LineAmount || (Number(line.QtyTon || 0) * Number(line.PricePerTon || 0))), 0);
     const party = await quotationParty(q.CustId, q.SalesUserId, q.WinspeedQuoteSOID);
+    const resolvedPrefix = custBillType.DefaultBillPrefix || q.SoPrefix || sourceSos[0]?.SoPrefix || 'I';
     res.json({
       ...q,
       ...party,
+      ...custBillType,
+      SoPrefix: resolvedPrefix,
       lines: enrichedLines,
       sourceSos,
       LineCount: enrichedLines.length,
@@ -1705,9 +1745,24 @@ router.post('/price-coverage', requireCapability('quotation.create'), async (req
 router.post('/', requireCapability('quotation.create'), async (req, res) => {
   try {
     await assertNativeQuotationReady();
-    const { custId, custName, validUntil, validDays, remark, lines, salesUserId: impersonatedId } = req.body;
+    const { custId, custName, validUntil, validDays, remark, lines, salesUserId: impersonatedId, soPrefix: rawSoPrefix } = req.body;
     if (!custId || !lines?.length) return res.status(400).json({ message: 'custId และ lines จำเป็น' });
     const hasGiveaway = await hasQuoteLineGiveawayColumn();
+    const hasSoPrefixCol = await hasQuoteSoPrefixColumn();
+    const actorRole = String(req.user.role || '').toUpperCase();
+    let actualSalesUserId = req.user.sub;
+    if (impersonatedId && Number(impersonatedId) !== Number(req.user.sub) && ENTER_FOR_OTHERS_ROLES.includes(actorRole)) {
+      const scope = await getVisibleScope(req.user);
+      if (!inScope(scope, { userId: Number(impersonatedId) })) {
+        return res.status(403).json({ message: 'ผู้ขายอยู่นอกสายงานที่มีสิทธิ์' });
+      }
+      actualSalesUserId = Number(impersonatedId);
+    }
+    const custBillType = await lookupCustomerBillType(wfQuery, custId);
+    const requestedPrefix = ['I', 'K'].includes(String(rawSoPrefix || '').trim().toUpperCase())
+      ? String(rawSoPrefix).trim().toUpperCase()
+      : 'I';
+    const effectiveSoPrefix = custBillType.DefaultBillPrefix || requestedPrefix;
     const maePuiInfo = await inspectMaePuiGoods(lines);
     const maxDays = await getMaePuiMaxValidDays();
     const normalizedValidUntil = normalizeValidUntil(validUntil, validDays, {
@@ -1732,11 +1787,11 @@ router.post('/', requireCapability('quotation.create'), async (req, res) => {
       qr.input('cnm', sql.NVarChar(200), String(custName || ''));
       qr.input('vu', sql.Date, normalizedValidUntil);
       qr.input('rm', sql.NVarChar(500), remark || null);
-      const actualSalesUserId = (req.user.role === 'ADMIN' && impersonatedId) ? Number(impersonatedId) : req.user.sub;
       qr.input('su', sql.Int, actualSalesUserId);
+      if (hasSoPrefixCol) qr.input('sp', sql.NVarChar(5), effectiveSoPrefix);
       const qres = await qr.query(`
-        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, Status)
-        OUTPUT inserted.Id VALUES (@no, @cid, @cnm, @vu, @rm, @su, 'DRAFT')`);
+        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, Status${hasSoPrefixCol ? ', SoPrefix' : ''})
+        OUTPUT inserted.Id VALUES (@no, @cid, @cnm, @vu, @rm, @su, 'DRAFT'${hasSoPrefixCol ? ', @sp' : ''})`);
       const qid = qres.recordset[0].Id;
       for (let i = 0; i < lines.length; i++) {
         const l = lines[i]; const lr = tx.request();
@@ -1751,12 +1806,13 @@ router.post('/', requireCapability('quotation.create'), async (req, res) => {
           VALUES (@q,@n,@gid,@gc,@gn,@qt,@pp,@np${hasGiveaway ? ',@ig' : ''})`);
       }
       const native = await syncNativeQuotation(tx, qid, [], { hasGiveawayColumn: hasGiveaway });
-      await auditQuotation(tx, req, qid, 'CREATE', null, { status: 'DRAFT', lineCount: lines.length });
-      return { id: qid, quoteNo, native };
+      await auditQuotation(tx, req, qid, 'CREATE', null, { status: 'DRAFT', lineCount: lines.length, soPrefix: effectiveSoPrefix });
+      return { id: qid, quoteNo, native, soPrefix: effectiveSoPrefix };
     });
     res.json({
       id: result.id,
       quoteNo: result.quoteNo,
+      soPrefix: result.soPrefix,
       missingCost: Boolean(coverage?.missingCost?.length),
       winspeedQuoteSoid: result.native?.quoteSoid,
       winspeedQuoteNo: result.native?.quoteNo,

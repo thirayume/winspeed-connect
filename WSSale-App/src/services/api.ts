@@ -1382,7 +1382,8 @@ export const fetchQuotationPriceCoverage = (lines: { goodId: string; goodCode?: 
 
 export const createQuotation = (payload: {
   custId: string; custName: string; validUntil?: string; validDays?: number; remark?: string;
-  /** ADMIN-only: create the quotation on behalf of another sales user */
+  soPrefix?: 'I' | 'K';
+  /** ADMIN/MANAGER/C_LEVEL/COUNTER_SALES: create the quotation on behalf of another sales user */
   salesUserId?: number;
   lines: { goodId: string; goodCode: string; goodName: string; qtyTon: number; pricePerTon: number; netPricePerTon: number }[];
 }) => req<{

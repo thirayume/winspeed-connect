@@ -32,6 +32,7 @@ import { getCustomerGroupKey } from '../../utils/customer-identity';
 import { giveawayPieces } from '../../utils/giveaway';
 import { isDirectEditable103 } from '../../utils/doc103';
 import { formatRebateConfirmError } from '../../utils/rebateBookingErrors';
+import { filterTruckPlates } from '../../utils/truck-picker';
 import { LoadSequencer, type SequencedLine } from './LoadSequencer';
 
 export function TripSummaryModal({
@@ -2008,16 +2009,23 @@ export function TripSummaryModal({
 
       {truckPickerOrder && (() => {
         const pickerCustCode = truckPickerOrder.custCode || serverCustCodeByOrderId[String(truckPickerOrder.id ?? '')] || truckPickerOrder.custId;
+        const trimmedTruckQuery = newTruckPlateInput.trim();
+        const filteredCustomerTrucks = filterTruckPlates(customerTrucks, newTruckPlateInput);
+        const closeTruckPicker = () => {
+          if (savingTruck) return;
+          setNewTruckPlateInput('');
+          setTruckPickerOrder(null);
+        };
         return (
         <div
           className="fixed inset-0 bg-black/50 z-[60] flex items-center justify-center p-4 backdrop-blur-xs"
-          onClick={() => { if (!savingTruck) setTruckPickerOrder(null); }}
+          onClick={closeTruckPicker}
         >
           <div
-            className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-gray-100 flex flex-col animate-in fade-in zoom-in-95 duration-150"
+            className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-hidden border border-gray-100 flex flex-col animate-in fade-in zoom-in-95 duration-150"
             onClick={e => e.stopPropagation()}
           >
-            <div className="p-4 border-b border-gray-100 flex items-center justify-between bg-blue-50">
+            <div className="p-4 border-b border-gray-100 flex items-center justify-between bg-blue-50 shrink-0">
               <div className="flex items-center gap-2">
                 <Truck className="w-5 h-5 text-[#0C447C]" />
                 <h3 className="font-bold text-[#0C447C] text-sm">
@@ -2027,14 +2035,14 @@ export function TripSummaryModal({
               <button
                 type="button"
                 disabled={savingTruck}
-                onClick={() => setTruckPickerOrder(null)}
+                onClick={closeTruckPicker}
                 className="text-gray-400 hover:text-gray-600 p-1 rounded-lg disabled:opacity-40"
               >
                 <X size={18} />
               </button>
             </div>
 
-            <div className="p-4 space-y-4">
+            <div className="p-4 space-y-4 overflow-y-auto">
               {truckPickerOrder.custName && (
                 <div className="text-xs text-gray-500">
                   ลูกค้า: <span className="font-semibold text-gray-800">{truckPickerOrder.custName}</span>
@@ -2051,45 +2059,38 @@ export function TripSummaryModal({
 
               <div>
                 <label className="block text-xs font-bold text-gray-700 mb-1">
-                  ชนิดรถขนส่ง (ระบุถ้าทราบ)
-                </label>
-                <select
-                  value={warehouseTruckTypeId}
-                  disabled={savingTruck}
-                  onChange={e => setWarehouseTruckTypeId(e.target.value)}
-                  className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-semibold bg-white focus:border-[#0C447C] outline-none"
-                >
-                  <option value="">-- ยังไม่ระบุชนิดรถ (รอคลังยืนยัน) --</option>
-                  {truckTypesList.map(t => (
-                    <option key={t.Id} value={String(t.Id)}>
-                      {t.Name} (แม่ {t.MaxWeightMain || 0} ตัน{t.MaxWeightTrailer ? ` + ลูก ${t.MaxWeightTrailer} ตัน` : ''})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-gray-700 mb-1">
-                  ระบุทะเบียนรถคันใหม่
+                  ค้นหาหรือระบุทะเบียนรถ
                 </label>
                 <div className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder="เช่น 70-1234 กทม."
-                    value={newTruckPlateInput}
-                    disabled={savingTruck}
-                    onChange={e => setNewTruckPlateInput(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' && newTruckPlateInput.trim()) {
-                        applyTripTruckPlate(newTruckPlateInput.trim(), warehouseTruckTypeId);
-                      }
-                    }}
-                    className="flex-1 border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-bold focus:border-[#0C447C] outline-none"
-                  />
+                  <div className="relative flex-1">
+                    <input
+                      type="text"
+                      placeholder="พิมพ์ค้นหาทะเบียน หรือระบุทะเบียนใหม่ เช่น 71-2467"
+                      value={newTruckPlateInput}
+                      disabled={savingTruck}
+                      onChange={e => setNewTruckPlateInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && trimmedTruckQuery) {
+                          applyTripTruckPlate(trimmedTruckQuery, warehouseTruckTypeId);
+                        }
+                      }}
+                      className="w-full border border-gray-300 rounded-lg pl-3 pr-7 py-1.5 text-xs font-bold focus:border-[#0C447C] outline-none"
+                    />
+                    {newTruckPlateInput && !savingTruck && (
+                      <button
+                        type="button"
+                        onClick={() => setNewTruckPlateInput('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                        title="ล้างข้อความค้นหา"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
                   <button
                     type="button"
-                    disabled={savingTruck || !newTruckPlateInput.trim()}
-                    onClick={() => applyTripTruckPlate(newTruckPlateInput.trim(), warehouseTruckTypeId)}
+                    disabled={savingTruck || !trimmedTruckQuery}
+                    onClick={() => applyTripTruckPlate(trimmedTruckQuery, warehouseTruckTypeId)}
                     className="px-3 py-1.5 bg-[#0C447C] text-white text-xs font-bold rounded-lg hover:bg-blue-900 disabled:opacity-40 cursor-pointer"
                   >
                     {savingTruck ? 'กำลังบันทึก...' : 'ใช้คันนี้'}
@@ -2099,7 +2100,7 @@ export function TripSummaryModal({
 
               <div>
                 <label className="block text-xs font-bold text-gray-700 mb-1.5">
-                  ประวัติรถที่ลูกค้ารายนี้เคยใช้ ({customerTrucks.length} คัน)
+                  ประวัติรถที่ลูกค้ารายนี้เคยใช้ ({trimmedTruckQuery ? `พบ ${filteredCustomerTrucks.length} จาก ${customerTrucks.length} คัน` : `${customerTrucks.length} คัน`})
                 </label>
                 {loadingTrucks ? (
                   <div className="py-6 text-center text-xs text-gray-400">กำลังโหลดรายการรถ...</div>
@@ -2107,9 +2108,13 @@ export function TripSummaryModal({
                   <div className="py-6 text-center text-xs text-gray-400 bg-gray-50 rounded-xl border border-dashed border-gray-200">
                     ไม่พบประวัติรถที่เคยใช้ สามารถพิมพ์ระบุทะเบียนใหม่ด้านบนได้
                   </div>
+                ) : filteredCustomerTrucks.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-gray-500 bg-gray-50 rounded-xl border border-dashed border-gray-200 px-3">
+                    ไม่พบทะเบียนที่ตรงกับ &quot;{trimmedTruckQuery}&quot; — กดปุ่ม &quot;ใช้คันนี้&quot; ด้านบนเพื่อใช้เป็นทะเบียนรถใหม่
+                  </div>
                 ) : (
                   <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
-                    {customerTrucks.map(plate => {
+                    {filteredCustomerTrucks.map(plate => {
                       const isCurrent = plate === serverPlate;
                       return (
                         <button
@@ -2141,13 +2146,32 @@ export function TripSummaryModal({
                   </div>
                 )}
               </div>
+
+              <div className="bg-gray-50/70 p-3 rounded-xl border border-gray-200">
+                <label className="block text-xs font-bold text-gray-700 mb-1">
+                  ชนิดรถขนส่ง (ไม่บังคับ — ระบุถ้าทราบ)
+                </label>
+                <select
+                  value={warehouseTruckTypeId}
+                  disabled={savingTruck}
+                  onChange={e => setWarehouseTruckTypeId(e.target.value)}
+                  className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-semibold bg-white focus:border-[#0C447C] outline-none"
+                >
+                  <option value="">-- ยังไม่ระบุชนิดรถ (เว้นว่างให้คลังยืนยัน) --</option>
+                  {truckTypesList.map(t => (
+                    <option key={t.Id} value={String(t.Id)}>
+                      {t.Name} (แม่ {t.MaxWeightMain || 0} ตัน{t.MaxWeightTrailer ? ` + ลูก ${t.MaxWeightTrailer} ตัน` : ''})
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
-            <div className="p-3 border-t border-gray-100 bg-gray-50 flex justify-end">
+            <div className="p-3 border-t border-gray-100 bg-gray-50 flex justify-end shrink-0">
               <button
                 type="button"
                 disabled={savingTruck}
-                onClick={() => setTruckPickerOrder(null)}
+                onClick={closeTruckPicker}
                 className="px-4 py-1.5 rounded-lg text-xs font-bold text-gray-600 hover:bg-gray-200 disabled:opacity-40"
               >
                 ปิด

@@ -924,8 +924,24 @@ export const CustomersManager = ({ onViewTrucks }: { onViewTrucks?: (custName: s
 
                       {/* 2. CustName */}
                       <td className="px-5 py-3 font-medium text-gray-800 whitespace-nowrap">
-                        <div className="max-w-[280px] truncate" title={cust.CustName}>
-                          {cust.CustName}
+                        <div className="flex items-center gap-2 max-w-[320px]">
+                          <span className="truncate" title={cust.CustName}>
+                            {cust.CustName}
+                          </span>
+                          {cust.CustTypeName && (
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold border ${
+                                cust.DefaultBillPrefix === 'I'
+                                  ? 'bg-blue-50 text-[#0C447C] border-blue-200'
+                                  : cust.DefaultBillPrefix === 'K'
+                                  ? 'bg-purple-50 text-purple-800 border-purple-200'
+                                  : 'bg-gray-100 text-gray-600 border-gray-200'
+                              }`}
+                              title={cust.CustTypeRemark || cust.CustTypeName}
+                            >
+                              {cust.CustTypeName}
+                            </span>
+                          )}
                         </div>
                       </td>
 

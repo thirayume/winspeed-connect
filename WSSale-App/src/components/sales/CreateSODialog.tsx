@@ -2,7 +2,7 @@ import { bookingNoteError } from '../../utils/bookingNotes';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock, Info, Users } from 'lucide-react';
+import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock, Info, Users, Lock } from 'lucide-react';
 import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, type CustomerTopGood, type PriceBook } from '../../services/api';
 import type { EffectivePriceRow, AtpStockRow, PriceLevel } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
@@ -22,6 +22,8 @@ import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
 import { isActiveUserOption } from '../../utils/activeRecords';
 import { findGiveawayCatalogMatch, isGiveawayCatalogGood } from '../../utils/giveawayCatalog';
+import { resolveCustomerBillType } from '../../utils/customer-bill-type';
+import { filterTruckPlates } from '../../utils/truck-picker';
 import type { EMCust, EMGood, CurrentPrice, SalesOrderLine, SOPrefix, AdminUser, GiveawayQuota, CustomerCreditStatus, TruckType } from '../../types';
 
 import { Pagination } from '../ui/Pagination';
@@ -39,7 +41,7 @@ type DraftLine = SalesOrderLine & {
   matchedGiveawayFromName?: string;
   originalGoodBeforeGiveaway?: { goodId: string; goodCode?: string; goodName: string };
 };
-type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; pSling?: boolean; wfRef?: string; custId?: string; custCode?: string; custName?: string; };
+type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; pSling?: boolean; wfRef?: string; custId?: string; custCode?: string; custName?: string; custTypeId?: number | string | null; custTypeCode?: string | null; custTypeName?: string | null; defaultBillPrefix?: 'I' | 'K' | null; };
 
 const HISTORY_TAB = 'รายการที่เคยสั่งซื้อ';
 const GIVEAWAY_GROUP = 'ของแถม';
@@ -280,13 +282,20 @@ export function CreateSODialog({
           const hasLoadSequence = (q.lines || []).some(l => l.LoadSequence && Number(l.LoadSequence) > 0);
           if (hasLoadSequence) setLoadInOrder(true);
           
+          const qBillType = resolveCustomerBillType(q as any);
+          const qSoPrefix: SOPrefix = (qBillType.defaultBillPrefix || ((q as any).SoPrefix === 'K' ? 'K' : 'I')) as SOPrefix;
+
           setBills([{
             id: 'bill-1',
-            soPrefix: 'I',
+            soPrefix: qSoPrefix,
             remark: q.Remark || `จากใบเสนอราคา ${q.QuoteNo}`,
             creditDays: (q as any).CreditDays ?? 0,
             custId: (q as any).CustId || (q as any).custId || '',
             custName: (q as any).CustName || (q as any).custName || '',
+            custTypeId: (q as any).CustTypeID ?? null,
+            custTypeCode: (q as any).CustTypeCode ?? null,
+            custTypeName: (q as any).CustTypeName ?? null,
+            defaultBillPrefix: qBillType.defaultBillPrefix,
             truckRemark: q.TruckRemark || '',
             billRemark: q.BillRemark || '',
             isControlTicket: false,
@@ -495,6 +504,33 @@ export function CreateSODialog({
 
   const activeBill = bills.find(b => b.id === activeBillId) || bills[0];
   const currentBillCustId = activeBill?.custId || '';
+
+  useEffect(() => {
+    if (!currentBillCustId || customers.length === 0) return;
+    const matched = customers.find(c => String(c.CustID) === String(currentBillCustId));
+    if (!matched) return;
+    const resolved = resolveCustomerBillType(matched);
+    setBills(prev => prev.map(b => {
+      if (String(b.custId || '') !== String(currentBillCustId)) return b;
+      const shouldAutoPrefix = Boolean(!editSoId && !editingNative && !b.isControlTicket && resolved.locked && resolved.defaultBillPrefix);
+      const nextPrefix: SOPrefix = shouldAutoPrefix ? (resolved.defaultBillPrefix as SOPrefix) : b.soPrefix;
+      const metadataSame =
+        b.custTypeId === (matched.CustTypeID ?? null) &&
+        b.custTypeCode === (matched.CustTypeCode ?? null) &&
+        b.custTypeName === (matched.CustTypeName ?? null) &&
+        b.defaultBillPrefix === resolved.defaultBillPrefix &&
+        b.soPrefix === nextPrefix;
+      if (metadataSame) return b;
+      return {
+        ...b,
+        custTypeId: matched.CustTypeID ?? null,
+        custTypeCode: matched.CustTypeCode ?? null,
+        custTypeName: matched.CustTypeName ?? null,
+        defaultBillPrefix: resolved.defaultBillPrefix,
+        soPrefix: nextPrefix,
+      };
+    }));
+  }, [currentBillCustId, customers, editSoId, editingNative]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1212,7 +1248,18 @@ export function CreateSODialog({
   }
 
   function updateBillInfo(id: string, patch: Partial<DraftBill>) {
-    setBills(prev => prev.map(b => b.id === id ? { ...b, ...patch } : b));
+    setBills(prev => prev.map(b => {
+      if (b.id !== id) return b;
+      const next = { ...b, ...patch };
+      if (patch.isControlTicket === false) {
+        const matched = customers.find(c => String(c.CustID) === String(next.custId));
+        const resolved = resolveCustomerBillType(matched || next);
+        if (resolved.locked && resolved.defaultBillPrefix) {
+          next.soPrefix = resolved.defaultBillPrefix;
+        }
+      }
+      return next;
+    }));
     // A customer chosen now answers the earlier "choose a customer first" message; do not leave it on screen.
     if (patch.custId) setError(prevError => prevError.startsWith('กรุณาเลือกลูกค้า') ? '' : prevError);
   }
@@ -2083,17 +2130,59 @@ export function CreateSODialog({
                           <span>ใช้ตั๋ว Rebate</span>
                         </button>
                       )}
-                      <div className="flex items-center gap-1">
-                        <span className="text-[10px] text-gray-500 font-bold">ประเภทบิล</span>
-                        <select 
-                          value={activeBill?.soPrefix} 
-                          onChange={e => updateBillInfo(activeBillId, { soPrefix: e.target.value as SOPrefix })}
-                          className="border border-gray-200 rounded text-[11px] px-1.5 py-0.5 font-bold bg-gray-50"
-                        >
-                          <option value="I">I - บัญชี 1</option>
-                          <option value="K">K - บัญชี 2</option>
-                        </select>
-                      </div>
+                      {(() => {
+                        const matchedCustForPrefix = activeBill?.custId
+                          ? customers.find(c => String(c.CustID) === String(activeBill.custId))
+                          : undefined;
+                        const activeCustBillType = resolveCustomerBillType(matchedCustForPrefix || activeBill);
+                        const isBillPrefixLocked = Boolean(
+                          activeCustBillType.locked &&
+                          activeCustBillType.defaultBillPrefix &&
+                          !activeBill?.isControlTicket
+                        );
+                        return (
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <span className="text-[10px] text-gray-500 font-bold">ประเภทบิล</span>
+                            <div
+                              className="inline-flex items-center gap-1"
+                              title={
+                                isBillPrefixLocked
+                                  ? `กำหนดอัตโนมัติตามประเภทลูกค้า (${activeCustBillType.custTypeName || `บัญชี-(${activeCustBillType.defaultBillPrefix})`})`
+                                  : 'เลือกประเภทบิล (I หรือ K)'
+                              }
+                            >
+                              <select
+                                data-testid="select-bill-prefix"
+                                value={activeBill?.soPrefix}
+                                disabled={isBillPrefixLocked}
+                                onChange={e => updateBillInfo(activeBillId, { soPrefix: e.target.value as SOPrefix })}
+                                className={`border rounded text-[11px] px-1.5 py-0.5 font-bold ${
+                                  isBillPrefixLocked
+                                    ? 'bg-blue-50/70 text-[#0C447C] border-blue-200 cursor-not-allowed'
+                                    : 'border-gray-200 bg-gray-50'
+                                }`}
+                              >
+                                <option value="I">I - บัญชี 1</option>
+                                <option value="K">K - บัญชี 2</option>
+                              </select>
+                              {isBillPrefixLocked && (
+                                <span
+                                  data-testid="bill-prefix-locked-badge"
+                                  className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[#0C447C] bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5"
+                                >
+                                  <Lock size={9} />
+                                  <span>{activeCustBillType.custTypeName || `บัญชี-(${activeCustBillType.defaultBillPrefix})`}</span>
+                                </span>
+                              )}
+                              {!isBillPrefixLocked && activeCustBillType.custTypeName && (
+                                <span className="text-[10px] font-medium text-gray-500 bg-gray-100 border border-gray-200 rounded px-1.5 py-0.5">
+                                  {activeCustBillType.custTypeName} (เลือกได้)
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
                       {can('so.control-ticket') && (
                         <label className="flex items-center gap-1 text-[10px] text-gray-500 font-bold cursor-pointer hover:text-amber-600 transition-colors" title="ติ๊กเพื่อระบุว่าบิลนี้เป็นตั๋วคุม (ไม่ต้องใช้ทะเบียนรถ)">
                           <input type="checkbox" checked={!!activeBill?.isControlTicket} onChange={e => updateBillInfo(activeBillId, { isControlTicket: e.target.checked })} className="w-3 h-3 accent-amber-500" />
@@ -2119,7 +2208,15 @@ export function CreateSODialog({
                             <button
                               type="button"
                               onClick={() => {
-                                updateBillInfo(activeBillId, { custId: undefined, custCode: undefined, custName: undefined });
+                                updateBillInfo(activeBillId, {
+                                  custId: undefined,
+                                  custCode: undefined,
+                                  custName: undefined,
+                                  custTypeId: null,
+                                  custTypeCode: null,
+                                  custTypeName: null,
+                                  defaultBillPrefix: null,
+                                });
                                 setBillCustSearch('');
                                 setIsBillCustOpen(true);
                               }}
@@ -2132,6 +2229,7 @@ export function CreateSODialog({
                               data-testid="btn-customer-truck-picker"
                               onClick={() => {
                                 setCustomerTrucks([]);
+                                setNewTruckPlateInput('');
                                 setTruckPickerOpen(true);
                                 setLoadingTrucks(true);
                                 fetchTruckPlates(activeBill.custId!)
@@ -2177,30 +2275,51 @@ export function CreateSODialog({
                                 {customers
                                   .filter(c => !billCustSearch || String(c.CustCode || '').toLowerCase().includes(billCustSearch.toLowerCase()) || String(c.CustID || '').toLowerCase().includes(billCustSearch.toLowerCase()) || String(c.CustName || '').toLowerCase().includes(billCustSearch.toLowerCase()))
                                   .slice(0, 30)
-                                  .map(c => (
+                                  .map(c => {
+                                    const custBillType = resolveCustomerBillType(c);
+                                    return (
                                     <div
                                       key={c.CustID}
-                                      className="px-3 py-1.5 text-xs hover:bg-blue-50 cursor-pointer border-b border-gray-50 last:border-0 flex justify-between items-center"
+                                      className="px-3 py-1.5 text-xs hover:bg-blue-50 cursor-pointer border-b border-gray-50 last:border-0 flex justify-between items-center gap-2"
                                       onClick={() => {
                                         updateBillInfo(activeBillId, {
                                           custId: c.CustID,
                                           custCode: c.CustCode,
                                           custName: c.CustName,
+                                          custTypeId: c.CustTypeID ?? null,
+                                          custTypeCode: c.CustTypeCode ?? null,
+                                          custTypeName: c.CustTypeName ?? null,
+                                          defaultBillPrefix: custBillType.defaultBillPrefix,
+                                          ...(custBillType.locked && custBillType.defaultBillPrefix && !activeBill?.isControlTicket
+                                            ? { soPrefix: custBillType.defaultBillPrefix }
+                                            : {}),
                                           creditDays: c.CreditDays !== undefined && c.CreditDays !== null ? c.CreditDays : activeBill?.creditDays
                                         });
                                         setBillCustSearch('');
                                         setIsBillCustOpen(false);
                                       }}
                                     >
-                                      <div>
-                                        <div className="font-bold text-[#0C447C]">{c.CustName}</div>
-                                        <div className="text-[10px] text-gray-400">{c.CustCode || c.CustID}</div>
+                                      <div className="min-w-0">
+                                        <div className="font-bold text-[#0C447C] truncate">{c.CustName}</div>
+                                        <div className="text-[10px] text-gray-400 flex items-center gap-1.5">
+                                          <span>{c.CustCode || c.CustID}</span>
+                                          {custBillType.custTypeName && (
+                                            <span className={`px-1 rounded font-semibold ${
+                                              custBillType.locked
+                                                ? 'bg-blue-50 text-[#0C447C]'
+                                                : 'bg-gray-100 text-gray-600'
+                                            }`}>
+                                              {custBillType.custTypeName}
+                                            </span>
+                                          )}
+                                        </div>
                                       </div>
-                                      <div className={`text-[10px] font-medium ${c.CreditDays === 0 ? 'text-emerald-700' : 'text-gray-500'}`}>
+                                      <div className={`text-[10px] font-medium shrink-0 ${c.CreditDays === 0 ? 'text-emerald-700' : 'text-gray-500'}`}>
                                         {c.CreditDays === 0 ? 'เงินสด (0 วัน)' : `เครดิต ${c.CreditDays ?? 60} วัน`}
                                       </div>
                                     </div>
-                                  ))}
+                                    );
+                                  })}
                               </div>
                             </>
                           )}
@@ -2803,10 +2922,16 @@ export function CreateSODialog({
       {truckPickerOpen && (() => {
         const pickerCust = customers.find(c => String(c.CustID) === String(activeBill?.custId));
         const pickerCustCode = activeBill?.custCode || pickerCust?.CustCode || activeBill?.custId;
+        const trimmedTruckQuery = newTruckPlateInput.trim();
+        const filteredCustomerTrucks = filterTruckPlates(customerTrucks, newTruckPlateInput);
+        const closeTruckPicker = () => {
+          setNewTruckPlateInput('');
+          setTruckPickerOpen(false);
+        };
         return (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-gray-100 flex flex-col animate-in fade-in zoom-in-95 duration-150">
-            <div className="p-4 border-b border-gray-100 flex items-center justify-between bg-blue-50">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-hidden border border-gray-100 flex flex-col animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-4 border-b border-gray-100 flex items-center justify-between bg-blue-50 shrink-0">
               <div className="flex items-center gap-2">
                 <Truck className="w-5 h-5 text-[#0C447C]" />
                 <h3 className="font-bold text-[#0C447C] text-sm">
@@ -2815,14 +2940,14 @@ export function CreateSODialog({
               </div>
               <button
                 type="button"
-                onClick={() => setTruckPickerOpen(false)}
+                onClick={closeTruckPicker}
                 className="text-gray-400 hover:text-gray-600 p-1 rounded-lg"
               >
                 <X size={18} />
               </button>
             </div>
             
-            <div className="p-4 space-y-4">
+            <div className="p-4 space-y-4 overflow-y-auto">
               {/* Current Selected Truck Banner */}
               <div className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between ${
                 truckPlate
@@ -2847,75 +2972,45 @@ export function CreateSODialog({
                 <span>การเปลี่ยนรถจะมีผลกับบิลทุกใบในเที่ยวรถนี้ทันที</span>
               </div>
 
-              {/* Truck Type Selector + Load In Order */}
-              <div className="space-y-2 bg-gray-50/70 p-3 rounded-xl border border-gray-200">
-                <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">
-                    ชนิดรถขนส่ง (ระบุถ้าทราบ)
-                  </label>
-                  <select
-                    data-testid="select-truck-type"
-                    value={truckTypeId}
-                    onChange={e => setTruckTypeId(e.target.value)}
-                    className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-semibold bg-white focus:border-[#0C447C] outline-none"
-                  >
-                    <option value="">-- ยังไม่ระบุชนิดรถ (เว้นว่างให้คลังสินค้ายืนยัน) --</option>
-                    {truckTypes.map(t => (
-                      <option key={t.Id} value={String(t.Id)}>
-                        {t.Name} (แม่ {t.MaxWeightMain || 0} ตัน{t.MaxWeightTrailer ? ` + ลูก ${t.MaxWeightTrailer} ตัน` : ''})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {!truckTypeId && (
-                  <div className="flex items-start gap-1.5 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                    <AlertTriangle size={13} className="shrink-0 mt-0.5 text-amber-600" />
-                    <span>
-                      กรุณาระบุชนิดรถ (ถ้าทราบ) เพื่อให้สอดคล้องกับการขึ้นของตามลำดับ หากไม่ทราบสามารถเว้นว่างไว้เพื่อให้ฝ่ายคลังสินค้ายืนยันได้
-                    </span>
-                  </div>
-                )}
-
-                <label className="inline-flex items-center gap-2 text-xs font-semibold text-gray-700 pt-1 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={loadInOrder}
-                    onChange={e => setLoadInOrder(e.target.checked)}
-                    className="h-4 w-4 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
-                  />
-                  <span>ขึ้นของตามลำดับ (สำหรับรถคันนี้)</span>
-                </label>
-              </div>
-
               <div>
                 <label className="block text-xs font-bold text-gray-700 mb-1">
-                  ระบุทะเบียนรถคันใหม่
+                  ค้นหาหรือระบุทะเบียนรถ
                 </label>
                 <div className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder="เช่น 70-1234 กทม."
-                    value={newTruckPlateInput}
-                    onChange={e => setNewTruckPlateInput(e.target.value)}
-                    className="flex-1 border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-bold focus:border-[#0C447C] outline-none"
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' && newTruckPlateInput.trim()) {
-                        setTruckPlate(newTruckPlateInput.trim());
-                        setNoTruckRequired(false);
-                        setNewTruckPlateInput('');
-                        setTruckPickerOpen(false);
-                      }
-                    }}
-                  />
+                  <div className="relative flex-1">
+                    <input
+                      type="text"
+                      data-testid="input-truck-plate-picker"
+                      placeholder="พิมพ์ค้นหาทะเบียน หรือระบุทะเบียนใหม่ เช่น 71-2467"
+                      value={newTruckPlateInput}
+                      onChange={e => setNewTruckPlateInput(e.target.value)}
+                      className="w-full border border-gray-300 rounded-lg pl-3 pr-7 py-1.5 text-xs font-bold focus:border-[#0C447C] outline-none"
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && trimmedTruckQuery) {
+                          setTruckPlate(trimmedTruckQuery);
+                          setNoTruckRequired(false);
+                          closeTruckPicker();
+                        }
+                      }}
+                    />
+                    {newTruckPlateInput && (
+                      <button
+                        type="button"
+                        onClick={() => setNewTruckPlateInput('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                        title="ล้างข้อความค้นหา"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
                   <button
                     type="button"
-                    disabled={!newTruckPlateInput.trim()}
+                    disabled={!trimmedTruckQuery}
                     onClick={() => {
-                      setTruckPlate(newTruckPlateInput.trim());
+                      setTruckPlate(trimmedTruckQuery);
                       setNoTruckRequired(false);
-                      setNewTruckPlateInput('');
-                      setTruckPickerOpen(false);
+                      closeTruckPicker();
                     }}
                     className="px-3 py-1.5 bg-[#0C447C] text-white text-xs font-bold rounded-lg hover:bg-blue-900 disabled:opacity-40"
                   >
@@ -2926,7 +3021,7 @@ export function CreateSODialog({
 
               <div>
                 <label className="block text-xs font-bold text-gray-700 mb-1.5">
-                  ประวัติรถที่ลูกค้ารายนี้เคยใช้ ({customerTrucks.length} คัน)
+                  ประวัติรถที่ลูกค้ารายนี้เคยใช้ ({trimmedTruckQuery ? `พบ ${filteredCustomerTrucks.length} จาก ${customerTrucks.length} คัน` : `${customerTrucks.length} คัน`})
                 </label>
                 {loadingTrucks ? (
                   <div className="py-6 text-center text-xs text-gray-400">กำลังโหลดรายการรถ...</div>
@@ -2934,9 +3029,13 @@ export function CreateSODialog({
                   <div className="py-6 text-center text-xs text-gray-400 bg-gray-50 rounded-xl border border-dashed border-gray-200">
                     ไม่พบประวัติรถที่เคยใช้ สามารถพิมพ์ระบุทะเบียนใหม่ด้านบนได้
                   </div>
+                ) : filteredCustomerTrucks.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-gray-500 bg-gray-50 rounded-xl border border-dashed border-gray-200 px-3">
+                    ไม่พบทะเบียนที่ตรงกับ &quot;{trimmedTruckQuery}&quot; — กดปุ่ม &quot;ใช้คันนี้&quot; ด้านบนเพื่อใช้เป็นทะเบียนรถใหม่
+                  </div>
                 ) : (
                   <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
-                    {customerTrucks.map((plate) => {
+                    {filteredCustomerTrucks.map((plate) => {
                       const isSelectedPlate = plate === truckPlate;
                       return (
                       <button
@@ -2945,7 +3044,7 @@ export function CreateSODialog({
                         onClick={() => {
                           setTruckPlate(plate);
                           setNoTruckRequired(false);
-                          setTruckPickerOpen(false);
+                          closeTruckPicker();
                         }}
                         className={`w-full text-left px-3 py-2 rounded-xl border flex items-center justify-between transition-colors group cursor-pointer ${
                           isSelectedPlate
@@ -2972,12 +3071,53 @@ export function CreateSODialog({
                   </div>
                 )}
               </div>
+
+              {/* Optional Truck Type Selector + Load In Order (after choosing truck) */}
+              <div className="space-y-2 bg-gray-50/70 p-3 rounded-xl border border-gray-200">
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                    ชนิดรถขนส่ง (ไม่บังคับ — ระบุถ้าทราบ)
+                  </label>
+                  <select
+                    data-testid="select-truck-type"
+                    value={truckTypeId}
+                    onChange={e => setTruckTypeId(e.target.value)}
+                    className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-xs font-semibold bg-white focus:border-[#0C447C] outline-none"
+                  >
+                    <option value="">-- ยังไม่ระบุชนิดรถ (เว้นว่างให้คลังสินค้ายืนยัน) --</option>
+                    {truckTypes.map(t => (
+                      <option key={t.Id} value={String(t.Id)}>
+                        {t.Name} (แม่ {t.MaxWeightMain || 0} ตัน{t.MaxWeightTrailer ? ` + ลูก ${t.MaxWeightTrailer} ตัน` : ''})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {!truckTypeId && (
+                  <div className="flex items-start gap-1.5 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                    <AlertTriangle size={13} className="shrink-0 mt-0.5 text-amber-600" />
+                    <span>
+                      หากทราบชนิดรถสามารถระบุเพิ่มเติมได้ เพื่อให้สอดคล้องกับการขึ้นของตามลำดับ หรือเว้นว่างไว้ให้ฝ่ายคลังสินค้ายืนยัน
+                    </span>
+                  </div>
+                )}
+
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-gray-700 pt-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={loadInOrder}
+                    onChange={e => setLoadInOrder(e.target.checked)}
+                    className="h-4 w-4 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
+                  />
+                  <span>ขึ้นของตามลำดับ (สำหรับรถคันนี้)</span>
+                </label>
+              </div>
             </div>
 
-            <div className="p-3 border-t border-gray-100 bg-gray-50 flex justify-end">
+            <div className="p-3 border-t border-gray-100 bg-gray-50 flex justify-end shrink-0">
               <button
                 type="button"
-                onClick={() => setTruckPickerOpen(false)}
+                onClick={closeTruckPicker}
                 className="px-4 py-1.5 rounded-lg text-xs font-bold text-gray-600 hover:bg-gray-200"
               >
                 ปิด

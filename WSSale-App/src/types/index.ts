@@ -115,6 +115,11 @@ export type EMCust = {
   CustCode?: string;
   CustID: string;
   CustName: string;
+  CustTypeID?: number | string | null;
+  CustTypeCode?: string | null;
+  CustTypeName?: string | null;
+  CustTypeRemark?: string | null;
+  DefaultBillPrefix?: 'I' | 'K' | null;
   Tel?: string;
   PrimaryPhone?: string | null;
   Mobile?: string;
@@ -125,6 +130,7 @@ export type EMCust = {
   salespersonId?: string | null;
   salespersonName?: string | null;
   areaId?: string | null;
+  areaCode?: string | null;
   areaName?: string | null;
   regionCode?: string | null;
   regionName?: string | null;
@@ -1062,6 +1068,11 @@ export type Quotation = {
   QuoteNo: string;
   CustId: string;
   CustName: string;
+  SoPrefix?: 'I' | 'K' | null;
+  CustTypeID?: number | string | null;
+  CustTypeCode?: string | null;
+  CustTypeName?: string | null;
+  DefaultBillPrefix?: 'I' | 'K' | null;
   ValidUntil?: string;
   Status: QuoteStatus;
   SalesUserId?: number | null;
