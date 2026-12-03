@@ -40,6 +40,8 @@ const INCIDENT_TYPES = Object.freeze({
   NATIVE_116_MISSING_OR_INACTIVE_RECORDER: { label: 'ตัดตั๋ว 116 ใน WinSpeed โดยไม่ระบุผู้บันทึกหรือผู้บันทึกไม่ Active', severity: 'WARN' },
   NATIVE_116_UNMAPPED_OPERATOR: { label: 'ตัดตั๋ว 116 ใน WinSpeed ด้วยผู้ใช้ที่ยังไม่ผูก EMEmp/AppUser', severity: 'WARN' },
   NATIVE_116_OUTSIDE_ORG_SCOPE: { label: 'ตัดตั๋ว 116 ใน WinSpeed นอกขอบเขตสาขาของบัญชีที่ผูก', severity: 'WARN' },
+  // Owner, 3 Dec 2026: concession giveaway using a normal product that has no SKU in the giveaway category (GoodGroupID 1005).
+  GIVEAWAY_UNCATALOGUED_ITEM: { label: 'แจกของแถมด้วยสินค้าที่ยังไม่มีรหัสในหมวดของแถม', severity: 'WARN' },
 });
 
 const INSERT_INCIDENT_SQL = `

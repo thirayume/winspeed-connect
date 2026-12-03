@@ -21,6 +21,7 @@ import { formatMoney, formatQty } from '../../utils/number';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
 import { isActiveUserOption } from '../../utils/activeRecords';
+import { findGiveawayCatalogMatch, isGiveawayCatalogGood } from '../../utils/giveawayCatalog';
 import type { EMCust, EMGood, CurrentPrice, SalesOrderLine, SOPrefix, AdminUser, GiveawayQuota, CustomerCreditStatus, TruckType } from '../../types';
 
 import { Pagination } from '../ui/Pagination';
@@ -35,6 +36,8 @@ type DraftLine = SalesOrderLine & {
   isCouponDrawn?: boolean;
   // Owner, 22 Nov 2026: a Rebate ticket line - the ticket's goods at price 0 (migration 258)
   isRebateTicket?: boolean;
+  matchedGiveawayFromName?: string;
+  originalGoodBeforeGiveaway?: { goodId: string; goodCode?: string; goodName: string };
 };
 type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; pSling?: boolean; wfRef?: string; custId?: string; custCode?: string; custName?: string; };
 
@@ -178,7 +181,10 @@ export function CreateSODialog({
     good: EMGood | null;
     totalPieces: number;
     remaining: number;
-    pendingAction?: { type: 'add'; good: EMGood } | { type: 'update'; tempId: string; patch: Partial<DraftLine> };
+    pendingAction?:
+      | { type: 'add'; good: EMGood }
+      | { type: 'update'; tempId: string; patch: Partial<DraftLine> }
+      | { type: 'swap-giveaway'; tempId: string; giveawayGood: EMGood };
   }>({ isOpen: false, good: null, totalPieces: 0, remaining: 0 });
 
   // Customer Top Goods & Trucks
@@ -718,6 +724,11 @@ export function CreateSODialog({
   const topGoodIds = new Set(customerTopGoods.map(tg => String(tg.GoodID)));
   const topGoodRank = new Map(customerTopGoods.map((tg, idx) => [String(tg.GoodID), { rank: idx, item: tg }]));
 
+  const giveawayGoods = useMemo(
+    () => goods.filter(g => g.GoodGroupName === GIVEAWAY_GROUP),
+    [goods]
+  );
+
   const categories: string[] = [
     HISTORY_TAB,
     ALL_GOODS_TAB,
@@ -776,7 +787,7 @@ export function CreateSODialog({
         };
       }
       const newLine: DraftLine = {
-        tempId: `${good.GoodID}-${Date.now()}`,
+        tempId: `${good.GoodID}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         lineNo: b.lines.length + 1,
         goodId: good.GoodID,
         goodCode: good.GoodCode,
@@ -868,9 +879,12 @@ export function CreateSODialog({
   function giveawayQuotaAllows(
     goodId: string,
     totalPieces: number,
-    pendingAction?: { type: 'add'; good: EMGood } | { type: 'update'; tempId: string; patch: Partial<DraftLine> }
+    pendingAction?:
+      | { type: 'add'; good: EMGood }
+      | { type: 'update'; tempId: string; patch: Partial<DraftLine> }
+      | { type: 'swap-giveaway'; tempId: string; giveawayGood: EMGood }
   ): boolean {
-    const good = goods.find(g => g.GoodID === goodId);
+    const good = giveawayGoods.find(g => g.GoodID === goodId) || goods.find(g => g.GoodID === goodId);
     const remaining = Number(good?.RemainingQty || 0);
     if (totalPieces <= remaining) return true;
     setGiveawayOverdraftModal({
@@ -894,18 +908,16 @@ export function CreateSODialog({
           if (patch.qtyTon !== undefined) {
             updated.qtyTon = l.maxQtyTon !== undefined && patch.qtyTon > l.maxQtyTon ? l.maxQtyTon : patch.qtyTon;
             const good = goods.find(g => g.GoodID === updated.goodId);
-            updated.qtyBag = updated.isGiveaway ? updated.qtyTon : Math.round(updated.qtyTon * (good?.BagPerTon ?? 20));
-            // R10-11: Keep mother = ton when ton changes and child is 0
-            if (!l.childQty || Number(l.childQty) === 0) {
+            updated.qtyBag = updated.isGiveaway
+              ? Math.max(1, Math.round(updated.qtyTon))
+              : Math.round(updated.qtyTon * (good?.BagPerTon ?? 20));
+            // Default to mother = qtyTon only while compartment weights are still at default
+            if (
+              (!l.childQty || Number(l.childQty) === 0) &&
+              (l.masterQty === undefined || l.masterQty === null || Number(l.masterQty) === Number(l.qtyTon))
+            ) {
               updated.masterQty = updated.qtyTon;
               updated.childQty = 0;
-            } else if (updated.masterQty !== undefined && updated.childQty !== undefined) {
-              if (updated.childQty > updated.qtyTon) {
-                updated.childQty = updated.qtyTon;
-                updated.masterQty = 0;
-              } else {
-                updated.masterQty = Number((updated.qtyTon - updated.childQty).toFixed(3));
-              }
             }
             if (!updated.isControlTicketDrawn) {
               const netPrice = getNetPrice(updated.goodId, updated.qtyTon);
@@ -914,11 +926,26 @@ export function CreateSODialog({
             }
           }
           if (patch.isGiveaway !== undefined && !updated.isControlTicketDrawn) {
-            const netPrice = getNetPrice(updated.goodId, updated.qtyTon);
-            updated.netPricePerTon = patch.isGiveaway ? 0 : netPrice;
-            updated.pricePerTon = patch.isGiveaway ? 0 : netPrice;
-            updated.giveawayApprovalStatus = patch.isGiveaway ? 'PENDING' : null;
-            if (patch.isGiveaway) updated.rebatePricingMode = null;
+            const targetGood = giveawayGoods.find(g => g.GoodID === updated.goodId) || goods.find(g => g.GoodID === updated.goodId);
+            const best = getBestPrice(updated.goodId);
+            const fallbackNet = best.price || getNetPrice(updated.goodId, updated.qtyTon);
+            if (patch.isGiveaway) {
+              const pcs = Math.max(1, Math.round(Number(updated.qtyTon) || 1));
+              updated.qtyTon = pcs;
+              updated.qtyBag = pcs;
+              updated.netPricePerTon = 0;
+              updated.pricePerTon = 0;
+              updated.giveawayApprovalStatus = 'PENDING';
+              updated.rebatePricingMode = null;
+            } else {
+              updated.qtyBag = Math.round(updated.qtyTon * (targetGood?.BagPerTon ?? 20));
+              updated.netPricePerTon = fallbackNet;
+              updated.pricePerTon = fallbackNet;
+              updated.giveawayApprovalStatus = null;
+              if (rebatePoolOn && !updated.rebatePricingMode) {
+                updated.rebatePricingMode = defaultRebatePricingMode;
+              }
+            }
           }
           return updated;
         })
@@ -926,10 +953,134 @@ export function CreateSODialog({
     }));
   }
 
+  function applySwapLineToGiveawayCatalog(tempId: string, matched: EMGood) {
+    setBills(prevBills => prevBills.map(b => {
+      if (b.id !== activeBillId) return b;
+      const line = b.lines.find(l => l.tempId === tempId);
+      if (!line) return b;
+      const qtyToAdd = Math.max(1, Math.round(Number(line.qtyTon) || 1));
+      const swappedFromDiffSku = String(matched.GoodID) !== String(line.goodId);
+      const existing = b.lines.find(
+        l => l.tempId !== tempId && String(l.goodId) === String(matched.GoodID) && l.isGiveaway && !l.isControlTicketDrawn
+      );
+      if (existing) {
+        const mergedQty = Math.max(1, Math.round(Number(existing.qtyTon) || 0)) + qtyToAdd;
+        return {
+          ...b,
+          lines: b.lines
+            .filter(l => l.tempId !== tempId)
+            .map(l => l.tempId === existing.tempId
+              ? {
+                  ...l,
+                  qtyTon: mergedQty,
+                  qtyBag: mergedQty,
+                  matchedGiveawayFromName: swappedFromDiffSku
+                    ? (l.matchedGiveawayFromName || line.goodName)
+                    : l.matchedGiveawayFromName,
+                }
+              : l
+            )
+            .map((l, idx) => ({ ...l, lineNo: idx + 1 })),
+        };
+      }
+      return {
+        ...b,
+        lines: b.lines.map(l => l.tempId === tempId
+          ? {
+              ...l,
+              goodId: matched.GoodID,
+              goodCode: matched.GoodCode,
+              goodName: matched.GoodName,
+              isGiveaway: true,
+              qtyTon: qtyToAdd,
+              qtyBag: qtyToAdd,
+              pricePerTon: 0,
+              netPricePerTon: 0,
+              giveawayApprovalStatus: 'PENDING',
+              rebatePricingMode: null,
+              originalGoodBeforeGiveaway: swappedFromDiffSku
+                ? { goodId: line.goodId, goodCode: line.goodCode, goodName: line.goodName }
+                : l.originalGoodBeforeGiveaway,
+              matchedGiveawayFromName: swappedFromDiffSku ? line.goodName : l.matchedGiveawayFromName,
+            }
+          : l
+        ),
+      };
+    }));
+  }
+
+  function handleToggleLineGiveaway(tempId: string, checked: boolean) {
+    const line = activeBill?.lines.find(l => l.tempId === tempId);
+    if (!line || line.isControlTicketDrawn || line.isRebateTicket) return;
+
+    if (checked) {
+      if (userRole === 'ACCOUNTING' || userRole === 'WAREHOUSE') {
+        setError('สิทธิ์การใช้งาน: บทบาท คลังสินค้า/บัญชี ไม่สามารถแจกของแถมได้');
+        return;
+      }
+      const matched = findGiveawayCatalogMatch(
+        { goodId: line.goodId, goodCode: line.goodCode, goodName: line.goodName },
+        giveawayGoods
+      );
+      if (matched) {
+        const requested = Math.max(1, Math.round(Number(line.qtyTon) || 1));
+        const others = bills.reduce((sum, currB) =>
+          sum + currB.lines
+            .filter(l => String(l.goodId) === String(matched.GoodID) && l.isGiveaway && l.tempId !== tempId)
+            .reduce((s, l) => s + Number(l.qtyTon || 0), 0)
+        , 0);
+        if (!giveawayQuotaAllows(matched.GoodID, others + requested, { type: 'swap-giveaway', tempId, giveawayGood: matched })) {
+          return;
+        }
+        applySwapLineToGiveawayCatalog(tempId, matched);
+        return;
+      }
+      // Product does not exist in the giveaway catalog: allow as a concession and track server-side.
+      applyActiveLineUpdate(tempId, { isGiveaway: true });
+      return;
+    }
+
+    if (line.originalGoodBeforeGiveaway) {
+      const orig = line.originalGoodBeforeGiveaway;
+      const origGood = goods.find(g => String(g.GoodID) === String(orig.goodId) && g.GoodGroupName !== GIVEAWAY_GROUP)
+        || goods.find(g => String(g.GoodID) === String(orig.goodId));
+      const best = getBestPrice(orig.goodId);
+      const restoredPrice = best.price || getNetPrice(orig.goodId, line.qtyTon);
+      setBills(prevBills => prevBills.map(b => {
+        if (b.id !== activeBillId) return b;
+        return {
+          ...b,
+          lines: b.lines.map(l => l.tempId !== tempId ? l : {
+            ...l,
+            goodId: orig.goodId,
+            goodCode: orig.goodCode ?? origGood?.GoodCode ?? l.goodCode,
+            goodName: orig.goodName,
+            isGiveaway: false,
+            qtyBag: Math.round(l.qtyTon * (origGood?.BagPerTon ?? 20)),
+            pricePerTon: restoredPrice,
+            netPricePerTon: restoredPrice,
+            giveawayApprovalStatus: null,
+            rebatePricingMode: rebatePoolOn ? defaultRebatePricingMode : null,
+            originalGoodBeforeGiveaway: undefined,
+            matchedGiveawayFromName: undefined,
+          }),
+        };
+      }));
+      return;
+    }
+
+    applyActiveLineUpdate(tempId, { isGiveaway: false });
+  }
+
   function updateActiveLine(tempId: string, patch: Partial<DraftLine>) {
-    // R11 U-7: แก้จำนวนของแถมในบรรทัดต้องตรวจโควต้าใหม่
+    // R11 U-7: แก้จำนวนของแถมในบรรทัดต้องตรวจโควต้าใหม่ (เฉพาะสินค้าที่มีรหัสในหมวดของแถม)
     const activeLine = bills.find(b => b.id === activeBillId)?.lines.find(l => l.tempId === tempId);
-    if (activeLine?.isGiveaway && patch.qtyTon !== undefined && Number(patch.qtyTon) > Number(activeLine.qtyTon || 0)) {
+    if (
+      activeLine?.isGiveaway &&
+      isGiveawayCatalogGood(activeLine.goodId, giveawayGoods) &&
+      patch.qtyTon !== undefined &&
+      Number(patch.qtyTon) > Number(activeLine.qtyTon || 0)
+    ) {
       const others = bills.reduce((sum, b) => sum + b.lines
         .filter(l => l.goodId === activeLine.goodId && l.isGiveaway && l.tempId !== tempId)
         .reduce((s2, l) => s2 + Number(l.qtyTon || 0), 0), 0);
@@ -1259,7 +1410,7 @@ export function CreateSODialog({
           billRemark: b.billRemark,
           transpId: transpId || undefined,
           convertFromQuoteId,
-          lines: b.lines.map(({ tempId, ...l }, lineIdx) => ({
+          lines: b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, ...l }, lineIdx) => ({
             ...l,
             qtyTon: Number(l.qtyTon) || 0,
             pricePerTon: Number(l.pricePerTon) || 0,
@@ -1314,7 +1465,7 @@ export function CreateSODialog({
             billRemark: b.billRemark,
             transpId: transpId || undefined,
             convertFromQuoteId,
-            lines: b.lines.map(({ tempId, ...l }, lineIdx) => ({
+            lines: b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, ...l }, lineIdx) => ({
               ...l,
               qtyTon: Number(l.qtyTon) || 0,
               pricePerTon: Number(l.pricePerTon) || 0,
@@ -2164,44 +2315,91 @@ export function CreateSODialog({
                       const hasDangerAlert = alertDetails.some(a => a.type === 'danger');
                       const hasWarnAlert = alertDetails.some(a => a.type === 'warn');
                       const isAlertOpen = expandedLineAlertId === l.tempId;
+                      const gwCatalogMatch = l.isGiveaway
+                        ? giveawayGoods.find(g => String(g.GoodID) === String(l.goodId))
+                        : undefined;
+                      const isUncataloguedGiveaway = Boolean(l.isGiveaway && !gwCatalogMatch);
+                      const unitLabel = l.isGiveaway
+                        ? (gwCatalogMatch ? (gwCatalogMatch.UnitName || 'ชิ้น') : (good?.UnitName || 'ตัน'))
+                        : 'ตัน';
 
                       return (
                       <div key={l.tempId} data-testid={l.isCouponDrawn ? 'cart-coupon-line' : l.isRebateTicket ? 'cart-rebate-ticket-line' : `cart-line-${l.goodId}`} className={`p-2 rounded-xl border transition-colors ${l.isControlTicketDrawn ? 'border-amber-200 bg-amber-50' : l.isCouponDrawn ? 'border-blue-200 bg-blue-50/70' : l.isRebateTicket ? 'border-emerald-200 bg-emerald-50/70' : 'border-gray-200 bg-white hover:border-blue-200'}`}>
-                        {/* ROW 1: Thumbnail + Name + Giveaway + Combined Clickable Alert Badge + Total + Remove */}
-                        <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        {/* ROW 1: Thumbnail + Full Readable Name + Total + Remove */}
+                        <div className="flex items-start justify-between gap-1.5">
+                          <div className="flex items-start gap-1.5 min-w-0 flex-1">
                             {good?.ImageUrl && (
-                              <img src={good.ImageUrl} alt="" className="w-5 h-6 rounded-xs object-contain bg-gray-50 border border-gray-100 shrink-0" />
+                              <img src={good.ImageUrl} alt="" className="w-5 h-6 rounded-xs object-contain bg-gray-50 border border-gray-100 shrink-0 mt-0.5" />
                             )}
-                            <span className="text-xs sm:text-[13px] font-bold text-gray-800 truncate" title={l.goodName}>{l.goodName}</span>
-                            {l.isControlTicketDrawn && (
-                              <span className="text-[9px] text-amber-700 font-bold bg-amber-100 px-1 py-0.2 rounded shrink-0">
-                                ตั๋วคุม: {l.refControlTicketNo}
-                              </span>
+                            <span className="text-xs sm:text-[13px] font-bold text-gray-800 leading-snug break-words" title={l.goodName}>{l.goodName}</span>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {!l.isControlTicketDrawn && !l.isGiveaway && (
+                              <div className="flex items-center gap-1 text-[10px] tabular-nums">
+                                {!l.rebatePricingMode && canSeeRebate && l.netPricePerTon > 0 && l.pricePerTon > l.netPricePerTon && (
+                                  <span className="text-orange-600 font-semibold hidden xl:inline" title="รีเบทสะสม">
+                                    รีเบท ฿{formatMoney((l.pricePerTon - l.netPricePerTon) * l.qtyTon)}
+                                  </span>
+                                )}
+                                <span className="text-sm font-black text-[#0C447C]">
+                                  ฿{formatMoney(l.pricePerTon * l.qtyTon)}
+                                </span>
+                              </div>
                             )}
-                            {l.isCouponDrawn && (
-                              <span className="text-[9px] text-blue-700 font-bold bg-blue-100 inline-flex items-center gap-0.5 px-1 py-0.2 rounded shrink-0">
-                                <Ticket size={10} />
-                                <span>{l.refCouponDocuNo || 'ตั๋วปุ๋ย'}</span>
-                              </span>
-                            )}
-                            {l.isRebateTicket && (
-                              <span className="text-[9px] text-emerald-700 font-bold bg-emerald-100 inline-flex items-center gap-0.5 px-1 py-0.2 rounded shrink-0">
-                                <Ticket size={10} />
-                                <span>Rebate {Math.round(Number(l.qtyTon) * 20)} ถุง</span>
-                              </span>
-                            )}
+                            <button onClick={() => removeActiveLine(l.tempId)} data-testid={l.isCouponDrawn ? 'btn-remove-coupon-line' : 'btn-remove-line'} className="text-gray-400 hover:text-red-500 p-1 rounded hover:bg-red-50 shrink-0"><X size={14}/></button>
+                          </div>
+                        </div>
+
+                        {/* ROW 2: Giveaway Checkbox + Ticket / Audit / Alert Balloon Tags (wrapped below product name) */}
+                        {(!l.isControlTicketDrawn && !l.isRebateTicket) || l.isControlTicketDrawn || l.isCouponDrawn || l.isRebateTicket || l.isGiveaway || alertDetails.length > 0 ? (
+                          <div className="flex items-center gap-1.5 flex-wrap mt-1">
                             {!l.isControlTicketDrawn && !l.isRebateTicket && (
                               <label className="inline-flex items-center gap-1 rounded border border-green-200 bg-green-50 px-1.5 py-0.5 text-[10px] font-bold text-green-700 cursor-pointer shrink-0">
                                 <input
                                   type="checkbox"
                                   checked={!!l.isGiveaway}
-                                  onChange={e => updateActiveLine(l.tempId, { isGiveaway: e.target.checked })}
+                                  onChange={e => handleToggleLineGiveaway(l.tempId, e.target.checked)}
                                   className="h-3 w-3 rounded border-green-300 text-green-600 focus:ring-green-500"
                                 />
                                 <span>ของแถม</span>
                                 {l.isGiveaway && <span className="text-amber-600">รออนุมัติ</span>}
                               </label>
+                            )}
+                            {l.isControlTicketDrawn && (
+                              <span className="text-[9px] text-amber-700 font-bold bg-amber-100 px-1.5 py-0.5 rounded shrink-0">
+                                ตั๋วคุม: {l.refControlTicketNo}
+                              </span>
+                            )}
+                            {l.isCouponDrawn && (
+                              <span className="text-[9px] text-blue-700 font-bold bg-blue-100 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded shrink-0">
+                                <Ticket size={10} />
+                                <span>{l.refCouponDocuNo || 'ตั๋วปุ๋ย'}</span>
+                              </span>
+                            )}
+                            {l.isRebateTicket && (
+                              <span className="text-[9px] text-emerald-700 font-bold bg-emerald-100 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded shrink-0">
+                                <Ticket size={10} />
+                                <span>Rebate {Math.round(Number(l.qtyTon) * 20)} ถุง</span>
+                              </span>
+                            )}
+                            {l.isGiveaway && l.matchedGiveawayFromName && (
+                              <span
+                                data-testid="cart-matched-giveaway-tag"
+                                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold border bg-blue-50 text-blue-700 border-blue-200 shrink-0"
+                                title={`จับคู่จากสินค้า "${l.matchedGiveawayFromName}" เข้ารหัสของแถมในระบบ`}
+                              >
+                                ใช้รหัสของแถมแทนอัตโนมัติ
+                              </span>
+                            )}
+                            {isUncataloguedGiveaway && (
+                              <span
+                                data-testid="cart-uncatalogued-giveaway-tag"
+                                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold border bg-amber-50 text-amber-800 border-amber-300 shrink-0"
+                                title="อนุโลมให้เป็นของแถมได้ และระบบจะบันทึกไว้ตรวจสอบเพื่อสร้างรหัสในหมวดของแถม"
+                              >
+                                ไม่มีรหัสของแถม · บันทึกตรวจสอบ
+                              </span>
                             )}
 
                             {/* Combined Clickable Alert / Status Icon Button */}
@@ -2236,23 +2434,7 @@ export function CreateSODialog({
                               </button>
                             )}
                           </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {!l.isControlTicketDrawn && !l.isGiveaway && (
-                              <div className="flex items-center gap-1 text-[10px] tabular-nums">
-                                {!l.rebatePricingMode && canSeeRebate && l.netPricePerTon > 0 && l.pricePerTon > l.netPricePerTon && (
-                                  <span className="text-orange-600 font-semibold hidden xl:inline" title="รีเบทสะสม">
-                                    รีเบท ฿{formatMoney((l.pricePerTon - l.netPricePerTon) * l.qtyTon)}
-                                  </span>
-                                )}
-                                <span className="text-sm font-black text-[#0C447C]">
-                                  ฿{formatMoney(l.pricePerTon * l.qtyTon)}
-                                </span>
-                              </div>
-                            )}
-                            <button onClick={() => removeActiveLine(l.tempId)} data-testid={l.isCouponDrawn ? 'btn-remove-coupon-line' : 'btn-remove-line'} className="text-gray-400 hover:text-red-500 p-1 rounded hover:bg-red-50 shrink-0"><X size={14}/></button>
-                          </div>
-                        </div>
+                        ) : null}
 
                         {/* Expandable Alert Detail Box when user clicks the Alert Icon */}
                         {isAlertOpen && alertDetails.length > 0 && (
@@ -2272,7 +2454,7 @@ export function CreateSODialog({
                           </div>
                         )}
 
-                        {/* ROW 2: Ergonomic Weight Stepper (Left) + Compact Mother/Child/Seq + Ergonomic Price Stepper (Right) */}
+                        {/* ROW 3: Ergonomic Weight Stepper (Left) + Compact Mother/Child/Seq + Ergonomic Price Stepper (Right) */}
                         <div className="flex items-center justify-between gap-1.5 mt-1.5 flex-wrap">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             {l.isCouponDrawn || l.isRebateTicket ? (
@@ -2284,33 +2466,33 @@ export function CreateSODialog({
                               <div className="inline-flex items-center rounded-lg border border-gray-300 bg-white shadow-2xs overflow-hidden">
                                 <button
                                   type="button"
-                                  onClick={() => updateActiveLine(l.tempId, { qtyTon: Math.max(0.001, l.qtyTon - 1) })}
+                                  onClick={() => updateActiveLine(l.tempId, { qtyTon: l.isGiveaway ? Math.max(1, Math.round(l.qtyTon) - 1) : Math.max(0.001, l.qtyTon - 1) })}
                                   className="h-8 w-8 flex items-center justify-center bg-gray-50 hover:bg-blue-50 active:bg-blue-100 text-gray-700 hover:text-[#0C447C] border-r border-gray-200 transition-colors cursor-pointer"
-                                  title="ลดน้ำหนัก 1 ตัน"
+                                  title={l.isGiveaway ? `ลดจำนวน 1 ${unitLabel}` : 'ลดน้ำหนัก 1 ตัน'}
                                 >
                                   <Minus size={14} strokeWidth={2.5} />
                                 </button>
                                 <ThaiNumberInput
-                                  decimals="auto"
-                                  maxDecimals={3}
+                                  decimals={l.isGiveaway ? 0 : 'auto'}
+                                  maxDecimals={l.isGiveaway ? 0 : 3}
                                   max={l.maxQtyTon}
                                   value={l.qtyTon || ''}
-                                  onValueChange={val => updateActiveLine(l.tempId, { qtyTon: val ?? 0 })}
+                                  onValueChange={val => updateActiveLine(l.tempId, { qtyTon: l.isGiveaway ? Math.max(1, Math.round(val ?? 1)) : (val ?? 0) })}
                                   onChange={() => {}}
                                   className="h-8 w-20 px-1.5 text-xs sm:text-sm font-mono font-extrabold text-[#0C447C] bg-white focus:outline-none focus:bg-blue-50/30"
                                 />
                                 <button
                                   type="button"
-                                  onClick={() => updateActiveLine(l.tempId, { qtyTon: l.qtyTon + 1 })}
+                                  onClick={() => updateActiveLine(l.tempId, { qtyTon: l.isGiveaway ? Math.round(l.qtyTon) + 1 : (l.qtyTon + 1) })}
                                   disabled={l.maxQtyTon !== undefined && l.qtyTon >= l.maxQtyTon}
                                   className="h-8 w-8 flex items-center justify-center bg-gray-50 hover:bg-blue-50 active:bg-blue-100 text-gray-700 hover:text-[#0C447C] border-l border-gray-200 transition-colors cursor-pointer disabled:opacity-30"
-                                  title="เพิ่มน้ำหนัก 1 ตัน"
+                                  title={l.isGiveaway ? `เพิ่มจำนวน 1 ${unitLabel}` : 'เพิ่มน้ำหนัก 1 ตัน'}
                                 >
                                   <Plus size={14} strokeWidth={2.5} />
                                 </button>
                               </div>
                             )}
-                            <span className="text-[11px] text-gray-600 font-bold">{l.isGiveaway ? (goods.find(g => g.GoodID === l.goodId)?.UnitName || 'ชิ้น') : 'ตัน'}</span>
+                            <span className="text-[11px] text-gray-600 font-bold">{unitLabel}</span>
 
                             {/* Compact Mother / Child / Sequence group */}
                             <div className="inline-flex items-center gap-1">
@@ -2320,12 +2502,10 @@ export function CreateSODialog({
                                   decimals="auto"
                                   maxDecimals={3}
                                   min={0}
-                                  max={l.qtyTon}
                                   value={l.masterQty !== undefined && l.masterQty !== null ? l.masterQty : l.qtyTon}
                                   onValueChange={val => {
-                                    let nextVal = val === null ? undefined : val;
-                                    if (nextVal !== undefined && nextVal > l.qtyTon) nextVal = l.qtyTon;
-                                    updateActiveLine(l.tempId, { masterQty: nextVal, childQty: nextVal !== undefined ? Number((l.qtyTon - nextVal).toFixed(3)) : undefined });
+                                    const nextVal = val === null ? undefined : val;
+                                    updateActiveLine(l.tempId, { masterQty: nextVal });
                                   }}
                                   onChange={() => {}}
                                   className="w-14 text-xs font-mono focus:outline-none bg-transparent text-blue-900 font-extrabold"
@@ -2337,12 +2517,10 @@ export function CreateSODialog({
                                   decimals="auto"
                                   maxDecimals={3}
                                   min={0}
-                                  max={l.qtyTon}
                                   value={l.childQty !== undefined && l.childQty !== null ? l.childQty : 0}
                                   onValueChange={val => {
-                                    let nextVal = val === null ? undefined : val;
-                                    if (nextVal !== undefined && nextVal > l.qtyTon) nextVal = l.qtyTon;
-                                    updateActiveLine(l.tempId, { childQty: nextVal, masterQty: nextVal !== undefined ? Number((l.qtyTon - nextVal).toFixed(3)) : undefined });
+                                    const nextVal = val === null ? undefined : val;
+                                    updateActiveLine(l.tempId, { childQty: nextVal });
                                   }}
                                   onChange={() => {}}
                                   className="w-14 text-xs font-mono focus:outline-none bg-transparent text-purple-900 font-extrabold"
@@ -2869,6 +3047,8 @@ export function CreateSODialog({
                       setGiveawayOverdraftModal({ isOpen: false, good: null, totalPieces: 0, remaining: 0 });
                       if (act?.type === 'update') {
                         applyActiveLineUpdate(act.tempId, act.patch);
+                      } else if (act?.type === 'swap-giveaway') {
+                        applySwapLineToGiveawayCatalog(act.tempId, act.giveawayGood);
                       } else {
                         doAddGoodDirect(g);
                       }

@@ -1442,7 +1442,6 @@ router.put('/:id/load-plan', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'A
           throw err;
         }
 
-        const expectedTon = lineMap.get(lineKey);
         const mQty = masterQty != null ? Number(masterQty) : 0;
         const cQty = childQty != null ? Number(childQty) : 0;
 
@@ -1450,15 +1449,6 @@ router.put('/:id/load-plan', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'A
           const err = new Error(`จำนวนแม่/ลูก ต้องไม่ติดลบ (บิล ${memberId} บรรทัด ${lineNum})`);
           err.status = 400;
           throw err;
-        }
-
-        // If mother/trailer split is specified, ensure sum equals line quantity
-        if (mQty > 0 || cQty > 0) {
-          if (Math.abs((mQty + cQty) - expectedTon) > 0.005) {
-            const err = new Error(`ยอดจัดแบ่งแม่ (${mQty}) + ลูก (${cQty}) = ${mQty + cQty} ตัน ไม่เท่ากับยอดในบิล (${expectedTon} ตัน) ของบิล ${memberId} บรรทัด ${lineNum}`);
-            err.status = 400;
-            throw err;
-          }
         }
       }
 

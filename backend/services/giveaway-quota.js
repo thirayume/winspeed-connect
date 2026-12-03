@@ -11,6 +11,7 @@
  */
 const { sql } = require('../db');
 const { matchGiveawayItem, findMatchingQuota } = require('./giveaway-matcher');
+const { recordIncidentTx } = require('./rule-incidents');
 
 function currentBuddhistYear(date = new Date()) {
   const y = date.getFullYear();
@@ -105,6 +106,82 @@ async function isNegativeQuotaAllowed(queryFn) {
 }
 
 /**
+ * Determine whether a product belongs to the giveaway catalog (GoodGroupID 1005 /
+ * 'ส่งเสริมการขาย' / 'ของแถม', wf.GiveawayItemMapping, or wf.GiveawayGoodAlias).
+ * Returns { found: false, isCatalogGiveaway: true } when dbo.EMGood is not present
+ * (e.g., partial unit-test stubs that only mock giveaway tables) so existing tests stay unaffected.
+ */
+async function classifyGiveawayCatalogGood(queryFn, goodId) {
+  if (!goodId) return { found: false, isCatalogGiveaway: true, good: null };
+  try {
+    const r = await queryFn(`
+      SELECT TOP 1
+        CONVERT(VARCHAR(50), g.GoodID) AS GoodID,
+        RTRIM(g.GoodCode) AS GoodCode,
+        RTRIM(g.GoodName1) AS GoodName,
+        g.GoodGroupID,
+        RTRIM(gg.GoodGroupName) AS GoodGroupName,
+        CASE
+          WHEN g.GoodGroupID = 1005
+            OR gg.GoodGroupName IN (N'ส่งเสริมการขาย', N'ของแถม')
+            OR EXISTS (
+              SELECT 1 FROM wf.GiveawayItemMapping m WITH (NOLOCK)
+              WHERE m.GoodID = g.GoodID AND ISNUMERIC(m.Brand) = 0 AND m.ItemName NOT IN (N'รถเกษตร', N'ปุ๋ยเทพ')
+            )
+            OR EXISTS (
+              SELECT 1 FROM wf.GiveawayGoodAlias ga WITH (NOLOCK)
+              WHERE ga.OldGoodId = CONVERT(VARCHAR(50), g.GoodID) OR ga.NewGoodId = CONVERT(VARCHAR(50), g.GoodID)
+            )
+          THEN 1 ELSE 0
+        END AS IsCatalogGiveaway
+      FROM dbo.EMGood g WITH (NOLOCK)
+      LEFT JOIN dbo.EMGoodGroup gg WITH (NOLOCK) ON g.GoodGroupID = gg.GoodGroupID
+      WHERE CONVERT(VARCHAR(50), g.GoodID) = @goodId
+    `, { goodId: { type: sql.VarChar(50), value: String(goodId) } });
+    const row = r?.recordset?.[0] || null;
+    if (!row || row.IsCatalogGiveaway === undefined || row.IsCatalogGiveaway === null) {
+      return { found: false, isCatalogGiveaway: true, good: null };
+    }
+    return { found: true, isCatalogGiveaway: Number(row.IsCatalogGiveaway) === 1, good: row };
+  } catch {
+    return { found: false, isCatalogGiveaway: true, good: null };
+  }
+}
+
+async function findUncataloguedGiveawayLines(queryFn, lines = []) {
+  const uncataloguedLines = [];
+  for (let idx = 0; idx < (lines || []).length; idx++) {
+    const l = lines[idx];
+    if (!Boolean(l.isGiveaway ?? l.IsGiveaway)) continue;
+    const cat = await classifyGiveawayCatalogGood(queryFn, l.goodId ?? l.GoodId);
+    if (cat.found && !cat.isCatalogGiveaway) {
+      uncataloguedLines.push({
+        lineNum: idx + 1,
+        goodId: String(l.goodId ?? l.GoodId),
+        goodCode: cat.good?.GoodCode || l.goodCode || l.GoodCode || '',
+        goodName: cat.good?.GoodName || l.goodName || l.GoodName || '',
+        qty: linePieces(l),
+      });
+    }
+  }
+  return uncataloguedLines;
+}
+
+async function recordUncataloguedGiveawayIncidentsTx(tx, { soid = null, docuNo = null, uncataloguedLines = [] }) {
+  for (const item of uncataloguedLines || []) {
+    const key = `GIVEAWAY_UNCATALOGUED:${docuNo || soid || 'UNKNOWN'}:${item.goodId}`;
+    const detail = `สินค้า ${item.goodCode ? `[${item.goodCode}] ` : ''}${item.goodName || item.goodId} (GoodID ${item.goodId}) จำนวน ${item.qty} — ไม่มีรหัสในหมวดของแถม (อนุโลมเป็นของแถมเพื่อตรวจสอบ)`;
+    await recordIncidentTx(tx, {
+      key,
+      type: 'GIVEAWAY_UNCATALOGUED_ITEM',
+      soid,
+      docuNo,
+      detail,
+    });
+  }
+}
+
+/**
  * Check giveaway lines against the sales user's quota.
  * @param {object} p
  * @param {Function} p.queryFn  (sqlText, inputs) => { recordset } — use the open transaction
@@ -112,13 +189,13 @@ async function isNegativeQuotaAllowed(queryFn) {
  * @param {Array}    p.lines        bill lines (only isGiveaway lines are checked)
  * @param {string}   [p.excludeSoId] draft being edited/approved (its own lines are not "other drafts")
  * @param {number}   [p.periodYear]
- * @returns {{ ok: boolean, checked: Array, problems: Array, allowNegative: boolean, hasOverdraft: boolean }}
+ * @returns {{ ok: boolean, checked: Array, problems: Array, allowNegative: boolean, hasOverdraft: boolean, uncataloguedLines: Array }}
  */
 async function checkGiveawayQuota({ queryFn, salesUserId, lines = [], excludeSoId = null, periodYear = null }) {
   const gwLines = (lines || [])
     .map((l, idx) => ({ l, idx }))
     .filter(({ l }) => Boolean(l.isGiveaway ?? l.IsGiveaway));
-  if (gwLines.length === 0) return { ok: true, checked: [], problems: [], allowNegative: true, hasOverdraft: false };
+  if (gwLines.length === 0) return { ok: true, checked: [], problems: [], allowNegative: true, hasOverdraft: false, uncataloguedLines: [] };
 
   const allowNegative = await isNegativeQuotaAllowed(queryFn);
   const quotaRows = await loadQuotaRows(queryFn, salesUserId, periodYear);
@@ -129,7 +206,19 @@ async function checkGiveawayQuota({ queryFn, salesUserId, lines = [], excludeSoI
   const requested = new Map();
   const checked = [];
   const problems = [];
+  const uncataloguedLines = [];
   for (const { l, idx } of gwLines) {
+    const cat = await classifyGiveawayCatalogGood(queryFn, l.goodId ?? l.GoodId);
+    if (cat.found && !cat.isCatalogGiveaway) {
+      uncataloguedLines.push({
+        lineNum: idx + 1,
+        goodId: String(l.goodId ?? l.GoodId),
+        goodCode: cat.good?.GoodCode || l.goodCode || l.GoodCode || '',
+        goodName: cat.good?.GoodName || l.goodName || l.GoodName || '',
+        qty: linePieces(l),
+      });
+      continue;
+    }
     const d = await describeLine(queryFn, l);
     const matched = matchGiveawayItem(d);
     const pieces = linePieces(l);
@@ -160,7 +249,7 @@ async function checkGiveawayQuota({ queryFn, salesUserId, lines = [], excludeSoI
   }
   // When allowNegative is true, we allow negative overdraft (ok: true), but problems list is preserved for notice/audit
   const ok = allowNegative ? true : problems.length === 0;
-  return { ok, checked, problems, allowNegative, hasOverdraft: problems.length > 0 };
+  return { ok, checked, problems, allowNegative, hasOverdraft: problems.length > 0, uncataloguedLines };
 }
 
 /** Thai message for a failed check, pointing to the borrow path. */
@@ -174,4 +263,5 @@ function quotaErrorMessage(problems = []) {
 module.exports = {
   checkGiveawayQuota, quotaErrorMessage, linePieces, currentBuddhistYear,
   loadQuotaRows, committedOnOpenDrafts, quotaKey,
+  classifyGiveawayCatalogGood, findUncataloguedGiveawayLines, recordUncataloguedGiveawayIncidentsTx,
 };

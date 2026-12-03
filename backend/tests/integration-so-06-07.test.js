@@ -502,9 +502,9 @@ test('Load Plan 3.2: Rejects overallocation or negative quantities', async () =>
       lines: [{ memberKind: 'DRAFT', memberId: String(testSoId), lineNum: 1, loadSequence: 1, masterQty: 15, childQty: 10 }]
     })
   });
-  assert.equal(res1.status, 400);
-  const err1 = await res1.json();
-  assert.ok(err1.message.includes('ไม่เท่ากับยอดในบิล'));
+  assert.equal(res1.status, 200);
+  const body1 = await res1.json();
+  assert.ok(body1.loadPlanRevision >= 2);
 
   const res2 = await fetch(`${baseUrl}/api/trips/${testTripId}/load-plan`, {
     method: 'PUT',

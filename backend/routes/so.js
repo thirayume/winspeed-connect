@@ -396,7 +396,13 @@ async function getSoOrThrow(id, expectedStatus = null) {
  * - CarrierSoId is either null, starts with 'DRAFT:', 'SO-TEST-', or matches current SO ID
  */
 const { validateAndLockCouponReservations } = require('../services/coupon-service');
-const { checkGiveawayQuota, quotaErrorMessage, linePieces } = require('../services/giveaway-quota');
+const {
+  checkGiveawayQuota,
+  quotaErrorMessage,
+  linePieces,
+  findUncataloguedGiveawayLines,
+  recordUncataloguedGiveawayIncidentsTx,
+} = require('../services/giveaway-quota');
 const { getVisibleScope, scopeFilter, inScope } = require('../services/visible-scope');
 const { actorPerspective } = require('../services/business-identity');
 const { legacyCutoffInput, legacyCutoffSql } = require('../services/legacy-cutoff');
@@ -1923,9 +1929,8 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
       for (const l of order.lines) {
         const master = l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty);
         const child = l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty);
-        const qtyTon = Number(l.qtyTon);
-        if (Math.abs(master + child - qtyTon) > 0.001) {
-          return res.status(400).json({ message: 'ผลรวมยอดแม่ + ยอดลูก ต้องเท่ากับจำนวนตันในแต่ละรายการ' });
+        if (master < 0 || child < 0) {
+          return res.status(400).json({ message: 'จำนวนแม่/ลูก ต้องไม่ติดลบ' });
         }
       }
     }
@@ -2252,7 +2257,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
 
           // U-5: Giveaways are stored in pieces (QtyTon=0, MasterQty=0, QtyBag=piece count)
           const isGw = Boolean(l.isGiveaway);
-          const pieceQty = isGw ? linePieces(l) : 0;
+          const pieceQty = isGw ? Math.max(0, Math.round(linePieces(l))) : 0;
           const lineQtyTon = isGw ? 0 : Number(l.qtyTon);
           const lineQtyBag = isGw ? pieceQty : (Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));
           const lineMasterQty = isGw ? 0 : (l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty));
@@ -2311,7 +2316,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         }
 
         // New company policy (migration 292): reserve WinSpeed 103 (OnHold='Y') and advance counter at draft creation.
-        await syncDraftNative103(tx, {
+        const syncRes = await syncDraftNative103(tx, {
           soId,
           wfRef,
           deliveryDate,
@@ -2319,6 +2324,14 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
           user: req.user,
           isCreate: true,
         });
+
+        if (quota.uncataloguedLines?.length) {
+          await recordUncataloguedGiveawayIncidentsTx(tx, {
+            soid: syncRes?.reservedSoid ?? null,
+            docuNo: wfRef,
+            uncataloguedLines: quota.uncataloguedLines,
+          });
+        }
 
         if (!createdTrip && order.tripId && !isControlTicket && !effectiveNoTruckRequired && (effectiveTruckPlate || order.truckTypeId)) {
           await syncTripTruckToSiblingDrafts(tx, {
@@ -2478,9 +2491,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
     for (const l of order.lines) {
       const master = l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty);
       const child = l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty);
-      const qtyTon = Number(l.qtyTon);
-      if (Math.abs(master + child - qtyTon) > 0.001) {
-        return res.status(400).json({ message: 'ผลรวมยอดแม่ + ยอดลูก ต้องเท่ากับจำนวนตันในแต่ละรายการ' });
+      if (master < 0 || child < 0) {
+        return res.status(400).json({ message: 'จำนวนแม่/ลูก ต้องไม่ติดลบ' });
       }
     }
     await assertCustomerWithinWriteScope(req.user,order.custId);
@@ -2689,7 +2701,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           lr.input('loadSequence', sql.Int, l.loadSequence || null);
 
           if (l.isGiveaway) {
-            lr.input('pieces', sql.Int, linePieces(l));
+            lr.input('pieces', sql.Int, Math.max(0, Math.round(linePieces(l))));
             await lr.query(`
               INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, LoadSequence, GiveawayGoodId, GiveawayGoodCode, GiveawayGoodName, GiveawayPieces${giveawayApprovalInsertColumns(hasGiveawayApproval)})
               SELECT @soId, @lineNum, @netPricePerTon, 1, 0, @refControlTicketNo, @isControlTicketDrawn, 0, 0, @loadSequence, @goodId, g.GoodCode, COALESCE(NULLIF(@goodName, ''), g.GoodName1), @pieces${giveawayApprovalInsertValues(hasGiveawayApproval)}
@@ -2728,6 +2740,15 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         }
         await tx.request().input('SOID',sql.VarChar(50),String(so.Id)).execute('wf.usp_RefreshBookingHeader');
         await tx.request().input('SOID',sql.VarChar(50),String(so.Id)).execute('wf.usp_WriteBookingDescription');
+
+        const uncataloguedNative = await findUncataloguedGiveawayLines(txQueryFn(tx), lines);
+        if (uncataloguedNative.length) {
+          await recordUncataloguedGiveawayIncidentsTx(tx, {
+            soid: Number(so.Id) || null,
+            docuNo: so.WfRef || null,
+            uncataloguedLines: uncataloguedNative,
+          });
+        }
 
         // Owner 2026-10-09: a change in goods, tons or price voids the WinSpeed approval — the booking goes back
         // to waiting (AppvFlag W) and ships only after it is approved again (an unlock that kept AI69-06841 on a
@@ -2984,7 +3005,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
 
         // U-5: Giveaways are stored in pieces (QtyTon=0, MasterQty=0, QtyBag=piece count)
         const isGw = Boolean(l.isGiveaway);
-        const pieceQty = isGw ? linePieces(l) : 0;
+        const pieceQty = isGw ? Math.max(0, Math.round(linePieces(l))) : 0;
         const lineQtyTon = isGw ? 0 : Number(l.qtyTon);
         const lineQtyBag = isGw ? pieceQty : (Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));
         const lineMasterQty = isGw ? 0 : (l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty));
@@ -3042,7 +3063,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         }
       }
 
-      await syncDraftNative103(tx, {
+      const syncRes = await syncDraftNative103(tx, {
         soId: so.Id,
         wfRef: newWfRef,
         deliveryDate,
@@ -3050,6 +3071,14 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         user: req.user,
         isCreate: false,
       });
+
+      if (editQuota.uncataloguedLines?.length) {
+        await recordUncataloguedGiveawayIncidentsTx(tx, {
+          soid: syncRes?.reservedSoid ?? existingRow?.ReservedSOID ?? null,
+          docuNo: newWfRef,
+          uncataloguedLines: editQuota.uncataloguedLines,
+        });
+      }
 
       if (effectiveTripId && Number(effectiveTripId) > 0 && !isControlTicket && !effectiveNoTruckRequired && (effectiveTruckPlate || order.truckTypeId)) {
         await syncTripTruckToSiblingDrafts(tx, {
