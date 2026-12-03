@@ -5,7 +5,9 @@
 param([switch]$Apply,[Parameter(Mandatory=$true)][string]$RehearsalManifest)
 $ErrorActionPreference='Stop'
 $source=Join-Path $PSScriptRoot 'Invoke-NightlyBackup.ps1'
+$apiStateSource=Join-Path $PSScriptRoot 'Uat-ApiState.ps1'
 $target='D:\SaleApp\tools\Invoke-NightlyBackup.ps1'
+$apiStateTarget='D:\SaleApp\tools\Uat-ApiState.ps1'
 $task=Get-ScheduledTask -TaskName 'AUTO Backup SQL2008' -TaskPath '\'
 if($task.State-eq'Running'){throw 'NIGHTLY_TASK_IS_RUNNING'}
 $proof=Get-Content -LiteralPath $RehearsalManifest -Raw|ConvertFrom-Json
@@ -31,7 +33,9 @@ Export-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath|Set-Conte
 $legacy='D:\MSSQL\MSSQL10_50.SQL2008\Backup\run_backup.bat'
 if(Test-Path -LiteralPath $legacy){Copy-Item -LiteralPath $legacy -Destination (Join-Path $dir 'run_backup.bat')}
 if(Test-Path -LiteralPath $target){Copy-Item -LiteralPath $target -Destination (Join-Path $dir 'Invoke-NightlyBackup.ps1')}
+if(Test-Path -LiteralPath $apiStateTarget){Copy-Item -LiteralPath $apiStateTarget -Destination (Join-Path $dir 'Uat-ApiState.ps1')}
 Copy-Item -LiteralPath $source -Destination $target -Force
+if(Test-Path -LiteralPath $apiStateSource){Copy-Item -LiteralPath $apiStateSource -Destination $apiStateTarget -Force}
 $action=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$target+'" -Apply')
 $principal=New-ScheduledTaskPrincipal -UserId $task.Principal.UserId -LogonType S4U -RunLevel Highest
 $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 2) -MultipleInstances IgnoreNew -StartWhenAvailable
@@ -47,5 +51,6 @@ try {
   Register-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Xml ([IO.File]::ReadAllText((Join-Path $dir 'task.xml'))) -Force|Out-Null
   if(Test-Path -LiteralPath (Join-Path $dir 'run_backup.bat')){Copy-Item -LiteralPath (Join-Path $dir 'run_backup.bat') -Destination $legacy -Force}
   if(Test-Path -LiteralPath (Join-Path $dir 'Invoke-NightlyBackup.ps1')){Copy-Item -LiteralPath (Join-Path $dir 'Invoke-NightlyBackup.ps1') -Destination $target -Force}
+  if(Test-Path -LiteralPath (Join-Path $dir 'Uat-ApiState.ps1')){Copy-Item -LiteralPath (Join-Path $dir 'Uat-ApiState.ps1') -Destination $apiStateTarget -Force}
   throw
 }

@@ -10,6 +10,10 @@
 param([switch]$Apply,[switch]$BackupOnly,[switch]$CopyOnly,[string]$OffHostDirectory)
 $ErrorActionPreference='Stop'
 
+foreach($apiHelper in @((Join-Path $PSScriptRoot 'Uat-ApiState.ps1'), 'D:\SaleApp\uat\app\docs\deploy\r740\host\Uat-ApiState.ps1')) {
+  if($apiHelper -and (Test-Path -LiteralPath $apiHelper -PathType Leaf)){ . $apiHelper; break }
+}
+
 function Invoke-BackupSql([string]$Text,[hashtable]$Parameters=@{},[switch]$Scalar,[int]$Timeout=600) {
   $c=New-Object Data.SqlClient.SqlConnection 'Server=lpc:R740-SRV\SQL2008;Database=master;Integrated Security=True;Encrypt=True;TrustServerCertificate=True;Pooling=False;Application Name=SaleApp verified nightly backup'
   try {
@@ -88,6 +92,7 @@ function Invoke-VerifiedUatRefresh($Source) {
   $stopped=$false;$restoreStarted=$false;$recovery=$null
   $config='D:\SaleApp\uat\config\.env'
   $savedConfig=$config+'.'+$script:run+'-recovery'
+  $savedApiState=$null;$apiStateRestored=$false
   $revisions=Get-BackupRevisions;$script:manifest.revisions=$revisions;Save-BackupManifest
   try {
     $writes=Invoke-BackupSql "SELECT COUNT(*) FROM sys.dm_tran_database_transactions WHERE database_id=10 AND database_transaction_log_bytes_used>0" @{} -Scalar
@@ -98,11 +103,28 @@ function Invoke-VerifiedUatRefresh($Source) {
     if($sessions-ne0){throw 'UAT_EXTERNAL_SESSIONS_PRESENT'}
     $recovery=New-VerifiedBackup 'dbwins_worldfert9_uat' 'recovery'
     Copy-Item -LiteralPath $config -Destination $savedConfig
+    if((Get-Command Test-UatApiTablesPresent -ErrorAction SilentlyContinue) -and (Test-UatApiTablesPresent)) {
+      $savedApiState=Join-Path 'D:\SaleApp\uat\api-state' ('api-state-'+$script:run+'.bin')
+      Save-UatApiState $savedApiState
+      $script:manifest.apiStateSaved=$true;Save-BackupManifest
+      Write-BackupLog 'UAT_API_STATE_SAVED'
+    }
     # The config directory's restricted ACL must be retained; never export it.
     $current=Get-BackupRevisions
     if($current.uat-cne$revisions.uat){throw 'CHECKOUT_CHANGED_DURING_BACKUP'}
     $restoreStarted=$true;Restore-BackupToUat $Source.file
+    if($savedApiState -and (Test-UatApiTablesPresent)) {
+      Restore-UatApiState $savedApiState
+      $apiStateRestored=$true;$script:manifest.apiStateRestored=$true;Save-BackupManifest
+      Write-BackupLog 'UAT_API_STATE_RESTORED'
+    }
     Invoke-BackupChild 'D:\SaleApp\uat\app\docs\deploy\r740\host\Refresh-UAT.ps1'
+    if($savedApiState -and -not $apiStateRestored) {
+      if(-not (Test-UatApiTablesPresent)){throw 'UAT_API_STATE_TABLES_MISSING_AFTER_REFRESH'}
+      Restore-UatApiState $savedApiState
+      $apiStateRestored=$true;$script:manifest.apiStateRestored=$true;Save-BackupManifest
+      Write-BackupLog 'UAT_API_STATE_RESTORED'
+    }
     $health=Invoke-RestMethod 'https://wfuat.duckdns.org/api/health' -TimeoutSec 30
     if($health.db.sqlserver-ne'up'){throw 'UAT_HEALTH_FAILED'}
     $ready=Invoke-BackupSql "USE [dbwins_worldfert9_uat];SELECT CASE WHEN wf.fn_IsNativeDocumentTarget()=1 AND EXISTS(SELECT 1 FROM wf.RebateResetParticipant WHERE EnvironmentKind='uat' AND Phase='READY') AND NOT EXISTS(SELECT 1 FROM wf.RebateResetParticipant WHERE EnvironmentKind='production') THEN 1 ELSE 0 END" @{} -Scalar
@@ -156,7 +178,7 @@ function Start-NightlyBackup {
   $script:run='verified-'+(Get-Date -Format yyyyMMdd-HHmmss)+'-'+([guid]::NewGuid().ToString('N').Substring(0,8))
   $logDir='D:\SaleApp\backup-logs';New-Item -ItemType Directory -Path $logDir -Force|Out-Null
   $script:manifestFile=Join-Path $logDir ($script:run+'.json');$script:logFile=Join-Path $logDir ($script:run+'.log')
-  $script:manifest=[ordered]@{run=$script:run;identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name;runnerSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;startedAt=(Get-Date).ToString('o');backupOnly=[bool]$BackupOnly;offHostConfigured=[bool]$OffHostDirectory;backups=@();refresh='not-run';recovery='not-needed';failures=@();success=$false}
+  $script:manifest=[ordered]@{run=$script:run;identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name;runnerSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;startedAt=(Get-Date).ToString('o');backupOnly=[bool]$BackupOnly;offHostConfigured=[bool]$OffHostDirectory;backups=@();apiStateSaved=$false;apiStateRestored=$false;refresh='not-run';recovery='not-needed';failures=@();success=$false}
   $mutex=New-Object Threading.Mutex($false,'Global\SaleAppVerifiedNightlyBackup');$acquired=$false
   try {
     $acquired=$mutex.WaitOne(0);if(-not$acquired){throw 'ANOTHER_BACKUP_CYCLE_RUNNING'}

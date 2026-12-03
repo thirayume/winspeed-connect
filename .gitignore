@@ -196,6 +196,7 @@ docs/deploy/r740/host/*
 !docs/deploy/r740/host/Set-DuckDnsToken.ps1
 !docs/deploy/r740/host/SaleApp-KeepAlive.ps1
 !docs/deploy/r740/host/Refresh-UAT.ps1
+!docs/deploy/r740/host/Uat-ApiState.ps1
 !docs/deploy/r740/host/Initialize-R740UatIsolated.ps1
 !docs/deploy/r740/host/Invoke-WeeklyBackupRetention.ps1
 !docs/deploy/r740/host/Set-WeeklyBackupRetentionTask.ps1

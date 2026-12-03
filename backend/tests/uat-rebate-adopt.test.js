@@ -51,16 +51,17 @@ test('the accrual trigger and the two foreign keys are only suspended inside the
   for (const bad of ['CONCAT(', 'THROW', 'TRY_CAST', 'IIF(']) assert.ok(!sql.includes(bad), bad);
 });
 
-test('the nightly refresh keeps the UAT switches on, relabels after the deploy, and falls back to Rebate off', () => {
+test('the nightly refresh preserves UAT switches and fails for outer recovery when relabel fails', () => {
   assert.ok(!ps.includes('Rebate switches turned off for the restored copy'));
-  has(ps, 'try { [void](Set-UatRebateSwitches $true) }');
+  assert.ok(!ps.includes('Set-UatRebateSwitches $true'));
   for (const k of ['REBATE_POOL_103_ENABLED', 'REBATE_CONVERSION_APPROVAL_ENABLED', 'REBATE_CONVERSION_ENABLED', 'REBATE_TICKET_PREVIEW_ENABLED',
     'REBATE_RESET_ADMIN_ENABLED', 'REBATE_RESET_FENCE_AUDIT_COMPLETE', 'REBATE_EVIDENCE_DISCOVERY_ENABLED']) has(ps, `${k} = $On`);
   has(ps, "'dbwins_worldfert9_uat:DISCOUNT'");
   has(ps, 'docker exec saleapp-uat-backend-1 node scripts/rebate-manifest-digest.js');
   has(ps, `'-v', "UatDigest=$digest"`);
   assert.ok(ps.indexOf('unattended deploy failed') < ps.indexOf("$adoptSql = Join-Path"), 'relabel runs after the deploy');
-  has(ps, 'if (Set-UatRebateSwitches $false)');
+  assert.ok(!ps.includes('Set-UatRebateSwitches $false'));
+  has(ps, 'outer recovery required');
   // only REBATE_* lines are rewritten; the file holds secrets
   has(ps, "$line -match '^(REBATE_[A-Z0-9_]+)=(.*)$' -and $want.Contains($Matches[1])");
 });
@@ -88,3 +89,42 @@ for (const scenario of ['ok','backup-only','first-failed','second-failed','refre
     assert.equal(data.events.filter(e=>e.startsWith('copy:')).length,['first-failed','second-failed'].includes(scenario)?1:2);
   });
 }
+
+test('Uat-ApiState.ps1 parses cleanly, rejects unsafe paths, and is wired into nightly refresh and installer', () => {
+  const backupPs = fs.readFileSync(path.join(root, 'docs', 'deploy', 'r740', 'host', 'Invoke-NightlyBackup.ps1'), 'utf8').replace(/\r\n/g, '\n');
+  const taskPs = fs.readFileSync(path.join(root, 'docs', 'deploy', 'r740', 'host', 'Set-NightlyBackupTask.ps1'), 'utf8').replace(/\r\n/g, '\n');
+  const apiStatePath = path.join(root, 'docs', 'deploy', 'r740', 'host', 'Uat-ApiState.ps1');
+  const apiPs = fs.readFileSync(apiStatePath, 'utf8').replace(/\r\n/g, '\n');
+
+  has(apiPs, "Assert-UatApiStatePath");
+  has(apiPs, "Test-UatApiTablesPresent");
+  has(apiPs, "Save-UatApiState");
+  has(apiPs, "Restore-UatApiState");
+  has(apiPs, "DB_NAME()<>N'dbwins_worldfert9_uat' OR DB_ID()<>10");
+  has(backupPs, "Save-UatApiState");
+  has(backupPs, "Restore-UatApiState");
+  assert.ok(backupPs.indexOf('Save-UatApiState') < backupPs.indexOf('Restore-BackupToUat $Source.file'), 'save UAT API state before restore');
+  assert.ok(backupPs.indexOf('Restore-BackupToUat $Source.file') < backupPs.indexOf('Restore-UatApiState'), 'restore UAT API state after DB restore');
+  has(taskPs, "Uat-ApiState.ps1");
+
+  if (process.platform === 'win32') {
+    const cp = require('node:child_process');
+    const script = `
+      $ErrorActionPreference = 'Stop'
+      $tokens = $null; $errors = $null
+      [void][Management.Automation.Language.Parser]::ParseFile('${apiStatePath.replace(/'/g, "''")}', [ref]$tokens, [ref]$errors)
+      if ($errors.Count) { throw ($errors | Out-String) }
+      . '${apiStatePath.replace(/'/g, "''")}'
+      foreach ($bad in @('C:\\Temp\\x.bin', 'D:\\SaleApp\\uat\\api-state\\x.txt', 'D:\\SaleApp\\uat\\api-state\\..\\x.bin', 'D:\\SaleApp\\uat\\api-state\\sub\\x.bin')) {
+        $threw = $false
+        try { Assert-UatApiStatePath $bad } catch { if ($_.Exception.Message -eq 'API_STATE_PATH_REJECTED') { $threw = $true } else { throw } }
+        if (-not $threw) { throw ('Expected rejection for ' + $bad) }
+      }
+      Write-Output 'API_STATE_OFFLINE_OK'
+    `;
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const res = cp.spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.ok(res.stdout.includes('API_STATE_OFFLINE_OK'), res.stdout);
+  }
+});

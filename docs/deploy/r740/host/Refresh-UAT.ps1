@@ -7,7 +7,7 @@
     1. re-maps the wf_r740_uat_* users and grants in the restored database (sql/r740-uat-principals.sql);
     2. re-applies pending migrations and restarts the UAT stack, unattended (deploy-r740.ps1 -Auto);
     3. relabels the copied PROD Rebate state as UAT's own (sql/r740-uat-rebate-adopt.sql), so Rebate and
-       every other function stay on in UAT (owner, 21 Nov 2026); if that fails, Rebate is switched off.
+       Rebate settings are preserved; the outer backup runner recovers on failure.
   It never touches production. All output is appended to D:\SaleApp\uat\deploy-logs\refresh-*.log.
 
   Once production (dbwins_worldfert9) itself carries the wf schema and migrations, the nightly copy
@@ -40,10 +40,7 @@ try {
   }
   Log "UAT refresh started ($SqlServer / $Database)"
 
-  # 0. Owner, 21 Nov 2026: Rebate and every other function stay on in UAT. The UAT Rebate switches
-  #    are set on here before every deploy (only REBATE_* keys are touched or logged; the other lines
-  #    hold secrets). The restored copy carries PROD's Rebate state; step 3 relabels it as UAT's own.
-  #    If that fails, step 3 turns the Rebate switches off again so bills and the rest keep working.
+  # Preserve UAT Rebate configuration; the restored PROD state is relabelled in step 3.
   $cfg = 'D:\SaleApp\uat\config\.env'
   function Set-UatRebateSwitches([bool]$On) {
     if (-not (Test-Path -LiteralPath $cfg)) { Log "UAT config not found: $cfg"; return $false }
@@ -80,7 +77,9 @@ try {
     Log ("Rebate switches set " + $(if ($On) { 'on' } else { 'off' }) + ": " + ($changed -join ', '))
     return $true
   }
-  try { [void](Set-UatRebateSwitches $true) } catch { Log ("Rebate switch step failed: " + $_.Exception.Message) }
+  # Preserve the existing UAT Rebate settings. The outer backup runner restores
+  # the pre-refresh database and configuration if a later step fails.
+  Log 'Preserving current UAT Rebate settings.'
 
   # 1. Re-map the Sale-App principals in the freshly restored copy (needs SQL sysadmin).
   $sqlFile = Join-Path $AppDir 'docs\deploy\r740\sql\r740-uat-principals.sql'
@@ -150,16 +149,8 @@ try {
     $adopted = $true
     Log "Rebate state relabelled for UAT; Rebate stays on."
   } catch {
-    Log ("Rebate relabel FAILED: " + $_.Exception.Message + " - turning the UAT Rebate switches off and restarting")
-    if (Set-UatRebateSwitches $false) {
-      $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $driver -Environment uat -OnServer -Auto -Distro $Distro *>&1 |
-        ForEach-Object { Add-Content -Path $log -Value ("  deploy: " + $_); Write-Host $_ }
-      $restartExit = $LASTEXITCODE
-      $ErrorActionPreference = $prev
-      if ($restartExit -ne 0) { throw "restart without Rebate failed (exit $restartExit); see $log" }
-    }
-    throw "UAT runs without Rebate tonight; see $log"
+    Log ("Rebate relabel FAILED: " + $_.Exception.Message + " - preserving settings for outer recovery")
+    throw "UAT Rebate relabel failed; outer recovery required; see $log"
   }
 
   Log "UAT refresh complete."

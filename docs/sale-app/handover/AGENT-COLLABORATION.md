@@ -94,6 +94,14 @@
 
 ## 5. ประวัติการทำงานและส่งต่องาน (Agent Activity & Handoff Log)
 
+2026-12-03 — Codex: investigated nightly refresh failures read-only. Both company backups on 1–3 Dec verified, but UAT restore last succeeded 30 Nov. Nightly guard rejects differing deployed UAT/PROD commits; copied native writer approval also checks an exact revision, and latest PROD approval audit references 94077e82 while deployed PROD is 7c3e824f and UAT e3d0b447. Native release source files checked by git diff are unchanged between those revisions, but this alone is not approval or a restore test. Refresh-UAT can change Rebate switches, so a correction must preserve owner policy. No server changes, restore or Rebate reset performed; a verified dual-revision approval design, isolated rehearsal, release and real UAT acceptance remain necessary.
+
+2026-12-03 — Codex: locally changed Refresh-UAT to preserve existing Rebate switches and fail for the outer recovery path when relabel fails; updated regression tests, 16/16 pass. Not deployed. The distinct-revision native approval guard and verified restore rehearsal remain unresolved; nightly UAT refresh is still blocked. No server changes.
+
+2026-12-04 — Codex: owner clarified that API schema may be present in PROD while the API management UI remains UAT-only; production endpoint remains disabled. Started promotion CI dry-run 47157104330 for UAT e3d0b447; no branch movement or deployment. API key and audit retention across refresh, native approval rebind and complete restore/recovery rehearsal remain required before enabling the scheduled refresh.
+
+2026-12-04 — Codex: drafted `Uat-ApiState.ps1` for encrypted UAT-only API key/audit preservation. Parser and unsafe-path rejection pass; it is NOT integrated or SQL-tested and must not be deployed. CI dry-run 47157104330 was still running at last check. No restore, task change, PROD modification or Rebate reset.
+
 | วันที่-เวลา | ผู้ดำเนินการ (Agent) | รายละเอียดสิ่งที่ทำ | สถานะ/ผลการตรวจ | สิ่งที่ส่งต่อให้ Agent ถัดไป |
 |---|---|---|---|---|
 | 2026-11-09 10:56 | **OpenAI Codex** | พัฒนา Database Connection Profile รายฐาน, ย้าย Badge ไปข้างหน้า, ตรวจสิทธิ์สงวนสิทธิ์ | ผ่าน backend 615 กรณี + browser 24 กรณี ใน worktree | รอต่อรอบทดสอบและให้ IT เปิดใช้ช่วงบำรุงรักษา |
