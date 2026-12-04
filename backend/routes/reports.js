@@ -1195,6 +1195,32 @@ router.get('/product-profit-analysis/expenses', async (req, res) => {
   }
 });
 
+router.get('/product-profit-analysis/expenses/gl', async (req, res) => {
+  try {
+    if (!canRunReport(req, 'product-profit-analysis')) {
+      return res.status(403).json({ message: 'ไม่มีสิทธิ์ดึงข้อมูลอ้างอิงจาก WinSpeed GL' });
+    }
+    const data = await productProfitReport.getWinSpeedGlExpenses(req.query.year, req.query.month);
+    res.json(data);
+  } catch (e) {
+    if ((e.status || 500) >= 500) console.error('[reports/product-profit-analysis/expenses/gl]', e);
+    res.status(e.status || 500).json({ message: e.message });
+  }
+});
+
+router.put('/product-profit-analysis/expenses/batch', async (req, res) => {
+  try {
+    if (!canRunReport(req, 'product-profit-analysis') || !canManageReports(req.user)) {
+      return res.status(403).json({ message: 'ไม่มีสิทธิ์บันทึกข้อมูลค่าใช้จ่ายรายงานวิเคราะห์กำไรของสินค้า' });
+    }
+    const saved = await productProfitReport.saveMonthlyExpensesBatch(req.body || {}, req.user, { ip: req.ip });
+    res.json({ ok: true, ...saved });
+  } catch (e) {
+    if ((e.status || 500) >= 500) console.error('[reports/product-profit-analysis/expenses/batch PUT]', e);
+    res.status(e.status || 500).json({ message: e.message, code: e.code || 'PROFIT_EXPENSE_ERROR' });
+  }
+});
+
 router.put('/product-profit-analysis/expenses', async (req, res) => {
   try {
     if (!canRunReport(req, 'product-profit-analysis') || !canManageReports(req.user)) {

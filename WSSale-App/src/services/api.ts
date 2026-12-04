@@ -2161,14 +2161,15 @@ export type ReportMeta = {
     sellingPerTon: number;
     adminPerTon: number;
     otherPerTon: number;
-    expenseSyncMode?: 'AUTO_GL' | 'MANUAL' | 'MIXED';
+    expenseSyncMode?: 'MANUAL';
     months?: Array<{
       year: number;
       month: number;
       sellingExpenseAmt: number;
       adminExpenseAmt: number;
       otherExpenseAmt: number;
-      expenseSource?: 'AUTO_GL' | 'MANUAL';
+      isSaved?: boolean;
+      expenseSource?: 'MANUAL';
       excludeRebateGl?: boolean;
       includeFinanceCostGl?: boolean;
       glSellingAll?: number;
@@ -2241,7 +2242,8 @@ export interface ProductProfitExpenseMonth {
   savedSellingExpenseAmt?: number;
   savedAdminExpenseAmt?: number;
   savedOtherExpenseAmt?: number;
-  expenseSource?: 'AUTO_GL' | 'MANUAL';
+  isSaved?: boolean;
+  expenseSource?: 'MANUAL';
   excludeRebateGl?: boolean;
   includeFinanceCostGl?: boolean;
   glSellingAll?: number;
@@ -2262,24 +2264,49 @@ export interface ProductProfitExpenseMonth {
   updatedAt: string | null;
   updatedByName: string | null;
 }
-export const fetchProductProfitOptions = () =>
-  req<ProductProfitOptionsResponse>('/reports/product-profit-analysis/options');
-export const fetchProductProfitExpenses = (year: number) =>
-  req<{ year: number; months: ProductProfitExpenseMonth[] }>(`/reports/product-profit-analysis/expenses?year=${encodeURIComponent(String(year))}`);
-export const saveProductProfitExpense = (payload: {
+export interface ProductProfitGlMonth {
+  year: number;
+  month: number;
+  glSellingAll: number;
+  glSellingExclRebate: number;
+  glRebate536201: number;
+  glAdmin: number;
+  glOther55: number;
+  glFinance56: number;
+}
+export interface ProductProfitExpenseSaveItem {
   periodYear: number;
   periodMonth: number;
   sellingExpenseAmt: number;
   adminExpenseAmt: number;
   otherExpenseAmt: number;
-  expenseSource?: 'AUTO_GL' | 'MANUAL';
+  expenseSource?: 'MANUAL';
   excludeRebateGl?: boolean;
   includeFinanceCostGl?: boolean;
   producedTonsSource: 'AUTO_705_BAGGED' | 'AUTO_705_ALL' | 'MANUAL';
   producedTonsManual?: number | null;
   note?: string;
-}) =>
+}
+export const fetchProductProfitOptions = () =>
+  req<ProductProfitOptionsResponse>('/reports/product-profit-analysis/options');
+export const fetchProductProfitExpenses = (year: number) =>
+  req<{ year: number; months: ProductProfitExpenseMonth[] }>(`/reports/product-profit-analysis/expenses?year=${encodeURIComponent(String(year))}`);
+export const fetchProductProfitGlValues = (year: number, month?: number) => {
+  const qs = month != null
+    ? `year=${encodeURIComponent(String(year))}&month=${encodeURIComponent(String(month))}`
+    : `year=${encodeURIComponent(String(year))}`;
+  return req<{ year: number; month: number | null; months: ProductProfitGlMonth[] }>(`/reports/product-profit-analysis/expenses/gl?${qs}`);
+};
+export const saveProductProfitExpense = (payload: ProductProfitExpenseSaveItem) =>
   req<{ ok: boolean; row: unknown }>('/reports/product-profit-analysis/expenses', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+export const saveProductProfitExpensesBatch = (payload: {
+  periodYear: number;
+  months: ProductProfitExpenseSaveItem[];
+}) =>
+  req<{ ok: boolean; periodYear: number; savedCount: number; rows: unknown[] }>('/reports/product-profit-analysis/expenses/batch', {
     method: 'PUT',
     body: JSON.stringify(payload),
   });

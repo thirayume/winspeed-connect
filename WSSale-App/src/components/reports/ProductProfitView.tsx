@@ -374,20 +374,8 @@ export function ProductProfitFiltersBar({
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50/90 border border-amber-200 text-xs text-amber-950">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             {expenseSummary.expenseSyncMode && (
-              <span
-                className={`px-2 py-0.5 rounded-full font-bold text-[11px] ${
-                  expenseSummary.expenseSyncMode === 'AUTO_GL'
-                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                    : expenseSummary.expenseSyncMode === 'MIXED'
-                      ? 'bg-blue-100 text-blue-800 border border-blue-300'
-                      : 'bg-amber-200 text-amber-950 border border-amber-300'
-                }`}
-              >
-                {expenseSummary.expenseSyncMode === 'AUTO_GL'
-                  ? 'ซิงค์ WinSpeed GL อัตโนมัติ'
-                  : expenseSummary.expenseSyncMode === 'MIXED'
-                    ? 'ซิงค์ GL + กำหนดเอง'
-                    : 'กำหนดเองใน App-So'}
+              <span className="px-2 py-0.5 rounded-full font-bold text-[11px] bg-amber-200 text-amber-950 border border-amber-300">
+                กำหนดเองใน App-So
               </span>
             )}
             <span>

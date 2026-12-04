@@ -94,27 +94,50 @@ const db = h.installDbStub(({ kind, text, inputs }) => {
     ];
   }
   if (text.includes('FROM wf.ProfitReportExpense WITH')) {
+    if (inputs.yr != null && inputs.mo != null) {
+      return expensesRows.filter(r => r.PeriodYear === inputs.yr && r.PeriodMonth === inputs.mo);
+    }
     return expensesRows;
+  }
+  if (text.includes('FROM dbo.GLDT d WITH (NOLOCK)')) {
+    return [{
+      PeriodYear: 2026,
+      PeriodMonth: 12,
+      GlSellingAll: 5000,
+      GlSellingExclRebate: 4000,
+      GlRebate536201: 1000,
+      GlAdmin: 2000,
+      GlOther55: 300,
+      GlFinance56: 700,
+    }];
   }
   if (text.includes('WHERE s.DocuType = 705 AND s.StockFlag = 1')) {
     return [{ PeriodYear: 2026, PeriodMonth: 12, BaggedTons: 100, AllTons: 120 }];
   }
   if (text.includes('INSERT INTO wf.ProfitReportExpense') || text.includes('UPDATE wf.ProfitReportExpense')) {
     const row = {
-      Id: 1,
+      Id: expensesRows.length + 1,
       PeriodYear: inputs.yr,
       PeriodMonth: inputs.mo,
       SellingExpenseAmt: inputs.selling,
       AdminExpenseAmt: inputs.admin,
       OtherExpenseAmt: inputs.other,
+      ExpenseSource: inputs.expSrc,
+      ExcludeRebateGl: Boolean(inputs.exclReb),
+      IncludeFinanceCostGl: Boolean(inputs.inclFin),
       ProducedTonsSource: inputs.src,
       ProducedTonsManual: inputs.manualTons,
       Note: inputs.note,
     };
-    expensesRows = [row];
+    const idx = expensesRows.findIndex(r => r.PeriodYear === inputs.yr && r.PeriodMonth === inputs.mo);
+    if (idx >= 0) expensesRows[idx] = { ...expensesRows[idx], ...row, Id: expensesRows[idx].Id };
+    else expensesRows.push(row);
     return { rowsAffected: [1] };
   }
   if (text.includes('SELECT * FROM wf.ProfitReportExpense')) {
+    if (inputs.yr != null && inputs.mo != null) {
+      return expensesRows.filter(r => r.PeriodYear === inputs.yr && r.PeriodMonth === inputs.mo);
+    }
     return expensesRows;
   }
   if (text.includes('FROM dbo.EMInve')) return [{ code: 'FG', name: 'โกดังบางไทร' }];
@@ -365,7 +388,7 @@ test('Migration 303 up and down scripts exist and contain zero SQL 2012+ / unsaf
   assert.match(downSql, /wf\.RolePermissionGrant303/);
 });
 
-test('Real-time WinSpeed GL Sync respects AUTO_GL toggles (536201 / 56xxxx) and MANUAL override variance', async () => {
+test('App-So MANUAL-only expense calculation ignores live GL auto-override while preserving read-only GL reference', async () => {
   const glSample = [{
     PeriodYear: 2026,
     PeriodMonth: 12,
@@ -391,18 +414,22 @@ test('Real-time WinSpeed GL Sync respects AUTO_GL toggles (536201 / 56xxxx) and 
     return { recordset: [] };
   };
 
-  // Default AUTO_GL with no saved row => excludes 536201 (4000) & includes 56xxxx (300+700=1000)
-  const autoDefault = await productProfit.run(
+  // No saved row => App-So manual amounts default to 0 (no auto GL substitution), while GL reference fields remain populated
+  const emptySaved = await productProfit.run(
     { from: '2026-12-01', to: '2026-12-31' },
     { readGlobalDataWindow: mockWindow, queryFn: mkQuery([]) }
   );
-  assert.equal(autoDefault.meta.profitExpenseSummary.expenseSyncMode, 'AUTO_GL');
-  assert.equal(autoDefault.meta.profitExpenseSummary.totalSellingExpense, 4000);
-  assert.equal(autoDefault.meta.profitExpenseSummary.totalAdminExpense, 2000);
-  assert.equal(autoDefault.meta.profitExpenseSummary.totalOtherExpense, 1000);
+  assert.equal(emptySaved.meta.profitExpenseSummary.expenseSyncMode, 'MANUAL');
+  assert.equal(emptySaved.meta.profitExpenseSummary.totalSellingExpense, 0);
+  assert.equal(emptySaved.meta.profitExpenseSummary.totalAdminExpense, 0);
+  assert.equal(emptySaved.meta.profitExpenseSummary.totalOtherExpense, 0);
+  assert.equal(emptySaved.meta.profitExpenseSummary.months[0].isSaved, false);
+  assert.equal(emptySaved.meta.profitExpenseSummary.months[0].glSellingEffective, 4000);
+  assert.equal(emptySaved.meta.profitExpenseSummary.months[0].glAdminEffective, 2000);
+  assert.equal(emptySaved.meta.profitExpenseSummary.months[0].glOtherEffective, 1000);
 
-  // AUTO_GL with ExcludeRebateGl = false & IncludeFinanceCostGl = false => includes 536201 (5000) & excludes 56xxxx (300)
-  const autoToggled = await productProfit.run(
+  // Legacy row with ExpenseSource = 'AUTO_GL' and 0 amounts => still treated as App-So MANUAL (uses saved amounts, not live GL)
+  const legacyAutoRow = await productProfit.run(
     { from: '2026-12-01', to: '2026-12-31' },
     {
       readGlobalDataWindow: mockWindow,
@@ -420,10 +447,16 @@ test('Real-time WinSpeed GL Sync respects AUTO_GL toggles (536201 / 56xxxx) and 
       }]),
     }
   );
-  assert.equal(autoToggled.meta.profitExpenseSummary.totalSellingExpense, 5000);
-  assert.equal(autoToggled.meta.profitExpenseSummary.totalOtherExpense, 300);
+  assert.equal(legacyAutoRow.meta.profitExpenseSummary.expenseSyncMode, 'MANUAL');
+  assert.equal(legacyAutoRow.meta.profitExpenseSummary.months[0].expenseSource, 'MANUAL');
+  assert.equal(legacyAutoRow.meta.profitExpenseSummary.months[0].isSaved, false);
+  assert.equal(legacyAutoRow.meta.profitExpenseSummary.totalSellingExpense, 0);
+  assert.equal(legacyAutoRow.meta.profitExpenseSummary.totalAdminExpense, 0);
+  assert.equal(legacyAutoRow.meta.profitExpenseSummary.totalOtherExpense, 0);
+  assert.equal(legacyAutoRow.meta.profitExpenseSummary.months[0].glSellingEffective, 5000);
+  assert.equal(legacyAutoRow.meta.profitExpenseSummary.months[0].glOtherEffective, 300);
 
-  // MANUAL override takes precedence over live GL while preserving GL effective fields for variance UI
+  // Saved manual values apply directly (including saved all-zero MANUAL row) while preserving read-only GL effective fields for variance UI
   const manualRes = await productProfit.run(
     { from: '2026-12-01', to: '2026-12-31' },
     {
@@ -443,41 +476,144 @@ test('Real-time WinSpeed GL Sync respects AUTO_GL toggles (536201 / 56xxxx) and 
     }
   );
   assert.equal(manualRes.meta.profitExpenseSummary.expenseSyncMode, 'MANUAL');
+  assert.equal(manualRes.meta.profitExpenseSummary.months[0].isSaved, true);
   assert.equal(manualRes.meta.profitExpenseSummary.totalSellingExpense, 9000);
   assert.equal(manualRes.meta.profitExpenseSummary.totalAdminExpense, 3500);
   assert.equal(manualRes.meta.profitExpenseSummary.totalOtherExpense, 500);
   assert.equal(manualRes.meta.profitExpenseSummary.months[0].glSellingEffective, 4000);
   assert.equal(manualRes.meta.profitExpenseSummary.months[0].glAdminEffective, 2000);
   assert.equal(manualRes.meta.profitExpenseSummary.months[0].glOtherEffective, 1000);
+
+  const zeroManualRes = await productProfit.run(
+    { from: '2026-12-01', to: '2026-12-31' },
+    {
+      readGlobalDataWindow: mockWindow,
+      queryFn: mkQuery([{
+        PeriodYear: 2026,
+        PeriodMonth: 12,
+        SellingExpenseAmt: 0,
+        AdminExpenseAmt: 0,
+        OtherExpenseAmt: 0,
+        ExpenseSource: 'MANUAL',
+        ExcludeRebateGl: true,
+        IncludeFinanceCostGl: true,
+        ProducedTonsSource: 'AUTO_705_BAGGED',
+        ProducedTonsManual: null,
+      }]),
+    }
+  );
+  assert.equal(zeroManualRes.meta.profitExpenseSummary.months[0].isSaved, true);
 });
 
-test('PUT expenses persists expenseSource, excludeRebateGl, and includeFinanceCostGl and validates Migration 304', async () => {
+test('GL read-only fetch, atomic batch save, coerced MANUAL persistence, and Migration 304 safety', async () => {
+  // Verify Manual Get WinSpeed GL endpoints (read-only) + RBAC
+  currentRole = 'SALES';
+  const salesToken = h.token({ sub: 2, role: 'SALES' });
+  const deniedGl = await fetch(base + '/api/reports/product-profit-analysis/expenses/gl?year=2026&month=12', {
+    headers: { authorization: `Bearer ${salesToken}` },
+  });
+  assert.equal(deniedGl.status, 403);
+
+  const deniedBatch = await fetch(base + '/api/reports/product-profit-analysis/expenses/batch', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${salesToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ periodYear: 2026, months: [{ periodMonth: 1, sellingExpenseAmt: 100 }] }),
+  });
+  assert.equal(deniedBatch.status, 403);
+
   currentRole = 'ACCOUNTING';
   const accToken = h.token({ sub: 3, role: 'ACCOUNTING' });
-  capturedSql.length = 0;
 
-  const saveGlMode = await fetch(base + '/api/reports/product-profit-analysis/expenses', {
+  // Single-month read-only GL fetch
+  capturedSql.length = 0;
+  const glSingle = await fetch(base + '/api/reports/product-profit-analysis/expenses/gl?year=2026&month=12', {
+    headers: { authorization: `Bearer ${accToken}` },
+  });
+  assert.equal(glSingle.status, 200);
+  const glSingleJson = await glSingle.json();
+  assert.equal(glSingleJson.year, 2026);
+  assert.equal(glSingleJson.month, 12);
+  assert.equal(glSingleJson.months.length, 1);
+  assert.equal(glSingleJson.months[0].glSellingAll, 5000);
+  assert.equal(glSingleJson.months[0].glSellingExclRebate, 4000);
+  assert.equal(glSingleJson.months[0].glAdmin, 2000);
+  assert.equal(glSingleJson.months[0].glOther55, 300);
+  assert.equal(glSingleJson.months[0].glFinance56, 700);
+
+  // Full-year read-only GL fetch returns 12 months
+  const glYear = await fetch(base + '/api/reports/product-profit-analysis/expenses/gl?year=2026', {
+    headers: { authorization: `Bearer ${accToken}` },
+  });
+  assert.equal(glYear.status, 200);
+  const glYearJson = await glYear.json();
+  assert.equal(glYearJson.month, null);
+  assert.equal(glYearJson.months.length, 12);
+  assert.ok(!capturedSql.some(s => /\b(INSERT|UPDATE|DELETE)\s+(?:INTO\s+)?dbo\./i.test(s.text)), 'Must never write to WinSpeed dbo.*');
+
+  // Legacy single-month PUT coerces AUTO_GL -> MANUAL cleanly
+  capturedSql.length = 0;
+  const saveLegacy = await fetch(base + '/api/reports/product-profit-analysis/expenses', {
     method: 'PUT',
     headers: { authorization: `Bearer ${accToken}`, 'content-type': 'application/json' },
     body: JSON.stringify({
       periodYear: 2026,
       periodMonth: 11,
-      sellingExpenseAmt: 0,
-      adminExpenseAmt: 0,
-      otherExpenseAmt: 0,
+      sellingExpenseAmt: 4000,
+      adminExpenseAmt: 2000,
+      otherExpenseAmt: 1000,
       expenseSource: 'AUTO_GL',
       excludeRebateGl: false,
       includeFinanceCostGl: true,
       producedTonsSource: 'AUTO_705_BAGGED',
-      note: 'ซิงค์ GL รวมรีเบท',
+      note: 'ดึง GL มาตั้งต้นใน App-So',
     }),
   });
-  assert.equal(saveGlMode.status, 200);
+  assert.equal(saveLegacy.status, 200);
   const insertOrUpdate = capturedSql.find(s => s.text.includes('wf.ProfitReportExpense') && (s.text.includes('INSERT') || s.text.includes('UPDATE')));
   assert.ok(insertOrUpdate, 'Expected INSERT/UPDATE on wf.ProfitReportExpense');
-  assert.equal(insertOrUpdate.inputs.expSrc, 'AUTO_GL');
+  assert.equal(insertOrUpdate.inputs.expSrc, 'MANUAL');
   assert.equal(insertOrUpdate.inputs.exclReb, 0);
   assert.equal(insertOrUpdate.inputs.inclFin, 1);
+
+  // Reject duplicate months in batch save
+  const dupBatch = await fetch(base + '/api/reports/product-profit-analysis/expenses/batch', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${accToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      periodYear: 2026,
+      months: [
+        { periodMonth: 1, sellingExpenseAmt: 100, adminExpenseAmt: 200, otherExpenseAmt: 50, producedTonsSource: 'AUTO_705_BAGGED' },
+        { periodMonth: 1, sellingExpenseAmt: 150, adminExpenseAmt: 200, otherExpenseAmt: 50, producedTonsSource: 'AUTO_705_BAGGED' },
+      ],
+    }),
+  });
+  assert.equal(dupBatch.status, 400);
+
+  // Atomic batch save persists multiple months with ExpenseSource='MANUAL' + ChangeEvent audit
+  auditEvents.length = 0;
+  capturedSql.length = 0;
+  const batchRes = await fetch(base + '/api/reports/product-profit-analysis/expenses/batch', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${accToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      periodYear: 2026,
+      months: [
+        { periodMonth: 1, sellingExpenseAmt: 1000, adminExpenseAmt: 500, otherExpenseAmt: 100, excludeRebateGl: true, includeFinanceCostGl: true, producedTonsSource: 'AUTO_705_BAGGED', note: 'ม.ค.' },
+        { periodMonth: 2, sellingExpenseAmt: 2500, adminExpenseAmt: 800, otherExpenseAmt: 250, excludeRebateGl: false, includeFinanceCostGl: false, producedTonsSource: 'AUTO_705_ALL', note: 'ก.พ.' },
+      ],
+    }),
+  });
+  assert.equal(batchRes.status, 200);
+  const batchJson = await batchRes.json();
+  assert.equal(batchJson.ok, true);
+  assert.equal(batchJson.savedCount, 2);
+  assert.equal(auditEvents.length, 2);
+  assert.equal(auditEvents[0].entityId, '2026-01');
+  assert.equal(auditEvents[1].entityId, '2026-02');
+  const batchWrites = capturedSql.filter(s => s.text.includes('wf.ProfitReportExpense') && (s.text.includes('INSERT') || s.text.includes('UPDATE')));
+  assert.equal(batchWrites.length, 2);
+  assert.ok(batchWrites.every(w => w.inputs.expSrc === 'MANUAL'));
+  assert.ok(!capturedSql.some(s => /\b(INSERT|UPDATE|DELETE)\s+(?:INTO\s+)?dbo\./i.test(s.text)), 'Batch save must never write to WinSpeed dbo.*');
 
   const upSql304 = fs.readFileSync(
     path.join(__dirname, '..', 'migrations', '304_profit_report_gl_sync_columns.sql'),

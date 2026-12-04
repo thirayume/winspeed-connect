@@ -40,7 +40,7 @@ const DATE_OPTION_LABELS = Object.freeze(
 );
 
 const EXPENSE_SOURCES = Object.freeze(['AUTO_705_BAGGED', 'AUTO_705_ALL', 'MANUAL']);
-const EXPENSE_MODES = Object.freeze(['AUTO_GL', 'MANUAL']);
+const EXPENSE_MODES = Object.freeze(['MANUAL']);
 
 const columns = Object.freeze([
   { key: 'ItemCode',          label: 'รหัสสินค้า',           type: 'identifier' },
@@ -400,7 +400,41 @@ async function readPriceDiffByInvoiceLine(q, invoiceIds) {
   return map;
 }
 
-/** Reads monthly App-So expenses + WinSpeed DocuType 705 produced tonnage for the covered months. */
+/**
+ * Reads monthly expense balances directly from WinSpeed GL (read-only: dbo.GLDT/GLHD/EMAcc).
+ * Used only as reference / on-demand Manual Get WinSpeed GL starting values — never writes to WinSpeed.
+ */
+async function readGlExpensesForRange(q, fromMonthStart, toMonthExclusive) {
+  let glRows = [];
+  try {
+    glRows = (await q(`
+      SELECT
+        YEAR(h.DocuDate) AS PeriodYear,
+        MONTH(h.DocuDate) AS PeriodMonth,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'53' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlSellingAll,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'53' AND RTRIM(a.AccCode) <> N'536201' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlSellingExclRebate,
+        SUM(CASE WHEN RTRIM(a.AccCode) = N'536201' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlRebate536201,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'54' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlAdmin,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'55' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlOther55,
+        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'56' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlFinance56
+      FROM dbo.GLDT d WITH (NOLOCK)
+      JOIN dbo.GLHD h WITH (NOLOCK) ON h.GLID = d.GLID
+      JOIN dbo.EMAcc a WITH (NOLOCK) ON a.AccID = d.AccID
+      WHERE ISNULL(h.DocuStatus, N'') <> N'C'
+        AND h.DocuDate >= @fromMonthStart AND h.DocuDate < @toMonthExclusive
+        AND LEFT(RTRIM(a.AccCode), 2) IN (N'53', N'54', N'55', N'56')
+      GROUP BY YEAR(h.DocuDate), MONTH(h.DocuDate)
+    `, {
+      fromMonthStart: { type: sql.Date, value: fromMonthStart },
+      toMonthExclusive: { type: sql.Date, value: toMonthExclusive },
+    })).recordset || [];
+  } catch {
+    glRows = [];
+  }
+  return new Map(glRows.map(r => [`${r.PeriodYear}-${r.PeriodMonth}`, r]));
+}
+
+/** Reads App-So manual monthly expenses + WinSpeed DocuType 705 produced tonnage for the covered months. */
 async function readExpenseSummaryForRange(q, from, to) {
   const months = enumerateMonths(from, to);
   if (!months.length) {
@@ -412,7 +446,7 @@ async function readExpenseSummaryForRange(q, from, to) {
       sellingPerTon: 0,
       adminPerTon: 0,
       otherPerTon: 0,
-      expenseSyncMode: 'AUTO_GL',
+      expenseSyncMode: 'MANUAL',
       months: [],
     };
   }
@@ -474,43 +508,15 @@ async function readExpenseSummaryForRange(q, from, to) {
     prodRows = [];
   }
 
-  let glRows = [];
-  try {
-    glRows = (await q(`
-      SELECT
-        YEAR(h.DocuDate) AS PeriodYear,
-        MONTH(h.DocuDate) AS PeriodMonth,
-        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'53' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlSellingAll,
-        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'53' AND RTRIM(a.AccCode) <> N'536201' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlSellingExclRebate,
-        SUM(CASE WHEN RTRIM(a.AccCode) = N'536201' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlRebate536201,
-        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'54' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlAdmin,
-        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'55' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlOther55,
-        SUM(CASE WHEN LEFT(RTRIM(a.AccCode), 2) = N'56' THEN ISNULL(d.DrAmnt, 0) - ISNULL(d.CrAmnt, 0) ELSE 0 END) AS GlFinance56
-      FROM dbo.GLDT d WITH (NOLOCK)
-      JOIN dbo.GLHD h WITH (NOLOCK) ON h.GLID = d.GLID
-      JOIN dbo.EMAcc a WITH (NOLOCK) ON a.AccID = d.AccID
-      WHERE ISNULL(h.DocuStatus, N'') <> N'C'
-        AND h.DocuDate >= @fromMonthStart AND h.DocuDate < @toMonthExclusive
-        AND LEFT(RTRIM(a.AccCode), 2) IN (N'53', N'54', N'55', N'56')
-      GROUP BY YEAR(h.DocuDate), MONTH(h.DocuDate)
-    `, {
-      fromMonthStart: { type: sql.Date, value: fromMonthStart },
-      toMonthExclusive: { type: sql.Date, value: toMonthExclusive },
-    })).recordset || [];
-  } catch {
-    glRows = [];
-  }
+  const glMap = await readGlExpensesForRange(q, fromMonthStart, toMonthExclusive);
 
   const expMap = new Map(expenseRows.map(r => [`${r.PeriodYear}-${r.PeriodMonth}`, r]));
   const prodMap = new Map(prodRows.map(r => [`${r.PeriodYear}-${r.PeriodMonth}`, r]));
-  const glMap = new Map(glRows.map(r => [`${r.PeriodYear}-${r.PeriodMonth}`, r]));
 
   let totalSellingExpense = 0;
   let totalAdminExpense = 0;
   let totalOtherExpense = 0;
   let totalProducedTons = 0;
-  let autoGlCount = 0;
-  let manualCount = 0;
   const monthBreakdown = [];
 
   for (const { year, month } of months) {
@@ -533,13 +539,17 @@ async function readExpenseSummaryForRange(q, from, to) {
     const savedSellingExpenseAmt = round2(exp?.SellingExpenseAmt || 0);
     const savedAdminExpenseAmt = round2(exp?.AdminExpenseAmt || 0);
     const savedOtherExpenseAmt = round2(exp?.OtherExpenseAmt || 0);
-    const hasSavedNonZero =
-      savedSellingExpenseAmt !== 0 || savedAdminExpenseAmt !== 0 || savedOtherExpenseAmt !== 0;
 
-    const rawExpSrc = exp?.ExpenseSource != null ? String(exp.ExpenseSource).trim() : '';
-    const expenseSource = EXPENSE_MODES.includes(rawExpSrc)
-      ? rawExpSrc
-      : (hasSavedNonZero ? 'MANUAL' : 'AUTO_GL');
+    // App-So manual-only policy: report calculations always use saved App-So amounts (never auto-synced GL).
+    const expenseSource = 'MANUAL';
+    const isSaved = Boolean(
+      exp && (
+        String(exp.ExpenseSource || '').trim() === 'MANUAL' ||
+        savedSellingExpenseAmt !== 0 ||
+        savedAdminExpenseAmt !== 0 ||
+        savedOtherExpenseAmt !== 0
+      )
+    );
 
     const excludeRebateGl = exp?.ExcludeRebateGl == null ? true : Boolean(exp.ExcludeRebateGl);
     const includeFinanceCostGl = exp?.IncludeFinanceCostGl == null ? true : Boolean(exp.IncludeFinanceCostGl);
@@ -555,12 +565,9 @@ async function readExpenseSummaryForRange(q, from, to) {
     const glAdminEffective = round2(glAdmin);
     const glOtherEffective = round2(glOther55 + (includeFinanceCostGl ? glFinance56 : 0));
 
-    if (expenseSource === 'AUTO_GL') autoGlCount += 1;
-    else manualCount += 1;
-
-    const selling = expenseSource === 'AUTO_GL' ? glSellingEffective : savedSellingExpenseAmt;
-    const admin = expenseSource === 'AUTO_GL' ? glAdminEffective : savedAdminExpenseAmt;
-    const other = expenseSource === 'AUTO_GL' ? glOtherEffective : savedOtherExpenseAmt;
+    const selling = savedSellingExpenseAmt;
+    const admin = savedAdminExpenseAmt;
+    const other = savedOtherExpenseAmt;
 
     totalSellingExpense = round2(totalSellingExpense + selling);
     totalAdminExpense = round2(totalAdminExpense + admin);
@@ -576,6 +583,7 @@ async function readExpenseSummaryForRange(q, from, to) {
       savedSellingExpenseAmt,
       savedAdminExpenseAmt,
       savedOtherExpenseAmt,
+      isSaved,
       expenseSource,
       excludeRebateGl,
       includeFinanceCostGl,
@@ -598,12 +606,7 @@ async function readExpenseSummaryForRange(q, from, to) {
   const sellingPerTon = totalProducedTons > 0 ? totalSellingExpense / totalProducedTons : 0;
   const adminPerTon = totalProducedTons > 0 ? totalAdminExpense / totalProducedTons : 0;
   const otherPerTon = totalProducedTons > 0 ? totalOtherExpense / totalProducedTons : 0;
-  const expenseSyncMode =
-    autoGlCount > 0 && manualCount > 0
-      ? 'MIXED'
-      : manualCount > 0
-        ? 'MANUAL'
-        : 'AUTO_GL';
+  const expenseSyncMode = 'MANUAL';
 
   return {
     totalSellingExpense,
@@ -953,51 +956,202 @@ async function listMonthlyExpenses(yearParam, queryFn = wfQuery) {
   };
 }
 
-/** Validates and upserts one monthly expense record atomically with ChangeEvent audit. */
-async function saveMonthlyExpense(payload = {}, user, reqInfo = {}, deps = {}) {
-  const yr = parseInt(String(payload.periodYear ?? ''), 10);
+/**
+ * Reads live read-only WinSpeed GL balances (accounts 53xx, 54xx, 55xx, 56xx)
+ * for one month or all 12 months of a Gregorian year. Never writes back to WinSpeed GL.
+ */
+async function getWinSpeedGlExpenses(yearParam, monthParam = null, queryFn = wfQuery) {
+  const yr = parseInt(String(yearParam ?? new Date().getFullYear()), 10);
+  if (!Number.isInteger(yr) || yr < 2000 || yr > 2200) {
+    throw fail('ปีที่ระบุไม่ถูกต้อง (ต้องอยู่ระหว่าง ค.ศ. 2000–2200)');
+  }
+
+  let targetMonth = null;
+  if (monthParam !== undefined && monthParam !== null && String(monthParam).trim() !== '') {
+    const mo = parseInt(String(monthParam), 10);
+    if (!Number.isInteger(mo) || mo < 1 || mo > 12) {
+      throw fail('เดือนต้องอยู่ระหว่าง 1–12');
+    }
+    targetMonth = mo;
+  }
+
+  const fromMonthStart = targetMonth
+    ? `${yr}-${String(targetMonth).padStart(2, '0')}-01`
+    : `${yr}-01-01`;
+  const nextYear = targetMonth ? (targetMonth === 12 ? yr + 1 : yr) : yr + 1;
+  const nextMonth = targetMonth ? (targetMonth === 12 ? 1 : targetMonth + 1) : 1;
+  const toMonthExclusive = `${nextYear}-${String(nextMonth).padStart(2, '0')}-01`;
+
+  const glMap = await readGlExpensesForRange(queryFn, fromMonthStart, toMonthExclusive);
+  const monthList = targetMonth ? [targetMonth] : Array.from({ length: 12 }, (_, idx) => idx + 1);
+
+  return {
+    year: yr,
+    month: targetMonth,
+    months: monthList.map(mo => {
+      const gl = glMap.get(`${yr}-${mo}`);
+      return {
+        year: yr,
+        month: mo,
+        glSellingAll: round2(gl?.GlSellingAll || 0),
+        glSellingExclRebate: round2(gl?.GlSellingExclRebate || 0),
+        glRebate536201: round2(gl?.GlRebate536201 || 0),
+        glAdmin: round2(gl?.GlAdmin || 0),
+        glOther55: round2(gl?.GlOther55 || 0),
+        glFinance56: round2(gl?.GlFinance56 || 0),
+      };
+    }),
+  };
+}
+
+/** Validates one monthly expense row payload; always coerces ExpenseSource to App-So MANUAL. */
+function validateExpenseRow(payload = {}, fallbackYear = null, includeMonthPrefix = false) {
+  const rawYr = payload.periodYear ?? fallbackYear ?? '';
+  const yr = parseInt(String(rawYr), 10);
   const mo = parseInt(String(payload.periodMonth ?? ''), 10);
   if (!Number.isInteger(yr) || yr < 2000 || yr > 2200) throw fail('ปีไม่ถูกต้อง');
   if (!Number.isInteger(mo) || mo < 1 || mo > 12) throw fail('เดือนต้องอยู่ระหว่าง 1–12');
 
+  const prefix = includeMonthPrefix ? `เดือน ${mo}: ` : '';
   const nonNegMoney = (v, label) => {
     const n = Number(v ?? 0);
-    if (!Number.isFinite(n) || n < 0 || n > 999999999999) throw fail(`${label} ต้องเป็นตัวเลขที่ไม่ติดลบ`);
+    if (!Number.isFinite(n) || n < 0 || n > 999999999999) {
+      throw fail(`${prefix}${label} ต้องเป็นตัวเลขที่ไม่ติดลบ`);
+    }
     return round2(n);
   };
 
   const sellingExpenseAmt = nonNegMoney(payload.sellingExpenseAmt, 'ค่าใช้จ่ายในการขาย');
   const adminExpenseAmt = nonNegMoney(payload.adminExpenseAmt, 'ค่าใช้จ่ายในการบริหาร');
   const otherExpenseAmt = nonNegMoney(payload.otherExpenseAmt, 'ค่าใช้จ่ายอื่น');
-  const hasExplicitMode =
-    payload.expenseSource !== undefined &&
-    payload.expenseSource !== null &&
-    String(payload.expenseSource).trim() !== '';
-  const expenseSource = hasExplicitMode
-    ? String(payload.expenseSource).trim()
-    : (sellingExpenseAmt !== 0 || adminExpenseAmt !== 0 || otherExpenseAmt !== 0 ? 'MANUAL' : 'AUTO_GL');
-  if (!EXPENSE_MODES.includes(expenseSource)) {
-    throw fail('โหมดแหล่งข้อมูลค่าใช้จ่ายไม่ถูกต้อง');
+
+  const rawExpMode =
+    payload.expenseSource !== undefined && payload.expenseSource !== null
+      ? String(payload.expenseSource).trim()
+      : '';
+  if (rawExpMode && rawExpMode !== 'MANUAL' && rawExpMode !== 'AUTO_GL') {
+    throw fail(`${prefix}โหมดแหล่งข้อมูลค่าใช้จ่ายไม่ถูกต้อง`);
   }
+  // App-So manual-only policy: always store ExpenseSource = 'MANUAL', never AUTO_GL.
+  const expenseSource = EXPENSE_MODES[0];
   const excludeRebateGl = payload.excludeRebateGl == null ? true : Boolean(payload.excludeRebateGl);
   const includeFinanceCostGl = payload.includeFinanceCostGl == null ? true : Boolean(payload.includeFinanceCostGl);
 
   const producedTonsSource = String(payload.producedTonsSource || 'AUTO_705_BAGGED').trim();
   if (!EXPENSE_SOURCES.includes(producedTonsSource)) {
-    throw fail('แหล่งข้อมูลจำนวนตันที่ผลิตไม่ถูกต้อง');
+    throw fail(`${prefix}แหล่งข้อมูลจำนวนตันที่ผลิตไม่ถูกต้อง`);
   }
 
   let producedTonsManual = null;
   if (payload.producedTonsManual !== undefined && payload.producedTonsManual !== null && payload.producedTonsManual !== '') {
     const mTons = Number(payload.producedTonsManual);
-    if (!Number.isFinite(mTons) || mTons <= 0) throw fail('จำนวนตันที่ผลิต (กำหนดเอง) ต้องมากกว่า 0');
+    if (!Number.isFinite(mTons) || mTons <= 0) {
+      throw fail(`${prefix}จำนวนตันที่ผลิต (กำหนดเอง) ต้องมากกว่า 0`);
+    }
     producedTonsManual = round4(mTons);
   }
   if (producedTonsSource === 'MANUAL' && !(producedTonsManual > 0)) {
-    throw fail('กรุณาระบุจำนวนตันที่ผลิตเมื่อเลือกกรอกเอง');
+    throw fail(`${prefix}กรุณาระบุจำนวนตันที่ผลิตเมื่อเลือกกรอกเอง`);
   }
 
   const note = payload.note != null ? String(payload.note).trim().slice(0, 500) : null;
+  return {
+    yr,
+    mo,
+    sellingExpenseAmt,
+    adminExpenseAmt,
+    otherExpenseAmt,
+    expenseSource,
+    excludeRebateGl,
+    includeFinanceCostGl,
+    producedTonsSource,
+    producedTonsManual,
+    note,
+  };
+}
+
+/** Upserts one validated monthly expense record inside an open wfTransaction with ChangeEvent audit. */
+async function upsertExpenseRowInTx(tx, queryFn, auditFn, item, ids, reqInfo = {}) {
+  const beforeRes = await queryFn(
+    `SELECT * FROM wf.ProfitReportExpense WITH (UPDLOCK, HOLDLOCK) WHERE PeriodYear = @yr AND PeriodMonth = @mo`,
+    { yr: { type: sql.Int, value: item.yr }, mo: { type: sql.TinyInt, value: item.mo } }
+  );
+  const before = beforeRes.recordset?.[0] || null;
+
+  const params = {
+    yr: { type: sql.Int, value: item.yr },
+    mo: { type: sql.TinyInt, value: item.mo },
+    selling: { type: sql.Decimal(18, 2), value: item.sellingExpenseAmt },
+    admin: { type: sql.Decimal(18, 2), value: item.adminExpenseAmt },
+    other: { type: sql.Decimal(18, 2), value: item.otherExpenseAmt },
+    expSrc: { type: sql.VarChar(20), value: item.expenseSource },
+    exclReb: { type: sql.Bit, value: item.excludeRebateGl ? 1 : 0 },
+    inclFin: { type: sql.Bit, value: item.includeFinanceCostGl ? 1 : 0 },
+    src: { type: sql.VarChar(30), value: item.producedTonsSource },
+    manualTons: { type: sql.Decimal(18, 4), value: item.producedTonsManual },
+    note: { type: sql.NVarChar(500), value: item.note },
+    uid: { type: sql.Int, value: ids.effective },
+  };
+
+  if (before) {
+    await queryFn(`
+      UPDATE wf.ProfitReportExpense
+      SET SellingExpenseAmt = @selling,
+          AdminExpenseAmt = @admin,
+          OtherExpenseAmt = @other,
+          ExpenseSource = @expSrc,
+          ExcludeRebateGl = @exclReb,
+          IncludeFinanceCostGl = @inclFin,
+          ProducedTonsSource = @src,
+          ProducedTonsManual = @manualTons,
+          Note = @note,
+          UpdatedBy = @uid,
+          UpdatedAt = GETUTCDATE()
+      WHERE PeriodYear = @yr AND PeriodMonth = @mo
+    `, params);
+  } else {
+    await queryFn(`
+      INSERT INTO wf.ProfitReportExpense (
+        PeriodYear, PeriodMonth, SellingExpenseAmt, AdminExpenseAmt, OtherExpenseAmt,
+        ExpenseSource, ExcludeRebateGl, IncludeFinanceCostGl,
+        ProducedTonsSource, ProducedTonsManual, Note, UpdatedBy, UpdatedAt
+      )
+      VALUES (@yr, @mo, @selling, @admin, @other, @expSrc, @exclReb, @inclFin, @src, @manualTons, @note, @uid, GETUTCDATE())
+    `, params);
+  }
+
+  const after = (await queryFn(
+    `SELECT * FROM wf.ProfitReportExpense WHERE PeriodYear = @yr AND PeriodMonth = @mo`,
+    { yr: { type: sql.Int, value: item.yr }, mo: { type: sql.TinyInt, value: item.mo } }
+  )).recordset?.[0];
+
+  await auditFn(tx, {
+    entityType: 'PROFIT_REPORT_EXPENSE',
+    entityId: `${item.yr}-${String(item.mo).padStart(2, '0')}`,
+    action: before ? 'UPDATE' : 'CREATE',
+    beforeJson: before,
+    afterJson: after,
+    reasonCode: 'PROFIT_REPORT_EXPENSE_UPDATE',
+    userId: String(ids.effective),
+    ipAddress: reqInfo.ip || '',
+  });
+
+  return after;
+}
+
+/** Validates delegation/impersonation Audit ActorUserId requirement inside a transaction. */
+async function assertDelegatedAuditReady(queryFn, ids, deps = {}) {
+  if (ids.actor === ids.effective) return;
+  const checkCol = deps.hasColumn || hasColumn;
+  const actorCtx = deps.currentActorId ? deps.currentActorId() : currentActorId();
+  if (actorCtx !== ids.actor || !await checkCol(queryFn, 'wf.ChangeEvent', 'ActorUserId')) {
+    throw fail('ไม่สามารถบันทึกตัวตนผู้ดำเนินการแทนใน ChangeEvent ได้', 503, 'AUDIT_ACTOR_UNAVAILABLE');
+  }
+}
+
+/** Validates and upserts one monthly expense record atomically with ChangeEvent audit. */
+async function saveMonthlyExpense(payload = {}, user, reqInfo = {}, deps = {}) {
+  const item = validateExpenseRow(payload, null, false);
   const runTx = deps.wfTransaction || wfTransaction;
   const auditFn = deps.logChangeEvent || logChangeEvent;
 
@@ -1011,79 +1165,62 @@ async function saveMonthlyExpense(payload = {}, user, reqInfo = {}, deps = {}) {
       return r.query(text);
     });
 
-    if (ids.actor !== ids.effective) {
-      const checkCol = deps.hasColumn || hasColumn;
-      const actorCtx = deps.currentActorId ? deps.currentActorId() : currentActorId();
-      if (actorCtx !== ids.actor || !await checkCol(queryFn, 'wf.ChangeEvent', 'ActorUserId')) {
-        throw fail('ไม่สามารถบันทึกตัวตนผู้ดำเนินการแทนใน ChangeEvent ได้', 503, 'AUDIT_ACTOR_UNAVAILABLE');
-      }
+    await assertDelegatedAuditReady(queryFn, ids, deps);
+    return upsertExpenseRowInTx(tx, queryFn, auditFn, item, ids, reqInfo);
+  });
+}
+
+/** Validates and upserts up to 12 monthly expense records in one atomic transaction. */
+async function saveMonthlyExpensesBatch(payload = {}, user, reqInfo = {}, deps = {}) {
+  const fallbackYear =
+    payload.periodYear !== undefined && payload.periodYear !== null && String(payload.periodYear).trim() !== ''
+      ? parseInt(String(payload.periodYear), 10)
+      : null;
+  if (fallbackYear !== null && (!Number.isInteger(fallbackYear) || fallbackYear < 2000 || fallbackYear > 2200)) {
+    throw fail('ปีไม่ถูกต้อง');
+  }
+
+  const rawMonths = payload.months;
+  if (!Array.isArray(rawMonths) || rawMonths.length === 0 || rawMonths.length > 12) {
+    throw fail('กรุณาระบุรายการเดือนสำหรับบันทึกทั้งตาราง (1–12 เดือน)');
+  }
+
+  const validated = [];
+  const seenKeys = new Set();
+  for (const rawRow of rawMonths) {
+    const item = validateExpenseRow(rawRow || {}, fallbackYear, true);
+    const key = `${item.yr}-${item.mo}`;
+    if (seenKeys.has(key)) {
+      throw fail(`พบข้อมูลเดือนซ้ำซ้อน (${item.mo}/${item.yr})`);
     }
+    seenKeys.add(key);
+    validated.push(item);
+  }
 
-    const beforeRes = await queryFn(
-      `SELECT * FROM wf.ProfitReportExpense WITH (UPDLOCK, HOLDLOCK) WHERE PeriodYear = @yr AND PeriodMonth = @mo`,
-      { yr: { type: sql.Int, value: yr }, mo: { type: sql.TinyInt, value: mo } }
-    );
-    const before = beforeRes.recordset?.[0] || null;
+  const ids = businessIds(user);
+  if (!ids.actor || !ids.effective) throw fail('ไม่สามารถระบุตัวตนผู้บันทึกได้', 401, 'AUTH_IDENTITY_REQUIRED');
 
-    const params = {
-      yr: { type: sql.Int, value: yr },
-      mo: { type: sql.TinyInt, value: mo },
-      selling: { type: sql.Decimal(18, 2), value: sellingExpenseAmt },
-      admin: { type: sql.Decimal(18, 2), value: adminExpenseAmt },
-      other: { type: sql.Decimal(18, 2), value: otherExpenseAmt },
-      expSrc: { type: sql.VarChar(20), value: expenseSource },
-      exclReb: { type: sql.Bit, value: excludeRebateGl ? 1 : 0 },
-      inclFin: { type: sql.Bit, value: includeFinanceCostGl ? 1 : 0 },
-      src: { type: sql.VarChar(30), value: producedTonsSource },
-      manualTons: { type: sql.Decimal(18, 4), value: producedTonsManual },
-      note: { type: sql.NVarChar(500), value: note },
-      uid: { type: sql.Int, value: ids.effective },
-    };
+  const runTx = deps.wfTransaction || wfTransaction;
+  const auditFn = deps.logChangeEvent || logChangeEvent;
 
-    if (before) {
-      await queryFn(`
-        UPDATE wf.ProfitReportExpense
-        SET SellingExpenseAmt = @selling,
-            AdminExpenseAmt = @admin,
-            OtherExpenseAmt = @other,
-            ExpenseSource = @expSrc,
-            ExcludeRebateGl = @exclReb,
-            IncludeFinanceCostGl = @inclFin,
-            ProducedTonsSource = @src,
-            ProducedTonsManual = @manualTons,
-            Note = @note,
-            UpdatedBy = @uid,
-            UpdatedAt = GETUTCDATE()
-        WHERE PeriodYear = @yr AND PeriodMonth = @mo
-      `, params);
-    } else {
-      await queryFn(`
-        INSERT INTO wf.ProfitReportExpense (
-          PeriodYear, PeriodMonth, SellingExpenseAmt, AdminExpenseAmt, OtherExpenseAmt,
-          ExpenseSource, ExcludeRebateGl, IncludeFinanceCostGl,
-          ProducedTonsSource, ProducedTonsManual, Note, UpdatedBy, UpdatedAt
-        )
-        VALUES (@yr, @mo, @selling, @admin, @other, @expSrc, @exclReb, @inclFin, @src, @manualTons, @note, @uid, GETUTCDATE())
-      `, params);
-    }
-
-    const after = (await queryFn(
-      `SELECT * FROM wf.ProfitReportExpense WHERE PeriodYear = @yr AND PeriodMonth = @mo`,
-      { yr: { type: sql.Int, value: yr }, mo: { type: sql.TinyInt, value: mo } }
-    )).recordset?.[0];
-
-    await auditFn(tx, {
-      entityType: 'PROFIT_REPORT_EXPENSE',
-      entityId: `${yr}-${String(mo).padStart(2, '0')}`,
-      action: before ? 'UPDATE' : 'CREATE',
-      beforeJson: before,
-      afterJson: after,
-      reasonCode: 'PROFIT_REPORT_EXPENSE_UPDATE',
-      userId: String(ids.effective),
-      ipAddress: reqInfo.ip || '',
+  return runTx(async tx => {
+    const queryFn = deps.wfQuery || ((text, inputs = {}) => {
+      const r = tx.request();
+      for (const [k, inp] of Object.entries(inputs)) r.input(k, inp.type, inp.value);
+      return r.query(text);
     });
 
-    return after;
+    await assertDelegatedAuditReady(queryFn, ids, deps);
+
+    const rows = [];
+    for (const item of validated) {
+      rows.push(await upsertExpenseRowInTx(tx, queryFn, auditFn, item, ids, reqInfo));
+    }
+    return {
+      periodYear: fallbackYear || validated[0].yr,
+      savedCount: rows.length,
+      rows,
+    };
   });
 }
 
@@ -1095,5 +1232,7 @@ module.exports = {
   run,
   getFilterOptions,
   listMonthlyExpenses,
+  getWinSpeedGlExpenses,
   saveMonthlyExpense,
+  saveMonthlyExpensesBatch,
 };

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { X, Save, RefreshCw, Calculator, CheckCircle2, RotateCcw } from 'lucide-react';
+import { X, Save, RefreshCw, Calculator, CheckCircle2, Download } from 'lucide-react';
 import {
   fetchProductProfitExpenses,
-  saveProductProfitExpense,
+  fetchProductProfitGlValues,
+  saveProductProfitExpensesBatch,
   type ProductProfitExpenseMonth,
+  type ProductProfitExpenseSaveItem,
+  type ProductProfitGlMonth,
 } from '../../services/api';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { SearchableSelect } from '../ui/SearchableSelect';
@@ -14,11 +17,6 @@ const THAI_MONTHS = [
   'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม',
 ];
 
-const EXPENSE_MODE_OPTIONS: Array<{ value: 'AUTO_GL' | 'MANUAL'; label: string }> = [
-  { value: 'AUTO_GL', label: 'ซิงค์ WinSpeed GL อัตโนมัติ' },
-  { value: 'MANUAL', label: 'กำหนดเองใน App-So' },
-];
-
 const SOURCE_OPTIONS: Array<{ value: 'AUTO_705_BAGGED' | 'AUTO_705_ALL' | 'MANUAL'; label: string }> = [
   { value: 'AUTO_705_BAGGED', label: 'อัตโนมัติ (ปุ๋ยบรรจุ)' },
   { value: 'AUTO_705_ALL', label: 'อัตโนมัติ (ทุกกลุ่ม)' },
@@ -27,7 +25,6 @@ const SOURCE_OPTIONS: Array<{ value: 'AUTO_705_BAGGED' | 'AUTO_705_ALL' | 'MANUA
 
 type DraftRow = {
   month: number;
-  expenseSource: 'AUTO_GL' | 'MANUAL';
   excludeRebateGl: boolean;
   includeFinanceCostGl: boolean;
   sellingExpenseAmt: string;
@@ -46,6 +43,7 @@ type DraftRow = {
   note: string;
   updatedAt: string | null;
   updatedByName: string | null;
+  prefilledFromGl: boolean;
   dirty: boolean;
 };
 
@@ -76,14 +74,24 @@ function liveGlAmountsOf(r: DraftRow) {
   return { selling, admin, other };
 }
 
-function effectiveExpenseAmountsOf(r: DraftRow) {
-  if (r.expenseSource === 'AUTO_GL') {
-    return liveGlAmountsOf(r);
-  }
+function applyGlToRow(r: DraftRow, glData: ProductProfitGlMonth): DraftRow {
+  const next: DraftRow = {
+    ...r,
+    glSellingAll: Number(glData.glSellingAll || 0),
+    glSellingExclRebate: Number(glData.glSellingExclRebate || 0),
+    glRebate536201: Number(glData.glRebate536201 || 0),
+    glAdmin: Number(glData.glAdmin || 0),
+    glOther55: Number(glData.glOther55 || 0),
+    glFinance56: Number(glData.glFinance56 || 0),
+    prefilledFromGl: false,
+    dirty: true,
+  };
+  const gl = liveGlAmountsOf(next);
   return {
-    selling: Number(r.sellingExpenseAmt || 0),
-    admin: Number(r.adminExpenseAmt || 0),
-    other: Number(r.otherExpenseAmt || 0),
+    ...next,
+    sellingExpenseAmt: String(gl.selling),
+    adminExpenseAmt: String(gl.admin),
+    otherExpenseAmt: String(gl.other),
   };
 }
 
@@ -101,9 +109,10 @@ export function ProductProfitExpenseModal({
   const [year, setYear] = useState<number>(initialYear || new Date().getFullYear());
   const [rows, setRows] = useState<DraftRow[]>([]);
   const [loading, setLoading] = useState(false);
-  const [savingMonth, setSavingMonth] = useState<number | null>(null);
+  const [fetchingGlMonth, setFetchingGlMonth] = useState<number | null>(null);
+  const [fetchingGlAll, setFetchingGlAll] = useState(false);
   const [savingAll, setSavingAll] = useState(false);
-  const [savedMonth, setSavedMonth] = useState<number | null>(null);
+  const [savedBanner, setSavedBanner] = useState(false);
 
   const load = useCallback(async (yr: number) => {
     setLoading(true);
@@ -111,21 +120,33 @@ export function ProductProfitExpenseModal({
       const res = await fetchProductProfitExpenses(yr);
       setRows(
         (res.months || []).map((m: ProductProfitExpenseMonth) => {
-          const mode: 'AUTO_GL' | 'MANUAL' = m.expenseSource === 'MANUAL' ? 'MANUAL' : 'AUTO_GL';
+          const excludeRebateGl = m.excludeRebateGl == null ? true : Boolean(m.excludeRebateGl);
+          const includeFinanceCostGl = m.includeFinanceCostGl == null ? true : Boolean(m.includeFinanceCostGl);
+          const glSellingAll = Number(m.glSellingAll || 0);
+          const glSellingExclRebate = Number(m.glSellingExclRebate || 0);
+          const glAdmin = Number(m.glAdmin || 0);
+          const glOther55 = Number(m.glOther55 || 0);
+          const glFinance56 = Number(m.glFinance56 || 0);
+
+          const isSaved = m.isSaved !== undefined ? Boolean(m.isSaved) : Boolean(m.updatedAt);
+          const glSell = m.glSellingEffective ?? Math.round((excludeRebateGl ? glSellingExclRebate : glSellingAll) * 100) / 100;
+          const glAdm = m.glAdminEffective ?? Math.round(glAdmin * 100) / 100;
+          const glOth = m.glOtherEffective ?? Math.round((glOther55 + (includeFinanceCostGl ? glFinance56 : 0)) * 100) / 100;
+          const hasGlValue = glSell !== 0 || glAdm !== 0 || glOth !== 0;
+
           return {
             month: m.month,
-            expenseSource: mode,
-            excludeRebateGl: m.excludeRebateGl == null ? true : Boolean(m.excludeRebateGl),
-            includeFinanceCostGl: m.includeFinanceCostGl == null ? true : Boolean(m.includeFinanceCostGl),
-            sellingExpenseAmt: String(m.savedSellingExpenseAmt ?? m.sellingExpenseAmt ?? 0),
-            adminExpenseAmt: String(m.savedAdminExpenseAmt ?? m.adminExpenseAmt ?? 0),
-            otherExpenseAmt: String(m.savedOtherExpenseAmt ?? m.otherExpenseAmt ?? 0),
-            glSellingAll: Number(m.glSellingAll || 0),
-            glSellingExclRebate: Number(m.glSellingExclRebate || 0),
+            excludeRebateGl,
+            includeFinanceCostGl,
+            sellingExpenseAmt: isSaved ? String(m.savedSellingExpenseAmt ?? m.sellingExpenseAmt ?? 0) : String(glSell),
+            adminExpenseAmt: isSaved ? String(m.savedAdminExpenseAmt ?? m.adminExpenseAmt ?? 0) : String(glAdm),
+            otherExpenseAmt: isSaved ? String(m.savedOtherExpenseAmt ?? m.otherExpenseAmt ?? 0) : String(glOth),
+            glSellingAll,
+            glSellingExclRebate,
             glRebate536201: Number(m.glRebate536201 || 0),
-            glAdmin: Number(m.glAdmin || 0),
-            glOther55: Number(m.glOther55 || 0),
-            glFinance56: Number(m.glFinance56 || 0),
+            glAdmin,
+            glOther55,
+            glFinance56,
             producedTonsSource: m.producedTonsSource || 'AUTO_705_BAGGED',
             producedTonsManual: m.producedTonsManual != null ? String(m.producedTonsManual) : '',
             baggedTons: Number(m.baggedTons || 0),
@@ -133,7 +154,8 @@ export function ProductProfitExpenseModal({
             note: m.note || '',
             updatedAt: m.updatedAt,
             updatedByName: m.updatedByName,
-            dirty: false,
+            prefilledFromGl: !isSaved && hasGlValue,
+            dirty: !isSaved && hasGlValue,
           };
         })
       );
@@ -147,17 +169,18 @@ export function ProductProfitExpenseModal({
   useEffect(() => {
     if (isOpen) {
       setYear(initialYear || new Date().getFullYear());
+      setSavedBanner(false);
     }
   }, [isOpen, initialYear]);
 
   useEffect(() => {
     if (isOpen) {
+      setSavedBanner(false);
       void load(year);
     }
   }, [isOpen, year, load]);
 
   const dirtyRows = useMemo(() => rows.filter(r => r.dirty), [rows]);
-  const hasAnyManual = useMemo(() => rows.some(r => r.expenseSource === 'MANUAL'), [rows]);
   const allExcludeRebate = useMemo(
     () => (rows.length > 0 ? rows.every(r => r.excludeRebateGl) : true),
     [rows]
@@ -173,10 +196,9 @@ export function ProductProfitExpenseModal({
     let other = 0;
     let tons = 0;
     for (const r of rows) {
-      const eff = effectiveExpenseAmountsOf(r);
-      selling += eff.selling;
-      admin += eff.admin;
-      other += eff.other;
+      selling += Number(r.sellingExpenseAmt || 0);
+      admin += Number(r.adminExpenseAmt || 0);
+      other += Number(r.otherExpenseAmt || 0);
       tons += effectiveTonsOf(r);
     }
     const overallRate = tons > 0 ? (selling + admin + other) / tons : 0;
@@ -186,49 +208,91 @@ export function ProductProfitExpenseModal({
   if (!isOpen) return null;
 
   const updateRow = (month: number, patch: Partial<DraftRow>) => {
-    setRows(prev => prev.map(r => (r.month === month ? { ...r, ...patch, dirty: true } : r)));
-  };
-
-  const handleModeChange = (r: DraftRow, nextMode: 'AUTO_GL' | 'MANUAL') => {
-    if (nextMode === r.expenseSource) return;
-    if (nextMode === 'MANUAL') {
-      const gl = liveGlAmountsOf(r);
-      const keepSaved =
-        Number(r.sellingExpenseAmt || 0) !== 0 ||
-        Number(r.adminExpenseAmt || 0) !== 0 ||
-        Number(r.otherExpenseAmt || 0) !== 0;
-      updateRow(r.month, {
-        expenseSource: 'MANUAL',
-        sellingExpenseAmt: keepSaved ? r.sellingExpenseAmt : String(gl.selling),
-        adminExpenseAmt: keepSaved ? r.adminExpenseAmt : String(gl.admin),
-        otherExpenseAmt: keepSaved ? r.otherExpenseAmt : String(gl.other),
-      });
-    } else {
-      updateRow(r.month, { expenseSource: 'AUTO_GL' });
-    }
-  };
-
-  const toggleAllExcludeRebate = (checked: boolean) => {
-    setRows(prev => prev.map(r => ({ ...r, excludeRebateGl: checked, dirty: true })));
-  };
-
-  const toggleAllIncludeFinance = (checked: boolean) => {
-    setRows(prev => prev.map(r => ({ ...r, includeFinanceCostGl: checked, dirty: true })));
-  };
-
-  const resetAllToAutoGl = () => {
+    setSavedBanner(false);
+    const editedAmount =
+      'sellingExpenseAmt' in patch || 'adminExpenseAmt' in patch || 'otherExpenseAmt' in patch;
     setRows(prev =>
-      prev.map(r => (r.expenseSource === 'AUTO_GL' ? r : { ...r, expenseSource: 'AUTO_GL', dirty: true }))
+      prev.map(r =>
+        r.month === month
+          ? {
+              ...r,
+              ...patch,
+              prefilledFromGl: editedAmount ? false : r.prefilledFromGl,
+              dirty: true,
+            }
+          : r
+      )
     );
   };
 
-  const payloadForRow = (r: DraftRow) => ({
+  const toggleAllExcludeRebate = (checked: boolean) => {
+    setSavedBanner(false);
+    setRows(prev =>
+      prev.map(r => {
+        const next: DraftRow = { ...r, excludeRebateGl: checked, dirty: true };
+        if (!r.prefilledFromGl) return next;
+        const gl = liveGlAmountsOf(next);
+        return { ...next, sellingExpenseAmt: String(gl.selling) };
+      })
+    );
+  };
+
+  const toggleAllIncludeFinance = (checked: boolean) => {
+    setSavedBanner(false);
+    setRows(prev =>
+      prev.map(r => {
+        const next: DraftRow = { ...r, includeFinanceCostGl: checked, dirty: true };
+        if (!r.prefilledFromGl) return next;
+        const gl = liveGlAmountsOf(next);
+        return { ...next, otherExpenseAmt: String(gl.other) };
+      })
+    );
+  };
+
+  const handleManualGetGlMonth = async (month: number) => {
+    if (fetchingGlMonth !== null || fetchingGlAll || savingAll) return;
+    setFetchingGlMonth(month);
+    setSavedBanner(false);
+    try {
+      const res = await fetchProductProfitGlValues(year, month);
+      const glRow = (res.months || []).find(m => m.month === month);
+      if (glRow) {
+        setRows(prev => prev.map(r => (r.month === month ? applyGlToRow(r, glRow) : r)));
+      }
+    } catch (e) {
+      void appAlert((e as Error).message || 'ดึงยอด WinSpeed GL ไม่สำเร็จ', 'error');
+    } finally {
+      setFetchingGlMonth(null);
+    }
+  };
+
+  const handleManualGetGlAll = async () => {
+    if (fetchingGlMonth !== null || fetchingGlAll || savingAll) return;
+    setFetchingGlAll(true);
+    setSavedBanner(false);
+    try {
+      const res = await fetchProductProfitGlValues(year);
+      const glMap = new Map((res.months || []).map(m => [m.month, m]));
+      setRows(prev =>
+        prev.map(r => {
+          const glRow = glMap.get(r.month);
+          return glRow ? applyGlToRow(r, glRow) : r;
+        })
+      );
+    } catch (e) {
+      void appAlert((e as Error).message || 'ดึงยอด WinSpeed GL ทุกเดือนไม่สำเร็จ', 'error');
+    } finally {
+      setFetchingGlAll(false);
+    }
+  };
+
+  const payloadForRow = (r: DraftRow): ProductProfitExpenseSaveItem => ({
     periodYear: year,
     periodMonth: r.month,
     sellingExpenseAmt: Number(r.sellingExpenseAmt || 0),
     adminExpenseAmt: Number(r.adminExpenseAmt || 0),
     otherExpenseAmt: Number(r.otherExpenseAmt || 0),
-    expenseSource: r.expenseSource,
+    expenseSource: 'MANUAL',
     excludeRebateGl: r.excludeRebateGl,
     includeFinanceCostGl: r.includeFinanceCostGl,
     producedTonsSource: r.producedTonsSource,
@@ -236,33 +300,20 @@ export function ProductProfitExpenseModal({
     note: r.note,
   });
 
-  const handleSave = async (r: DraftRow) => {
-    setSavingMonth(r.month);
-    setSavedMonth(null);
-    try {
-      await saveProductProfitExpense(payloadForRow(r));
-      setRows(prev => prev.map(x => (x.month === r.month ? { ...x, dirty: false } : x)));
-      setSavedMonth(r.month);
-      onSaved();
-    } catch (e) {
-      void appAlert((e as Error).message || 'บันทึกค่าใช้จ่ายไม่สำเร็จ', 'error');
-    } finally {
-      setSavingMonth(null);
-    }
-  };
-
-  const handleSaveAll = async () => {
-    if (dirtyRows.length === 0 || savingAll) return;
+  const handleSaveTable = async () => {
+    if (savingAll || loading || fetchingGlAll || fetchingGlMonth !== null || rows.length === 0) return;
     setSavingAll(true);
-    setSavedMonth(null);
+    setSavedBanner(false);
     try {
-      for (const r of dirtyRows) {
-        await saveProductProfitExpense(payloadForRow(r));
-        setRows(prev => prev.map(x => (x.month === r.month ? { ...x, dirty: false } : x)));
-      }
+      await saveProductProfitExpensesBatch({
+        periodYear: year,
+        months: rows.map(payloadForRow),
+      });
+      await load(year);
+      setSavedBanner(true);
       onSaved();
     } catch (e) {
-      void appAlert((e as Error).message || 'บันทึกค่าใช้จ่ายทั้งหมดไม่สำเร็จ', 'error');
+      void appAlert((e as Error).message || 'บันทึกค่าใช้จ่ายทั้งตารางไม่สำเร็จ', 'error');
     } finally {
       setSavingAll(false);
     }
@@ -274,6 +325,8 @@ export function ProductProfitExpenseModal({
     label: `${y + 543} (${y})`,
   }));
 
+  const isBusyGl = fetchingGlAll || fetchingGlMonth !== null;
+
   return (
     <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-1 sm:p-2">
       <div className="bg-white rounded-xl shadow-2xl border border-gray-200 w-full h-full max-w-none max-h-none flex flex-col overflow-hidden">
@@ -281,24 +334,13 @@ export function ProductProfitExpenseModal({
           <div className="flex items-center gap-2.5">
             <Calculator size={20} />
             <div>
-              <h3 className="font-bold text-base">ตั้งค่าค่าใช้จ่ายรายงวด (สำหรับคำนวณกำไรสุทธิใน App-So)</h3>
+              <h3 className="font-bold text-base">ตั้งค่าค่าใช้จ่ายรายงวด (กำหนดเองใน App-So)</h3>
               <p className="text-xs text-blue-100">
-                ซิงค์ยอดจริงจากสมุดบัญชีแยกประเภท WinSpeed GL แบบ Real-time และหารด้วยจำนวนตันที่ผลิตเพื่อคิดเป็น บาท/ตัน
+                กำหนดค่าใช้จ่ายรายงวดเองใน App-So เท่านั้น และหารด้วยจำนวนตันที่ผลิตเพื่อคิดเป็น บาท/ตัน (ไม่บันทึกกลับเข้า WinSpeed GL)
               </p>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {dirtyRows.length > 0 && (
-              <button
-                type="button"
-                disabled={savingAll || savingMonth !== null}
-                onClick={() => void handleSaveAll()}
-                className="px-3.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-amber-950 font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-60"
-              >
-                <Save size={14} />
-                {savingAll ? 'กำลังบันทึกทั้งหมด...' : `บันทึกทั้งหมด (${dirtyRows.length})`}
-              </button>
-            )}
             <div className="flex items-center gap-1.5 text-xs text-blue-100">
               <span>ปี พ.ศ.</span>
               <SearchableSelect
@@ -315,8 +357,9 @@ export function ProductProfitExpenseModal({
             <button
               type="button"
               onClick={() => void load(year)}
-              className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer"
-              title="รีเฟรชยอดล่าสุดจาก WinSpeed GL"
+              disabled={loading || savingAll}
+              className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer disabled:opacity-60"
+              title="โหลดข้อมูลที่บันทึกไว้ใน App-So ใหม่"
             >
               <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
             </button>
@@ -331,11 +374,11 @@ export function ProductProfitExpenseModal({
           </div>
         </div>
 
-        {/* Real-Time GL Sync Control Bar */}
-        <div className="px-5 py-2.5 bg-emerald-50/80 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
-          <div className="flex items-center gap-2 text-emerald-950 font-medium">
-            <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <span>ซิงค์ยอดจริงจาก WinSpeed GL แบบ Real-time (อ่านจากสมุดบัญชีแยกประเภทโดยตรง ไม่เขียนทับ GL)</span>
+        {/* App-So Manual Mode & Read-Only Get WinSpeed GL Toolbar */}
+        <div className="px-5 py-2.5 bg-blue-50/80 border-b border-blue-200 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+          <div className="flex items-center gap-2 text-blue-950 font-medium">
+            <span className="inline-block w-2 h-2 rounded-full bg-[#0C447C]" />
+            <span>โหมดข้อมูล: กำหนดเองใน App-So เท่านั้น · กดดึงยอด WinSpeed GL (อ่านอย่างเดียว) มาเป็นค่าตั้งต้นแล้วแก้ไขได้</span>
           </div>
           <div className="flex flex-wrap items-center gap-4 text-gray-800">
             <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium">
@@ -354,24 +397,25 @@ export function ProductProfitExpenseModal({
               />
               <span>รวมต้นทุนทางการเงิน/ดอกเบี้ย (56xxxx) ในค่าใช้จ่ายอื่น</span>
             </label>
-            {hasAnyManual && (
-              <button
-                type="button"
-                onClick={resetAllToAutoGl}
-                className="px-2.5 py-1 rounded-lg bg-white border border-emerald-300 hover:bg-emerald-100 text-emerald-900 font-semibold inline-flex items-center gap-1 cursor-pointer"
-              >
-                <RotateCcw size={12} /> ใช้ยอด WinSpeed GL ทุกเดือน
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={loading || savingAll || isBusyGl || rows.length === 0}
+              onClick={() => void handleManualGetGlAll()}
+              className="px-3 py-1.5 rounded-lg bg-white border border-blue-300 hover:bg-blue-100 text-[#0C447C] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              title="ดึงยอดจริงจาก WinSpeed GL ทั้ง 12 เดือนมาใส่เป็นค่าตั้งต้น (ไม่บันทึกกลับ WinSpeed และยังไม่บันทึกจนกว่าจะกดบันทึกทั้งตาราง)"
+            >
+              <Download size={13} />
+              {fetchingGlAll ? 'กำลังดึงยอด GL ทั้งปี...' : 'ดึงยอด WinSpeed GL ทุกเดือน'}
+            </button>
           </div>
         </div>
 
         <div className="flex-1 overflow-auto p-4 pb-28 custom-scrollbar">
-          <table className="w-full text-xs border-collapse min-w-[1160px]">
+          <table className="w-full text-xs border-collapse min-w-[1120px]">
             <thead>
               <tr className="bg-gray-100 text-gray-700 border-b border-gray-300">
                 <th className="px-2.5 py-2.5 text-left">เดือน</th>
-                <th className="px-2.5 py-2.5 text-left">โหมดข้อมูล</th>
+                <th className="px-2.5 py-2.5 text-center">ดึงค่าตั้งต้น GL</th>
                 <th className="px-2.5 py-2.5 text-right bg-amber-50">ค่าใช้จ่ายในการขาย (บาท)</th>
                 <th className="px-2.5 py-2.5 text-right bg-amber-50">ค่าใช้จ่ายในการบริหาร (บาท)</th>
                 <th className="px-2.5 py-2.5 text-right bg-amber-50">ค่าใช้จ่ายอื่น (บาท)</th>
@@ -379,106 +423,88 @@ export function ProductProfitExpenseModal({
                 <th className="px-2.5 py-2.5 text-right">ตันผลิตที่ใช้หาร</th>
                 <th className="px-2.5 py-2.5 text-right">รวมอัตรา (บาท/ตัน)</th>
                 <th className="px-2.5 py-2.5 text-left">หมายเหตุ</th>
-                <th className="px-2.5 py-2.5 text-center">บันทึก</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-200">
               {rows.map(r => {
                 const effTons = effectiveTonsOf(r);
                 const gl = liveGlAmountsOf(r);
-                const effExp = effectiveExpenseAmountsOf(r);
-                const sumExp = effExp.selling + effExp.admin + effExp.other;
+                const sellingNum = Number(r.sellingExpenseAmt || 0);
+                const adminNum = Number(r.adminExpenseAmt || 0);
+                const otherNum = Number(r.otherExpenseAmt || 0);
+                const sumExp = sellingNum + adminNum + otherNum;
                 const totalRate = effTons > 0 ? sumExp / effTons : 0;
-                const isAuto = r.expenseSource === 'AUTO_GL';
-                const isSaving = savingMonth === r.month;
-                const isJustSaved = savedMonth === r.month && !r.dirty;
+                const isFetchingRow = fetchingGlMonth === r.month;
 
                 return (
                   <tr key={r.month} className="hover:bg-blue-50/30">
                     <td className="px-2.5 py-2 font-semibold text-gray-800 whitespace-nowrap">
-                      {THAI_MONTHS[r.month - 1]}
+                      <div className="flex items-center gap-1.5">
+                        <span>{THAI_MONTHS[r.month - 1]}</span>
+                        {r.dirty && (
+                          <span
+                            className="inline-block w-2 h-2 rounded-full bg-amber-500"
+                            title="มีการแก้ไขที่ยังไม่บันทึก"
+                          />
+                        )}
+                      </div>
+                      {r.prefilledFromGl && (
+                        <div className="mt-0.5 inline-block px-1.5 py-0.2 rounded bg-blue-100 text-[#0C447C] text-[10px] font-medium">
+                          ตั้งต้นจาก GL (รอบันทึก)
+                        </div>
+                      )}
                       {r.updatedAt && (
                         <div className="text-[10px] text-gray-400 font-normal">
                           ล่าสุด: {r.updatedByName || 'ADMIN'}
                         </div>
                       )}
                     </td>
-                    <td className="px-2 py-2">
-                      <SearchableSelect
-                        ariaLabel={`โหมดข้อมูล ${THAI_MONTHS[r.month - 1]}`}
-                        options={EXPENSE_MODE_OPTIONS}
-                        value={r.expenseSource}
-                        onChange={val => {
-                          if (val === 'AUTO_GL' || val === 'MANUAL') handleModeChange(r, val);
-                        }}
-                        searchPlaceholder="ค้นหาโหมด..."
-                        allowClear={false}
-                        className="w-48"
-                        dropdownClassName="w-56"
-                      />
+                    <td className="px-2 py-2 text-center whitespace-nowrap">
+                      <button
+                        type="button"
+                        disabled={loading || savingAll || isBusyGl}
+                        onClick={() => void handleManualGetGlMonth(r.month)}
+                        title="ดึงยอดจริงจาก WinSpeed GL ของเดือนนี้มาเป็นค่าตั้งต้น (อ่านอย่างเดียว ไม่เขียนกลับ GL)"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-[#0C447C] border border-blue-200 text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        <Download size={12} />
+                        {isFetchingRow ? 'กำลังดึง...' : 'ดึงยอด GL'}
+                      </button>
                     </td>
                     <td className="px-2 py-2 bg-amber-50/40 align-top">
-                      {isAuto ? (
-                        <div className="w-36 border border-emerald-300 bg-emerald-50/70 rounded-lg px-2 py-1.5 text-right tabular-nums font-semibold text-emerald-950 ml-auto">
-                          {fmtNum(gl.selling)}
-                        </div>
-                      ) : (
-                        <ThaiNumberInput
-                          decimals={2}
-                          min={0}
-                          value={r.sellingExpenseAmt}
-                          onChange={val => updateRow(r.month, { sellingExpenseAmt: val })}
-                          className="w-36 border border-gray-300 rounded-lg px-2 py-1.5 text-right tabular-nums bg-white ml-auto"
-                        />
-                      )}
+                      <ThaiNumberInput
+                        decimals={2}
+                        min={0}
+                        value={r.sellingExpenseAmt}
+                        onChange={val => updateRow(r.month, { sellingExpenseAmt: val })}
+                        className="w-36 border border-gray-300 rounded-lg px-2 py-1.5 text-right tabular-nums bg-white ml-auto"
+                      />
                       <div className="text-[10px] text-gray-500 mt-0.5 text-right tabular-nums whitespace-nowrap">
-                        {isAuto
-                          ? (r.excludeRebateGl
-                              ? `หักรีเบท 536201: ${fmtNum(r.glRebate536201)} บ.`
-                              : `รวมรีเบท 536201: ${fmtNum(r.glRebate536201)} บ.`)
-                          : `WinSpeed GL: ${fmtNum(gl.selling)} บ. (${fmtSignedDiff(Number(r.sellingExpenseAmt || 0) - gl.selling)})`}
+                        WinSpeed GL: {fmtNum(gl.selling)} บ. ({fmtSignedDiff(sellingNum - gl.selling)})
                       </div>
                     </td>
                     <td className="px-2 py-2 bg-amber-50/40 align-top">
-                      {isAuto ? (
-                        <div className="w-36 border border-emerald-300 bg-emerald-50/70 rounded-lg px-2 py-1.5 text-right tabular-nums font-semibold text-emerald-950 ml-auto">
-                          {fmtNum(gl.admin)}
-                        </div>
-                      ) : (
-                        <ThaiNumberInput
-                          decimals={2}
-                          min={0}
-                          value={r.adminExpenseAmt}
-                          onChange={val => updateRow(r.month, { adminExpenseAmt: val })}
-                          className="w-36 border border-gray-300 rounded-lg px-2 py-1.5 text-right tabular-nums bg-white ml-auto"
-                        />
-                      )}
-                      {!isAuto && (
-                        <div className="text-[10px] text-gray-500 mt-0.5 text-right tabular-nums whitespace-nowrap">
-                          WinSpeed GL: {fmtNum(gl.admin)} บ. ({fmtSignedDiff(Number(r.adminExpenseAmt || 0) - gl.admin)})
-                        </div>
-                      )}
+                      <ThaiNumberInput
+                        decimals={2}
+                        min={0}
+                        value={r.adminExpenseAmt}
+                        onChange={val => updateRow(r.month, { adminExpenseAmt: val })}
+                        className="w-36 border border-gray-300 rounded-lg px-2 py-1.5 text-right tabular-nums bg-white ml-auto"
+                      />
+                      <div className="text-[10px] text-gray-500 mt-0.5 text-right tabular-nums whitespace-nowrap">
+                        WinSpeed GL: {fmtNum(gl.admin)} บ. ({fmtSignedDiff(adminNum - gl.admin)})
+                      </div>
                     </td>
                     <td className="px-2 py-2 bg-amber-50/40 align-top">
-                      {isAuto ? (
-                        <div className="w-32 border border-emerald-300 bg-emerald-50/70 rounded-lg px-2 py-1.5 text-right tabular-nums font-semibold text-emerald-950 ml-auto">
-                          {fmtNum(gl.other)}
-                        </div>
-                      ) : (
-                        <ThaiNumberInput
-                          decimals={2}
-                          min={0}
-                          value={r.otherExpenseAmt}
-                          onChange={val => updateRow(r.month, { otherExpenseAmt: val })}
-                          className="w-32 border border-gray-300 rounded-lg px-2 py-1.5 text-right tabular-nums bg-white ml-auto"
-                        />
-                      )}
+                      <ThaiNumberInput
+                        decimals={2}
+                        min={0}
+                        value={r.otherExpenseAmt}
+                        onChange={val => updateRow(r.month, { otherExpenseAmt: val })}
+                        className="w-32 border border-gray-300 rounded-lg px-2 py-1.5 text-right tabular-nums bg-white ml-auto"
+                      />
                       <div className="text-[10px] text-gray-500 mt-0.5 text-right tabular-nums whitespace-nowrap">
-                        {isAuto
-                          ? (r.includeFinanceCostGl
-                              ? `ขาดทุนอื่น: ${fmtNum(r.glOther55)} · ดอกเบี้ย: ${fmtNum(r.glFinance56)}`
-                              : `ขาดทุนอื่น: ${fmtNum(r.glOther55)} (ไม่รวมดอกเบี้ย)`)
-                          : `WinSpeed GL: ${fmtNum(gl.other)} บ. (${fmtSignedDiff(Number(r.otherExpenseAmt || 0) - gl.other)})`}
+                        WinSpeed GL: {fmtNum(gl.other)} บ. ({fmtSignedDiff(otherNum - gl.other)})
                       </div>
                     </td>
                     <td className="px-2 py-2">
@@ -529,23 +555,6 @@ export function ProductProfitExpenseModal({
                         className="w-full min-w-[140px] border border-gray-300 rounded-lg px-2 py-1.5 text-xs bg-white"
                       />
                     </td>
-                    <td className="px-2.5 py-2 text-center whitespace-nowrap">
-                      <button
-                        type="button"
-                        disabled={isSaving || savingAll}
-                        onClick={() => void handleSave(r)}
-                        className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                          r.dirty
-                            ? 'bg-[#0C447C] text-white hover:bg-blue-900'
-                            : isJustSaved
-                              ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                              : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
-                        }`}
-                      >
-                        {isJustSaved ? <CheckCircle2 size={13} /> : <Save size={13} />}
-                        {isSaving ? 'กำลังบันทึก...' : isJustSaved ? 'บันทึกแล้ว' : 'บันทึก'}
-                      </button>
-                    </td>
                   </tr>
                 );
               })}
@@ -560,8 +569,8 @@ export function ProductProfitExpenseModal({
                   <td className="px-2 py-2.5 text-left text-gray-600 font-normal">รวมทั้งปี</td>
                   <td className="px-2.5 py-2.5 text-right tabular-nums">{fmtNum(yearTotals.tons)} ตัน</td>
                   <td className="px-2.5 py-2.5 text-right tabular-nums text-[#0C447C]">{fmtNum(yearTotals.overallRate)}</td>
-                  <td colSpan={2} className="px-2.5 py-2.5 text-right text-[11px] font-normal text-gray-600">
-                    {dirtyRows.length > 0 ? `ยังไม่บันทึก ${dirtyRows.length} เดือน` : 'ข้อมูลเป็นปัจจุบัน'}
+                  <td className="px-2.5 py-2.5 text-right text-[11px] font-normal text-gray-600">
+                    {dirtyRows.length > 0 ? `แก้ไขแล้ว ${dirtyRows.length} เดือน (รอการบันทึก)` : 'ข้อมูลเป็นปัจจุบัน'}
                   </td>
                 </tr>
               </tfoot>
@@ -569,19 +578,32 @@ export function ProductProfitExpenseModal({
           </table>
         </div>
 
-        <div className="px-5 py-3 border-t border-gray-200 bg-gray-50 flex items-center justify-between text-xs text-gray-600 shrink-0">
-          <span>ค่าใช้จ่ายจะถูกบันทึกพร้อมประวัติการเปลี่ยนแปลงต่อเดือน</span>
+        <div className="px-5 py-3 border-t border-gray-200 bg-gray-50 flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600 shrink-0">
           <div className="flex items-center gap-2">
-            {dirtyRows.length > 0 && (
-              <button
-                type="button"
-                disabled={savingAll || savingMonth !== null}
-                onClick={() => void handleSaveAll()}
-                className="px-4 py-1.5 rounded-lg bg-[#0C447C] hover:bg-blue-900 text-white font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {savingAll ? 'กำลังบันทึกทั้งหมด...' : `บันทึกทั้งหมด (${dirtyRows.length})`}
-              </button>
+            {savedBanner && dirtyRows.length === 0 ? (
+              <span className="inline-flex items-center gap-1.5 text-emerald-700 font-semibold">
+                <CheckCircle2 size={14} /> บันทึกทั้งตารางเรียบร้อยแล้ว
+              </span>
+            ) : (
+              <span>
+                ค่าใช้จ่ายทั้งหมดถูกเก็บใน App-So เท่านั้น และจะถูกบันทึกพร้อมกันทั้ง 12 เดือนเมื่อกดปุ่มบันทึกทั้งตาราง
+              </span>
             )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={savingAll || loading || isBusyGl || rows.length === 0}
+              onClick={() => void handleSaveTable()}
+              className="px-4 py-1.5 rounded-lg bg-[#0C447C] hover:bg-blue-900 text-white font-semibold inline-flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-60"
+            >
+              <Save size={14} />
+              {savingAll
+                ? 'กำลังบันทึกทั้งตาราง...'
+                : dirtyRows.length > 0
+                  ? `บันทึกทั้งตาราง (แก้ไข ${dirtyRows.length} เดือน)`
+                  : 'บันทึกทั้งตาราง'}
+            </button>
             <button
               type="button"
               onClick={onClose}
