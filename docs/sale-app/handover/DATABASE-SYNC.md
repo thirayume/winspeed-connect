@@ -1,67 +1,54 @@
-# คู่มือระบบซิงค์ข้ามฐานข้อมูล (Cross-Database Sync)
-<!-- เอกสารส่งมอบและแนวปฏิบัติสำหรับ IT Administrator: Sale-App World Fertilizer -->
+# ระบบซิงก์และการจัดแนวฐานข้อมูล (Database Sync & Alignment — v3.0.0)
 
-## 1. วัตถุประสงค์และการทำงานของระบบ (Purpose & Architecture)
-
-ระบบ **Cross-Database Sync** (ซิงค์ฐานข้อมูล) ในหน้า **สถานะระบบ (Observability / Ops Console)** ได้รับการออกแบบมาเพื่อให้ผู้ดูแลระบบ (ADMIN) สามารถตรวจสอบความแตกต่าง (Diff / Audit) และถ่ายโอนข้อมูลโครงสร้างหลัก (Master Data & System Configurations) ระหว่างฐานข้อมูลต้นทาง (Source Database) และฐานข้อมูลปลายทาง (Target Database) ได้อย่างปลอดภัย
-
-### ฟังก์ชันหลักของระบบ:
-1. **Schema & Migration Audit**: ตรวจสอบสถานะของตาราง `wf.*` และประวัติ migration ว่าปลายทางตามทันต้นทางหรือไม่
-2. **User & Org Sync**: ซิงค์รายชื่อผู้ใช้งาน (`wf.AppUser`), ตำแหน่งงาน (`wf.OrgPosition`), และบทบาทสิทธิ์ (`wf.RoleProfile`, `wf.RolePermission`)
-3. **Master Data Alignment**: ซิงค์ตารางสินค้า (`dbo.EMGood`), ลูกค้า (`dbo.ARCustomer`), และตารางราคา (`wf.PriceBook`, `dbo.EMSetPriceHD`)
-4. **App Settings Consistency**: ซิงค์นโยบายค่าคงที่ของระบบ (`wf.SystemSettings`, `wf.ApprovalPolicy`) เพื่อให้นโยบายตรงกันทุกบริษัทในเครือ
+> **Single Source of Truth (SSOT)** · Baseline: **Release `v3.0.0` (Commit `921ad251`, Deployed 2026-12-04)**
+>
+> อธิบายสถาปัตยกรรมจริงของการแลกเปลี่ยนและซิงก์ข้อมูลระหว่าง **Sale-App (`wf.*`)**, **Prosoft WinSpeed (`dbo.*`)**, **TruckScale (`dbo.WGHD`)**, และฐานข้อมูล 3 ก้อนบน `R740-SRV\SQL2008`
 
 ---
 
-## 2. เรายังจำเป็นต้องใช้หรือไม่? (Is It Still Necessary?)
+## 1. ภาพรวมฐานข้อมูล 3 ก้อนบน `R740-SRV\SQL2008`
 
-> **คำตอบ**: **ยังจำเป็นต้องมีและคงไว้ในระบบ แต่จำกัดการใช้งานเฉพาะเหตุการณ์ด้านโครงสร้างพื้นฐาน (Infrastructure & Operations)** โดยไม่ได้ใช้ในงานขายประจำวัน (Daily Sales Routine)
-
-### สรุปความจำเป็นตามบริบทงาน:
-- **งานขายประจำวัน (Daily Sales)**: **ไม่ต้องใช้** — การรับส่งข้อมูลประจำวันระหว่าง Sale-App และ WinSpeed (เช่น ใบจอง SO 103, ใบสั่งขาย 104, ตั๋วส่งของ 107/116, เครื่องชั่ง) ทำงานอัตโนมัติผ่าน Background Polling, WinSpeed SPs, และ Transaction Listeners ตลอดเวลาอยู่แล้ว
-- **งานปฏิบัติการ IT และผู้ดูแลระบบ (IT Operations)**: **จำเป็นต้องใช้** เมื่อเกิดสถานการณ์ตามข้อ 3 ด้านล่าง
-
----
-
-## 3. ใช้เมื่อใด? (When to Use)
-
-| ลำดับ | สถานการณ์ที่ต้องใช้งาน | รายละเอียดและเหตุผล |
-| :---: | :--------------------- | :------------------ |
-| 1 | **เริ่มต้นติดตั้งฐานข้อมูลบริษัทใหม่ (Onboarding New Company DB)** | เมื่อบริษัทเปิดใช้งานฐานข้อมูลบริษัทใหม่ในเครือ (เช่น `dbwins_worldfert2`) และต้องการคัดลอก Master Data, โครงสร้างสิทธิ์, และ App Settings จาก `dbwins_worldfert` ต้นแบบ โดยไม่ต้องรันสคริปต์ manual ทีละตาราง |
-| 2 | **กู้คืนระบบ WinSpeed (Disaster Recovery / Database Restore)** | เมื่อเซิร์ฟเวอร์ WinSpeed มีปัญหาและทีม IT ต้อง Restore ฐานข้อมูลจากไฟล์ `.bak` เก่า ทำให้ข้อมูลใน `wf.*` หรือผู้ใช้งานที่เคยตั้งค่าไว้บน Sale-App สูญหายไป การรัน Sync จะช่วยดึงการตั้งค่าจากระบบสำรองกลับมาได้อย่างรวดเร็ว |
-| 3 | **ปรับตั้งค่าสภาพแวดล้อมทดสอบ (UAT Environment Refresh)** | เมื่อมีการ Clone ฐานข้อมูล Production (`dbwins_worldfert`) ลงมาเป็น UAT (`dbwins_worldfert9_uat`) เพื่อทดสอบฟีเจอร์ใหม่ การใช้หน้านี้ช่วยตรวจสอบความสอดคล้องของ Schema และพารามิเตอร์ |
-| 4 | **ตรวจสอบความเบี่ยงเบนของนโยบาย (Policy Drift Audit)** | ตรวจสอบว่านโยบายการอนุมัติ (`ApprovalPolicy`) หรือตารางราคากลางระหว่าง 2 ฐานข้อมูลตรงกันหรือไม่ |
+| ฐานข้อมูล | บทบาท | Native Writers (`wf.fn_IsNativeDocumentTarget()`) | แหล่งข้อมูลหลัก |
+| --- | --- | --- | --- |
+| **`dbwins_worldfert9`** | Production (บริษัทหลัก 9) | **`1`** (เปิด) | ฐาน WinSpeed + `wf.*` ใช้งานจริง |
+| **`dbwins_worldfert9_uat`** | UAT (สำเนาจาก PROD) | **`1`** (เปิดหลัง Remap รายคืน) | Restore จาก PROD ทุกคืน 21:00 น. |
+| **`dbwins_worldfert2`** | บริษัทที่ 2 (CO2) | **`0`** (**ปิด** Native Document Writers) | ฐาน WinSpeed บริษัท 2 + Schema `wf.*` ครบเท่ากัน (ใช้ Budget Plan 1–3 และรายงาน) |
 
 ---
 
-## 4. วิธีการใช้งานทีละขั้นตอน (How to Use — Step-by-Step)
+## 2. กลไกการซิงก์ข้อมูลจริง 5 ช่องทางใน v3.0.0
 
-### ข้อควรระวังก่อนเริ่ม:
-- ผู้ใช้งานต้องมีสิทธิ์ **ADMIN** เท่านั้น
-- ตรวจสอบว่าเซิร์ฟเวอร์เป้าหมายเปิดให้เชื่อมต่อ และระบุ connection string ใน `backend/.env` ครบถ้วน
-- ระบบมีระบบความปลอดภัย **Dry-Run (ตรวจสอบความแตกต่างก่อน)** เสมอ ห้ามข้ามขั้นตอนนี้
+### 1) WinSpeed Employee Auto-Sync (`dbo.EMEmp` → `wf.AppUser`)
+- **โมดูล**: [`backend/services/employee-auto-sync.js`](../../../backend/services/employee-auto-sync.js), [`backend/routes/auth.js`](../../../backend/routes/auth.js)
+- **การทำงาน**:
+  - Worker ทำงานอัตโนมัติทุก **5 นาที** (เริ่ม 10 วินาทีหลังเปิด Backend), เมื่อผู้ใช้ล็อกอินไม่พบบัญชี (`POST /api/auth/login`), เมื่อเปิดหน้าผู้ใช้ (`GET /api/auth/users`), และผ่านปุ่ม **"ซิงค์จาก WinSpeed"** (`POST /api/auth/users/sync-employees`)
+  - ตรวจพนักงานที่ยัง Active ใน WinSpeed (`EmpStatus = '1'` และ `EmpResignDate IS NULL`) ที่ยังไม่มีใน `wf.AppUser` → สร้างบัญชีใหม่ (`Username = LOWER(EmpCode)`, `Role = 'SALES'`, `IsActive = 1`, `MustChangePassword = 1`, ออกรหัสเอกสารรีเบท)
+  - รหัสผ่านเริ่มต้นอ่านจาก Env `DEFAULT_EMPLOYEE_PASSWORD` บนเซิร์ฟเวอร์ (ไม่เก็บใน Git) หรือสุ่มรหัสเฉพาะรายบุคคลด้วย `crypto.randomBytes` หากไม่ได้ตั้ง Env
 
-### ขั้นตอนการดำเนินการ:
-1. เข้าสู่ระบบด้วยสิทธิ์ **ADMIN**
-2. ไปที่เมนู **สถานะระบบ** (Observability / Ops) ในแถบเมนูซ้าย
-3. เลือกแท็บ **ซิงค์ฐานข้อมูล (Cross-Database Sync)**
-4. **เลือกฐานข้อมูล**:
-   - **ฐานข้อมูลต้นทาง (Source DB)**: เลือกฐานข้อมูลแม่แบบ เช่น `dbwins_worldfert` (Production)
-   - **ฐานข้อมูลปลายทาง (Target DB)**: เลือกฐานข้อมูลที่ต้องการซิงค์ เช่น `dbwins_worldfert2` หรือ `dbwins_worldfert9_uat`
-5. **ขั้นตอนที่ 1: ตรวจสอบความแตกต่าง (Audit / Dry-Run)**:
-   - กดปุ่ม **"ตรวจความแตกต่าง (Diff / Dry-Run)"**
-   - ระบบจะเปรียบเทียบ Schema, ตารางผู้ใช้, ตารางสินค้า, และนโยบาย แล้วแสดงสรุปความแตกต่าง (เช่น มีผู้ใช้ใหม่ 2 คน, ตารางราคาเวอร์ชันต่างกัน 1 ชุด)
-6. **ขั้นตอนที่ 2: ดำเนินการซิงค์ (Execute Sync)**:
-   - ตรวจทานรายการที่จะดำเนินการ
-   - กดปุ่ม **"ยืนยันการซิงค์ (Execute Sync)"**
-   - ระบบจะทำ Snapshot สำรองจุดคืนสภาพ จากนั้นส่งคำสั่งซิงค์แบบ Transactional หากมีข้อผิดพลาดระบบจะ Rollback อัตโนมัติ
-7. **ขั้นตอนที่ 3: ตรวจสอบผลลัพธ์ (Verify)**:
-   - ระบบจะแสดง Log ผลการรัน `SUCCESS: Synced X records`
-   - ตรวจสอบในหน้าจอ Master Data หรือ App Settings ของฐานข้อมูลปลายทางเพื่อยืนยันความถูกต้อง
+### 2) การซิงก์และเขียน Master Data / เอกสาร WinSpeed (Single Source — No Duplicate Copy)
+- Sale-App **ไม่ทำสำเนา Master Data ไว้ต่างหาก** — อ่านสินค้า (`dbo.EMGood`), ลูกค้า (`dbo.EMCust` + `EMCustType` + `EMCustMultiEmp` + `EMSaleArea`), ราคา (`dbo.EMSetPriceHD` / `DT`), พนักงาน (`dbo.EMEmp`) และสต๊อกตรงจาก WinSpeed
+- การสร้าง/แก้ไข Master Data จาก Sale-App (เช่น สินค้า, ของแถมกลุ่ม `1005`, ราคาขายผ่าน PriceBook Approval) ต้องผ่าน **`wf` stored procedures** ภายใน Transaction เดียว, เปิด WinSpeed triggers, ล็อก ID ล่าสุด, และบันทึก `wf.ChangeEvent` ตามกฎ [`WINSPEED-MASTER-DATA-RULES.md`](WINSPEED-MASTER-DATA-RULES.md)
+
+### 3) การอ่านข้อมูลตาชั่งจาก WinSpeed (`dbo.WGHD` / `WGDT` — Read-Only)
+- **โมดูล**: `backend/services/scale-ship-sync.js`, `backend/services/native-plate-and-wghd.js`, `backend/routes/weighing.js`, `backend/routes/trips.js`
+- ตั้งแต่ 4 ก.ย. 2569 ระบบอ่านข้อมูลชั่งเข้า–ชั่งออกจากตาราง **`dbo.WGHD`** / **`dbo.WGDT`** ใน SQL Server ของ WinSpeed โดยตรงแบบ **Read-Only** (ยกเลิกการใช้ฐาน MySQL `db_truckscale` แล้ว)
+- นำมา Sync สถานะทริป/การโหลดใน **Visual Truck Loader** (กำลังโหลดเมื่อชั่งเข้า / ล็อกห้ามแก้เมื่อชั่งเข้าหรือชั่งออก) และ Reconciliation
+
+### 4) การ Restore และ Refresh `PROD → UAT` อัตโนมัติทุกคืน 21:00 น. (`R740-SRV`)
+- **สคริปต์**: [`docs/deploy/r740/host/Invoke-NightlyBackup.ps1`](../../deploy/r740/host/Invoke-NightlyBackup.ps1) และ [`docs/deploy/r740/host/Uat-ApiState.ps1`](../../deploy/r740/host/Uat-ApiState.ps1)
+- **ขั้นตอนทุกคืนเวลา 21:00 น. (Task `AUTO Backup SQL2008`)**:
+  1. สำรอง `dbwins_worldfert9` และ `dbwins_worldfert2` พร้อม `CHECKSUM` + `RESTORE VERIFYONLY`
+  2. ดึงข้อมูล `wf.ApiClientKey` และ `wf.ApiClientAuditLog` ของ UAT เก็บเข้ารหัสด้วย Windows DPAPI (`D:\SaleApp\uat\api-state`)
+  3. Restore `dbwins_worldfert9` ทับลง `dbwins_worldfert9_uat`
+  4. Remap สิทธิ์ UAT principals (`r740-uat-principals.sql`) → Deploy/Revalidate UAT (`deploy-r740.ps1`) → ต่ออายุ Native Release (ต้องตรง Exact-SHA กับ PROD) → คงสถานะ Rebate ของ UAT (`r740-uat-rebate-adopt.sql`) → คืน API State กลับเข้า UAT ผ่าน `SqlBulkCopy`
+
+### 5) Cross-Database Sync & Ops Console (IT / Admin Tools)
+- หน้า **สถานะระบบ (Ops Console)** มีเครื่องมือสำหรับ `ADMIN` เพื่อเปรียบเทียบ Schema/Migration Ledger (`wf.SchemaMigration`), การตั้งค่าระบบ (`wf.SystemSetting`), และสถานะการเชื่อมต่อระหว่างฐานข้อมูล
+- ทุกการ Run Migration บนฐานบริษัทที่ 2 (`dbwins_worldfert2`) ต้องรันผ่าน [`docs/deploy/r740/migrate-company.sh`](../../deploy/r740/migrate-company.sh) เพื่อให้ `wf.SchemaMigration` ของทั้ง 3 ฐานตรงกัน (`303` migrations ถึง `307_quotation_so_prefix.sql`) โดยยังคง `wf.fn_IsNativeDocumentTarget() = 0` บนบริษัท 2
 
 ---
 
-## 5. การจำกัดสิทธิ์และความปลอดภัย (Security & Safeguards)
-1. **Idempotent Execution**: คำสั่งซิงค์ทั้งหมดถูกเขียนให้ปลอดภัย รันซ้ำได้โดยไม่สร้างข้อมูลซ้ำซ้อน
-2. **No Data Loss on WinSpeed Core Tables**: ระบบจะไม่ลบหรือแก้ไขข้อมูลใบสั่งขาย (SOHD/SOIT), ข้อมูลบัญชีลูกหนี้ หรือประวัติทางการเงินของ WinSpeed เด็ดขาด
-3. **Audit Logged**: ทุกการคลิกและการซิงค์ข้ามฐานข้อมูลจะถูกบันทึกลงใน `wf.ActivityAuditLog` พร้อมระบุ User ID, IP Address, วันเวลา, และ Digest ของข้อมูลที่ถูกเปลี่ยน
+## 3. ข้อควรระวังในการปฏิบัติการ
+
+- ก่อนเวลา 21:00 น. บน `R740-SRV` ต้องปิดโปรแกรม WinSpeed / SSMS ที่จับ Connection ค้างบน `dbwins_worldfert9_uat` เพื่อให้ Guard ของระบบ Restore ผ่านอย่างปลอดภัย (ระบบห้ามฆ่า Connection อัตโนมัติ)
+- ทุก Commit ที่ Deploy ต้องรักษา `origin/main === origin/uat === R740 PROD === R740 UAT === PROD NativeRelease sourceRevision` ให้ตรงกัน 100% มิฉะนั้นงาน Refresh 21:00 น. จะปฏิเสธการคืนฐานเพื่อความปลอดภัย (`UAT_PROD_SOURCE_MISMATCH_REFRESH_REFUSED`)

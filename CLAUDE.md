@@ -1,6 +1,8 @@
 # Claude Code Workspace Guide — World Fertilizer Sale-App
 
 ## 1. Single Source of Truth (SSOT)
+Start at the master documentation portal [`docs/README.md`](docs/README.md) (routes by audience: Executive/Non-Tech, Staff/Training, Developers, DB/WinSpeed Internals, IT/Ops, and AI Agents).
+
 Tracked in git (the source for everyone):
 - **Operations, deploy and release**: `docs/deploy/r740/README.md` (start here), release notes `docs/deploy/r740/RELEASE-*.md`,
   live status `docs/deploy/r740/GO-LIVE-STATUS.md`, database care `docs/deploy/r740/sql/maintenance/README.md`.
@@ -8,8 +10,10 @@ Tracked in git (the source for everyone):
 - **Business rules**: `docs/sale-app/handover/WINSPEED-MASTER-DATA-RULES.md`, `APPROVAL-POLICIES.md`, `DATABASE-SYNC.md`
   in the same folder; owner settings live in App Settings (`backend/services/policy-contract.js` lists every key).
 
-Private, on the owner's machine only (git-ignored, never committed): the hand-over pack (`docs/sale-app/handover/*.docx`,
-`*.pptx`, `README.md`), evidence in `docs/sale-app/current/`, QA material in `docs/sale-app/qa/`, staff account lists.
+Private, on the owner's machine only (git-ignored, never committed):
+- **Windows Shared-Context (AI & Dev canonical context)**: `docs/sale-app/qa/SHARED-CONTEXT.md`.
+- **Categorized v3.0.0 docs, diagrams & training**: `docs/01-executive-and-product/`, `docs/02-user-guides-and-training/`, `docs/03-architecture-and-engineering/`, `docs/04-database-and-winspeed-native/`, `docs/05-operations-and-deployment/`, `docs/06-ai-agents-and-governance/`.
+- **Sensitive credentials & staff lists (quarantined)**: `docs/sale-app/private-security/`.
 
 > [!IMPORTANT]
 > **Every session starts by reading `docs/sale-app/handover/AGENT-COLLABORATION.md`** and appends one row when it
@@ -21,7 +25,7 @@ Private, on the owner's machine only (git-ignored, never committed): the hand-ov
 - `WSSale-App/` — frontend: React 19, Vite, TypeScript, Tailwind, Zustand. `npm run build` (`tsc -b && vite build`).
 - `backend/` — Node.js 22, Express, `mssql` for SQL Server 2008 R2 (compatibility 80: no CONCAT/THROW/TRY_CAST/IIF).
   - `routes/` HTTP only; `services/` business logic; `migrations/` numbered SQL with rollbacks in `migrations/down/`
-    (through 299, ledger 295; 246 and 250 excluded in `migration-policy.json`); `tests/` Node test runner (`npm test`).
+    (through 307, ledger 303; 246 and 250 excluded in `migration-policy.json`); `tests/` Node test runner (`npm test`).
 - `e2e/` — Playwright browser suites; CI runs those listed in `.github/actions/verify/action.yml`.
 - `docs/deploy/r740/` — the only deploy kit (scripts, targets, SQL, maintenance). `docs/deploy/onprem/` holds the
   Caddy/WSL files it builds from.
