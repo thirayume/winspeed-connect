@@ -42,6 +42,8 @@ const INCIDENT_TYPES = Object.freeze({
   NATIVE_116_OUTSIDE_ORG_SCOPE: { label: 'ตัดตั๋ว 116 ใน WinSpeed นอกขอบเขตสาขาของบัญชีที่ผูก', severity: 'WARN' },
   // Owner, 3 Dec 2026: concession giveaway using a normal product that has no SKU in the giveaway category (GoodGroupID 1005).
   GIVEAWAY_UNCATALOGUED_ITEM: { label: 'แจกของแถมด้วยสินค้าที่ยังไม่มีรหัสในหมวดของแถม', severity: 'WARN' },
+  // Owner, 4 Dec 2026: emergency edit/cancel request after 104 issued or during loading places truck on HOLD and logs a rule incident.
+  EMERGENCY_HOLD_DURING_LOADING: { label: 'ขอแก้ไข/ยกเลิกฉุกเฉินหลังออก 104 หรือระหว่างโหลดสินค้า (HOLD)', severity: 'HIGH' },
 });
 
 const INSERT_INCIDENT_SQL = `

@@ -12,7 +12,7 @@ import { useAuthStore } from '../../store/auth-store';
 import { useAppStore } from '../../store/app-store';
 import { useCan } from '../../utils/capabilities';
 import { useSocketEvent } from '../../hooks/useSocket';
-import { VisualTruckLoader } from './VisualTruckLoader';
+import { VisualTruckLoader, type VisualTruckLoaderConfirmMeta } from './VisualTruckLoader';
 import { LoadingPlanPanel } from '../sales/SaleTripBoardPage';
 import { WeighingReportsPage } from '../reports/WeighingReportsPage';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
@@ -180,8 +180,8 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
   const [dateTo, setDateTo] = useState('');
   const [busySoid, setBusySoid] = useState<number | null>(null);
   const [actionError, setActionError] = useState('');
-  const [sequenceOrder, setSequenceOrder] = useState<SalesOrder | null>(null);
-  const [planTripId, setPlanTripId] = useState<number | string | null>(null);
+  const [sequenceConfig, setSequenceConfig] = useState<{ order: SalesOrder; markLoaded?: boolean } | null>(null);
+  const [planModalConfig, setPlanModalConfig] = useState<{ tripId: number | string; markLoaded?: boolean } | null>(null);
   const [expandedBookings, setExpandedBookings] = useState<Record<string, boolean>>({});
   const loadSeq = useRef(0);
 
@@ -304,17 +304,21 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
     }
   }
 
-  const handleConfirmSequence = async (seqMapping: Record<number, number>, overloadReason?: string) => {
-    if (!sequenceOrder) return;
+  const handleConfirmSequence = async (
+    seqMapping: Record<number, number>,
+    overloadReason?: string,
+    meta?: VisualTruckLoaderConfirmMeta,
+  ) => {
+    if (!sequenceConfig?.order) return;
     const seqArray = Object.entries(seqMapping).map(([lineNo, seq]) => ({
       lineNum: Number(lineNo),
       seq,
     }));
-    const targetId = Number(sequenceOrder.id);
+    const targetId = Number(sequenceConfig.order.id);
     setBusySoid(targetId);
     try {
-      await confirmLoading(targetId, seqArray, overloadReason);
-      setSequenceOrder(null);
+      await confirmLoading(targetId, seqArray, overloadReason, meta);
+      setSequenceConfig(null);
       await loadData();
     } catch (e: any) {
       setActionError(e?.message || 'ยืนยันการโหลดสินค้าไม่สำเร็จ');
@@ -619,7 +623,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                     flatBookings.map(({ cust, b }) => b.custName || cust.custName || '').filter(Boolean),
                   ).size || t.customers.length;
                   const custSubtitle = `${flatBookings.length} ใบจอง${distinctCustCount > 1 ? ` · ${distinctCustCount} ลูกค้า` : ''}`;
-                  const cardHasHold = Boolean(t.hold?.held) || flatBookings.some(({ b }) => {
+                  const cardHasHold = Boolean(t.hold?.held) || t.loadPlanStatus === 'HOLD' || flatBookings.some(({ b }) => {
                     const reqs = [
                       ...(b.soid ? (editRequestsBySoid[String(b.soid)] || []) : []),
                       ...(b.deliverySoid ? (editRequestsBySoid[String(b.deliverySoid)] || []) : []),
@@ -687,11 +691,11 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                             {!t.isStandalone && (
                               <button
                                 type="button"
-                                onClick={() => setPlanTripId(t.tripId)}
+                                onClick={() => setPlanModalConfig({ tripId: t.tripId, markLoaded: false })}
                                 className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-gray-700 hover:bg-gray-50"
-                                title="ดูผังการจัดของ"
+                                title="ดูผังรถ & ยืนยันแผนการโหลด"
                               >
-                                <ClipboardList size={13} /> ผังจัดของ
+                                <ClipboardList size={13} /> ผังรถ / แผนโหลด
                               </button>
                             )}
                             {canOpenSales && firstSoId && (
@@ -864,9 +868,14 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                                           const res = await moveToPicking(soidNum);
                                           if (res.deliveryNo) {
                                             await appAlert(
-                                              `เริ่มรับสินค้าเรียบร้อย — ออก AI: ${res.aiNo || '-'} และใบสั่งขาย (104): ${res.deliveryNo} สำหรับ TruckScale แล้ว`,
+                                              `เริ่มรับสินค้าเรียบร้อย — ออก AI: ${res.aiNo || '-'}, ใบสั่งขาย (104): ${res.deliveryNo} และตั้งลูกหนี้ (202)${res.financeSoInvId ? ` #${res.financeSoInvId}` : ''} สำหรับ TruckScale แล้ว\n\nกรุณาตรวจสอบผังรถ ยืนยันประเภทรถ Pre-Sling และยืนยันแผนการโหลด`,
                                               'success',
                                             );
+                                          }
+                                          if (!t.isStandalone && t.tripId != null) {
+                                            setPlanModalConfig({ tripId: t.tripId, markLoaded: false });
+                                          } else {
+                                            setSequenceConfig({ order: toVisualLoaderOrder(t, cust, b), markLoaded: false });
                                           }
                                         })
                                       }
@@ -881,13 +890,19 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                                     <>
                                       <button
                                         type="button"
-                                        disabled={isBusy || hasHoldReq}
-                                        onClick={() => setSequenceOrder(toVisualLoaderOrder(t, cust, b))}
-                                        title={hasHoldReq ? 'หยุดโหลดสินค้าชั่วคราวตามคำขอ HOLD จากฝ่ายขาย' : undefined}
+                                        disabled={isBusy}
+                                        onClick={() => {
+                                          if (!t.isStandalone && t.tripId != null) {
+                                            setPlanModalConfig({ tripId: t.tripId, markLoaded: true });
+                                          } else {
+                                            setSequenceConfig({ order: toVisualLoaderOrder(t, cust, b), markLoaded: true });
+                                          }
+                                        }}
+                                        title={hasHoldReq ? 'กำลัง HOLD — คลิกเพื่อดูผังรถและสถานะ HOLD' : 'เปิดแผนผังรถเพื่อยืนยันชนิดรถและโหลดสินค้า'}
                                         className="flex-1 py-1.5 px-3 rounded-lg text-white text-xs font-semibold disabled:opacity-50 flex items-center justify-center gap-1"
                                         style={{ background: hasHoldReq ? '#DC2626' : '#059669' }}
                                       >
-                                        <ListOrdered size={13} /> {hasHoldReq ? 'หยุดโหลดชั่วคราว (HOLD)' : 'จัดลำดับ & ยืนยันโหลด'}
+                                        <ListOrdered size={13} /> {hasHoldReq ? 'HOLD · ดูผังรถ' : 'ผังรถ & ยืนยันโหลด'}
                                       </button>
                                       <button
                                         type="button"
@@ -913,14 +928,30 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                                   )}
 
                                   {wfState === 'LOADED' && (
-                                    <button
-                                      type="button"
-                                      onClick={() => canViewWeighing && setActiveTab('WEIGHING')}
-                                      disabled={!canViewWeighing}
-                                      className="w-full py-1.5 px-3 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-emerald-100 disabled:opacity-90"
-                                    >
-                                      <Scale size={13} /> โหลดเสร็จแล้ว · รอชั่งออกที่ TruckScale (WGHD)
-                                    </button>
+                                    <div className="flex w-full gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => canViewWeighing && setActiveTab('WEIGHING')}
+                                        disabled={!canViewWeighing}
+                                        className="flex-1 py-1.5 px-2.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-emerald-100 disabled:opacity-90"
+                                      >
+                                        <Scale size={13} /> โหลดเสร็จแล้ว · รอชั่งออก (WGHD)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (!t.isStandalone && t.tripId != null) {
+                                            setPlanModalConfig({ tripId: t.tripId, markLoaded: false });
+                                          } else {
+                                            setSequenceConfig({ order: toVisualLoaderOrder(t, cust, b), markLoaded: false });
+                                          }
+                                        }}
+                                        className="px-2.5 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-[#0C447C] text-xs font-semibold flex items-center gap-1 hover:bg-blue-100 shrink-0"
+                                        title="ดูแผนผังการจัดวางบนรถ"
+                                      >
+                                        <ClipboardList size={13} /> ผังรถ
+                                      </button>
+                                    </div>
                                   )}
                                 </div>
                               )}
@@ -937,16 +968,23 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
         </>
       )}
 
-      {sequenceOrder && (
+      {sequenceConfig && (
         <VisualTruckLoader
-          order={sequenceOrder}
+          order={sequenceConfig.order}
+          markLoaded={Boolean(sequenceConfig.markLoaded)}
           onConfirm={handleConfirmSequence}
-          onCancel={() => setSequenceOrder(null)}
+          onSaved={() => { void loadData(); }}
+          onCancel={() => setSequenceConfig(null)}
         />
       )}
 
-      {planTripId !== null && (
-        <LoadingPlanPanel tripId={planTripId} onClose={() => setPlanTripId(null)} />
+      {planModalConfig && (
+        <LoadingPlanPanel
+          tripId={planModalConfig.tripId}
+          markLoaded={Boolean(planModalConfig.markLoaded)}
+          onSaved={() => { void loadData(); }}
+          onClose={() => setPlanModalConfig(null)}
+        />
       )}
 
       <AlertDialog

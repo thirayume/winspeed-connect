@@ -672,9 +672,31 @@ export const moveToPicking = (id: number | string) =>
     alreadyIssued?: boolean;
   }>(`/so/${id}/picking`, { method: 'PATCH', body: '{}' });
 
-export const confirmLoading = (id: number, sequences: { lineNum: number, seq: number }[], overloadReason?: string) =>
-  req<{ id: number; status: SOStatus }>(`/so/${id}/load`, {
-    method: 'PATCH', body: JSON.stringify({ sequences, overloadReason }),
+export const confirmLoading = (
+  id: number | string,
+  sequences: { lineNum: number; seq: number }[],
+  overloadReason?: string,
+  options?: {
+    truckTypeId?: string;
+    lines?: Array<{
+      lineNum: number;
+      seq?: number;
+      loadSequence?: number;
+      masterQty?: number;
+      childQty?: number;
+    }>;
+    resumeFromHold?: boolean;
+  },
+) =>
+  req<{ id: number | string; status: SOStatus; truckTypeId?: string | null }>(`/so/${id}/load`, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      sequences,
+      overloadReason,
+      ...(options?.truckTypeId ? { truckTypeId: options.truckTypeId } : {}),
+      ...(options?.lines ? { lines: options.lines } : {}),
+      ...(options?.resumeFromHold ? { resumeFromHold: true } : {}),
+    }),
   });
 
 export const confirmWghdPlate = (id: number | string, actualPlate: string) =>
@@ -2991,7 +3013,10 @@ export const fetchTripBoard = (params?: { status?: string; search?: string; date
 export type LoadingPlanRow = TripLine & {
   qtyPiece?: number;
   step: number;
+  soid?: number | string | null;
   docuNo: string | null;
+  deliveryNo?: string | null;
+  workflowStatus?: string | null;
   soPrefix: string | null;
   custId: string | null;
   custName: string | null;
@@ -3001,19 +3026,108 @@ export type LoadingPlanRow = TripLine & {
   split: { masterQty: number; childQty: number } | null;
 };
 
+export type LoadingPlanMember = {
+  memberKind: 'DRAFT' | 'CONFIRMED';
+  memberId: string;
+  soid?: number | string | null;
+  docuNo: string | null;
+  deliveryNo?: string | null;
+  deliverySoid?: number | null;
+  isLoaded?: boolean;
+  workflowStatus?: string | null;
+  custId?: string | null;
+  custName?: string | null;
+  soPrefix?: string | null;
+  status?: string | null;
+};
+
 export type LoadingPlan = {
-  trip: TripBoardRow;
+  trip: TripBoardRow & {
+    effectiveLoadPlanStatus?: string | null;
+    truckTypeId?: string | null;
+  };
   capacityInfo?: any;
   totals: {
-    totalTon: number; capacityTon: number; tolerancePct: number;
-    maxTon: number; over: boolean; lineCount: number;
+    totalTon: number;
+    excludedControlTicketTon?: number;
+    excludedControlTicketBills?: number;
+    capacityTon: number;
+    tolerancePct: number;
+    maxTon: number;
+    over: boolean;
+    lineCount: number;
   };
+  weighing?: {
+    phase: 'PLANNED' | 'REGISTERED' | 'LOADING' | 'SHIPPED' | 'PARTIAL';
+    label: string;
+    locked: boolean;
+    records: Array<{
+      id: number;
+      spid: number;
+      carNo?: string | null;
+      status: string;
+      weightIn?: number | null;
+      weightOut?: number | null;
+      weightNet?: number | null;
+      tonNet?: number | null;
+      docuNo?: string | null;
+      moveBill?: string | null;
+      dateIn?: string | null;
+      dateOut?: string | null;
+    }>;
+  };
+  hold?: {
+    held: boolean;
+    pendingCount: number;
+    awaitingResume: boolean;
+    requests: Array<{
+      id: number;
+      soid?: string | null;
+      requestType?: 'EDIT' | 'CANCEL' | string;
+      stageAtRequest?: string | null;
+      reasonCode?: string | null;
+      reasonText?: string | null;
+      reasonDetail?: string | null;
+      status?: string | null;
+      holdTruck?: boolean | number;
+      requestedByName?: string | null;
+      reviewedByName?: string | null;
+    }>;
+  };
+  members?: LoadingPlanMember[];
   alerts: { level: 'info' | 'warn' | 'error'; text: string }[];
   plan: LoadingPlanRow[];
 };
 
 export const fetchLoadingPlan = (tripId: number | string) =>
   req<LoadingPlan>(`/trips/${tripId}/loading-plan`);
+
+export const warehouseConfirmLoadPlan = (tripId: number | string, data: {
+  truckTypeId: string;
+  sequences?: Array<{
+    memberKind: 'DRAFT' | 'CONFIRMED';
+    memberId: string;
+    lineNum: number;
+    loadSequence: number;
+    masterQty?: number;
+    childQty?: number;
+  }>;
+  overloadReason?: string;
+  resumeFromHold?: boolean;
+  markLoaded?: boolean;
+  note?: string;
+}) => req<{
+  tripId: number;
+  loadPlanStatus: string;
+  loadPlanRevision: number;
+  truckTypeId: string;
+  truckCapacityTon: number;
+  updatedLines: number;
+  markedLoadedCount: number;
+  warehouseAckAt: string;
+  warehouseAckBy: number;
+  message: string;
+}>(`/trips/${tripId}/load-plan/warehouse-confirm`, { method: 'POST', body: JSON.stringify(data) });
 
 // ── คำขอแก้ไขหลังยืนยัน + Hold รถ (เฟส 5) ─────────────────────
 export type EditStage = 'CONFIRMED' | 'REGISTERED' | 'LOADING' | 'SHIPPED' | 'POLICY' | 'SO_CANCEL' | 'SO_DELETE';

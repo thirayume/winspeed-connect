@@ -451,6 +451,22 @@ router.post('/', requireCapability('edit-request.create'), async (req, res) => {
       await require('../services/policy-contract').logChangeEvent(tx, { entityType:'EDIT_REQUEST', entityId:String(created), action:'CREATE',
         afterJson:{ soid:String(soid), stage:st.stage, requestType, reasonCode:reason.ReasonCode, holdTruck:Boolean(hold), issuedDeliveryNo:target.issuedDeliveryNo || null },
         reasonCode:'EDIT_REQUEST_CREATE', reasonText:detail ? detail.slice(0,500) : null, userId:String(ids.effective), ipAddress:req.ip });
+      if (hold) {
+        const { recordIncidentTx } = require('../services/rule-incidents');
+        const actionText = requestType === 'CANCEL' ? 'ขอยกเลิก' : 'ขอแก้ไข';
+        await recordIncidentTx(tx, {
+          key: `EMERGENCY_HOLD:${created}`,
+          type: 'EMERGENCY_HOLD_DURING_LOADING',
+          soid: Number(soid) || null,
+          docuNo: target.issuedDeliveryNo || target.docuNo || null,
+          detail: `${actionText}ฉุกเฉิน (${st.stage}): ${reason.ReasonText}${detail ? ` — ${detail}` : ''}`,
+        });
+        if (target.tripId) {
+          await tx.request()
+            .input('tripId', sql.Int, Number(target.tripId))
+            .query(`UPDATE wf.SalesTrip SET LoadPlanStatus = 'HOLD' WHERE TripId = @tripId AND Status NOT IN ('DELETED', 'CANCELLED')`);
+        }
+      }
       return created;
     }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
 
@@ -463,6 +479,7 @@ router.post('/', requireCapability('edit-request.create'), async (req, res) => {
     broadcast('edit_request', {
       id,
       soid: String(soid),
+      tripId: target.tripId ? Number(target.tripId) : null,
       docuNo: target.docuNo || null,
       issuedDeliveryNo: target.issuedDeliveryNo || null,
       custName: target.custName || null,
@@ -476,6 +493,9 @@ router.post('/', requireCapability('edit-request.create'), async (req, res) => {
       hold: !!hold,
     });
     broadcast('so_updated', { id: String(soid), action: 'edit_request_created', hold: !!hold });
+    if (target.tripId) {
+      broadcast('trip_updated', { tripId: Number(target.tripId), action: hold ? 'hold_created' : 'edit_request_created', hold: !!hold });
+    }
 
     res.json({
       id,
@@ -566,12 +586,16 @@ router.patch('/:id/approve', requireRole(...APPROVER_ROLES), requireCurrentEditR
     broadcast('edit_request', {
       id: r.Id,
       soid: r.SOID,
+      tripId: r.TripId ? Number(r.TripId) : null,
       action: 'approved',
       requestType: r.RequestType || 'EDIT',
       winspeedActionRequired: Boolean(issuedNo),
       deliveryNo: issuedNo,
     });
     broadcast('so_updated', { id: r.SOID, action: 'edit_request_approved' });
+    if (r.TripId) {
+      broadcast('trip_updated', { tripId: Number(r.TripId), action: 'hold_reviewed' });
+    }
     res.json({
       id: r.Id,
       status: 'APPROVED',
@@ -632,7 +656,8 @@ router.patch('/:id/reject', requireRole(...APPROVER_ROLES), requireCurrentEditRe
     if (note.length < 5) return res.status(400).json({ message: 'ปฏิเสธคำขอต้องระบุเหตุผลอย่างน้อย 5 ตัวอักษร' });
     const current = await closeEditRequest(req, 'REJECTED', note);
     const holdReleaseWarning = await releaseClosedRequestHold(current, req.user);
-    broadcast('edit_request', { id: current.Id, action: 'rejected' });
+    broadcast('edit_request', { id: current.Id, tripId: current.TripId ? Number(current.TripId) : null, action: 'rejected' });
+    if (current.TripId) broadcast('trip_updated', { tripId: Number(current.TripId), action: 'hold_reviewed' });
     res.json({ id: current.Id, status: 'REJECTED', holdReleaseWarning, message: 'ปฏิเสธคำขอแล้ว' });
   } catch (e) { console.error('[edit-requests/reject]', e); res.status(e.status || 500).json({ message: e.message }); }
 });
@@ -643,7 +668,8 @@ router.patch('/:id/cancel', requireCurrentEditRequest, async (req, res) => {
     const note = (req.body && req.body.note) || 'ผู้ขอถอนคำขอเอง';
     const current = await closeEditRequest(req, 'CANCELLED', note);
     const holdReleaseWarning = await releaseClosedRequestHold(current, req.user);
-    broadcast('edit_request', { id: current.Id, soid: current.SOID, action: 'cancelled' });
+    broadcast('edit_request', { id: current.Id, soid: current.SOID, tripId: current.TripId ? Number(current.TripId) : null, action: 'cancelled' });
+    if (current.TripId) broadcast('trip_updated', { tripId: Number(current.TripId), action: 'hold_reviewed' });
     res.json({ id: current.Id, status: 'CANCELLED', holdReleaseWarning, message: 'ถอนคำขอแล้ว' });
   } catch (e) { console.error('[edit-requests/cancel]', e); res.status(e.status || 500).json({ message: e.message }); }
 });

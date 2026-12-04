@@ -1135,6 +1135,156 @@ async function resolveVehicleCapacity(transRegistration, truckTypeId, clientCapa
   };
 }
 
+// Helper: live TruckScale (WGHD read-only), 104 link, and Emergency HOLD state for loading plan & warehouse confirmation
+async function fetchLoadingPlanLiveState(qFn, tripId, tripLoadPlanStatus, members, { includeDetails = false, lockForUpdate = false } = {}) {
+  const safeQuery = (statement, params) => Promise.resolve(qFn(statement, params)).catch(() => ({ recordset: [] }));
+  const confirmedIds = [...new Set(
+    (members || [])
+      .filter(m => String(m.memberKind || '').toUpperCase() === 'CONFIRMED')
+      .map(m => m.soid ?? m.SOID ?? m.memberId ?? m.MemberId)
+      .filter(v => v != null && /^\d+$/.test(String(v).trim()))
+      .map(v => Number(String(v).trim()))
+      .filter(n => Number.isSafeInteger(n) && n > 0 && n <= 2147483647)
+  )];
+
+  const deliveryBy103 = new Map();
+  if (confirmedIds.length > 0) {
+    const idInputs = {};
+    const ph = confirmedIds.map((v, i) => {
+      idInputs[`b${i}`] = { type: sql.Int, value: v };
+      return `@b${i}`;
+    }).join(',');
+    const delRes = await safeQuery(`
+      SELECT CAST(b.SOID AS VARCHAR(50)) AS BookingSOID,
+             RTRIM(ISNULL(b.PkgStatus, '')) AS PkgStatus,
+             NULLIF(RTRIM(ISNULL(b.AppvDocuNo, '')), '') AS AiNo,
+             ISNULL(e.IsLoaded, 0) AS IsLoaded,
+             del104.DeliverySOID,
+             del104.DeliveryNo
+      FROM dbo.SOHD b WITH (NOLOCK)
+      LEFT JOIN wf.SalesOrderExt e WITH (NOLOCK) ON e.SOID = CONVERT(VARCHAR(50), b.SOID)
+      OUTER APPLY (
+        SELECT TOP 1 s104.SOID AS DeliverySOID, RTRIM(s104.DocuNo) AS DeliveryNo
+        FROM dbo.SOHD s104 WITH (NOLOCK)
+        WHERE s104.DocuType = 104 AND ISNULL(s104.DocuStatus, '') <> 'C'
+          AND s104.CustID = b.CustID AND s104.BrchID = b.BrchID
+          AND s104.RefNo = COALESCE(NULLIF(RTRIM(b.AppvDocuNo), ''), b.DocuNo)
+        ORDER BY s104.SOID DESC
+      ) del104
+      WHERE b.SOID IN (${ph}) AND b.DocuType = 103`, idInputs);
+    for (const row of camelizeRows(delRes.recordset || [])) {
+      deliveryBy103.set(String(row.bookingSOID), {
+        pkgStatus: row.pkgStatus || null,
+        isLoaded: Boolean(row.isLoaded),
+        aiNo: row.aiNo || null,
+        deliverySOID: row.deliverySOID != null ? Number(row.deliverySOID) : null,
+        deliveryNo: row.deliveryNo || null,
+      });
+    }
+  }
+
+  const deliveryIds = [...deliveryBy103.values()].map(d => d.deliverySOID).filter(n => Number.isSafeInteger(n) && n > 0);
+  const weighIds = [...new Set([...confirmedIds, ...deliveryIds])];
+  const wghdMap = new Map();
+  if (weighIds.length > 0) {
+    const wInputs = {};
+    const wPh = weighIds.map((v, i) => {
+      wInputs[`w${i}`] = { type: sql.Int, value: v };
+      return `@w${i}`;
+    }).join(',');
+    const wRes = await safeQuery(`
+      SELECT w.Id, w.SPID, RTRIM(ISNULL(w.CarNo, '')) AS CarNo, RTRIM(ISNULL(w.Status, '')) AS Status,
+             w.WGType, w.DateReg, w.DateIn, w.DateOut,
+             w.WeightIn, w.WeightOut, w.WeightNet, w.TONNet,
+             RTRIM(ISNULL(w.DocuNo, '')) AS DocuNo, RTRIM(ISNULL(w.MoveBill, '')) AS MoveBill
+      FROM dbo.WGHD w WITH (NOLOCK)
+      WHERE (w.WGType = 'SO' OR w.WGType IS NULL OR LTRIM(RTRIM(w.WGType)) = '')
+        AND (
+          w.SPID IN (${wPh})
+          OR EXISTS (SELECT 1 FROM dbo.WGDT d WITH (NOLOCK) WHERE d.WGHDId = w.Id AND d.SPID IN (${wPh}))
+        )
+      ORDER BY w.Id DESC`, wInputs);
+    for (const row of camelizeRows(wRes.recordset || [])) {
+      if (!wghdMap.has(String(row.id))) wghdMap.set(String(row.id), row);
+    }
+  }
+  const wghdRecords = Array.from(wghdMap.values());
+  const st = wghdRecords.map(r => Number(r.status));
+  const hasIssued104 = [...deliveryBy103.values()].some(d => Boolean(d.deliveryNo || String(d.pkgStatus || '').toUpperCase() === 'Y'));
+  const hasLoaded = [...deliveryBy103.values()].some(d => Boolean(d.isLoaded));
+
+  let weighing;
+  if (wghdRecords.length === 0) {
+    weighing = { phase: 'PLANNED', label: 'ยังไม่เข้าชั่ง', locked: Boolean(hasIssued104 || hasLoaded), records: [] };
+  } else if (confirmedIds.length > 0 && st.every(s => s === 3) && wghdRecords.length >= confirmedIds.length) {
+    weighing = { phase: 'SHIPPED', label: 'ชั่งออกแล้วครบทุกใบ', locked: true, records: wghdRecords };
+  } else if (st.some(s => s === 2)) {
+    weighing = { phase: 'LOADING', label: 'กำลังโหลดสินค้า (ชั่งเข้าแล้ว)', locked: true, records: wghdRecords };
+  } else if (st.some(s => s === 1)) {
+    weighing = { phase: 'REGISTERED', label: 'รถลงทะเบียนแล้ว (ชั่งเข้าแล้ว)', locked: Boolean(hasIssued104 || hasLoaded), records: wghdRecords };
+  } else {
+    weighing = { phase: 'PARTIAL', label: 'ชั่งออกบางส่วน', locked: true, records: wghdRecords };
+  }
+
+  const holdSoids = [...new Set([
+    ...(members || []).map(m => String(m.soid ?? m.SOID ?? m.memberId ?? m.MemberId ?? '').trim()).filter(Boolean),
+    ...deliveryIds.map(String),
+  ])];
+  const hInputs = { tid: { type: sql.Int, value: Number(tripId) } };
+  const hPh = holdSoids.map((v, i) => {
+    hInputs[`hs${i}`] = { type: sql.VarChar(50), value: v };
+    return `@hs${i}`;
+  }).join(',');
+  const holdScopeSql = hPh ? `(r.TripId = @tid OR r.SOID IN (${hPh}))` : 'r.TripId = @tid';
+  const lockHint = lockForUpdate ? 'WITH (UPDLOCK, HOLDLOCK)' : 'WITH (NOLOCK)';
+  const pendingRes = await safeQuery(`
+    SELECT r.Id, r.SOID, r.RequestType, r.StageAtRequest, r.ReasonCode, r.ReasonDetail,
+           r.Status, r.HoldTruck, r.RequestedAt, rs.ReasonText, u.DisplayName AS RequestedByName
+    FROM wf.EditRequest r ${lockHint}
+    LEFT JOIN wf.EditReason rs ON rs.ReasonCode = r.ReasonCode
+    LEFT JOIN wf.AppUser u ON u.Id = r.RequestedBy
+    WHERE r.Status = 'PENDING' AND r.HoldTruck = 1 AND ${holdScopeSql}
+    ORDER BY r.Id DESC`, hInputs);
+  const pendingHoldReqs = camelizeRows(pendingRes.recordset || []);
+
+  let holdRequests = pendingHoldReqs;
+  if (includeDetails && pendingHoldReqs.length === 0 && tripLoadPlanStatus === 'HOLD') {
+    const revRes = await safeQuery(`
+      SELECT TOP 3 r.Id, r.SOID, r.RequestType, r.StageAtRequest, r.ReasonCode, r.ReasonDetail,
+             r.Status, r.HoldTruck, r.RequestedAt, r.ReviewedAt, r.ReviewNote,
+             rs.ReasonText, u.DisplayName AS RequestedByName, rv.DisplayName AS ReviewedByName
+      FROM wf.EditRequest r WITH (NOLOCK)
+      LEFT JOIN wf.EditReason rs ON rs.ReasonCode = r.ReasonCode
+      LEFT JOIN wf.AppUser u ON u.Id = r.RequestedBy
+      LEFT JOIN wf.AppUser rv ON rv.Id = r.ReviewedBy
+      WHERE r.HoldTruck = 1 AND r.Status IN ('APPROVED', 'REJECTED', 'CANCELLED') AND ${holdScopeSql}
+      ORDER BY r.Id DESC`, hInputs);
+    holdRequests = camelizeRows(revRes.recordset || []);
+  }
+
+  const held = pendingHoldReqs.length > 0 || tripLoadPlanStatus === 'HOLD';
+  const awaitingResume = pendingHoldReqs.length === 0 && tripLoadPlanStatus === 'HOLD';
+  const effectiveLoadPlanStatus = held
+    ? 'HOLD'
+    : weighing.phase === 'SHIPPED'
+      ? 'COMPLETED'
+      : weighing.phase === 'LOADING'
+        ? 'LOADING'
+        : (tripLoadPlanStatus || 'DRAFT');
+
+  return {
+    deliveryBy103,
+    weighing,
+    hold: {
+      held,
+      pendingCount: pendingHoldReqs.length,
+      awaitingResume,
+      requests: holdRequests,
+    },
+    effectiveLoadPlanStatus,
+  };
+}
+
 // และต้องเด้ง Pre-Sling / หมายเหตุ / ของแถม ให้คนคุมลานเห็นก่อนเริ่ม
 //
 // อ่านอย่างเดียว ไม่เขียนอะไรทั้งสิ้น
@@ -1313,10 +1463,57 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
     const remarks = [...new Set(plan.map(r => r.truckRemark).filter(Boolean))];
     for (const rm of remarks) alerts.push({ level: 'info', text: `หมายเหตุรถ: ${rm}` });
 
+    const liveState = await fetchLoadingPlanLiveState(
+      (qText, qInputs) => wfQuery(qText, qInputs),
+      req.params.id,
+      trip.loadPlanStatus || 'DRAFT',
+      members,
+      { includeDetails: true },
+    );
+
+    const enrichedMembers = members.map(m => {
+      const mSoid = m.soid ?? (String(m.memberKind || '').toUpperCase() === 'CONFIRMED' ? m.memberId : null);
+      const del = mSoid != null ? liveState.deliveryBy103.get(String(mSoid)) : null;
+      const isLoaded = Boolean(del?.isLoaded);
+      const deliveryNo = del?.deliveryNo || null;
+      const pkgStatus = del?.pkgStatus || null;
+      const workflowStatus = String(m.memberKind || '').toUpperCase() === 'DRAFT'
+        ? 'DRAFT'
+        : isLoaded
+          ? 'LOADED'
+          : (pkgStatus === 'Y' || Boolean(deliveryNo))
+            ? 'PICKING'
+            : (m.status === 'PENDING_APPROVAL' || !del?.aiNo)
+              ? 'PENDING_APPROVAL'
+              : 'CONFIRMED';
+      return {
+        ...m,
+        soid: mSoid,
+        deliveryNo,
+        deliverySoid: del?.deliverySOID || null,
+        isLoaded,
+        workflowStatus,
+      };
+    });
+
+    const enrichedPlan = plan.map(item => {
+      const memMatch = enrichedMembers.find(
+        m => String(m.memberKind) === String(item.memberKind) && String(m.memberId) === String(item.memberId),
+      );
+      return {
+        ...item,
+        soid: memMatch?.soid ?? null,
+        deliveryNo: memMatch?.deliveryNo ?? null,
+        workflowStatus: memMatch?.workflowStatus ?? null,
+      };
+    });
+
     res.json({
       trip: {
         ...trip,
+        preSlingRequired: Boolean(trip.preSlingRequired),
         loadPlanStatus: trip.loadPlanStatus || 'DRAFT',
+        effectiveLoadPlanStatus: liveState.effectiveLoadPlanStatus,
         loadPlanRevision: trip.loadPlanRevision || 1,
         saleConfirmedAt: trip.saleConfirmedAt || null,
         warehouseAckAt: trip.warehouseAckAt || null,
@@ -1332,10 +1529,13 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
         maxTon: Number(maxTon.toFixed(3)),
         toleranceLimit,
         over: maxTon > 0 && totalTon > maxTon,
-        lineCount: plan.length
+        lineCount: enrichedPlan.length
       },
+      weighing: liveState.weighing,
+      hold: liveState.hold,
+      members: enrichedMembers,
       alerts,
-      plan
+      plan: enrichedPlan
     });
   } catch (error) {
     console.error('[trips/loading-plan]', error);
@@ -1664,6 +1864,269 @@ router.post('/:id/load-plan/ack', requireRole('WAREHOUSE', 'MANAGER', 'ADMIN', '
   } catch (e) {
     console.error('[trips/load-plan/ack]', e);
     res.status(e.status || 500).json({ message: e.message });
+  }
+});
+
+// POST /api/trips/:id/load-plan/warehouse-confirm — คลังยืนยันประเภทรถ ลำดับ/ตัวแม่-ตัวลูก แผนการโหลด หรือแจ้งดำเนินการต่อหลัง HOLD
+router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGER', 'ADMIN', 'C_LEVEL'), requireTripInScope, async (req, res) => {
+  const tripId = Number(req.params.id);
+  if (!Number.isInteger(tripId) || tripId <= 0) {
+    return res.status(400).json({ message: 'รหัส Trip ไม่ถูกต้อง' });
+  }
+
+  const { truckTypeId, sequences, overloadReason, resumeFromHold, markLoaded, note } = req.body || {};
+  if (truckTypeId != null && (typeof truckTypeId !== 'string' || !truckTypeId.trim() || truckTypeId.length > 50)) {
+    return res.status(400).json({ message: 'ชนิดรถไม่ถูกต้อง' });
+  }
+
+  try {
+    const ids = await require('../services/trip-transaction-audit').requireTripAuditIdentity(req.user);
+    const result = await wfTransaction(async (tx) => {
+      const txQ = (statement, params = {}) => {
+        const r = tx.request();
+        for (const [k, v] of Object.entries(params)) r.input(k, v.type, v.value);
+        return r.query(statement);
+      };
+
+      const tripRes = await txQ(
+        `SELECT * FROM wf.SalesTrip WITH (UPDLOCK, ROWLOCK) WHERE TripId = @tripId`,
+        { tripId: { type: sql.Int, value: tripId } },
+      );
+      const trip = tripRes.recordset?.[0];
+      if (!trip || ['DELETED', 'CANCELLED'].includes(String(trip.Status || '').toUpperCase())) {
+        throw Object.assign(new Error('ไม่พบ Trip นี้'), { status: 404 });
+      }
+
+      const memRes = await txQ(`SELECT * FROM wf.v_TripMember WHERE TripId = @tripId`, {
+        tripId: { type: sql.Int, value: tripId },
+      });
+      const members = camelizeRows(memRes.recordset || []);
+
+      const liveState = await fetchLoadingPlanLiveState(txQ, tripId, trip.LoadPlanStatus, members, {
+        lockForUpdate: true,
+      });
+
+      if (liveState.hold.pendingCount > 0) {
+        throw Object.assign(
+          new Error('ไม่สามารถยืนยันแผนการโหลดได้: มีคำขอแก้ไข/ยกเลิกที่สั่ง HOLD รถรออนุมัติอยู่'),
+          { status: 409, code: 'TRIP_ON_HOLD' },
+        );
+      }
+
+      const wasHold = trip.LoadPlanStatus === 'HOLD';
+      if (wasHold && !resumeFromHold) {
+        throw Object.assign(
+          new Error('ทริปนี้อยู่ในสถานะพักการโหลด (HOLD) กรุณายืนยันดำเนินการต่อพร้อมตรวจสอบแผนการโหลดอีกครั้ง'),
+          { status: 409, code: 'HOLD_RESUME_CONFIRM_REQUIRED' },
+        );
+      }
+
+      const resolvedTypeId = truckTypeId ? String(truckTypeId).trim() : (trip.TruckTypeId || null);
+      if (!resolvedTypeId) {
+        throw Object.assign(new Error('กรุณาเลือกชนิดรถและพิกัดบรรทุกก่อนยืนยันแผนการโหลด'), { status: 400 });
+      }
+      const ttRow = (await txQ(
+        `SELECT Id, MaxWeightMain, MaxWeightTrailer FROM wf.TruckType WITH (HOLDLOCK) WHERE Id=@id AND IsActive=1`,
+        { id: { type: sql.NVarChar(50), value: resolvedTypeId } },
+      )).recordset?.[0];
+      if (!ttRow) {
+        throw Object.assign(new Error('ชนิดรถไม่มีอยู่หรือปิดใช้งานแล้ว กรุณาโหลดใหม่'), { status: 409 });
+      }
+      const resolvedCapacity = Number(ttRow.MaxWeightMain || 0) + Number(ttRow.MaxWeightTrailer || 0);
+      if (!Number.isFinite(resolvedCapacity) || resolvedCapacity <= 0) {
+        throw Object.assign(new Error('ชนิดรถยังไม่กำหนดพิกัดบรรทุก'), { status: 409 });
+      }
+
+      const seqList = Array.isArray(sequences) ? sequences : [];
+      for (const item of seqList) {
+        const mq = item.masterQty != null ? Number(item.masterQty) : null;
+        const cq = item.childQty != null ? Number(item.childQty) : null;
+        if ((mq != null && mq < 0) || (cq != null && cq < 0)) {
+          throw Object.assign(new Error('จำนวนตัวแม่/ตัวลูก ต้องไม่ติดลบ'), { status: 400 });
+        }
+      }
+
+      const nextStatus = liveState.weighing.phase === 'SHIPPED'
+        ? 'COMPLETED'
+        : liveState.weighing.phase === 'LOADING'
+          ? 'LOADING'
+          : 'WAREHOUSE_ACK';
+      const currentRevision = Number(trip.LoadPlanRevision || 1);
+      const changedType = String(resolvedTypeId) !== String(trip.TruckTypeId || '')
+        || Number(resolvedCapacity) !== Number(trip.TruckCapacityTon || 0);
+      const nextRevision = currentRevision + (changedType || wasHold ? 1 : 0);
+
+      await txQ(`
+        UPDATE wf.SalesTrip
+        SET LoadPlanStatus = @nextStatus,
+            WarehouseAckAt = GETUTCDATE(),
+            WarehouseAckBy = @userId,
+            TruckTypeId = @truckTypeId,
+            TruckCapacityTon = @cap,
+            LoadPlanRevision = @revision
+        WHERE TripId = @tripId`,
+        {
+          tripId: { type: sql.Int, value: tripId },
+          nextStatus: { type: sql.VarChar(30), value: nextStatus },
+          userId: { type: sql.Int, value: ids.effective },
+          truckTypeId: { type: sql.NVarChar(50), value: resolvedTypeId },
+          cap: { type: sql.Decimal(18, 2), value: resolvedCapacity },
+          revision: { type: sql.Int, value: nextRevision },
+        },
+      );
+
+      let updatedLines = 0;
+      for (const item of seqList) {
+        const mKind = String(item.memberKind || 'CONFIRMED').toUpperCase();
+        const mId = String(item.memberId ?? '').trim();
+        const lineNum = Number(item.lineNum ?? item.listNo);
+        if (!mId || !Number.isInteger(lineNum) || lineNum <= 0) continue;
+        const seqVal = item.loadSequence ?? item.seq;
+        const seqNum = seqVal != null ? Number(seqVal) : null;
+        const mq = item.masterQty != null ? Number(item.masterQty) : null;
+        const cq = item.childQty != null ? Number(item.childQty) : null;
+
+        if (mKind === 'DRAFT') {
+          await txQ(`
+            UPDATE wf.SalesOrderLine
+            SET LoadSequence = COALESCE(@seq, LoadSequence),
+                MasterQty = COALESCE(@mq, MasterQty),
+                ChildQty = COALESCE(@cq, ChildQty)
+            WHERE SoId = @soId AND LineNum = @lineNum`,
+            {
+              soId: { type: sql.Int, value: Number(mId) },
+              lineNum: { type: sql.Int, value: lineNum },
+              seq: { type: sql.Int, value: seqNum },
+              mq: { type: sql.Decimal(12, 3), value: mq },
+              cq: { type: sql.Decimal(12, 3), value: cq },
+            },
+          );
+        } else {
+          await txQ(`
+            IF EXISTS (SELECT 1 FROM wf.SalesOrderLineExt WHERE SOID = @soId AND ListNo = @lineNum)
+              UPDATE wf.SalesOrderLineExt
+              SET LoadSequence = COALESCE(@seq, LoadSequence),
+                  MasterQty = COALESCE(@mq, MasterQty),
+                  ChildQty = COALESCE(@cq, ChildQty)
+              WHERE SOID = @soId AND ListNo = @lineNum
+            ELSE
+              INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, LoadSequence, MasterQty, ChildQty)
+              VALUES (@soId, @lineNum, @seq, @mq, @cq)`,
+            {
+              soId: { type: sql.VarChar(50), value: mId },
+              lineNum: { type: sql.Int, value: lineNum },
+              seq: { type: sql.Int, value: seqNum },
+              mq: { type: sql.Decimal(12, 3), value: mq },
+              cq: { type: sql.Decimal(12, 3), value: cq },
+            },
+          );
+        }
+        updatedLines++;
+      }
+
+      const loadedSoids = [];
+      if (markLoaded) {
+        for (const m of members) {
+          if (String(m.memberKind || '').toUpperCase() !== 'CONFIRMED') continue;
+          const soidStr = String(m.soid ?? m.memberId ?? '').trim();
+          if (!soidStr) continue;
+          const del = liveState.deliveryBy103.get(soidStr);
+          const isPicking = Boolean(del && (del.deliveryNo || String(del.pkgStatus || '').toUpperCase() === 'Y') && !del.isLoaded);
+          if (!isPicking) continue;
+
+          if (/^\d+$/.test(soidStr)) {
+            await txQ(`
+              IF NOT EXISTS (SELECT 1 FROM wf.SalesOrderExt WHERE SOID = @soIdStr)
+                INSERT INTO wf.SalesOrderExt (SOID, WfRef, SoPrefix, TripId)
+                SELECT CONVERT(VARCHAR(50), SOID), DocuNo,
+                       CASE WHEN LEFT(DocuNo, 2) = 'AI' THEN 'AI'
+                            WHEN LEFT(DocuNo, 1) IN ('I', 'K') THEN LEFT(DocuNo, 1)
+                            ELSE 'W' END,
+                       @tripId
+                FROM dbo.SOHD WITH (NOLOCK) WHERE SOID = @soIdInt`,
+              {
+                soIdStr: { type: sql.VarChar(50), value: soidStr },
+                soIdInt: { type: sql.Int, value: Number(soidStr) },
+                tripId: { type: sql.Int, value: tripId },
+              },
+            );
+          }
+          await txQ(
+            `UPDATE wf.SalesOrderExt SET IsLoaded = 1, UpdatedAt = GETUTCDATE() WHERE SOID = @soIdStr`,
+            { soIdStr: { type: sql.VarChar(50), value: soidStr } },
+          );
+          const auditParts = [];
+          if (wasHold) auditParts.push('แจ้งดำเนินการต่อหลัง HOLD');
+          if (overloadReason) auditParts.push(`อนุญาตโหลดเกินขีดจำกัด: ${overloadReason}`);
+          if (note) auditParts.push(String(note));
+          await txQ(`
+            INSERT INTO wf.SalesOrderAudit (SoId, UserId, Action, FromStatus, ToStatus, Note, IpAddress, ActorUserId)
+            VALUES (@soId, @uid, 'LOADED', 'PICKING', 'LOADED', @note, @ip, @actorId)`,
+            {
+              soId: { type: sql.VarChar(50), value: soidStr },
+              uid: { type: sql.Int, value: ids.effective },
+              note: { type: sql.NVarChar(500), value: auditParts.length ? auditParts.join(' · ').slice(0, 500) : null },
+              ip: { type: sql.NVarChar(45), value: req.ip || null },
+              actorId: { type: sql.Int, value: ids.actor },
+            },
+          );
+          loadedSoids.push(soidStr);
+        }
+      }
+
+      await require('../services/trip-transaction-audit').logTripChange(tx, {
+        tripId,
+        action: wasHold ? 'LOAD_PLAN_RESUME_CONFIRM' : 'WAREHOUSE_CONFIRM_LOAD_PLAN',
+        before: {
+          status: trip.LoadPlanStatus,
+          revision: currentRevision,
+          truckTypeId: trip.TruckTypeId,
+          capacityTon: trip.TruckCapacityTon,
+        },
+        after: {
+          status: nextStatus,
+          revision: nextRevision,
+          truckTypeId: resolvedTypeId,
+          capacityTon: resolvedCapacity,
+          updatedLines,
+          markLoaded: Boolean(markLoaded),
+          overloadReason: overloadReason || null,
+          note: note || null,
+        },
+        effectiveId: ids.effective,
+      });
+
+      return {
+        tripId,
+        loadPlanStatus: nextStatus,
+        loadPlanRevision: nextRevision,
+        truckTypeId: resolvedTypeId,
+        truckCapacityTon: resolvedCapacity,
+        updatedLines,
+        markedLoadedCount: loadedSoids.length,
+        warehouseAckAt: new Date().toISOString(),
+        warehouseAckBy: ids.effective,
+        message: wasHold
+          ? 'แจ้งดำเนินการต่อและยืนยันแผนการโหลดอีกครั้งเรียบร้อยแล้ว'
+          : 'ยืนยันชนิดรถและแผนการโหลดสินค้าเรียบร้อยแล้ว',
+        _plate: trip.TransRegistration || null,
+        _loadedSoids: loadedSoids,
+      };
+    });
+
+    if (result._plate && result.truckTypeId && !isPlaceholderPlate(result._plate)) {
+      const { upsertTruckPlateProfile } = require('../services/truck-plate-profile');
+      await upsertTruckPlateProfile({ truckPlate: result._plate, truckTypeId: result.truckTypeId, userId: req.user?.sub }).catch(() => {});
+    }
+    broadcast('trip_updated', { tripId, action: 'warehouse_load_plan_confirmed' });
+    for (const soidStr of result._loadedSoids || []) {
+      broadcast('so_updated', { id: soidStr, action: 'loaded' });
+    }
+    const { _plate, _loadedSoids, ...publicResult } = result;
+    res.json(publicResult);
+  } catch (e) {
+    console.error('[trips/load-plan/warehouse-confirm]', e);
+    res.status(e.status || 500).json({ code: e.code || undefined, message: e.message });
   }
 });
 

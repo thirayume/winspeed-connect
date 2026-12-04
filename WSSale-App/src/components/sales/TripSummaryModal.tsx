@@ -7,7 +7,7 @@ import { useErpStore } from '../../store/erp-store';
 import { useTripStore } from '../../store/trip-store';
 import { useAppStore } from '../../store/app-store';
 import {
-  cancelSO, confirmSO, moveToPicking, confirmLoading, createQuotationFromSoTrip,
+  cancelSO, confirmSO, moveToPicking, createQuotationFromSoTrip,
   confirmTrip, submitTripPlan, createTrip, updateTrip, fetchTrip, fetchTruckPlates, fetchTruckTypes, upsertTruckPlateProfile, updateLoadPlan, acknowledgeLoadPlan,
   fetchLoadingPlan, fetchSystemSettings, fetchGoods,
   requestTripMultiCustApproval, cancelTripMultiCustApproval, approveTripApproval, rejectTripApproval,
@@ -34,6 +34,7 @@ import { isDirectEditable103 } from '../../utils/doc103';
 import { formatRebateConfirmError } from '../../utils/rebateBookingErrors';
 import { filterTruckPlates } from '../../utils/truck-picker';
 import { LoadSequencer, type SequencedLine } from './LoadSequencer';
+import { VisualTruckLoader } from '../store/VisualTruckLoader';
 
 export function TripSummaryModal({
   isOpen,
@@ -85,6 +86,7 @@ export function TripSummaryModal({
   const [isLoadInOrderMode, setIsLoadInOrderMode] = useState<boolean>(false);
   const [loadSequenceDirty, setLoadSequenceDirty] = useState<boolean>(false);
   const [draggedPlanIdx, setDraggedPlanIdx] = useState<number | null>(null);
+  const [visualLoaderConfig, setVisualLoaderConfig] = useState<{ markLoaded?: boolean } | null>(null);
   const idempotencyKeyRef = useRef<string>('');
 
   const loadTripPlan = (tripId: number) => {
@@ -1285,7 +1287,15 @@ export function TripSummaryModal({
                             if (!await appConfirm(`เริ่มรับสินค้าทั้ง ${pickingCandidates.length} บิลในทริปใช่หรือไม่?`)) return;
                             setBusy(true);
                             try {
-                              await Promise.all(pickingCandidates.map(o => moveToPicking(o.id!)));
+                              const results = await Promise.all(pickingCandidates.map(o => moveToPicking(o.id!)));
+                              const delNos = results.map(r => r.deliveryNo).filter(Boolean);
+                              if (delNos.length > 0) {
+                                await appAlert(
+                                  `เริ่มรับสินค้าเรียบร้อย — ออกใบสั่งขาย (104): ${delNos.join(', ')} และเอกสารลูกหนี้ (202) แล้ว\n\nกรุณาตรวจสอบแผนผังการจัดวางสินค้าบนรถและยืนยันแผนการโหลด`,
+                                  'success',
+                                );
+                              }
+                              setVisualLoaderConfig({ markLoaded: false });
                               if (onUpdate) onUpdate();
                             } catch (e: any) {
                               await appAlert('ทำรายการล้มเหลว: ' + (e?.message || 'เกิดข้อผิดพลาด'), 'error');
@@ -1302,22 +1312,11 @@ export function TripSummaryModal({
                       {loadingCandidates.length > 0 && ['WAREHOUSE', 'ADMIN', 'C_LEVEL'].includes(String(currentUser?.role || '')) && (
                         <button
                           disabled={busy}
-                          onClick={async () => {
-                            if (!await appConfirm(`ยืนยันโหลดสินค้าทั้ง ${loadingCandidates.length} บิลในทริปใช่หรือไม่?`)) return;
-                            setBusy(true);
-                            try {
-                              await Promise.all(loadingCandidates.map(o => confirmLoading(Number(o.id!), [])));
-                              if (onUpdate) onUpdate();
-                            } catch (e: any) {
-                              await appAlert('ทำรายการล้มเหลว: ' + (e?.message || 'เกิดข้อผิดพลาด'), 'error');
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
+                          onClick={() => setVisualLoaderConfig({ markLoaded: true })}
                           className="w-full py-2.5 sm:py-3 rounded-xl text-white text-sm sm:text-base font-bold shadow-sm disabled:opacity-50 flex items-center justify-center gap-2 transition-colors"
                           style={{ background: '#7C3AED' }}
                         >
-                          <Package size={18} /> โหลดสินค้าทั้งทริป ({loadingCandidates.length} บิล)
+                          <Package size={18} /> ผังรถ & โหลดสินค้าทั้งทริป ({loadingCandidates.length} บิล)
                         </button>
                       )}
                       {/* shipping: the server allows WAREHOUSE / WEIGHBRIDGE / MANAGER / ADMIN / C_LEVEL (sales saw the button) */}
@@ -1452,7 +1451,9 @@ export function TripSummaryModal({
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-[11px] text-gray-500 font-mono">Revision {loadPlanRevision}</span>
                   <span className={`text-[11px] px-2 py-0.5 rounded-full font-bold border ${
-                    loadPlanStatus === 'WAREHOUSE_ACK'
+                    loadPlanStatus === 'HOLD'
+                      ? 'bg-red-50 text-red-700 border-red-300'
+                      : loadPlanStatus === 'WAREHOUSE_ACK'
                       ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
                       : loadPlanStatus === 'SALE_CONFIRMED'
                         ? 'bg-amber-50 text-amber-800 border-amber-300'
@@ -1460,7 +1461,9 @@ export function TripSummaryModal({
                           ? 'bg-blue-50 text-blue-700 border-blue-300'
                           : 'bg-gray-100 text-gray-600 border-gray-200'
                   }`}>
-                    {loadPlanStatus === 'WAREHOUSE_ACK'
+                    {loadPlanStatus === 'HOLD'
+                      ? '🛑 พักการโหลด (HOLD)'
+                      : loadPlanStatus === 'WAREHOUSE_ACK'
                       ? '✓ คลังรับทราบแผนแล้ว'
                       : loadPlanStatus === 'SALE_CONFIRMED'
                         ? '⏳ รอคลังรับทราบแผน'
@@ -1470,6 +1473,17 @@ export function TripSummaryModal({
                             ? '✓ โหลดเสร็จสิ้น'
                             : 'แบบร่าง'}
                   </span>
+                  {Boolean((trip as any)?.tripId || (trip.orders[0] as any)?.tripId) && (
+                    <button
+                      type="button"
+                      data-testid="btn-open-visual-truck-loader"
+                      disabled={busy}
+                      onClick={() => setVisualLoaderConfig({ markLoaded: false })}
+                      className="px-2.5 py-0.5 rounded-lg text-[11px] font-bold border border-blue-300 bg-blue-50 text-[#0C447C] hover:bg-blue-100 flex items-center gap-1"
+                    >
+                      <Truck size={12} /> ผังรถ / ยืนยันแผนโหลด
+                    </button>
+                  )}
                   {canSubmitPlan && (
                     <button
                       type="button"
@@ -2179,6 +2193,23 @@ export function TripSummaryModal({
             </div>
           </div>
         </div>
+        );
+      })()}
+
+      {visualLoaderConfig && (() => {
+        const activeTid = (trip as any)?.tripId || (trip.orders[0] as any)?.tripId;
+        if (!activeTid) return null;
+        return (
+          <VisualTruckLoader
+            tripId={activeTid}
+            readOnly={!isWarehouseOrElevated}
+            markLoaded={Boolean(visualLoaderConfig.markLoaded)}
+            onSaved={() => {
+              loadTripPlan(activeTid);
+              if (onUpdate) onUpdate();
+            }}
+            onCancel={() => setVisualLoaderConfig(null)}
+          />
         );
       })()}
     </>

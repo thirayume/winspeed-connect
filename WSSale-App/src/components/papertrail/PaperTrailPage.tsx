@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { LayoutGrid, RefreshCw, Truck, FileText, ArrowRight, ArrowLeft, Clock, Printer, ScanLine, AlertTriangle, X, Search, Trash2, Edit, ListOrdered, CheckCircle2, ChevronDown, SlidersHorizontal } from 'lucide-react';
-import { fetchPaperBoard, fetchTrip, fetchSalesOrder, confirmSO, confirmTrip, createTrip, requestTripMultiCustApproval, moveToPicking, confirmLoading, syncImported, fetchLostPapers, verifySO, cancelSO, deleteSO } from '../../services/api';
+import { fetchPaperBoard, fetchTrip, fetchSalesOrder, confirmSO, confirmTrip, createTrip, requestTripMultiCustApproval, moveToPicking, syncImported, fetchLostPapers, verifySO, cancelSO, deleteSO } from '../../services/api';
+import { VisualTruckLoader } from '../store/VisualTruckLoader';
 import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
 import { DocumentDate } from '../common/DocumentDate';
@@ -87,6 +88,12 @@ export function PaperTrailPage() {
   const [rangeMode, setRangeMode] = useState<'30d' | 'all'>('30d');
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [showDateFilterBar, setShowDateFilterBar] = useState(false);
+  const [visualLoaderTarget, setVisualLoaderTarget] = useState<{
+    tripId?: number | string | null;
+    order?: SalesOrder | null;
+    markLoaded?: boolean;
+    readOnly?: boolean;
+  } | null>(null);
   const toolsMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -141,11 +148,42 @@ export function PaperTrailPage() {
     setCancelModalConfig({ isOpen: true, card, mode });
   }
 
+  async function openVisualLoaderForCards(
+    cards: PaperCard[],
+    opts: { markLoaded?: boolean; readOnly?: boolean } = {},
+  ) {
+    const tripId = cards.map(c => Number(c.tripId || 0)).find(n => n > 0) || null;
+    if (tripId) {
+      setVisualLoaderTarget({ tripId, markLoaded: Boolean(opts.markLoaded), readOnly: Boolean(opts.readOnly) });
+      return;
+    }
+    const primaryCard = cards.find(c => !isControlTicketPurchase(c)) || cards[0];
+    if (!primaryCard) return;
+    setBusyId(String(primaryCard.id));
+    try {
+      const orderDetail = await fetchSalesOrder(primaryCard.id);
+      setVisualLoaderTarget({
+        order: orderDetail,
+        markLoaded: Boolean(opts.markLoaded),
+        readOnly: Boolean(opts.readOnly),
+      });
+    } catch (e: unknown) {
+      void appAlert((e as Error).message || 'โหลดข้อมูลแผนการจัดวางบนรถไม่สำเร็จ', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function advance(card: PaperCard) {
     if (card.status === 'DRAFT' && (!card.lineCnt || card.lineCnt === 0)) {
       if (!(await appConfirm('⚠️ เอกสารนี้ไม่มีรายการสินค้าเลย (0 รายการ)\nคุณแน่ใจหรือไม่ว่าต้องการดำเนินการต่อ? (ปกติเอกสารเปล่าควรลบทิ้ง)'))) {
         return;
       }
+    }
+
+    if (card.status === 'PICKING' && !isControlTicketPurchase(card)) {
+      await openVisualLoaderForCards([card], { markLoaded: true, readOnly: false });
+      return;
     }
 
     setBusyId(String(card.id));
@@ -157,8 +195,18 @@ export function PaperTrailPage() {
         }
         await confirmSO(card.id);
       }
-      else if (card.status === 'CONFIRMED') await moveToPicking(card.id);
-      else if (card.status === 'PICKING') await confirmLoading(Number(card.id), []);
+      else if (card.status === 'CONFIRMED') {
+        const res = await moveToPicking(card.id);
+        await load();
+        if (res.deliveryNo) {
+          await appAlert(
+            `เริ่มรับสินค้าเรียบร้อย — ออก AI: ${res.aiNo || '-'}, ใบสั่งขาย (104): ${res.deliveryNo} และเอกสารลูกหนี้ (202)${res.financeSoInvId ? ` #${res.financeSoInvId}` : ''} สำหรับ TruckScale แล้ว\n\nกรุณาตรวจสอบผังรถ ยืนยันชนิดรถ และยืนยันแผนการโหลด`,
+            'success',
+          );
+        }
+        await openVisualLoaderForCards([card], { markLoaded: false, readOnly: false });
+        return;
+      }
       else if (card.status === 'LOADED') {
         setShipModalConfig({ isOpen: true, soIds: [card.id] });
         return; // wait for modal to finish
@@ -178,10 +226,12 @@ export function PaperTrailPage() {
     if (eligible.length === 0) return;
     setBusyId(groupKey);
     const errors: string[] = [];
+    const deliveryNos: string[] = [];
     try {
       for (const card of eligible) {
         try {
-          await moveToPicking(card.id);
+          const res = await moveToPicking(card.id);
+          if (res?.deliveryNo) deliveryNos.push(res.deliveryNo);
         } catch (err) {
           errors.push(`${card.wfRef || card.id}: ${(err as Error).message || 'เกิดข้อผิดพลาด'}`);
         }
@@ -194,33 +244,24 @@ export function PaperTrailPage() {
         );
       } else if (allowControlTickets) {
         void appAlert('ออกใบสั่งขาย (104) และตั๋วปุ๋ยเรียบร้อยแล้ว', 'success');
+      } else {
+        if (deliveryNos.length > 0) {
+          await appAlert(
+            `เริ่มรับสินค้าเรียบร้อย — ออกใบสั่งขาย (104): ${deliveryNos.join(', ')} และเอกสารลูกหนี้ (202) แล้ว\n\nกรุณาตรวจสอบผังรถ ยืนยันชนิดรถ และยืนยันแผนการโหลด`,
+            'success',
+          );
+        }
+        await openVisualLoaderForCards(eligible, { markLoaded: false, readOnly: false });
       }
     } finally {
       setBusyId(null);
     }
   }
 
-  async function advanceGroupToLoaded(groupKey: string, loadableCards: PaperCard[]) {
+  async function advanceGroupToLoaded(_groupKey: string, loadableCards: PaperCard[]) {
     const eligible = loadableCards.filter(c => !isControlTicketPurchase(c));
     if (eligible.length === 0) return;
-    if (!(await appConfirm(`ยืนยันโหลดสินค้าเสร็จสิ้น (${eligible.length} บิล) ใช่หรือไม่?`))) return;
-    setBusyId(groupKey);
-    const errors: string[] = [];
-    try {
-      for (const card of eligible) {
-        try {
-          await confirmLoading(Number(card.id), []);
-        } catch (err) {
-          errors.push(`${card.wfRef || card.id}: ${(err as Error).message || 'เกิดข้อผิดพลาด'}`);
-        }
-      }
-      await load();
-      if (errors.length > 0) {
-        void appAlert(`บันทึกโหลดสินค้าไม่สำเร็จบางรายการ:\n${errors.join('\n')}`, 'error');
-      }
-    } finally {
-      setBusyId(null);
-    }
+    await openVisualLoaderForCards(eligible, { markLoaded: true, readOnly: false });
   }
 
   async function confirmGroupTrip(
@@ -1047,6 +1088,16 @@ export function PaperTrailPage() {
                             </button>
                             {(card.status === 'PENDING_APPROVAL' || (card.status === 'CONFIRMED' && card.docStage?.code === 'BOOKING_WAITING_APPROVAL')) && <NativeAiApprovalButton soid={card.bookingSoid || card.id} onApproved={load} />}
                             {card.status === 'CONFIRMED' && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && <NativeDeliveryButton soid={card.bookingSoid || card.id} onCreated={load} />}
+                            {['CONFIRMED', 'PICKING', 'LOADED', 'SHIPPED'].includes(card.status) && !isControlTicketPurchase(card) && (
+                              <button
+                                type="button"
+                                onClick={() => void openVisualLoaderForCards([card], { markLoaded: false, readOnly: !canUsePaperOps || card.status === 'SHIPPED' })}
+                                className="h-7 px-2 rounded-md border border-blue-200 bg-blue-50 text-[#0C447C] text-[10px] font-semibold flex items-center gap-1 hover:bg-blue-100"
+                                title="ดูแผนผังการจัดวางบนรถ"
+                              >
+                                <Truck size={11} /> ผังรถ
+                              </button>
+                            )}
                             {['CONFIRMED', 'PICKING', 'LOADED'].includes(card.status) && card.docStage?.code !== 'BOOKING_WAITING_APPROVAL' && Boolean(card.bookingSoid || card.docuType === 103) && <NativeManualRedemptionButton soid={card.bookingSoid || card.id} onCreated={load} />}
                             {canShowPostInvoice(card) && <NativeInvoiceButton soid={card.bookingSoid || card.id} onCreated={load} compact />}
                             {canAdvance && card.status !== 'PENDING_APPROVAL' && !(isControlTicketPlate(card.truckPlate) && card.status !== 'DRAFT') && !(card.status === 'DRAFT' && card.tripId) && (
@@ -1610,6 +1661,23 @@ export function PaperTrailPage() {
                           </button>
                         </div>
                       )}
+                      {!g.isTicketOnly && ['CONFIRMED', 'PICKING', 'LOADED', 'SHIPPED'].includes(stage) && (
+                        <div className="px-2 pb-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={e => {
+                              e.stopPropagation();
+                              void openVisualLoaderForCards(g.cards, {
+                                markLoaded: false,
+                                readOnly: !canUsePaperOps || stage === 'SHIPPED',
+                              });
+                            }}
+                            className="w-full h-7 px-2.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#0C447C] text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            <Truck size={12} /> ผังรถ / แผนการโหลด
+                          </button>
+                        </div>
+                      )}
                       {shippableCards.length > 0 && (
                         <div className="px-2 pb-2 pt-0.5">
                           <button
@@ -1700,6 +1768,17 @@ export function PaperTrailPage() {
           useAppStore.getState().navigate('sales', { soId: Number(soId), action: 'edit' });
         }}
       />
+
+      {visualLoaderTarget && (
+        <VisualTruckLoader
+          tripId={visualLoaderTarget.tripId}
+          order={visualLoaderTarget.order || undefined}
+          markLoaded={Boolean(visualLoaderTarget.markLoaded)}
+          readOnly={Boolean(visualLoaderTarget.readOnly)}
+          onSaved={() => { void load(); }}
+          onCancel={() => setVisualLoaderTarget(null)}
+        />
+      )}
     </div>
   );
 }

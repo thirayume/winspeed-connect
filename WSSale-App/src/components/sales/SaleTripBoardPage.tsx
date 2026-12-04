@@ -27,6 +27,7 @@ import { formatMoney } from '../../utils/number';
 import { DocumentDate } from '../common/DocumentDate';
 import { SOStatusBadge } from './SOStatusBadge';
 import { displayStatus } from '../../constants/soStatus';
+import { VisualTruckLoader } from '../store/VisualTruckLoader';
 
 const NAVY = '#0C447C';
 
@@ -225,150 +226,27 @@ function BookingCard({
   );
 }
 
-export function LoadingPlanPanel({ tripId, onClose }: { tripId: number | string; onClose: () => void }) {
-  const [data, setData] = useState<LoadingPlan | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [ackBusy, setAckBusy] = useState(false);
-  const [ackMsg, setAckMsg] = useState<string | null>(null);
+export function LoadingPlanPanel({
+  tripId,
+  markLoaded = false,
+  onSaved,
+  onClose,
+}: {
+  tripId: number | string;
+  markLoaded?: boolean;
+  onSaved?: () => void;
+  onClose: () => void;
+}) {
   const role = useAuthStore(s => s.user?.role);
-  const canAck = ['WAREHOUSE', 'MANAGER', 'ADMIN', 'C_LEVEL'].includes(String(role || ''));
-  const planStatus = (data?.trip as any)?.loadPlanStatus as string | undefined;
-  const planRevision = Number((data?.trip as any)?.loadPlanRevision || 1);
-
-  const load = useCallback(() => {
-    let alive = true;
-    fetchLoadingPlan(tripId)
-      .then(d => { if (alive) setData(d); })
-      .catch(e => { if (alive) setErr(e?.message || 'โหลดผังการจัดของไม่สำเร็จ'); });
-    return () => { alive = false; };
-  }, [tripId]);
-  useEffect(() => load(), [load]);
-
-  const acknowledge = async () => {
-    setAckBusy(true); setAckMsg(null);
-    try {
-      const r = await acknowledgeLoadPlan(tripId, { expectedPlanRevision: planRevision, note: 'คลังรับทราบแผนจัดของจากกระดาน Sale Trip' });
-      setAckMsg(r.message || 'ฝ่ายคลังรับทราบแผนจัดของเรียบร้อยแล้ว');
-      load();
-    } catch (e: unknown) { setAckMsg('การรับทราบแผนล้มเหลว: ' + ((e as Error).message || 'ข้อผิดพลาด')); }
-    finally { setAckBusy(false); }
-  };
-
+  const canEdit = ['WAREHOUSE', 'MANAGER', 'ADMIN', 'C_LEVEL'].includes(String(role || ''));
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 p-4 overflow-y-auto">
-      <div className="w-full max-w-3xl rounded-lg bg-white shadow-xl">
-        <div className="flex items-center gap-2 border-b border-gray-200 px-4 py-3">
-          <ClipboardList size={16} style={{ color: NAVY }} />
-          <h3 className="font-semibold" style={{ color: NAVY }}>ผังการจัดของ</h3>
-          {data && (
-            <span className="text-sm text-gray-500">
-              {data.trip.tripCode} · {data.trip.transRegistration || '—'}
-            </span>
-          )}
-          <button type="button" onClick={onClose} className="ml-auto rounded p-1 hover:bg-gray-100">
-            <X size={16} className="text-gray-500" />
-          </button>
-        </div>
-
-        <div className="px-4 py-3">
-          {err && <p className="text-sm text-red-600">{err}</p>}
-          {!data && !err && <p className="text-sm text-gray-400">กำลังโหลด…</p>}
-
-          {data && (
-            <>
-              {data.alerts.length > 0 && (
-                <div className="mb-3 space-y-1">
-                  {data.alerts.map((a, i) => {
-                    const style = a.level === 'error' ? 'border-red-200 bg-red-50 text-red-800'
-                      : a.level === 'warn' ? 'border-amber-200 bg-amber-50 text-amber-900'
-                      : 'border-sky-200 bg-sky-50 text-sky-900';
-                    const Icon = a.level === 'info' ? Info : a.level === 'warn' ? AlertTriangle : CircleAlert;
-                    return (
-                      <div key={i} className={`flex items-start gap-2 rounded border px-2.5 py-1.5 text-xs ${style}`}>
-                        <Icon size={13} className="mt-px shrink-0" />
-                        <span>{a.text}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {planStatus && (
-                <div className={`mb-3 flex flex-wrap items-center gap-2 rounded border px-2.5 py-2 text-xs ${planStatus === 'SALE_CONFIRMED' ? 'border-amber-200 bg-amber-50 text-amber-900' : planStatus === 'WAREHOUSE_ACK' ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-gray-200 bg-gray-50 text-gray-600'}`}>
-                  <span>แผนจัดของ Revision {planRevision} · {planStatus === 'SALE_CONFIRMED' ? 'รอคลังรับทราบแผน' : planStatus === 'WAREHOUSE_ACK' ? 'คลังรับทราบแล้ว' : planStatus}</span>
-                  {planStatus === 'SALE_CONFIRMED' && canAck && (
-                    <button type="button" disabled={ackBusy} onClick={acknowledge}
-                      className="ml-auto rounded px-3 py-1 font-semibold text-white disabled:opacity-50" style={{ background: NAVY }}>
-                      {ackBusy ? 'กำลังบันทึก…' : 'คลังรับทราบแผนจัดของ'}
-                    </button>
-                  )}
-                  {ackMsg && <span className="w-full">{ackMsg}</span>}
-                </div>
-              )}
-
-              <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-gray-600">
-                <span>รวม <b className={data.totals.over ? 'text-red-600' : ''}>{ton(data.totals.totalTon)}</b> ตัน</span>
-                <span>ความจุสูงสุด {ton(data.totals.maxTon)} ตัน</span>
-                <span>{data.totals.lineCount} รายการ</span>
-              </div>
-
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b border-gray-200 text-[10px] uppercase tracking-wide text-gray-400">
-                    <th className="px-2 py-1.5 text-center font-medium">ขั้นที่</th>
-                    <th className="px-2 py-1.5 text-left font-medium">ใบจอง</th>
-                    <th className="px-2 py-1.5 text-left font-medium">ลูกค้า</th>
-                    <th className="px-2 py-1.5 text-left font-medium">สินค้า</th>
-                    <th className="px-2 py-1.5 text-right font-medium">ตัน</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.plan.map(r => (
-                    <tr key={`${r.memberId}-${r.listNo}`} className="border-b border-gray-100">
-                      <td className="px-2 py-1.5 text-center">
-                        <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-gray-100 text-[10px] font-semibold text-gray-700">
-                          {r.step}
-                        </span>
-                      </td>
-                      <td className="px-2 py-1.5">
-                        <span className={`mr-1 rounded border px-1 py-px text-[10px] ${prefixClass(r.soPrefix)}`}>
-                          {r.soPrefix || '?'}
-                        </span>
-                        <span className="font-mono text-[11px]">{r.docuNo || '—'}</span>
-                      </td>
-                      <td className="px-2 py-1.5 text-gray-600">{r.custName || '—'}</td>
-                      <td className="px-2 py-1.5">
-                        {r.goodName || r.goodCode || '—'}
-                        {!!r.isGiveaway && (
-                          <span className="ml-1 inline-flex items-center gap-0.5 rounded border border-pink-200 bg-pink-50 px-1 text-[10px] text-pink-700">
-                            <Gift size={9} /> ของแถม
-                          </span>
-                        )}
-                        {r.split && (
-                          <span className="ml-1 inline-flex items-center gap-0.5 rounded border border-indigo-200 bg-indigo-50 px-1 text-[10px] text-indigo-700">
-                            <Layers size={9} /> แม่ {ton(r.split.masterQty)} / ลูก {ton(r.split.childQty)}
-                          </span>
-                        )}
-                        {r.preSling && (
-                          <span className="ml-1 rounded border border-orange-200 bg-orange-50 px-1 text-[10px] text-orange-800">
-                            Pre-Sling
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-2 py-1.5 text-right tabular-nums">{r.isGiveaway ? `${r.qtyPiece} ชิ้น` : ton(r.qtyTon)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-
-              {data.plan.length === 0 && (
-                <p className="py-4 text-center text-sm text-gray-400">ยังไม่มีรายการสินค้าในเที่ยวนี้</p>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-    </div>
+    <VisualTruckLoader
+      tripId={tripId}
+      readOnly={!canEdit}
+      markLoaded={markLoaded}
+      onSaved={onSaved}
+      onCancel={onClose}
+    />
   );
 }
 

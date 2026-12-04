@@ -3476,26 +3476,136 @@ router.patch('/:id/load', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async (r
     // ใบที่คีย์จาก WINSpeed ยังไม่มีแถว Ext — ถ้าไม่สร้างก่อน UPDATE ข้างล่างจะโดน 0 แถว
     // แล้วสถานะค้างที่ PICKING โดยที่ผู้ใช้เห็นว่า "กดสำเร็จ"
     await ensureSalesOrderExt(so.Id);
-    const { sequences, overloadReason } = req.body; // [{ lineNum: 1, seq: 1 }, ...]
+    const body = req.body || {};
+    const { sequences, lines, truckTypeId, overloadReason, resumeFromHold } = body;
 
-    if (sequences && Array.isArray(sequences)) {
-      for (const item of sequences) {
-        await wfQuery(
-          `UPDATE wf.SalesOrderLineExt SET LoadSequence=@seq WHERE SOID=@id AND ListNo=@lineNum`,
-          { seq: { type: sql.Int, value: item.seq }, id: { type: sql.VarChar(50), value: so.Id }, lineNum: { type: sql.Int, value: item.lineNum } }
-        );
+    let tripId = so.TripId ? Number(so.TripId) : null;
+    if (!tripId) {
+      const extRow = await wfQuery(`SELECT TOP 1 TripId FROM wf.SalesOrderExt WHERE SOID=@id`,
+        { id: { type: sql.VarChar(50), value: String(so.Id) } }).catch(() => ({ recordset: [] }));
+      if (extRow.recordset?.[0]?.TripId) tripId = Number(extRow.recordset[0].TripId);
+    }
+
+    const issuedInfo = await require('../services/native-status').findIssuedDeliveryInfo(so.Id).catch(() => null);
+    const holdSoidList = [String(so.Id), ...(issuedInfo?.soid ? [String(issuedInfo.soid)] : [])];
+    const holdInputs = {
+      ...(tripId ? { tripId: { type: sql.Int, value: tripId } } : {}),
+    };
+    const holdSoidPlaceholders = holdSoidList.map((v, i) => {
+      holdInputs[`hs${i}`] = { type: sql.VarChar(50), value: v };
+      return `@hs${i}`;
+    }).join(',');
+    const pendingHoldRes = await wfQuery(`
+      SELECT TOP 1 Id FROM wf.EditRequest
+      WHERE Status = 'PENDING' AND HoldTruck = 1
+        AND (SOID IN (${holdSoidPlaceholders})${tripId ? ' OR TripId = @tripId' : ''})`, holdInputs).catch(() => ({ recordset: [] }));
+    if (pendingHoldRes.recordset?.[0]) {
+      return res.status(409).json({
+        code: 'SO_ON_HOLD',
+        message: 'ไม่สามารถยืนยันการโหลดสินค้าได้: บิลหรือทริปนี้ถูกสั่ง HOLD ชั่วคราวจากคำขอแก้ไข/ยกเลิก',
+      });
+    }
+
+    let tripRow = null;
+    if (tripId) {
+      tripRow = (await wfQuery(`SELECT TOP 1 TripId, LoadPlanStatus, LoadPlanRevision FROM wf.SalesTrip WHERE TripId=@tripId`,
+        { tripId: { type: sql.Int, value: tripId } }).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+      if (tripRow?.LoadPlanStatus === 'HOLD' && !resumeFromHold) {
+        return res.status(409).json({
+          code: 'HOLD_RESUME_CONFIRM_REQUIRED',
+          message: 'ทริปนี้อยู่ในสถานะพักการโหลด (HOLD) กรุณายืนยันดำเนินการต่อพร้อมตรวจสอบแผนการโหลดอีกครั้ง',
+        });
       }
+    }
+
+    let resolvedTruckType = null;
+    if (truckTypeId != null && String(truckTypeId).trim() !== '') {
+      const tid = String(truckTypeId).trim();
+      if (tid.length > 50) return res.status(400).json({ message: 'ชนิดรถไม่ถูกต้อง' });
+      const ttRes = await wfQuery(`SELECT TOP 1 Id, MaxWeightMain, MaxWeightTrailer FROM wf.TruckType WHERE Id=@id AND IsActive=1`,
+        { id: { type: sql.NVarChar(50), value: tid } });
+      resolvedTruckType = ttRes.recordset?.[0] || null;
+      if (!resolvedTruckType) {
+        return res.status(409).json({ message: 'ชนิดรถไม่มีอยู่หรือปิดใช้งานแล้ว กรุณาโหลดใหม่' });
+      }
+    }
+
+    const rawItems = Array.isArray(lines) && lines.length > 0
+      ? lines
+      : (Array.isArray(sequences) ? sequences : []);
+
+    for (const item of rawItems) {
+      const lineNum = Number(item.lineNum ?? item.listNo);
+      if (!Number.isInteger(lineNum) || lineNum <= 0) continue;
+      const seqVal = item.seq ?? item.loadSequence;
+      const seqNum = seqVal != null ? Number(seqVal) : null;
+      const mq = item.masterQty != null ? Number(item.masterQty) : null;
+      const cq = item.childQty != null ? Number(item.childQty) : null;
+      if ((mq != null && mq < 0) || (cq != null && cq < 0)) {
+        return res.status(400).json({ message: 'จำนวนตัวแม่/ตัวลูก ต้องไม่ติดลบ' });
+      }
+      await wfQuery(`
+        IF EXISTS (SELECT 1 FROM wf.SalesOrderLineExt WHERE SOID=@id AND ListNo=@lineNum)
+          UPDATE wf.SalesOrderLineExt
+          SET LoadSequence = COALESCE(@seq, LoadSequence),
+              MasterQty = COALESCE(@mq, MasterQty),
+              ChildQty = COALESCE(@cq, ChildQty)
+          WHERE SOID=@id AND ListNo=@lineNum
+        ELSE
+          INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, LoadSequence, MasterQty, ChildQty)
+          VALUES (@id, @lineNum, @seq, @mq, @cq)`,
+        {
+          id: { type: sql.VarChar(50), value: so.Id },
+          lineNum: { type: sql.Int, value: lineNum },
+          seq: { type: sql.Int, value: seqNum },
+          mq: { type: sql.Decimal(12, 3), value: mq },
+          cq: { type: sql.Decimal(12, 3), value: cq },
+        }
+      );
     }
 
     await wfQuery(
       `UPDATE wf.SalesOrderExt SET IsLoaded=1, UpdatedAt=GETUTCDATE() WHERE SOID=@id`,
       { id: { type: sql.VarChar(50), value: so.Id } }
     );
-    
-    const note = overloadReason ? `อนุญาตโหลดเกินขีดจำกัด: ${overloadReason}` : null;
+
+    if (tripId && (resolvedTruckType || (tripRow?.LoadPlanStatus === 'HOLD' && resumeFromHold))) {
+      const resolvedCap = resolvedTruckType
+        ? (Number(resolvedTruckType.MaxWeightMain || 0) + Number(resolvedTruckType.MaxWeightTrailer || 0))
+        : null;
+      await wfQuery(`
+        UPDATE wf.SalesTrip
+        SET LoadPlanStatus = CASE
+              WHEN LoadPlanStatus = 'HOLD' THEN 'WAREHOUSE_ACK'
+              WHEN LoadPlanStatus IN ('LOADING', 'COMPLETED') THEN LoadPlanStatus
+              ELSE 'WAREHOUSE_ACK'
+            END,
+            TruckTypeId = COALESCE(@truckTypeId, TruckTypeId),
+            TruckCapacityTon = COALESCE(@cap, TruckCapacityTon),
+            WarehouseAckAt = GETUTCDATE(),
+            WarehouseAckBy = @uid
+        WHERE TripId = @tripId`,
+        {
+          tripId: { type: sql.Int, value: tripId },
+          truckTypeId: { type: sql.NVarChar(50), value: resolvedTruckType ? resolvedTruckType.Id : null },
+          cap: { type: sql.Decimal(18, 2), value: resolvedCap },
+          uid: { type: sql.Int, value: req.user.sub },
+        }).catch(() => {});
+    }
+
+    if (resolvedTruckType && so.TruckPlate && !isPlaceholderPlate(so.TruckPlate)) {
+      const { upsertTruckPlateProfile } = require('../services/truck-plate-profile');
+      await upsertTruckPlateProfile({ truckPlate: so.TruckPlate, truckTypeId: resolvedTruckType.Id, userId: req.user?.sub }).catch(() => {});
+    }
+
+    const noteParts = [];
+    if (resumeFromHold) noteParts.push('แจ้งดำเนินการต่อหลัง HOLD');
+    if (overloadReason) noteParts.push(`อนุญาตโหลดเกินขีดจำกัด: ${overloadReason}`);
+    const note = noteParts.length ? noteParts.join(' · ') : null;
     await audit(null, so.Id, req.user.sub, 'LOADED', 'PICKING', 'LOADED', note, req.ip);
     broadcast('so_updated', { id: so.Id, action: 'loaded' });
-    res.json({ id: so.Id, status: 'LOADED' });
+    if (tripId) broadcast('trip_updated', { tripId, action: resumeFromHold ? 'hold_resumed' : 'loaded' });
+    res.json({ id: so.Id, status: 'LOADED', truckTypeId: resolvedTruckType?.Id || null });
   } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
 });
 
