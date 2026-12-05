@@ -3,6 +3,7 @@ import { Printer, X } from 'lucide-react';
 import {
   beYear,
   computePromoBreakdownSummary,
+  formatPromoUnitPriceLabel,
   formatReportNumber,
   formatThaiMoney,
   normalizePromoBreakdown,
@@ -70,7 +71,7 @@ function buildPrintableHtml(
 
   const bagSummaryRowsHtml = `
     <tr class="sum-row">
-      <td class="col-label indent-2">${escapeHtml(pb.bagUnitPriceLabel || 'หน่วย (11-11.5/ใบ)')}</td>
+      <td class="col-label indent-2">${escapeHtml(formatPromoUnitPriceLabel(pb.bagUnitPrice, 'ใบ'))}</td>
       ${regions.map(r => `<td class="col-num">${formatReportNumber(summary.byRegion[r]?.bagQty || 0, '-')}</td>`).join('')}
       <td class="col-num">${formatReportNumber(summary.grand.bagQty, '-')}</td>
     </tr>
@@ -143,7 +144,7 @@ function buildPrintableHtml(
   // --- Paginate Part 2 (1.2 Shirts, 1.3 Events, 2. Radio, 3. Other, Grand Total) ---
   const part2LeadRows = [
     `<tr class="sec-row"><td class="col-label indent-1" colspan="${regions.length + 2}">1.2 เสื้อยืดแขนยาว</td></tr>`,
-    `<tr><td class="col-label indent-2">${escapeHtml(pb.shirtUnitPriceLabel || 'หน่วย (37/ตัว)')}</td>${regions.map(r => `<td class="col-num">${formatReportNumber(summary.byRegion[r]?.shirtQty || 0, '-')}</td>`).join('')}<td class="col-num bold">${formatReportNumber(summary.grand.shirtQty, '-')}</td></tr>`,
+    `<tr><td class="col-label indent-2">${escapeHtml(formatPromoUnitPriceLabel(pb.shirtUnitPrice, 'ตัว'))}</td>${regions.map(r => `<td class="col-num">${formatReportNumber(summary.byRegion[r]?.shirtQty || 0, '-')}</td>`).join('')}<td class="col-num bold">${formatReportNumber(summary.grand.shirtQty, '-')}</td></tr>`,
     `<tr class="sum-row"><td class="col-label indent-2">มูลค่า (บาท)</td>${regions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.shirtAmount || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.shirtAmount)}</td></tr>`,
     `<tr class="sec-row sum-row"><td class="col-label indent-1">1.3 จัดงานขายฯ</td>${regions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.eventAmount || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.eventAmount)}</td></tr>`,
   ];

@@ -1,6 +1,7 @@
 'use strict';
 
 const { sql } = require('../db');
+const { resolveUnitPrice, formatUnitPriceLabel } = require('./promotion-budget-document');
 
 const TEMPLATE_TYPES = new Set(['BAG_SET', 'CUSTOMER_SET']);
 const bad = (message, status = 400, code = 'BUDGET_TEMPLATE_INVALID') =>
@@ -62,9 +63,16 @@ function validateTemplatePayload(input = {}) {
       };
     });
     const rawMeta = input.meta && typeof input.meta === 'object' && !Array.isArray(input.meta) ? input.meta : {};
+    let bagUnitPrice;
+    try {
+      bagUnitPrice = resolveUnitPrice(rawMeta.bagUnitPrice, rawMeta.bagUnitPriceLabel, 11, 'ราคาต่อหน่วยกระเป๋าในเทมเพลท');
+    } catch (e) {
+      throw bad(e.message);
+    }
     const meta = {
       bagSectionSubtitle: text(rawMeta.bagSectionSubtitle ?? 'ขนาด 12x3x17', 100),
-      bagUnitPriceLabel: text(rawMeta.bagUnitPriceLabel ?? 'หน่วย (11-11.5/ใบ)', 100),
+      bagUnitPrice,
+      bagUnitPriceLabel: formatUnitPriceLabel(bagUnitPrice, 'ใบ'),
     };
     return {
       templateType,
@@ -118,6 +126,20 @@ function mapTemplateRow(row) {
   } catch {
     parsed = { items: [], meta: undefined };
   }
+  let meta = parsed.meta;
+  if (row.TemplateType === 'BAG_SET' && meta) {
+    let bagUnitPrice = 11;
+    try {
+      bagUnitPrice = resolveUnitPrice(meta.bagUnitPrice, meta.bagUnitPriceLabel, 11, 'ราคาต่อหน่วยกระเป๋าในเทมเพลท');
+    } catch {
+      bagUnitPrice = 11;
+    }
+    meta = {
+      ...meta,
+      bagUnitPrice,
+      bagUnitPriceLabel: formatUnitPriceLabel(bagUnitPrice, 'ใบ'),
+    };
+  }
   return {
     templateId: Number(row.TemplateId),
     templateType: row.TemplateType,
@@ -126,7 +148,7 @@ function mapTemplateRow(row) {
     note: row.Note || '',
     sortOrder: Number(row.SortOrder || 0),
     items: parsed.items,
-    ...(parsed.meta ? { meta: parsed.meta } : {}),
+    ...(meta ? { meta } : {}),
     updatedAt: row.UpdatedAt || row.CreatedAt || null,
   };
 }

@@ -6,7 +6,15 @@ import {
   formatSupervisorForMemo,
 } from '../src/utils/annualBudgetMemo.ts';
 import { buildAnnualBudgetDocxBytes } from '../src/utils/annualBudgetDocx.ts';
-import { DEFAULT_PROMO_REGIONS, sortPromoAllocations } from '../src/utils/budgetPlan.ts';
+import {
+  computePromoBreakdownSummary,
+  DEFAULT_PROMO_REGIONS,
+  formatPromoUnitPriceLabel,
+  normalizePromoBreakdown,
+  parsePromoUnitPrice,
+  sortPromoAllocations,
+  syncPromoBreakdownAmounts,
+} from '../src/utils/budgetPlan.ts';
 
 function extractZipEntries(zipBytes: Uint8Array): Map<string, Uint8Array> {
   const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
@@ -161,4 +169,54 @@ test('buildAnnualBudgetDocxBytes produces valid OOXML ZIP with XML-escaped conte
   assert.match(docXml, /r:embed="rIdLogo"/);
   assert.match(relsXml, /Id="rIdLogo"/);
   assert.match(footerXml, /Ruamdhanuthai Bldg\. 933 Mahachai Road/);
+});
+
+test('promoBreakdown unit price helpers parse legacy labels, reject ranges, and auto-calculate bag/shirt values', () => {
+  assert.equal(parsePromoUnitPrice(undefined, 'หน่วย (11-11.5/ใบ)', 11), 11);
+  assert.equal(parsePromoUnitPrice(undefined, 'หน่วย (37/ตัว)', 37), 37);
+  assert.equal(parsePromoUnitPrice(11.5, 'หน่วย (11-11.5/ใบ)', 11), 11.5);
+  assert.equal(formatPromoUnitPriceLabel(11, 'ใบ'), 'ราคาต่อหน่วย (11 บาท/ใบ)');
+  assert.equal(formatPromoUnitPriceLabel(37, 'ตัว'), 'ราคาต่อหน่วย (37 บาท/ตัว)');
+
+  const regions = ['ภาคเหนือ', 'ภาคกลาง'];
+  const pb = normalizePromoBreakdown(
+    {
+      bagUnitPrice: 11,
+      bagAmountByRegion: { ภาคเหนือ: 123 }, // stale manual value must be overwritten
+      shirtUnitPrice: 37,
+      shirtQtyByRegion: { ภาคเหนือ: 4000, ภาคกลาง: 5000 },
+      shirtAmountByRegion: { ภาคเหนือ: 999 }, // stale manual value must be overwritten
+      bagItems: [
+        {
+          id: 'b1',
+          goodId: 1,
+          goodCode: 'BG1',
+          brand: 'ตรารถเกษตร',
+          label: '16-8-8',
+          isCustom: false,
+          qtyByRegion: { ภาคเหนือ: 9000, ภาคกลาง: 15000 },
+        },
+      ],
+    },
+    regions,
+  );
+
+  assert.equal(pb.bagUnitPriceLabel, 'ราคาต่อหน่วย (11 บาท/ใบ)');
+  assert.equal(pb.shirtUnitPriceLabel, 'ราคาต่อหน่วย (37 บาท/ตัว)');
+  assert.equal(pb.bagAmountByRegion['ภาคเหนือ'], 99000);
+  assert.equal(pb.bagAmountByRegion['ภาคกลาง'], 165000);
+  assert.equal(pb.shirtAmountByRegion['ภาคเหนือ'], 148000);
+  assert.equal(pb.shirtAmountByRegion['ภาคกลาง'], 185000);
+
+  const decimalUpdated = syncPromoBreakdownAmounts({ ...pb, bagUnitPrice: 11.5 }, regions);
+  assert.equal(decimalUpdated.bagAmountByRegion['ภาคเหนือ'], 103500);
+
+  const summary = computePromoBreakdownSummary(pb, [
+    { region: 'ภาคเหนือ', amount: 700000 },
+    { region: 'ภาคกลาง', amount: 350000 },
+  ]);
+  assert.equal(summary.byRegion['ภาคเหนือ'].bagAmount, 99000);
+  assert.equal(summary.byRegion['ภาคเหนือ'].shirtAmount, 148000);
+  assert.equal(summary.grand.bagAmount, 264000);
+  assert.equal(summary.grand.shirtAmount, 333000);
 });

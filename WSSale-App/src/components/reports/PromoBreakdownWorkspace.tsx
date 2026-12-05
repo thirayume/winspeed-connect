@@ -5,7 +5,6 @@ import {
   ArrowUp,
   ArrowUpDown,
   BookmarkPlus,
-  Calculator,
   Check,
   FileSpreadsheet,
   Gift,
@@ -29,11 +28,14 @@ import {
   compareBagFormulaLabels,
   computePromoBreakdownSummary,
   formatBagMasterLabel,
+  formatPromoUnitPriceLabel,
   formatReportNumber,
   formatThaiMoney,
   normalizePromoBreakdown,
+  parsePromoUnitPrice,
   reorderList,
   sortPromoAllocations,
+  syncPromoBreakdownAmounts,
   type PromoBagTemplateItem,
   type PromoBreakdownBagItem,
   type PromoBreakdownConfig,
@@ -185,17 +187,35 @@ export function PromoBreakdownWorkspace({
   const [templateModalMode, setTemplateModalMode] = useState<'BAG_SET' | 'CUSTOMER_SET' | null>(null);
   const [dragBagIdx, setDragBagIdx] = useState<number | null>(null);
 
-  // Quick Value Calculator inputs
-  const [calcOpen, setCalcOpen] = useState(false);
-  const [bagRate, setBagRate] = useState('11');
-  const [shirtRate, setShirtRate] = useState('37');
+  const isPlanClosed = Boolean(plan?.DeletedAt) || plan?.Status === 'CLOSED';
+  const editable = canEdit && !isPlanClosed;
 
   useEffect(() => {
-    setPb(normalizePromoBreakdown(plan?.document?.promoBreakdown, regions));
-    setDirty(false);
+    const rawPb = plan?.document?.promoBreakdown;
+    const normalized = normalizePromoBreakdown(rawPb, regions);
+    setPb(normalized);
+    let hasUnsyncedLegacy = false;
+    if (rawPb && typeof rawPb === 'object' && editable) {
+      if (rawPb.bagUnitPrice == null || rawPb.shirtUnitPrice == null) {
+        hasUnsyncedLegacy = true;
+      } else {
+        for (const r of regions) {
+          const prevBagAmt = Number(rawPb.bagAmountByRegion?.[r] || 0);
+          const prevShirtAmt = Number(rawPb.shirtAmountByRegion?.[r] || 0);
+          if (
+            Math.abs(prevBagAmt - (normalized.bagAmountByRegion[r] || 0)) >= 0.005 ||
+            Math.abs(prevShirtAmt - (normalized.shirtAmountByRegion[r] || 0)) >= 0.005
+          ) {
+            hasUnsyncedLegacy = true;
+            break;
+          }
+        }
+      }
+    }
+    setDirty(hasUnsyncedLegacy);
     setError('');
     setNotice('');
-  }, [plan?.PlanId, plan?.EditVersion, regions]);
+  }, [plan?.PlanId, plan?.EditVersion, regions, editable]);
 
   useEffect(() => {
     if (!regions.includes(eventRegion) && regions.length > 0) {
@@ -208,11 +228,8 @@ export function PromoBreakdownWorkspace({
     [pb, sortedAllocs],
   );
 
-  const isPlanClosed = Boolean(plan?.DeletedAt) || plan?.Status === 'CLOSED';
-  const editable = canEdit && !isPlanClosed;
-
   const updatePb = (updater: (prev: PromoBreakdownConfig) => PromoBreakdownConfig) => {
-    setPb(prev => updater(prev));
+    setPb(prev => syncPromoBreakdownAmounts(updater(prev), regions));
     setDirty(true);
     setError('');
     setNotice('');
@@ -472,7 +489,7 @@ export function PromoBreakdownWorkspace({
   const handleApplyBagTemplate = (
     items: PromoBagTemplateItem[],
     replaceMode: 'append' | 'replace',
-    meta?: { bagSectionSubtitle?: string; bagUnitPriceLabel?: string },
+    meta?: { bagSectionSubtitle?: string; bagUnitPrice?: number; bagUnitPriceLabel?: string },
   ) => {
     const zeroMap = Object.fromEntries(regions.map(r => [r, 0]));
     updatePb(prev => {
@@ -507,10 +524,14 @@ export function PromoBreakdownWorkspace({
         );
         nextItems = [...prev.bagItems, ...additions];
       }
+      const nextBagUnitPrice =
+        meta?.bagUnitPrice != null || meta?.bagUnitPriceLabel
+          ? parsePromoUnitPrice(meta?.bagUnitPrice, meta?.bagUnitPriceLabel, prev.bagUnitPrice)
+          : prev.bagUnitPrice;
       return {
         ...prev,
         ...(meta?.bagSectionSubtitle ? { bagSectionSubtitle: meta.bagSectionSubtitle } : {}),
-        ...(meta?.bagUnitPriceLabel ? { bagUnitPriceLabel: meta.bagUnitPriceLabel } : {}),
+        bagUnitPrice: nextBagUnitPrice,
         bagItems: nextItems,
       };
     });
@@ -542,30 +563,6 @@ export function PromoBreakdownWorkspace({
         salesEvents: [...prev.salesEvents, ...additions],
       }));
     }
-  };
-
-  const applyBagQuickCalc = () => {
-    const rate = Number(bagRate);
-    if (!Number.isFinite(rate) || rate < 0) return;
-    updatePb(prev => {
-      const nextMap = { ...prev.bagAmountByRegion };
-      for (const r of regions) {
-        nextMap[r] = Math.round((summary.byRegion[r]?.bagQty || 0) * rate * 100) / 100;
-      }
-      return { ...prev, bagAmountByRegion: nextMap };
-    });
-  };
-
-  const applyShirtQuickCalc = () => {
-    const rate = Number(shirtRate);
-    if (!Number.isFinite(rate) || rate < 0) return;
-    updatePb(prev => {
-      const nextMap = { ...prev.shirtAmountByRegion };
-      for (const r of regions) {
-        nextMap[r] = Math.round(Number(prev.shirtQtyByRegion[r] || 0) * rate * 100) / 100;
-      }
-      return { ...prev, shirtAmountByRegion: nextMap };
-    });
   };
 
   const handleSave = async () => {
@@ -692,14 +689,6 @@ export function PromoBreakdownWorkspace({
               >
                 <BookmarkPlus size={14} /> เทมเพลทลูกค้า 1.3
               </button>
-              <button
-                type="button"
-                onClick={() => setCalcOpen(v => !v)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold flex items-center gap-1 hover:bg-slate-100"
-                title="ช่วยคำนวณมูลค่า (บาท) อัตโนมัติจากราคาต่อหน่วย แล้วปรับแก้เองภายหลังได้"
-              >
-                <Calculator size={14} /> ช่วยคำนวณมูลค่า
-              </button>
             </>
           )}
         </div>
@@ -731,58 +720,12 @@ export function PromoBreakdownWorkspace({
         </div>
       </div>
 
-      {/* Optional Quick Value Calculator Bar */}
-      {editable && calcOpen && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 flex flex-wrap items-center gap-4 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-amber-900">1.1 มูลค่ากระเป๋า = รวมใบ ×</span>
-            <ThaiNumberInput
-              decimals="auto"
-              maxDecimals={2}
-              min={0}
-              value={bagRate}
-              onChange={setBagRate}
-              className="w-24 rounded border border-amber-300 bg-white px-2 py-1 text-right tabular-nums"
-            />
-            <span>บาท/ใบ</span>
-            <button
-              type="button"
-              onClick={applyBagQuickCalc}
-              className="px-2.5 py-1 rounded bg-amber-600 text-white font-semibold hover:bg-amber-700"
-            >
-              คำนวณมูลค่า 1.1
-            </button>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-amber-900">1.2 มูลค่าเสื้อ = จำนวนตัว ×</span>
-            <ThaiNumberInput
-              decimals={0}
-              min={0}
-              value={shirtRate}
-              onChange={setShirtRate}
-              className="w-24 rounded border border-amber-300 bg-white px-2 py-1 text-right tabular-nums"
-            />
-            <span>บาท/ตัว</span>
-            <button
-              type="button"
-              onClick={applyShirtQuickCalc}
-              className="px-2.5 py-1 rounded bg-amber-600 text-white font-semibold hover:bg-amber-700"
-            >
-              คำนวณมูลค่า 1.2
-            </button>
-          </div>
-          <span className="text-[11px] text-amber-800">
-            (ข้อความราคาในช่อง &ldquo;หน่วย (...)&rdquo; ใช้แสดงผลในรายงานเท่านั้น ไม่คำนวณอัตโนมัติ)
-          </span>
-        </div>
-      )}
-
       {/* Excel-like Matrix Table */}
       <div className="border border-slate-300 rounded-xl overflow-x-auto bg-white shadow-xs">
         <table className="w-full border-collapse text-xs">
           <thead>
             <tr className="bg-[#0C447C] text-white">
-              <th className="sticky left-0 z-20 bg-[#0C447C] border-r border-blue-800 px-3 py-2.5 text-left min-w-[240px]">
+              <th className="sticky left-0 z-20 bg-[#0C447C] border-r border-blue-800 px-3 py-2.5 text-left min-w-[260px]">
                 รายการ
               </th>
               {regions.map(r => (
@@ -1014,20 +957,33 @@ export function PromoBreakdownWorkspace({
               })
             )}
 
-            {/* 1.1 Total Qty + Free-text Unit Price Label */}
+            {/* 1.1 Total Qty + Single Unit Price (auto-calculates มูลค่ากระเป๋า) */}
             <tr className="bg-slate-100/80 font-bold border-t border-slate-300">
               <td className="sticky left-0 z-10 bg-slate-100 border-r px-3 py-1 pl-6">
                 {editable ? (
-                  <input
-                    type="text"
-                    value={pb.bagUnitPriceLabel}
-                    onChange={e => updatePb(prev => ({ ...prev, bagUnitPriceLabel: e.target.value }))}
-                    title="ข้อความแสดงราคาต่อหน่วย (ไม่มีผลต่อการคำนวณ)"
-                    placeholder="หน่วย (11-11.5/ใบ)"
-                    className="w-full rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-bold text-slate-800 focus:border-[#0C447C] focus:outline-none"
-                  />
+                  <div className="flex items-center gap-1.5 whitespace-nowrap">
+                    <span className="text-slate-700 font-semibold">ราคาต่อหน่วย</span>
+                    <ThaiNumberInput
+                      decimals="auto"
+                      maxDecimals={2}
+                      min={0}
+                      value={pb.bagUnitPrice}
+                      ariaLabel="ราคาต่อหน่วยกระเป๋า (บาท/ใบ)"
+                      title="กำหนดราคาต่อใบ (ราคาเดียว) เพื่อคำนวณมูลค่ากระเป๋าอัตโนมัติ"
+                      onChange={val => {
+                        const parsed = val === '' || val === '.' ? 0 : Number(val);
+                        if (!Number.isFinite(parsed) || parsed < 0) return;
+                        updatePb(prev => ({
+                          ...prev,
+                          bagUnitPrice: Math.round(parsed * 100) / 100,
+                        }));
+                      }}
+                      className="w-20 rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-bold text-slate-900 focus:border-[#0C447C] focus:outline-none"
+                    />
+                    <span className="text-slate-700 font-semibold">บาท/ใบ</span>
+                  </div>
                 ) : (
-                  <span>{pb.bagUnitPriceLabel}</span>
+                  <span>{formatPromoUnitPriceLabel(pb.bagUnitPrice, 'ใบ')}</span>
                 )}
               </td>
               {regions.map(r => (
@@ -1040,27 +996,28 @@ export function PromoBreakdownWorkspace({
               </td>
             </tr>
 
-            {/* 1.1 Value (Baht) */}
+            {/* 1.1 Value (Baht) - Auto-calculated */}
             <tr className="bg-blue-50/40 font-bold">
-              <td className="sticky left-0 z-10 bg-blue-50 border-r px-3 py-1.5 pl-8 text-[#0C447C]">
+              <td
+                className="sticky left-0 z-10 bg-blue-50 border-r px-3 py-1.5 pl-8 text-[#0C447C]"
+                title="คำนวณอัตโนมัติ = จำนวนใบ × ราคาต่อหน่วย"
+              >
                 มูลค่ากระเป๋า (บาท)
               </td>
-              {regions.map(r => (
-                <td key={r} className="border-r border-blue-100 p-0.5">
-                  <ExcelCellInput
-                    value={Number(pb.bagAmountByRegion[r] || 0)}
-                    disabled={!editable}
-                    ariaLabel={`มูลค่ากระเป๋า ${r}`}
-                    className="text-[#0C447C] font-bold"
-                    onChange={next =>
-                      updatePb(prev => ({
-                        ...prev,
-                        bagAmountByRegion: { ...prev.bagAmountByRegion, [r]: next },
-                      }))
-                    }
-                  />
-                </td>
-              ))}
+              {regions.map(r => {
+                const amt = summary.byRegion[r]?.bagAmount || 0;
+                return (
+                  <td
+                    key={r}
+                    title="คำนวณอัตโนมัติ = จำนวนใบ × ราคาต่อหน่วย"
+                    className={`border-r border-blue-100 px-2 py-1.5 text-right tabular-nums ${
+                      amt === 0 ? 'text-slate-400 font-normal' : 'text-[#0C447C] font-bold'
+                    }`}
+                  >
+                    {amt === 0 ? '-' : formatThaiMoney(amt)}
+                  </td>
+                );
+              })}
               <td className="sticky right-0 z-10 bg-blue-100/70 border-l px-3 py-1.5 text-right tabular-nums text-[#0C447C]">
                 {formatThaiMoney(summary.grand.bagAmount)}
               </td>
@@ -1075,16 +1032,29 @@ export function PromoBreakdownWorkspace({
             <tr className="hover:bg-blue-50/30">
               <td className="sticky left-0 z-10 bg-white border-r px-3 py-1 pl-6">
                 {editable ? (
-                  <input
-                    type="text"
-                    value={pb.shirtUnitPriceLabel}
-                    onChange={e => updatePb(prev => ({ ...prev, shirtUnitPriceLabel: e.target.value }))}
-                    title="ข้อความแสดงราคาต่อหน่วย (ไม่มีผลต่อการคำนวณ)"
-                    placeholder="หน่วย (37/ตัว)"
-                    className="w-full rounded border border-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700 focus:border-[#0C447C] focus:outline-none"
-                  />
+                  <div className="flex items-center gap-1.5 whitespace-nowrap">
+                    <span className="text-slate-700 font-medium">ราคาต่อหน่วย</span>
+                    <ThaiNumberInput
+                      decimals="auto"
+                      maxDecimals={2}
+                      min={0}
+                      value={pb.shirtUnitPrice}
+                      ariaLabel="ราคาต่อหน่วยเสื้อยืด (บาท/ตัว)"
+                      title="กำหนดราคาต่อตัว (ราคาเดียว) เพื่อคำนวณมูลค่าเสื้อยืดอัตโนมัติ"
+                      onChange={val => {
+                        const parsed = val === '' || val === '.' ? 0 : Number(val);
+                        if (!Number.isFinite(parsed) || parsed < 0) return;
+                        updatePb(prev => ({
+                          ...prev,
+                          shirtUnitPrice: Math.round(parsed * 100) / 100,
+                        }));
+                      }}
+                      className="w-20 rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-bold text-slate-900 focus:border-[#0C447C] focus:outline-none"
+                    />
+                    <span className="text-slate-700 font-medium">บาท/ตัว</span>
+                  </div>
                 ) : (
-                  <span>{pb.shirtUnitPriceLabel}</span>
+                  <span>{formatPromoUnitPriceLabel(pb.shirtUnitPrice, 'ตัว')}</span>
                 )}
               </td>
               {regions.map(r => (
@@ -1108,25 +1078,26 @@ export function PromoBreakdownWorkspace({
               </td>
             </tr>
             <tr className="bg-blue-50/40 font-bold">
-              <td className="sticky left-0 z-10 bg-blue-50 border-r px-3 py-1.5 pl-8 text-[#0C447C]">
+              <td
+                className="sticky left-0 z-10 bg-blue-50 border-r px-3 py-1.5 pl-8 text-[#0C447C]"
+                title="คำนวณอัตโนมัติ = จำนวนตัว × ราคาต่อหน่วย"
+              >
                 มูลค่าเสื้อยืด (บาท)
               </td>
-              {regions.map(r => (
-                <td key={r} className="border-r border-blue-100 p-0.5">
-                  <ExcelCellInput
-                    value={Number(pb.shirtAmountByRegion[r] || 0)}
-                    disabled={!editable}
-                    ariaLabel={`มูลค่าเสื้อ ${r}`}
-                    className="text-[#0C447C] font-bold"
-                    onChange={next =>
-                      updatePb(prev => ({
-                        ...prev,
-                        shirtAmountByRegion: { ...prev.shirtAmountByRegion, [r]: next },
-                      }))
-                    }
-                  />
-                </td>
-              ))}
+              {regions.map(r => {
+                const amt = summary.byRegion[r]?.shirtAmount || 0;
+                return (
+                  <td
+                    key={r}
+                    title="คำนวณอัตโนมัติ = จำนวนตัว × ราคาต่อหน่วย"
+                    className={`border-r border-blue-100 px-2 py-1.5 text-right tabular-nums ${
+                      amt === 0 ? 'text-slate-400 font-normal' : 'text-[#0C447C] font-bold'
+                    }`}
+                  >
+                    {amt === 0 ? '-' : formatThaiMoney(amt)}
+                  </td>
+                );
+              })}
               <td className="sticky right-0 z-10 bg-blue-100/70 border-l px-3 py-1.5 text-right tabular-nums text-[#0C447C]">
                 {formatThaiMoney(summary.grand.shirtAmount)}
               </td>
@@ -1732,7 +1703,11 @@ export function PromoBreakdownWorkspace({
           database={database}
           regions={regions}
           currentBagItems={pb.bagItems}
-          currentBagMeta={{ bagSectionSubtitle: pb.bagSectionSubtitle, bagUnitPriceLabel: pb.bagUnitPriceLabel }}
+          currentBagMeta={{
+            bagSectionSubtitle: pb.bagSectionSubtitle,
+            bagUnitPrice: pb.bagUnitPrice,
+            bagUnitPriceLabel: pb.bagUnitPriceLabel,
+          }}
           currentSalesEvents={pb.salesEvents}
           onApplyBagTemplate={handleApplyBagTemplate}
           onApplyCustomerTemplate={handleApplyCustomerTemplate}

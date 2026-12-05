@@ -18,6 +18,8 @@ import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import {
   compareBagFormulaLabels,
   formatBagMasterLabel,
+  formatPromoUnitPriceLabel,
+  parsePromoUnitPrice,
   reorderList,
   type BudgetPromoTemplate,
   type PromoBagTemplateItem,
@@ -33,12 +35,12 @@ interface PromoTemplateManagerModalProps {
   database?: string;
   regions: string[];
   currentBagItems: PromoBreakdownBagItem[];
-  currentBagMeta: { bagSectionSubtitle: string; bagUnitPriceLabel: string };
+  currentBagMeta: { bagSectionSubtitle: string; bagUnitPrice?: number; bagUnitPriceLabel: string };
   currentSalesEvents: PromoBreakdownEventItem[];
   onApplyBagTemplate: (
     items: PromoBagTemplateItem[],
     replaceMode: 'append' | 'replace',
-    meta?: { bagSectionSubtitle?: string; bagUnitPriceLabel?: string },
+    meta?: { bagSectionSubtitle?: string; bagUnitPrice?: number; bagUnitPriceLabel?: string },
   ) => void;
   onApplyCustomerTemplate: (
     items: PromoCustomerTemplateItem[],
@@ -89,7 +91,9 @@ export function PromoTemplateManagerModal({
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
   const [metaSubtitle, setMetaSubtitle] = useState(currentBagMeta.bagSectionSubtitle || 'ขนาด 12x3x17');
-  const [metaUnitLabel, setMetaUnitLabel] = useState(currentBagMeta.bagUnitPriceLabel || 'หน่วย (11-11.5/ใบ)');
+  const [metaUnitPrice, setMetaUnitPrice] = useState<string>(() =>
+    String(parsePromoUnitPrice(currentBagMeta.bagUnitPrice, currentBagMeta.bagUnitPriceLabel, 11)),
+  );
   const [bagDraftItems, setBagDraftItems] = useState<PromoBagTemplateItem[]>([]);
   const [custDraftItems, setCustDraftItems] = useState<PromoCustomerTemplateItem[]>([]);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -116,7 +120,7 @@ export function PromoTemplateManagerModal({
       setName('');
       setNote('');
       setMetaSubtitle(currentBagMeta.bagSectionSubtitle || 'ขนาด 12x3x17');
-      setMetaUnitLabel(currentBagMeta.bagUnitPriceLabel || 'หน่วย (11-11.5/ใบ)');
+      setMetaUnitPrice(String(parsePromoUnitPrice(currentBagMeta.bagUnitPrice, currentBagMeta.bagUnitPriceLabel, 11)));
       setBagDraftItems([]);
       setCustDraftItems([]);
       return;
@@ -126,7 +130,7 @@ export function PromoTemplateManagerModal({
     setNote(tpl.note || '');
     if (mode === 'BAG_SET') {
       setMetaSubtitle(tpl.meta?.bagSectionSubtitle || 'ขนาด 12x3x17');
-      setMetaUnitLabel(tpl.meta?.bagUnitPriceLabel || 'หน่วย (11-11.5/ใบ)');
+      setMetaUnitPrice(String(parsePromoUnitPrice(tpl.meta?.bagUnitPrice, tpl.meta?.bagUnitPriceLabel, 11)));
       setBagDraftItems(((tpl.items || []) as PromoBagTemplateItem[]).map(i => ({ ...i })));
     } else {
       setCustDraftItems(((tpl.items || []) as PromoCustomerTemplateItem[]).map(i => ({ ...i })));
@@ -197,7 +201,7 @@ export function PromoTemplateManagerModal({
       setName(`ชุดกระเป๋ามาตรฐาน (${currentBagItems.length} รายการ)`);
       setNote('');
       setMetaSubtitle(currentBagMeta.bagSectionSubtitle || 'ขนาด 12x3x17');
-      setMetaUnitLabel(currentBagMeta.bagUnitPriceLabel || 'หน่วย (11-11.5/ใบ)');
+      setMetaUnitPrice(String(parsePromoUnitPrice(currentBagMeta.bagUnitPrice, currentBagMeta.bagUnitPriceLabel, 11)));
       setBagDraftItems(
         currentBagItems.map(it => ({
           goodId: it.goodId,
@@ -234,12 +238,17 @@ export function PromoTemplateManagerModal({
     setSaving(true);
     setError('');
     setNotice('');
+    const parsedUnitPrice = parsePromoUnitPrice(metaUnitPrice, undefined, 11);
     const payload = mode === 'BAG_SET'
       ? {
           templateType: 'BAG_SET' as const,
           name: name.trim(),
           note: note.trim(),
-          meta: { bagSectionSubtitle: metaSubtitle.trim(), bagUnitPriceLabel: metaUnitLabel.trim() },
+          meta: {
+            bagSectionSubtitle: metaSubtitle.trim(),
+            bagUnitPrice: parsedUnitPrice,
+            bagUnitPriceLabel: formatPromoUnitPriceLabel(parsedUnitPrice, 'ใบ'),
+          },
           items: bagDraftItems,
         }
       : {
@@ -503,11 +512,14 @@ export function PromoTemplateManagerModal({
                       />
                     </div>
                     <div>
-                      <label className="block font-bold text-slate-700 mb-1">ข้อความหน่วย / ราคาต่อใบ (ไม่คำนวณ)</label>
-                      <input
-                        type="text"
-                        value={metaUnitLabel}
-                        onChange={e => setMetaUnitLabel(e.target.value)}
+                      <label className="block font-bold text-slate-700 mb-1">ราคาต่อหน่วยกระเป๋า (บาท/ใบ)</label>
+                      <ThaiNumberInput
+                        decimals="auto"
+                        maxDecimals={2}
+                        min={0}
+                        value={metaUnitPrice}
+                        onChange={setMetaUnitPrice}
+                        ariaLabel="ราคาต่อหน่วยกระเป๋า (บาท/ใบ)"
                         className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
                       />
                     </div>
@@ -842,9 +854,11 @@ export function PromoTemplateManagerModal({
                       type="button"
                       disabled={bagDraftItems.length === 0}
                       onClick={() => {
+                        const numPrice = parsePromoUnitPrice(metaUnitPrice, undefined, 11);
                         onApplyBagTemplate(bagDraftItems, 'append', {
                           bagSectionSubtitle: metaSubtitle,
-                          bagUnitPriceLabel: metaUnitLabel,
+                          bagUnitPrice: numPrice,
+                          bagUnitPriceLabel: formatPromoUnitPriceLabel(numPrice, 'ใบ'),
                         });
                         onClose();
                       }}
@@ -856,9 +870,11 @@ export function PromoTemplateManagerModal({
                       type="button"
                       disabled={bagDraftItems.length === 0}
                       onClick={() => {
+                        const numPrice = parsePromoUnitPrice(metaUnitPrice, undefined, 11);
                         onApplyBagTemplate(bagDraftItems, 'replace', {
                           bagSectionSubtitle: metaSubtitle,
-                          bagUnitPriceLabel: metaUnitLabel,
+                          bagUnitPrice: numPrice,
+                          bagUnitPriceLabel: formatPromoUnitPriceLabel(numPrice, 'ใบ'),
                         });
                         onClose();
                       }}

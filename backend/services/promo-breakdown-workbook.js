@@ -9,6 +9,7 @@ const {
   setNumberFormat,
   setLandscapePageSetup,
 } = require('./excel-formula-utils');
+const { resolveUnitPrice, formatUnitPriceLabel } = require('./promotion-budget-document');
 
 const PROMO_REGION_ORDER = [
   'ภาคเหนือ',
@@ -45,9 +46,11 @@ function workbook(plan) {
   const regions = sortedAllocs.map(a => String(a.Region));
   const pb = plan.document?.promoBreakdown || {
     bagSectionSubtitle: 'ขนาด 12x3x17',
-    bagUnitPriceLabel: 'หน่วย (11-11.5/ใบ)',
+    bagUnitPrice: 11,
+    bagUnitPriceLabel: formatUnitPriceLabel(11, 'ใบ'),
     bagAmountByRegion: {},
-    shirtUnitPriceLabel: 'หน่วย (37/ตัว)',
+    shirtUnitPrice: 37,
+    shirtUnitPriceLabel: formatUnitPriceLabel(37, 'ตัว'),
     shirtQtyByRegion: {},
     shirtAmountByRegion: {},
     bagItems: [],
@@ -57,12 +60,27 @@ function workbook(plan) {
     remark: '',
   };
 
+  let bagUnitPrice = 11;
+  try {
+    bagUnitPrice = resolveUnitPrice(pb.bagUnitPrice, pb.bagUnitPriceLabel, 11);
+  } catch {
+    bagUnitPrice = 11;
+  }
+  let shirtUnitPrice = 37;
+  try {
+    shirtUnitPrice = resolveUnitPrice(pb.shirtUnitPrice, pb.shirtUnitPriceLabel, 37);
+  } catch {
+    shirtUnitPrice = 37;
+  }
+
   const sumRegions = fn => regions.reduce((s, r) => s + fn(r), 0);
   const bagQtyTotal = r => (pb.bagItems || []).reduce((s, it) => s + Number(it.qtyByRegion?.[r] || 0), 0);
+  const bagAmt = r => n2(bagQtyTotal(r) * bagUnitPrice);
+  const shirtAmt = r => n2(Number(pb.shirtQtyByRegion?.[r] || 0) * shirtUnitPrice);
   const eventTotal = r => (pb.salesEvents || []).filter(e => e.region === r).reduce((s, e) => s + n2(e.amount), 0);
   const colTotal = r => n2(
-    n2(pb.bagAmountByRegion?.[r]) +
-    n2(pb.shirtAmountByRegion?.[r]) +
+    bagAmt(r) +
+    shirtAmt(r) +
     eventTotal(r) +
     n2(pb.radioByRegion?.[r]) +
     n2(pb.otherByRegion?.[r])
@@ -111,25 +129,25 @@ function workbook(plan) {
   }
 
   const bagQtySumRowIdx = pushRow([
-    `   ${pb.bagUnitPriceLabel || 'หน่วย (11-11.5/ใบ)'}`,
+    `   ${formatUnitPriceLabel(bagUnitPrice, 'ใบ')}`,
     ...regions.map(r => bagQtyTotal(r)),
     sumRegions(r => bagQtyTotal(r)),
   ]);
   const bagAmtRowIdx = pushRow([
     '   มูลค่า (บาท)',
-    ...regions.map(r => n2(pb.bagAmountByRegion?.[r])),
-    n2(sumRegions(r => n2(pb.bagAmountByRegion?.[r]))),
+    ...regions.map(r => bagAmt(r)),
+    n2(sumRegions(r => bagAmt(r))),
   ]);
   pushRow(['1.2 เสื้อยืดแขนยาว']);
   const shirtQtyRowIdx = pushRow([
-    `   ${pb.shirtUnitPriceLabel || 'หน่วย (37/ตัว)'}`,
+    `   ${formatUnitPriceLabel(shirtUnitPrice, 'ตัว')}`,
     ...regions.map(r => Number(pb.shirtQtyByRegion?.[r] || 0)),
     sumRegions(r => Number(pb.shirtQtyByRegion?.[r] || 0)),
   ]);
   const shirtAmtRowIdx = pushRow([
     '   มูลค่า (บาท)',
-    ...regions.map(r => n2(pb.shirtAmountByRegion?.[r])),
-    n2(sumRegions(r => n2(pb.shirtAmountByRegion?.[r]))),
+    ...regions.map(r => shirtAmt(r)),
+    n2(sumRegions(r => shirtAmt(r))),
   ]);
   const eventSumRowIdx = pushRow([
     '1.3 จัดงานขายฯ',
@@ -212,6 +230,22 @@ function workbook(plan) {
       ? `SUM(${colL}${bagItemRowIndices[0] + 1}:${colL}${bagItemRowIndices[bagItemRowIndices.length - 1] + 1})`
       : '0';
     setFormula(sheet, bagQtySumRowIdx, c, fmla, sheet[addr(bagQtySumRowIdx, c)]?.v ?? 0, '#,##0');
+    setFormula(
+      sheet,
+      bagAmtRowIdx,
+      c,
+      `ROUND(${colL}${bagQtySumRowIdx + 1}*${bagUnitPrice},2)`,
+      sheet[addr(bagAmtRowIdx, c)]?.v ?? 0,
+      '#,##0.00',
+    );
+    setFormula(
+      sheet,
+      shirtAmtRowIdx,
+      c,
+      `ROUND(${colL}${shirtQtyRowIdx + 1}*${shirtUnitPrice},2)`,
+      sheet[addr(shirtAmtRowIdx, c)]?.v ?? 0,
+      '#,##0.00',
+    );
   }
   setFormula(
     sheet,

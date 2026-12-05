@@ -374,7 +374,7 @@ test('annual budget submit rejects closed when signers are vacant or not superio
   );
 });
 
-test('promoBreakdown validation enforces regional caps while keeping unit price labels free-text, and savePromoBreakdown persists & exports Excel', async () => {
+test('promoBreakdown validation enforces single numeric unit prices, auto-calculates bag/shirt amounts, enforces regional caps, and exports Excel', async () => {
   const docSvc = require('../services/promotion-budget-document');
   const pbWorkbook = require('../services/promo-breakdown-workbook');
   const allocations = [
@@ -382,26 +382,58 @@ test('promoBreakdown validation enforces regional caps while keeping unit price 
     { Region: 'ภาคกลาง', Amount: 350000 },
   ];
 
-  // Valid breakdown: 0..N bags and 0..N customer sales events, free-text unit labels have no math restriction
+  // Valid breakdown: single unit prices auto-compute bagAmountByRegion and shirtAmountByRegion even if tampered
   const validPb = docSvc.validatePromoBreakdown({
     bagSectionSubtitle: 'ขนาด 12x3x17',
-    bagUnitPriceLabel: 'หน่วย (11-11.5/ใบ)',
-    bagAmountByRegion: { 'ภาคเหนือ': 99000, 'ภาคกลาง': 165000 },
-    shirtUnitPriceLabel: 'หน่วย (37/ตัว)',
+    bagUnitPrice: 11,
+    bagAmountByRegion: { 'ภาคเหนือ': 1, 'ภาคกลาง': 1 },
+    shirtUnitPrice: 37,
     shirtQtyByRegion: { 'ภาคเหนือ': 4000, 'ภาคกลาง': 5000 },
-    shirtAmountByRegion: { 'ภาคเหนือ': 148000, 'ภาคกลาง': 185000 },
+    shirtAmountByRegion: { 'ภาคเหนือ': 1, 'ภาคกลาง': 1 },
     bagItems: [
-      { id: 'b1', goodId: 31014, goodCode: 'BG00001', brand: 'ตรารถเกษตร', label: '13-3-21', isCustom: false, qtyByRegion: { 'ภาคเหนือ': 0, 'ภาคกลาง': 3000 } },
+      { id: 'b1', goodId: 31014, goodCode: 'BG00001', brand: 'ตรารถเกษตร', label: '13-3-21', isCustom: false, qtyByRegion: { 'ภาคเหนือ': 9000, 'ภาคกลาง': 15000 } },
     ],
     salesEvents: [
       { id: 'e1', region: 'ภาคเหนือ', custId: 1001, custCode: 'C001', custName: 'ร้านทดสอบ ก', amount: 427000, note: '' },
     ],
     radioByRegion: { 'ภาคเหนือ': 0, 'ภาคกลาง': 0 },
     otherByRegion: { 'ภาคเหนือ': 26000, 'ภาคกลาง': 0 },
-    remark: 'กระเป๋าที่ใช้คิดทั้งใบ ราคา 11.5 บาท',
+    remark: 'กระเป๋าที่ใช้คิดทั้งใบ ราคา 11 บาท',
   }, allocations);
   assert.equal(validPb.bagItems.length, 1);
   assert.equal(validPb.salesEvents.length, 1);
+  assert.equal(validPb.bagUnitPrice, 11);
+  assert.equal(validPb.bagUnitPriceLabel, 'ราคาต่อหน่วย (11 บาท/ใบ)');
+  assert.equal(validPb.bagAmountByRegion['ภาคเหนือ'], 99000);
+  assert.equal(validPb.bagAmountByRegion['ภาคกลาง'], 165000);
+  assert.equal(validPb.shirtUnitPrice, 37);
+  assert.equal(validPb.shirtUnitPriceLabel, 'ราคาต่อหน่วย (37 บาท/ตัว)');
+  assert.equal(validPb.shirtAmountByRegion['ภาคเหนือ'], 148000);
+  assert.equal(validPb.shirtAmountByRegion['ภาคกลาง'], 185000);
+
+  // Legacy payload without numeric unit prices migrates first number from label cleanly
+  const legacyPb = docSvc.validatePromoBreakdown({
+    bagUnitPriceLabel: 'หน่วย (11-11.5/ใบ)',
+    shirtUnitPriceLabel: 'หน่วย (37/ตัว)',
+    bagItems: [
+      { id: 'b1', goodId: null, goodCode: '', brand: '', label: '16-8-8', isCustom: true, qtyByRegion: { 'ภาคเหนือ': 9000 } },
+    ],
+    shirtQtyByRegion: { 'ภาคเหนือ': 4000 },
+  }, allocations);
+  assert.equal(legacyPb.bagUnitPrice, 11);
+  assert.equal(legacyPb.bagAmountByRegion['ภาคเหนือ'], 99000);
+  assert.equal(legacyPb.shirtUnitPrice, 37);
+  assert.equal(legacyPb.shirtAmountByRegion['ภาคเหนือ'], 148000);
+
+  // Reject range string or negative price when explicitly passed in numeric fields
+  assert.throws(
+    () => docSvc.validatePromoBreakdown({ bagUnitPrice: '11-11.5', bagItems: [], salesEvents: [] }, allocations),
+    e => e.status === 400,
+  );
+  assert.throws(
+    () => docSvc.validatePromoBreakdown({ shirtUnitPrice: -5, bagItems: [], salesEvents: [] }, allocations),
+    e => e.status === 400,
+  );
 
   // Empty 0 bags and 0 events also passes
   const emptyPb = docSvc.validatePromoBreakdown({
@@ -414,14 +446,19 @@ test('promoBreakdown validation enforces regional caps while keeping unit price 
     otherByRegion: {},
   }, allocations);
   assert.equal(emptyPb.bagItems.length, 0);
+  assert.equal(emptyPb.bagUnitPrice, 11);
+  assert.equal(emptyPb.shirtUnitPrice, 37);
 
-  // Over-cap on ภาคกลาง (165000 + 185000 + 1 > 350000) must reject with 400 BUDGET_INVALID
+  // Over-cap on ภาคกลาง (15,000*11 = 165,000 + 5,000*37 = 185,000 + 1 > 350,000) must reject with 400 BUDGET_INVALID
   assert.throws(
     () => docSvc.validatePromoBreakdown({
-      bagItems: [],
+      bagUnitPrice: 11,
+      shirtUnitPrice: 37,
+      bagItems: [
+        { id: 'b1', goodId: null, goodCode: '', brand: '', label: '30-0-0', isCustom: true, qtyByRegion: { 'ภาคกลาง': 15000 } },
+      ],
+      shirtQtyByRegion: { 'ภาคกลาง': 5000 },
       salesEvents: [],
-      bagAmountByRegion: { 'ภาคกลาง': 165000 },
-      shirtAmountByRegion: { 'ภาคกลาง': 185000 },
       otherByRegion: { 'ภาคกลาง': 1 },
     }, allocations),
     e => e.status === 400 && /ภาคกลาง/.test(e.message),
@@ -485,13 +522,26 @@ test('budget-promo-templates supports BAG_SET and CUSTOMER_SET CRUD, reordering,
   const bagValid = tplSvc.validateTemplatePayload({
     templateType: 'BAG_SET',
     name: 'ชุดกระเป๋ามาตรฐาน',
-    meta: { bagSectionSubtitle: 'ขนาด 12x3x17', bagUnitPriceLabel: 'หน่วย (11-11.5/ใบ)' },
+    meta: { bagSectionSubtitle: 'ขนาด 12x3x17', bagUnitPrice: 11.5 },
     items: [
       { goodId: 31014, goodCode: 'BG00001', brand: 'ตรารถเกษตร', label: '13-3-21', isCustom: false },
       { goodId: null, goodCode: '', brand: '', label: '13-3-23 เทพ', isCustom: true },
     ],
   });
   assert.equal(bagValid.items.length, 2);
+  assert.equal(bagValid.meta.bagUnitPrice, 11.5);
+  assert.equal(bagValid.meta.bagUnitPriceLabel, 'ราคาต่อหน่วย (11.5 บาท/ใบ)');
+
+  assert.throws(
+    () =>
+      tplSvc.validateTemplatePayload({
+        templateType: 'BAG_SET',
+        name: 'ชุดกระเป๋าช่วงราคา',
+        meta: { bagUnitPrice: '11-11.5' },
+        items: [],
+      }),
+    e => e.status === 400,
+  );
 
   const custValid = tplSvc.validateTemplatePayload({
     templateType: 'CUSTOMER_SET',

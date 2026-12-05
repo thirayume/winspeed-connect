@@ -34,11 +34,9 @@ test('promo-breakdown-workbook exports live SUM, SUMIF cross-sheet customer link
     document: {
       promoBreakdown: {
         bagSectionSubtitle: 'ขนาด 12x3x17',
-        bagUnitPriceLabel: 'หน่วย (11-11.5/ใบ)',
-        bagAmountByRegion: { ภาคเหนือ: 99000, ภาคกลาง: 165000 },
-        shirtUnitPriceLabel: 'หน่วย (37/ตัว)',
+        bagUnitPrice: 11,
+        shirtUnitPrice: 37,
         shirtQtyByRegion: { ภาคเหนือ: 4000, ภาคกลาง: 5000 },
-        shirtAmountByRegion: { ภาคเหนือ: 148000, ภาคกลาง: 185000 },
         bagItems: [
           { id: 'b1', label: '16-8-8', qtyByRegion: { ภาคเหนือ: 3000, ภาคกลาง: 0 } },
           { id: 'b2', label: '30-0-0', qtyByRegion: { ภาคเหนือ: 6000, ภาคกลาง: 15000 } },
@@ -61,7 +59,7 @@ test('promo-breakdown-workbook exports live SUM, SUMIF cross-sheet customer link
 
   const ws1 = wb.Sheets['งบส่งเสริม_2569'];
 
-  const bagQtyHit = findCellByText(ws1, 'หน่วย (11-11.5/ใบ)');
+  const bagQtyHit = findCellByText(ws1, 'ราคาต่อหน่วย (11 บาท/ใบ)');
   assert.ok(bagQtyHit);
   const bagNorthCell = ws1[XLSX.utils.encode_cell({ r: bagQtyHit.r, c: 1 })];
   assert.match(bagNorthCell.f, /^SUM\(B\d+:B\d+\)$/);
@@ -69,6 +67,16 @@ test('promo-breakdown-workbook exports live SUM, SUMIF cross-sheet customer link
   const bagTotalCell = ws1[XLSX.utils.encode_cell({ r: bagQtyHit.r, c: 3 })];
   assert.match(bagTotalCell.f, /^SUM\(B\d+:C\d+\)$/);
   assert.equal(bagTotalCell.v, 24000);
+
+  const bagAmtNorthCell = ws1[XLSX.utils.encode_cell({ r: bagQtyHit.r + 1, c: 1 })];
+  assert.equal(bagAmtNorthCell.f, `ROUND(B${bagQtyHit.r + 1}*11,2)`);
+  assert.equal(bagAmtNorthCell.v, 99000);
+
+  const shirtQtyHit = findCellByText(ws1, 'ราคาต่อหน่วย (37 บาท/ตัว)');
+  assert.ok(shirtQtyHit);
+  const shirtAmtNorthCell = ws1[XLSX.utils.encode_cell({ r: shirtQtyHit.r + 1, c: 1 })];
+  assert.equal(shirtAmtNorthCell.f, `ROUND(B${shirtQtyHit.r + 1}*37,2)`);
+  assert.equal(shirtAmtNorthCell.v, 148000);
 
   const evHit = findCellByText(ws1, '1.3 จัดงานขายฯ');
   assert.ok(evHit);

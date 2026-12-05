@@ -7,6 +7,33 @@ function money(v){const n=Number(v);if(v==null||v===''||!Number.isFinite(n)||n<0
 function optionalMoney(v){return v==null||v===''?null:money(v);}
 function optionalMonths(v){if(v==null||v==='')return null;const n=Number(v);if(!Number.isInteger(n)||n<1||n>12)throw invalid('จำนวนเดือนต้องอยู่ระหว่าง 1 ถึง 12 เดือน');return n;}
 function qty(v){if(v==null||v==='')return 0;const n=Number(v);if(!Number.isFinite(n)||n<0||n>999999999||Math.abs(n*10000-Math.round(n*10000))>0.0001)throw invalid('จำนวนต้องเป็นเลขไม่ติดลบ ไม่เกินสี่ทศนิยม');return Math.round(n*10000)/10000;}
+function unitPrice(v,label){
+ if(v==null||v===''||typeof v==='boolean')throw invalid(`${label}ต้องเป็นตัวเลขราคาเดียวไม่ติดลบ ไม่เกินสองทศนิยม`);
+ if(typeof v==='string'&&v.trim()==='')throw invalid(`${label}ต้องเป็นตัวเลขราคาเดียวไม่ติดลบ ไม่เกินสองทศนิยม`);
+ const n=typeof v==='number'?v:Number(String(v).replace(/,/g,'').trim());
+ if(!Number.isFinite(n)||n<0||n>999999999||Math.abs(n*100-Math.round(n*100))>0.0001){
+  throw invalid(`${label}ต้องเป็นตัวเลขราคาเดียวไม่ติดลบ ไม่เกินสองทศนิยม`);
+ }
+ return Math.round(n*100)/100;
+}
+function resolveUnitPrice(rawPrice,legacyLabel,fallback,label='ราคาต่อหน่วย'){
+ if(rawPrice!==undefined&&rawPrice!==null&&rawPrice!==''){
+  return unitPrice(rawPrice,label);
+ }
+ if(typeof legacyLabel==='string'&&legacyLabel.trim()){
+  const m=legacyLabel.replace(/,/g,'').match(/(\d+(?:\.\d{1,2})?)/);
+  if(m){
+   const n=Number(m[1]);
+   if(Number.isFinite(n)&&n>=0&&n<=999999999)return Math.round(n*100)/100;
+  }
+ }
+ return fallback;
+}
+function formatUnitPriceLabel(price,unit){
+ const safe=Number.isFinite(Number(price))&&Number(price)>=0?Math.round(Number(price)*100)/100:0;
+ const formatted=safe.toLocaleString('th-TH',{minimumFractionDigits:0,maximumFractionDigits:2});
+ return `ราคาต่อหน่วย (${formatted} บาท/${unit})`;
+}
 function optionalPositiveInt(v){if(v==null||v==='')return null;const n=Number(v);if(!Number.isSafeInteger(n)||n<=0)throw invalid('รหัสอ้างอิงไม่ถูกต้อง');return n;}
 function regionMap(raw,valFn){
  if(raw==null)return {};
@@ -48,17 +75,43 @@ function validatePromoBreakdown(rawPb,allocations=null){
   };
  });
  if(new Set(salesEvents.map(i=>i.id)).size!==salesEvents.length)throw invalid('รหัสรายการลูกค้าจัดงานขายซ้ำ');
+ const bagUnitPrice=resolveUnitPrice(rawPb.bagUnitPrice,rawPb.bagUnitPriceLabel,11,'ราคาต่อหน่วยกระเป๋า');
+ const shirtUnitPrice=resolveUnitPrice(rawPb.shirtUnitPrice,rawPb.shirtUnitPriceLabel,37,'ราคาต่อหน่วยเสื้อยืด');
+ const shirtQtyByRegion=regionMap(rawPb.shirtQtyByRegion,qty);
+ const radioByRegion=regionMap(rawPb.radioByRegion,v=>money(v==null||v===''?0:v));
+ const otherByRegion=regionMap(rawPb.otherByRegion,v=>money(v==null||v===''?0:v));
+ const rawBagAmountKeys=rawPb.bagAmountByRegion&&typeof rawPb.bagAmountByRegion==='object'&&!Array.isArray(rawPb.bagAmountByRegion)?Object.keys(rawPb.bagAmountByRegion):[];
+ const rawShirtAmountKeys=rawPb.shirtAmountByRegion&&typeof rawPb.shirtAmountByRegion==='object'&&!Array.isArray(rawPb.shirtAmountByRegion)?Object.keys(rawPb.shirtAmountByRegion):[];
+ const regionKeys=new Set([
+  ...(Array.isArray(allocations)?allocations.map(a=>text(a.Region??a.region,100,true)):[]),
+  ...bagItems.flatMap(i=>Object.keys(i.qtyByRegion||{})),
+  ...Object.keys(shirtQtyByRegion),
+  ...Object.keys(radioByRegion),
+  ...Object.keys(otherByRegion),
+  ...salesEvents.map(e=>e.region),
+  ...rawBagAmountKeys,
+  ...rawShirtAmountKeys,
+ ]);
+ const bagAmountByRegion={};
+ const shirtAmountByRegion={};
+ for(const r of regionKeys){
+  const bagQty=bagItems.reduce((s,it)=>s+Number(it.qtyByRegion[r]||0),0);
+  bagAmountByRegion[r]=Math.round(bagQty*bagUnitPrice*100)/100;
+  shirtAmountByRegion[r]=Math.round(Number(shirtQtyByRegion[r]||0)*shirtUnitPrice*100)/100;
+ }
  const pb={
   bagSectionSubtitle:text(rawPb.bagSectionSubtitle??'ขนาด 12x3x17',100),
-  bagUnitPriceLabel:text(rawPb.bagUnitPriceLabel??'หน่วย (11-11.5/ใบ)',100),
-  bagAmountByRegion:regionMap(rawPb.bagAmountByRegion,v=>money(v==null||v===''?0:v)),
-  shirtUnitPriceLabel:text(rawPb.shirtUnitPriceLabel??'หน่วย (37/ตัว)',100),
-  shirtQtyByRegion:regionMap(rawPb.shirtQtyByRegion,qty),
-  shirtAmountByRegion:regionMap(rawPb.shirtAmountByRegion,v=>money(v==null||v===''?0:v)),
+  bagUnitPrice,
+  bagUnitPriceLabel:formatUnitPriceLabel(bagUnitPrice,'ใบ'),
+  bagAmountByRegion,
+  shirtUnitPrice,
+  shirtUnitPriceLabel:formatUnitPriceLabel(shirtUnitPrice,'ตัว'),
+  shirtQtyByRegion,
+  shirtAmountByRegion,
   bagItems,
   salesEvents,
-  radioByRegion:regionMap(rawPb.radioByRegion,v=>money(v==null||v===''?0:v)),
-  otherByRegion:regionMap(rawPb.otherByRegion,v=>money(v==null||v===''?0:v)),
+  radioByRegion,
+  otherByRegion,
   remark:text(rawPb.remark??'',1000),
  };
  if(Array.isArray(allocations)&&allocations.length>0){
@@ -151,4 +204,4 @@ function assertReady(plan){
  for(const a of allocations)if(d.projects.filter(p=>p.region===a.Region).reduce((s,p)=>s+Math.round(p.budgetAmount*100),0)>Math.round(Number(a.Amount)*100))throw invalid('วงเงินโครงการเกินวงเงินรายภาค: '+a.Region);
  for(const p of d.projects){const estimates=lines.filter(l=>l.ProjectKey===p.key);if(!estimates.length)throw invalid('ทุกโครงการต้องมีรายการประมาณการก่อนยื่นตรวจสอบ');if(estimates.some(l=>p.region!=='ALL'&&l.Region!==p.region))throw invalid('ภาคของประมาณการต้องตรงกับโครงการ');if(estimates.reduce((s,l)=>s+Math.round(Number(l.Amount)*100),0)>Math.round(p.budgetAmount*100))throw invalid('ประมาณการเกินวงเงินโครงการ: '+p.title);}
 }
-module.exports={parse,validate,assertReady,validatePromoBreakdown};
+module.exports={parse,validate,assertReady,validatePromoBreakdown,resolveUnitPrice,formatUnitPriceLabel};

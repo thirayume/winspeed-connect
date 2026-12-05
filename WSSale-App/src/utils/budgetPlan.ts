@@ -160,8 +160,10 @@ export type PromoBreakdownEventItem = {
 
 export type PromoBreakdownConfig = {
   bagSectionSubtitle: string;
+  bagUnitPrice: number;
   bagUnitPriceLabel: string;
   bagAmountByRegion: Record<string, number>;
+  shirtUnitPrice: number;
   shirtUnitPriceLabel: string;
   shirtQtyByRegion: Record<string, number>;
   shirtAmountByRegion: Record<string, number>;
@@ -542,13 +544,88 @@ export function formatBagMasterLabel(item: { GoodName?: string; ItemName?: strin
   return label || raw;
 }
 
+export function parsePromoUnitPrice(
+  rawPrice: unknown,
+  legacyLabel: unknown,
+  fallback: number,
+): number {
+  if (rawPrice !== undefined && rawPrice !== null && rawPrice !== '') {
+    const n = typeof rawPrice === 'number' ? rawPrice : Number(String(rawPrice).replace(/,/g, '').trim());
+    if (Number.isFinite(n) && n >= 0) {
+      return Math.round(n * 100) / 100;
+    }
+  }
+  if (typeof legacyLabel === 'string' && legacyLabel.trim()) {
+    const m = legacyLabel.replace(/,/g, '').match(/(\d+(?:\.\d{1,2})?)/);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n >= 0) {
+        return Math.round(n * 100) / 100;
+      }
+    }
+  }
+  return fallback;
+}
+
+export function formatPromoUnitPrice(price: number): string {
+  const safe = Number.isFinite(price) && price >= 0 ? Math.round(price * 100) / 100 : 0;
+  return safe.toLocaleString('th-TH', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+}
+
+export function formatPromoUnitPriceLabel(price: number, unit: 'ใบ' | 'ตัว'): string {
+  return `ราคาต่อหน่วย (${formatPromoUnitPrice(price)} บาท/${unit})`;
+}
+
+export function syncPromoBreakdownAmounts(
+  pb: PromoBreakdownConfig,
+  regions: string[],
+): PromoBreakdownConfig {
+  const bagUnitPrice =
+    Number.isFinite(Number(pb.bagUnitPrice)) && Number(pb.bagUnitPrice) >= 0
+      ? Math.round(Number(pb.bagUnitPrice) * 100) / 100
+      : 0;
+  const shirtUnitPrice =
+    Number.isFinite(Number(pb.shirtUnitPrice)) && Number(pb.shirtUnitPrice) >= 0
+      ? Math.round(Number(pb.shirtUnitPrice) * 100) / 100
+      : 0;
+
+  const regionKeys = new Set<string>(regions);
+  for (const it of pb.bagItems || []) {
+    for (const r of Object.keys(it.qtyByRegion || {})) regionKeys.add(r);
+  }
+  for (const r of Object.keys(pb.shirtQtyByRegion || {})) regionKeys.add(r);
+  for (const r of Object.keys(pb.bagAmountByRegion || {})) regionKeys.add(r);
+  for (const r of Object.keys(pb.shirtAmountByRegion || {})) regionKeys.add(r);
+
+  const bagAmountByRegion: Record<string, number> = {};
+  const shirtAmountByRegion: Record<string, number> = {};
+  for (const r of regionKeys) {
+    const bagQty = (pb.bagItems || []).reduce((s, it) => s + Number(it.qtyByRegion?.[r] || 0), 0);
+    const shirtQty = Number(pb.shirtQtyByRegion?.[r] || 0);
+    bagAmountByRegion[r] = Math.round(bagQty * bagUnitPrice * 100) / 100;
+    shirtAmountByRegion[r] = Math.round(shirtQty * shirtUnitPrice * 100) / 100;
+  }
+
+  return {
+    ...pb,
+    bagUnitPrice,
+    bagUnitPriceLabel: formatPromoUnitPriceLabel(bagUnitPrice, 'ใบ'),
+    bagAmountByRegion,
+    shirtUnitPrice,
+    shirtUnitPriceLabel: formatPromoUnitPriceLabel(shirtUnitPrice, 'ตัว'),
+    shirtAmountByRegion,
+  };
+}
+
 export function createDefaultPromoBreakdown(regions: string[]): PromoBreakdownConfig {
   const zeroMap = () => Object.fromEntries(regions.map(r => [r, 0]));
   return {
     bagSectionSubtitle: 'ขนาด 12x3x17',
-    bagUnitPriceLabel: 'หน่วย (11-11.5/ใบ)',
+    bagUnitPrice: 11,
+    bagUnitPriceLabel: formatPromoUnitPriceLabel(11, 'ใบ'),
     bagAmountByRegion: zeroMap(),
-    shirtUnitPriceLabel: 'หน่วย (37/ตัว)',
+    shirtUnitPrice: 37,
+    shirtUnitPriceLabel: formatPromoUnitPriceLabel(37, 'ตัว'),
     shirtQtyByRegion: zeroMap(),
     shirtAmountByRegion: zeroMap(),
     bagItems: [],
@@ -573,39 +650,46 @@ export function normalizePromoBreakdown(
     }
     return out;
   };
-  return {
-    bagSectionSubtitle: String(raw.bagSectionSubtitle ?? base.bagSectionSubtitle),
-    bagUnitPriceLabel: String(raw.bagUnitPriceLabel ?? base.bagUnitPriceLabel),
-    bagAmountByRegion: fillMap(raw.bagAmountByRegion),
-    shirtUnitPriceLabel: String(raw.shirtUnitPriceLabel ?? base.shirtUnitPriceLabel),
-    shirtQtyByRegion: fillMap(raw.shirtQtyByRegion),
-    shirtAmountByRegion: fillMap(raw.shirtAmountByRegion),
-    bagItems: Array.isArray(raw.bagItems)
-      ? raw.bagItems.map(it => ({
-          id: String(it.id),
-          goodId: it.goodId == null ? null : Number(it.goodId),
-          goodCode: String(it.goodCode || ''),
-          brand: String(it.brand || ''),
-          label: String(it.label || ''),
-          isCustom: Boolean(it.isCustom),
-          qtyByRegion: fillMap(it.qtyByRegion),
-        }))
-      : [],
-    salesEvents: Array.isArray(raw.salesEvents)
-      ? raw.salesEvents.map(ev => ({
-          id: String(ev.id),
-          region: String(ev.region || ''),
-          custId: ev.custId == null ? null : Number(ev.custId),
-          custCode: String(ev.custCode || ''),
-          custName: String(ev.custName || ''),
-          amount: Number.isFinite(Number(ev.amount)) ? Math.max(0, Number(ev.amount)) : 0,
-          note: String(ev.note || ''),
-        }))
-      : [],
-    radioByRegion: fillMap(raw.radioByRegion),
-    otherByRegion: fillMap(raw.otherByRegion),
-    remark: String(raw.remark ?? ''),
-  };
+  const bagUnitPrice = parsePromoUnitPrice(raw.bagUnitPrice, raw.bagUnitPriceLabel, 11);
+  const shirtUnitPrice = parsePromoUnitPrice(raw.shirtUnitPrice, raw.shirtUnitPriceLabel, 37);
+  return syncPromoBreakdownAmounts(
+    {
+      bagSectionSubtitle: String(raw.bagSectionSubtitle ?? base.bagSectionSubtitle),
+      bagUnitPrice,
+      bagUnitPriceLabel: formatPromoUnitPriceLabel(bagUnitPrice, 'ใบ'),
+      bagAmountByRegion: fillMap(raw.bagAmountByRegion),
+      shirtUnitPrice,
+      shirtUnitPriceLabel: formatPromoUnitPriceLabel(shirtUnitPrice, 'ตัว'),
+      shirtQtyByRegion: fillMap(raw.shirtQtyByRegion),
+      shirtAmountByRegion: fillMap(raw.shirtAmountByRegion),
+      bagItems: Array.isArray(raw.bagItems)
+        ? raw.bagItems.map(it => ({
+            id: String(it.id),
+            goodId: it.goodId == null ? null : Number(it.goodId),
+            goodCode: String(it.goodCode || ''),
+            brand: String(it.brand || ''),
+            label: String(it.label || ''),
+            isCustom: Boolean(it.isCustom),
+            qtyByRegion: fillMap(it.qtyByRegion),
+          }))
+        : [],
+      salesEvents: Array.isArray(raw.salesEvents)
+        ? raw.salesEvents.map(ev => ({
+            id: String(ev.id),
+            region: String(ev.region || ''),
+            custId: ev.custId == null ? null : Number(ev.custId),
+            custCode: String(ev.custCode || ''),
+            custName: String(ev.custName || ''),
+            amount: Number.isFinite(Number(ev.amount)) ? Math.max(0, Number(ev.amount)) : 0,
+            note: String(ev.note || ''),
+          }))
+        : [],
+      radioByRegion: fillMap(raw.radioByRegion),
+      otherByRegion: fillMap(raw.otherByRegion),
+      remark: String(raw.remark ?? ''),
+    },
+    regions,
+  );
 }
 
 export type PromoRegionTotals = {
@@ -652,9 +736,9 @@ export function computePromoBreakdownSummary(
     const r = alloc.region;
     const cap = Number(alloc.amount || 0);
     const bagQty = pb.bagItems.reduce((s, it) => s + Number(it.qtyByRegion[r] || 0), 0);
-    const bagAmount = Number(pb.bagAmountByRegion[r] || 0);
+    const bagAmount = Math.round(bagQty * Number(pb.bagUnitPrice ?? 0) * 100) / 100;
     const shirtQty = Number(pb.shirtQtyByRegion[r] || 0);
-    const shirtAmount = Number(pb.shirtAmountByRegion[r] || 0);
+    const shirtAmount = Math.round(shirtQty * Number(pb.shirtUnitPrice ?? 0) * 100) / 100;
     const eventAmount = pb.salesEvents
       .filter(ev => ev.region === r)
       .reduce((s, ev) => s + Number(ev.amount || 0), 0);
@@ -729,6 +813,7 @@ export type BudgetPromoTemplate = {
   sortOrder?: number;
   meta?: {
     bagSectionSubtitle?: string;
+    bagUnitPrice?: number;
     bagUnitPriceLabel?: string;
   };
   items: PromoBagTemplateItem[] | PromoCustomerTemplateItem[];
