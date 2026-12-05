@@ -890,10 +890,31 @@ REPORTS['product-profit-analysis'] = {
   columns: productProfitReport.columns,
   run: (params, options) => productProfitReport.run(params, options),
 };
+REPORTS['remain-delivery-as-of'] = {
+  title: 'รายงานค้างขนตามใบส่งสินค้า (ลูกหนี้ค้างส่งคงเหลือ ณ วันที่)',
+  category: 'sales',
+  organizationScope: true,
+  columns: [
+    { key: 'DocuNo', label: 'เลขที่ D/O', type: 'identifier' },
+    { key: 'DocuDate', label: 'วันที่', type: 'date' },
+    { key: 'CustName', label: 'ชื่อลูกค้า', type: 'text' },
+    { key: 'GoodName', label: 'ชื่อสินค้า', type: 'text' },
+    { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
+    { key: 'OrderQty', label: 'จำนวน (ตัน)', type: 'quantity', precision: 3, unit: 'ตัน', aggregation: 'sum' },
+    { key: 'PricePerTon', label: 'ราคา/ตัน', type: 'money', precision: 2, unit: 'บาท' },
+    { key: 'OrderAmount', label: 'จำนวนเงิน (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
+    { key: 'ShippedQty', label: 'ขนแล้ว (ตัน)', type: 'quantity', precision: 3, unit: 'ตัน', aggregation: 'sum' },
+    { key: 'ReturnedQty', label: 'ลดหนี้/เคลียร์ (ตัน)', type: 'quantity', precision: 3, unit: 'ตัน', aggregation: 'sum' },
+    { key: 'RemainQty', label: 'ค้างขน (ตัน)', type: 'quantity', precision: 3, unit: 'ตัน', aggregation: 'sum' },
+    { key: 'RemainAmount', label: 'ยอดค้างขน (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
+  ],
+  run: (params, options) => runRemainDeliveryAsOfReport(params, options),
+};
 
 const REPORT_ROLES = {
   'unbilled-103-by-trip': null,
   'product-profit-analysis': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
+  'remain-delivery-as-of': null,
   'daily-invoice': ['ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
   'net-sales-detail': ['ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
   'budget-annual-estimate': ['ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
@@ -980,6 +1001,7 @@ const DEFAULT_REPORT_ORDER = [
   'net-sales-detail',
   'unbilled-103-by-trip',
   'product-profit-analysis',
+  'remain-delivery-as-of',
   // Sales, orders, rebates & promotions
   'so-backlog',
   'sales-order-detail',
@@ -1378,7 +1400,7 @@ router.get('/:type/export', async (req, res) => {
     if (config.visibility[req.params.type] === false && !isUserAdmin(req.user)) {
       return res.status(403).json({ message: 'รายงานนี้ถูกปิดการแสดงผลโดยผู้ดูแลระบบ' });
     }
-    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-target-comparison','unbilled-103-by-trip','product-profit-analysis'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes});
+    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-target-comparison','unbilled-103-by-trip','product-profit-analysis','remain-delivery-as-of'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes});
     if (!data) return res.status(404).json({ message: 'ไม่พบรายงาน' });
     data.isoStamp = config.isoStamps?.[req.params.type] || null;
 
@@ -1749,6 +1771,177 @@ async function runUnbilled103ByTripReport(params = {}, options = {}) {
       ...(salespersonName ? { salespersonName } : {}),
       isTruncated: rows.length >= limit,
       notes: ['แสดงเฉพาะใบสั่งจองที่ยังไม่ถูกยกเลิกและยังไม่ออกใบสั่งขาย (จัดกลุ่มตาม Sale Trip หรือทะเบียนรถและเลขที่ใบสั่งจอง)'],
+    },
+  };
+}
+
+async function runRemainDeliveryAsOfReport(params = {}, options = {}) {
+  const queryFn = options.queryFn || wfQuery;
+  const scope = require('../services/report-organization-scope').predicate(
+    options.scopes,
+    { userCol: 'ext.SalesUserId', empCol: 'hd.EmpID' },
+    'remainDeliveryOrg',
+  );
+
+  const rawAsOf = String(params?.asOfDate || params?.to || '').trim();
+  const parsedAsOf = /^\d{4}-\d{2}-\d{2}$/.test(rawAsOf) && !Number.isNaN(Date.parse(rawAsOf))
+    ? rawAsOf
+    : bangkokDateIso();
+
+  const limit = Math.min(Math.max(parseInt(params.limit, 10) || 10000, 1), 10000);
+  const custFilter = String(params?.custCode || params?.cust || '').trim();
+  const goodFilter = String(params?.goodCode || params?.good || '').trim();
+  const salesFilter = String(params?.sales || params?.empCode || params?.salesperson || '').trim();
+  const docNoFilter = String(params?.docNo || '').trim();
+
+  const sqlText = `
+    WITH CpAgg AS (
+      SELECT
+        cp.DocuID AS SOID,
+        RTRIM(cp.SONo) AS DocuNo,
+        hd.DocuDate,
+        hd.CustID,
+        hd.EmpID,
+        MAX(ext.SalesUserId) AS SalesUserId,
+        cp.GoodID,
+        CAST(cp.GoodPrice AS DECIMAL(18,2)) AS PricePerTon,
+        SUM(CAST(cp.GoodQty AS DECIMAL(18,3))) AS OrderQty
+      FROM dbo.WFCoupon cp WITH (NOLOCK)
+      JOIN dbo.SOHD hd WITH (NOLOCK) ON hd.SOID = cp.DocuID
+      LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), hd.SOID)
+      WHERE ISNULL(hd.DocuStatus, 'N') <> 'C'
+        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+        AND (${scope.sql})
+      GROUP BY cp.DocuID, RTRIM(cp.SONo), hd.DocuDate, hd.CustID, hd.EmpID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
+    ),
+    RedAgg AS (
+      SELECT
+        cp.DocuID AS SOID,
+        cp.GoodID,
+        CAST(cp.GoodPrice AS DECIMAL(18,2)) AS PricePerTon,
+        SUM(CAST(dt.GoodQty AS DECIMAL(18,3))) AS ShippedQty
+      FROM dbo.WFRedemtionDT dt WITH (NOLOCK)
+      JOIN dbo.WFRedemtionHD hd WITH (NOLOCK) ON hd.RedemtionID = dt.RedemtionID
+      JOIN dbo.WFCoupon cp WITH (NOLOCK) ON cp.CouponID = dt.CouponID
+      WHERE ISNULL(hd.DocuStatus, 'N') <> 'C'
+        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+      GROUP BY cp.DocuID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
+    ),
+    CrAgg AS (
+      SELECT
+        cp.DocuID AS SOID,
+        cp.GoodID,
+        CAST(cp.GoodPrice AS DECIMAL(18,2)) AS PricePerTon,
+        SUM(CAST(cr.GoodQty AS DECIMAL(18,3))) AS ReturnedQty
+      FROM dbo.WFCrCoupon cr WITH (NOLOCK)
+      JOIN dbo.SOInvHD inv WITH (NOLOCK) ON inv.SOInvID = cr.DocuID
+      JOIN dbo.WFCoupon cp WITH (NOLOCK) ON cp.CouponID = cr.CouponID
+      WHERE inv.Docutype = 109
+        AND ISNULL(inv.DocuStatus, 'N') <> 'C'
+        AND inv.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+      GROUP BY cp.DocuID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
+    ),
+    ClAgg AS (
+      SELECT
+        cp.DocuID AS SOID,
+        cp.GoodID,
+        CAST(cp.GoodPrice AS DECIMAL(18,2)) AS PricePerTon,
+        SUM(CAST(dt.ClearQty AS DECIMAL(18,3))) AS ClearedQty
+      FROM dbo.WFClearCouponDT dt WITH (NOLOCK)
+      JOIN dbo.WFClearCouponHD hd WITH (NOLOCK) ON hd.DocuID = dt.DocuID
+      JOIN dbo.WFCoupon cp WITH (NOLOCK) ON cp.CouponID = dt.CouponID
+      WHERE ISNULL(hd.DocuStatus, 'N') <> 'C'
+        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+      GROUP BY cp.DocuID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
+    )
+    SELECT TOP (@limit)
+      c.DocuNo,
+      CONVERT(VARCHAR(10), c.DocuDate, 120) AS DocuDate,
+      COALESCE(NULLIF(LTRIM(RTRIM(cu.CustName)), N''), N'ไม่ระบุ') AS CustName,
+      COALESCE(NULLIF(LTRIM(RTRIM(g.GoodName1)), N''), N'ไม่ระบุ') AS GoodName,
+      COALESCE(NULLIF(LTRIM(RTRIM(u.DisplayName)), N''), NULLIF(LTRIM(RTRIM(e.EmpName)), N''), N'ไม่ระบุ') AS SalesName,
+      c.OrderQty,
+      c.PricePerTon,
+      CAST(ROUND(c.OrderQty * c.PricePerTon, 2) AS DECIMAL(18,2)) AS OrderAmount,
+      ISNULL(r.ShippedQty, CAST(0 AS DECIMAL(18,3))) AS ShippedQty,
+      CAST(ISNULL(cr.ReturnedQty, 0) + ISNULL(cl.ClearedQty, 0) AS DECIMAL(18,3)) AS ReturnedQty,
+      CAST(c.OrderQty - ISNULL(r.ShippedQty, 0) - ISNULL(cr.ReturnedQty, 0) - ISNULL(cl.ClearedQty, 0) AS DECIMAL(18,3)) AS RemainQty,
+      CAST(ROUND((c.OrderQty - ISNULL(r.ShippedQty, 0) - ISNULL(cr.ReturnedQty, 0) - ISNULL(cl.ClearedQty, 0)) * c.PricePerTon, 2) AS DECIMAL(18,2)) AS RemainAmount
+    FROM CpAgg c
+    LEFT JOIN RedAgg r ON r.SOID = c.SOID AND r.GoodID = c.GoodID AND r.PricePerTon = c.PricePerTon
+    LEFT JOIN CrAgg cr ON cr.SOID = c.SOID AND cr.GoodID = c.GoodID AND cr.PricePerTon = c.PricePerTon
+    LEFT JOIN ClAgg cl ON cl.SOID = c.SOID AND cl.GoodID = c.GoodID AND cl.PricePerTon = c.PricePerTon
+    LEFT JOIN dbo.EMCust cu WITH (NOLOCK) ON cu.CustID = c.CustID
+    LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = c.GoodID
+    LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = c.SalesUserId
+    LEFT JOIN dbo.EMEmp e WITH (NOLOCK) ON e.EmpID = c.EmpID
+    WHERE (c.OrderQty - ISNULL(r.ShippedQty, 0) - ISNULL(cr.ReturnedQty, 0) - ISNULL(cl.ClearedQty, 0)) > 0
+      AND (
+        @custFilter = N''
+        OR RTRIM(ISNULL(cu.CustCode, N'')) = @custFilter
+        OR COALESCE(cu.CustName, N'') LIKE N'%' + @custFilter + N'%'
+      )
+      AND (
+        @goodFilter = N''
+        OR RTRIM(ISNULL(g.GoodCode, N'')) = @goodFilter
+        OR COALESCE(g.GoodName1, N'') LIKE N'%' + @goodFilter + N'%'
+      )
+      AND (
+        @salesFilter = N''
+        OR RTRIM(ISNULL(e.EmpCode, N'')) = @salesFilter
+        OR CONVERT(NVARCHAR(50), e.EmpID) = @salesFilter
+        OR CONVERT(NVARCHAR(50), c.SalesUserId) = @salesFilter
+        OR COALESCE(u.DisplayName, e.EmpName, N'') LIKE N'%' + @salesFilter + N'%'
+      )
+      AND (
+        @docNoFilter = N''
+        OR c.DocuNo LIKE N'%' + @docNoFilter + N'%'
+      )
+    ORDER BY c.DocuDate ASC, c.DocuNo ASC, g.GoodName1 ASC
+  `;
+
+  const res = await queryFn(sqlText, {
+    ...scope.inputs,
+    limit: { type: sql.Int, value: limit },
+    asOfDate: { type: sql.VarChar(10), value: parsedAsOf },
+    custFilter: { type: sql.NVarChar(100), value: custFilter },
+    goodFilter: { type: sql.NVarChar(100), value: goodFilter },
+    salesFilter: { type: sql.NVarChar(100), value: salesFilter },
+    docNoFilter: { type: sql.NVarChar(100), value: docNoFilter },
+  });
+  const rows = res.recordset || [];
+
+  let salespersonName = resolveSalespersonName(salesFilter, params?.salesName, rows);
+  if (salesFilter && !salespersonName && rows.length === 0 && !options.queryFn) {
+    try {
+      const lookup = await queryFn(
+        `SELECT TOP 1 COALESCE(u.DisplayName, e.EmpName) AS Name
+         FROM dbo.EMEmp e WITH (NOLOCK)
+         LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.EmpId = CONVERT(varchar(20), e.EmpID)
+         WHERE RTRIM(ISNULL(e.EmpCode, N'')) = @salesFilter
+            OR CONVERT(NVARCHAR(50), e.EmpID) = @salesFilter
+            OR CONVERT(NVARCHAR(50), u.Id) = @salesFilter
+            OR COALESCE(u.DisplayName, e.EmpName, N'') = @salesFilter`,
+        { salesFilter: { type: sql.NVarChar(100), value: salesFilter } },
+      );
+      salespersonName = String(lookup.recordset?.[0]?.Name || '').trim();
+    } catch { /* fallback cleanly when lookup fails */ }
+  }
+
+  return {
+    rows,
+    meta: {
+      dateBasis: 'AS_OF_DATE',
+      filters: {
+        asOfDate: parsedAsOf,
+        ...(custFilter ? { custCode: custFilter } : {}),
+        ...(goodFilter ? { goodCode: goodFilter } : {}),
+        ...(salesFilter ? { sales: salespersonName || salesFilter } : {}),
+        ...(docNoFilter ? { docNo: docNoFilter } : {}),
+      },
+      ...(salespersonName ? { salespersonName } : {}),
+      isTruncated: rows.length >= limit,
+      notes: ['คำนวณยอดค้างขน ณ วันที่เลือก = ยอดสั่งขายตามตั๋วปุ๋ย หักยอดตัดขน หักใบลดหนี้/คืนตั๋ว และหักยอดเคลียร์ตั๋วที่มีผลไม่เกินวันที่เรียกรายงาน'],
     },
   };
 }
@@ -2399,7 +2592,7 @@ async function runNativeDocumentsReport(params = {}, options = {}) {
 
 module.exports = router;
 module.exports.resolveReportTemplate = resolveReportTemplate;
-module.exports.__testing = { REPORTS, REPORT_ROLES, DEFAULT_REPORT_ORDER, ORDERED_REPORT_KEYS, runReport, runArAgingReport, runUnbilled103ByTripReport, runCustomerDispatchReport, runSalesJournalReport, runNativeDocumentsReport, fetchInvoicesByPostIds, resolveReportTemplate,
+module.exports.__testing = { REPORTS, REPORT_ROLES, DEFAULT_REPORT_ORDER, ORDERED_REPORT_KEYS, runReport, runArAgingReport, runUnbilled103ByTripReport, runRemainDeliveryAsOfReport, runCustomerDispatchReport, runSalesJournalReport, runNativeDocumentsReport, fetchInvoicesByPostIds, resolveReportTemplate,
   runPolicyHistoryReport, runSequenceCountersReport, runTruckHoldLogReport, runTicketAlertHistoryReport, runNativePrintLogReport,
   getReportCatalogConfig, saveReportCatalogConfig, isUserAdmin, canRunReport };
 

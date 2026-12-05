@@ -19,7 +19,9 @@ export function ReportContext({
   const filterLabelsMap: Record<string, string> = {
     from: 'เริ่ม',
     to: 'ถึง',
+    asOfDate: 'ณ วันที่',
     book: 'ชุด',
+    docNo: 'เลขที่ D/O',
     docFrom: 'เลขเริ่ม',
     docTo: 'เลขถึง',
     custCode: 'ลูกค้า',

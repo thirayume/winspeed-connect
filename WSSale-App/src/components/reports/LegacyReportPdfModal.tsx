@@ -109,6 +109,7 @@ const WIDE_LANDSCAPE_REPORTS = new Set([
   'customer-dispatch',
   'rebate-claim-detail',
   'product-profit-analysis',
+  'remain-delivery-as-of',
 ]);
 
 function weightForFitColumn(col: ReportColumn): number {

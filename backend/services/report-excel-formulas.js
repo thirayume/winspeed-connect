@@ -134,6 +134,38 @@ function applyReportFormulas(ws, data, dataStartRowIdx, totalRowIdx) {
         },
         () => `ROUND(${ref('QtyTon')}*${ref('PricePerTon')},2)`,
       );
+    } else if (reportType === 'remain-delivery-as-of') {
+      tryFormula(
+        'OrderAmount',
+        () => {
+          const q = numVal('OrderQty');
+          const p = numVal('PricePerTon');
+          return isFiniteNum(q) && isFiniteNum(p) ? Math.round(q * p * 100) / 100 : null;
+        },
+        () => `ROUND(${ref('OrderQty')}*${ref('PricePerTon')},2)`,
+      );
+      tryFormula(
+        'RemainQty',
+        () => {
+          const o = numVal('OrderQty');
+          const s = numVal('ShippedQty');
+          const ret = numVal('ReturnedQty');
+          return isFiniteNum(o) && isFiniteNum(s) && isFiniteNum(ret)
+            ? Math.round((o - s - ret) * 1000) / 1000
+            : null;
+        },
+        () => `ROUND(${ref('OrderQty')}-${ref('ShippedQty')}-${ref('ReturnedQty')},3)`,
+        0.005,
+      );
+      tryFormula(
+        'RemainAmount',
+        () => {
+          const rem = numVal('RemainQty');
+          const p = numVal('PricePerTon');
+          return isFiniteNum(rem) && isFiniteNum(p) ? Math.round(rem * p * 100) / 100 : null;
+        },
+        () => `ROUND(${ref('RemainQty')}*${ref('PricePerTon')},2)`,
+      );
     } else if (reportType === 'sales-performance') {
       tryFormula(
         'TotalBag',

@@ -475,6 +475,7 @@ export function ReportsPage() {
   const isNetSalesReport = active === 'net-sales-detail' || active === 'cn-returns';
   const isArAgingReport = active === 'ar-aging-summary';
   const isUnbilled103Report = active === 'unbilled-103-by-trip';
+  const isRemainDeliveryReport = active === 'remain-delivery-as-of';
   const isFinanceReport = ['ar-receipt-history','cq-cheque-register'].includes(active);
   const isTargetReport = active==='sales-target-comparison';
   const isProductProfitReport = active === 'product-profit-analysis';
@@ -488,6 +489,13 @@ export function ReportsPage() {
   const [invoiceFilters,setInvoiceFilters] = useState<Record<string,string>>({});
   const [arSalesFilter, setArSalesFilter] = useState('');
   const [unbilled103Filters, setUnbilled103Filters] = useState<{ custCode: string; sales: string }>({ custCode: '', sales: '' });
+  const [remainAsOfDate, setRemainAsOfDate] = useState(() => bangkokDate(0));
+  const [remainFilters, setRemainFilters] = useState<{ custCode: string; goodCode: string; sales: string; docNo: string }>({
+    custCode: '',
+    goodCode: '',
+    sales: '',
+    docNo: '',
+  });
   const [filterSalespeople, setFilterSalespeople] = useState<Array<{ value: string; label: string; keywords?: string }>>([]);
   const [filterCustomers, setFilterCustomers] = useState<Array<{ value: string; label: string; keywords?: string }>>([]);
   const [filterGoods, setFilterGoods] = useState<Array<{ value: string; label: string; keywords?: string }>>([]);
@@ -497,9 +505,9 @@ export function ReportsPage() {
   const [budgetPlanId,setBudgetPlanId] = useState('');
   const [budgetBranches,setBudgetBranches]=useState<{PositionCode:string;PositionName:string}[]>([]);
   useEffect(()=>{let active=true;if(isBudgetReport)req<{data:{PositionCode:string;PositionName:string}[]}>('/budget/branches').then(r=>{if(active)setBudgetBranches(r.data||[]);}).catch(()=>{if(active)setBudgetBranches([]);});return()=>{active=false;};},[isBudgetReport]);
-  const needsSalesOptions = isArAgingReport || isNetSalesReport || isUnbilled103Report || isTargetReport || isProductProfitReport || active === 'ar-receipt-history' || active === 'daily-invoice';
-  const needsCustomerOptions = isNetSalesReport || isUnbilled103Report || isFinanceReport || needsCustFilter || isProductProfitReport || active === 'daily-invoice';
-  const needsGoodOptions = isNetSalesReport || isProductProfitReport || active === 'daily-invoice';
+  const needsSalesOptions = isArAgingReport || isNetSalesReport || isUnbilled103Report || isRemainDeliveryReport || isTargetReport || isProductProfitReport || active === 'ar-receipt-history' || active === 'daily-invoice';
+  const needsCustomerOptions = isNetSalesReport || isUnbilled103Report || isRemainDeliveryReport || isFinanceReport || needsCustFilter || isProductProfitReport || active === 'daily-invoice';
+  const needsGoodOptions = isNetSalesReport || isRemainDeliveryReport || isProductProfitReport || active === 'daily-invoice';
   useEffect(() => {
     if (!needsSalesOptions && !needsCustomerOptions && !needsGoodOptions) return;
     let alive = true;
@@ -614,6 +622,19 @@ export function ReportsPage() {
       }
       return p;
     }
+    if (isRemainDeliveryReport) {
+      if (remainAsOfDate) p.asOfDate = remainAsOfDate;
+      if (remainFilters.custCode.trim()) p.custCode = remainFilters.custCode.trim();
+      if (remainFilters.goodCode.trim()) p.goodCode = remainFilters.goodCode.trim();
+      if (remainFilters.docNo.trim()) p.docNo = remainFilters.docNo.trim();
+      if (remainFilters.sales.trim()) {
+        const val = remainFilters.sales.trim();
+        p.sales = val;
+        const matched = filterSalespeople.find(o => o.value === val)?.label?.trim();
+        if (matched) p.salesName = matched;
+      }
+      return p;
+    }
     if (from) p.from = from;
     if (to) p.to = to;
     if (CUST_FILTER_REPORTS.includes(active) && custCode.trim()) {
@@ -666,7 +687,7 @@ export function ReportsPage() {
       });
     }
     return Object.keys(p).length ? p : undefined;
-  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isInvoiceReport, isNetSalesReport, invoiceFilters,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,isTargetReport,financeFilters, isProductProfitReport, profitFilters, filterSalespeople]);
+  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isRemainDeliveryReport, remainAsOfDate, remainFilters, isInvoiceReport, isNetSalesReport, invoiceFilters,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,isTargetReport,financeFilters, isProductProfitReport, profitFilters, filterSalespeople]);
 
   const load = useCallback(async (type: string, range?: Record<string, string>) => {
     if (!type) return;
@@ -931,7 +952,7 @@ export function ReportsPage() {
             </select>
           )}
 
-          {needsDateRange && !isBudgetReport && !isProductProfitReport && (
+          {needsDateRange && !isBudgetReport && !isProductProfitReport && !isRemainDeliveryReport && (
             <div className="flex items-center gap-1.5">
               <div className="w-[8.5rem]">
                 <ThaiDatePicker
@@ -1053,6 +1074,62 @@ export function ReportsPage() {
                   className="h-10 text-xs"
                 />
               </div>
+            </div>
+          )}
+          {isRemainDeliveryReport && (
+            <div className="flex gap-2 flex-wrap items-center">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-medium text-gray-600">ณ วันที่</span>
+                <div className="w-[8.5rem]">
+                  <ThaiDatePicker
+                    value={remainAsOfDate}
+                    onChange={setRemainAsOfDate}
+                    className="h-10 px-2 rounded-xl border border-gray-200 bg-white text-sm w-full"
+                    placeholder="ณ วันที่"
+                  />
+                </div>
+              </div>
+              <div className="w-52">
+                <SearchableSelect
+                  options={filterCustomers}
+                  value={remainFilters.custCode}
+                  onChange={val => setRemainFilters(p => ({ ...p, custCode: val }))}
+                  placeholder="ลูกค้าทั้งหมด"
+                  searchPlaceholder="ค้นหาลูกค้า..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+              <div className="w-48">
+                <SearchableSelect
+                  options={filterGoods}
+                  value={remainFilters.goodCode}
+                  onChange={val => setRemainFilters(p => ({ ...p, goodCode: val }))}
+                  placeholder="สินค้าทั้งหมด"
+                  searchPlaceholder="ค้นหาสินค้า..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+              <div className="w-44">
+                <SearchableSelect
+                  options={filterSalespeople}
+                  value={remainFilters.sales}
+                  onChange={val => setRemainFilters(p => ({ ...p, sales: val }))}
+                  placeholder="พนักงานขายทั้งหมด (Sale)"
+                  searchPlaceholder="ค้นหาพนักงานขาย..."
+                  allowClear
+                  className="h-10 text-xs"
+                />
+              </div>
+              <input
+                aria-label="เลขที่ D/O"
+                placeholder="เลขที่ D/O"
+                maxLength={100}
+                value={remainFilters.docNo}
+                onChange={e => setRemainFilters(p => ({ ...p, docNo: e.target.value }))}
+                className="w-36 h-10 border border-gray-200 rounded-xl px-2.5 text-xs bg-white"
+              />
             </div>
           )}
           {isNetSalesReport ? (
