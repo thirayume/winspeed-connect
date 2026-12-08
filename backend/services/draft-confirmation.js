@@ -245,6 +245,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
             NoTruckRequired = @noTruckRequired,
             AppliedRebateClaimId = @appliedRebateClaimId,
             ClaimDiscountAmt = @claimDiscountAmt,
+            SplitSpecified = @splitSpecified,
             UpdatedAt = GETUTCDATE()
         WHERE SOID = @newSoid;
       `, {
@@ -256,8 +257,43 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         pSnapId: { type: sql.Int, value: pickupResult.pickupPolicySnapshotId },
         noTruckRequired: { type: sql.Bit, value: isControlTicket ? 1 : (so.NoTruckRequired ? 1 : 0) },
         appliedRebateClaimId: { type: sql.Int, value: so.AppliedRebateClaimId ? Number(so.AppliedRebateClaimId) : null },
-        claimDiscountAmt: { type: sql.Decimal(12, 2), value: Number(so.ClaimDiscountAmt || 0) }
+        claimDiscountAmt: { type: sql.Decimal(12, 2), value: Number(so.ClaimDiscountAmt || 0) },
+        splitSpecified: { type: sql.Bit, value: so.SplitSpecified ? 1 : 0 }
       });
+
+      const normalDraftLines = lines
+        .filter(l => !l.IsGiveaway)
+        .sort((a, b) => Number(a.LineNum) - Number(b.LineNum));
+      const isSplitSpecified = Boolean(so.SplitSpecified);
+      for (let idx = 0; idx < normalDraftLines.length; idx++) {
+        const dl = normalDraftLines[idx];
+        const listNo = idx + 1;
+        const masterQty = dl.MasterQty == null && dl.ChildQty == null
+          ? Number(dl.QtyTon || 0)
+          : Number(dl.MasterQty || 0);
+        const childQty = Number(dl.ChildQty || 0);
+        const salesMasterQty = isSplitSpecified ? masterQty : null;
+        const salesChildQty = isSplitSpecified ? childQty : null;
+        await confirmationQuery(`
+          IF EXISTS (SELECT 1 FROM wf.SalesOrderLineExt WHERE SOID = @soid AND ListNo = @listNo)
+            UPDATE wf.SalesOrderLineExt
+            SET MasterQty = @masterQty,
+                ChildQty = @childQty,
+                SalesMasterQty = @salesMasterQty,
+                SalesChildQty = @salesChildQty
+            WHERE SOID = @soid AND ListNo = @listNo;
+          ELSE
+            INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, IsGiveaway, MasterQty, ChildQty, SalesMasterQty, SalesChildQty)
+            VALUES (@soid, @listNo, 0, @masterQty, @childQty, @salesMasterQty, @salesChildQty);
+        `, {
+          soid: { type: sql.VarChar(50), value: String(newSoid) },
+          listNo: { type: sql.Int, value: listNo },
+          masterQty: { type: sql.Decimal(12, 3), value: masterQty },
+          childQty: { type: sql.Decimal(12, 3), value: childQty },
+          salesMasterQty: { type: sql.Decimal(12, 3), value: salesMasterQty },
+          salesChildQty: { type: sql.Decimal(12, 3), value: salesChildQty },
+        });
+      }
 
       // 4. Carry over coupon reservations from draft SO to confirmed native SOID
       await confirmationQuery(`

@@ -140,6 +140,10 @@ export function PaperDocModal({ soIds, onClose }: { soIds: (string | number)[]; 
                   {job.copies.map(c => {
                     const m = COLOR_META[c.color] || COLOR_META.WHITE;
                     const showPrices = !PRICE_HIDDEN_COPY_COLORS.has(c.color);
+                    const showSplitCol = Boolean(
+                      job.doc.IsTrailerTruck ||
+                      job.doc.lines.some(l => Number(l.ChildQty || 0) > 0),
+                    );
                     return (
                       <div key={c.color} className="pt-copy bg-white border rounded-lg p-4 sm:p-5 mx-auto mb-5" style={{ borderColor: m.accent, borderTopWidth: 6, maxWidth: 790, '--accent-color': m.accent } as React.CSSProperties}>
                         {/* Header Section */}
@@ -170,6 +174,7 @@ export function PaperDocModal({ soIds, onClose }: { soIds: (string | number)[]; 
                           <div><span className="text-gray-400">วันที่จัดทำ:</span> <span className="font-medium text-gray-800">{fmtDate(job.doc.CreatedAt)}</span></div>
                           <div className="col-span-2"><span className="text-gray-400">ชื่อลูกค้า:</span> <b className="text-gray-900 text-sm">{job.doc.CustDocName || job.doc.CustName}</b></div>
                           <div><span className="text-gray-400">ทะเบียนรถ:</span> <span className="font-medium text-gray-800">{job.doc.TruckPlate || '-'}</span></div>
+                          <div><span className="text-gray-400">ประเภทรถ:</span> <span className="font-medium text-gray-800">{job.doc.TruckTypeName || '-'}{job.doc.WarehouseConfirmed ? ' (ยืนยันแล้ว)' : ''}</span></div>
                           <div><span className="text-gray-400">ตั๋วคุม:</span> <span className="font-medium text-gray-800">{job.doc.ControlTicketNo || '-'}</span></div>
                           <div><span className="text-gray-400">พนักงานขาย:</span> <span className="font-medium text-gray-800">{job.doc.SalesName || '-'}</span></div>
                           <div><span className="text-gray-400">กำหนดส่ง:</span> <span className="font-medium text-gray-800">{fmtDate(job.doc.DeliveryDate)}</span></div>
@@ -184,6 +189,7 @@ export function PaperDocModal({ soIds, onClose }: { soIds: (string | number)[]; 
                               <th className="px-2 py-1.5 text-right whitespace-nowrap w-14">กระสอบ</th>
                               {showPrices && <th className="px-2 py-1.5 text-right whitespace-nowrap w-16">ราคา/ตัน</th>}
                               {showPrices && <th className="px-2 py-1.5 text-right whitespace-nowrap w-24">จำนวนเงิน</th>}
+                              {showSplitCol && <th className="px-2 py-1.5 text-center whitespace-nowrap">แม่ / ลูก</th>}
                               <th className="px-2 py-1.5 text-center whitespace-nowrap w-12">โหลด</th>
                             </tr>
                           </thead>
@@ -213,6 +219,11 @@ export function PaperDocModal({ soIds, onClose }: { soIds: (string | number)[]; 
                                   <td className="px-2 py-1.5 text-right tabular-nums whitespace-nowrap">{l.IsGiveaway ? `${formatNumber(l.QtyBag, 0)} ชิ้น` : formatNumber(l.QtyBag, 0)}</td>
                                   {showPrices && <td className="px-2 py-1.5 text-right tabular-nums whitespace-nowrap">{price > 0 ? formatMoney(price) : '-'}</td>}
                                   {showPrices && <td className="px-2 py-1.5 text-right tabular-nums whitespace-nowrap font-medium">{total > 0 ? formatMoney(total) : '-'}</td>}
+                                  {showSplitCol && (
+                                    <td className="px-2 py-1.5 text-center tabular-nums whitespace-nowrap">
+                                      {l.IsGiveaway ? '-' : `${formatQty(l.MasterQty ?? l.QtyTon ?? 0, 2)} / ${formatQty(l.ChildQty ?? 0, 2)}`}
+                                    </td>
+                                  )}
                                   <td className="px-2 py-1.5 text-center whitespace-nowrap">{l.LoadSequence ?? '-'}</td>
                                 </tr>
                               );
@@ -225,6 +236,7 @@ export function PaperDocModal({ soIds, onClose }: { soIds: (string | number)[]; 
                               <td className="px-2 py-2 text-right tabular-nums whitespace-nowrap">{formatNumber(job.doc.lines.reduce((s, l) => s + (l.IsGiveaway ? 0 : Number(l.QtyBag)), 0), 0)}</td>
                               {showPrices && <td className="px-2 py-2 text-right whitespace-nowrap"></td>}
                               {showPrices && <td className="px-2 py-2 text-right tabular-nums whitespace-nowrap">{formatMoney(job.doc.lines.reduce((s, l) => s + (Number(l.QtyTon) * Number(l.PricePerTon || 0)), 0))}</td>}
+                              {showSplitCol && <td className="px-2 py-2 whitespace-nowrap"></td>}
                               <td className="px-2 py-2 whitespace-nowrap"></td>
                             </tr>
                           </tfoot>

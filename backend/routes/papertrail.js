@@ -529,7 +529,7 @@ router.get('/document/:soId', requirePaperInScope, async (req, res) => {
     const soId = String(req.params.soId);
     const headers = (await wfQuery(`
       SELECT TOP 2 so.Id, so.WfRef, so.CustId, so.CustName, so.TruckPlate, so.ControlTicketNo,
-             so.Status, so.DeliveryDate, so.CreatedAt, u.DisplayName AS SalesName
+             so.Status, so.DeliveryDate, so.CreatedAt, so.ImportedDocuNo, u.DisplayName AS SalesName
       FROM wf.v_AllSalesOrders so
       LEFT JOIN wf.AppUser u ON u.Id = so.SalesUserId
       WHERE so.Id = @id
@@ -543,7 +543,7 @@ router.get('/document/:soId', requirePaperInScope, async (req, res) => {
       cid: { type: sql.Int, value: /^\d+$/.test(String(hd.CustId || '').trim()) ? Number(hd.CustId) : null },
     })).recordset?.[0];
     const lines = (await wfQuery(`
-      SELECT LineNum, GoodCode, GoodName, QtyTon, QtyBag, PricePerTon, IsGiveaway, LoadSequence
+      SELECT LineNum, GoodCode, GoodName, QtyTon, QtyBag, PricePerTon, IsGiveaway, LoadSequence, MasterQty, ChildQty
       FROM wf.v_AllSalesOrderLines WHERE SoId = @id ORDER BY LineNum
     `, { id: { type: sql.VarChar(50), value: soId } })).recordset;
 
@@ -573,7 +573,77 @@ router.get('/document/:soId', requirePaperInScope, async (req, res) => {
       }
     }
 
-    res.json({ ...hd, CustDocName: party?.CustDocName || null, lines });
+    let hdrMeta = null;
+    if (!hd.ImportedDocuNo && !isNaN(Number(soId))) {
+      hdrMeta = (await wfQuery(
+        `SELECT TOP 1 TripId, SplitSpecified FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
+        { id: { type: sql.Int, value: Number(soId) } },
+      ).catch(() => wfQuery(
+        `SELECT TOP 1 TripId FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
+        { id: { type: sql.Int, value: Number(soId) } },
+      )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+    } else {
+      hdrMeta = (await wfQuery(
+        `SELECT TOP 1 TripId, SplitSpecified FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @id`,
+        { id: { type: sql.VarChar(50), value: soId } },
+      ).catch(() => wfQuery(
+        `SELECT TOP 1 TripId FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @id`,
+        { id: { type: sql.VarChar(50), value: soId } },
+      )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+    }
+
+    const tripId = hdrMeta?.TripId ?? hd.TripId ?? null;
+    let tripMeta = null;
+    if (tripId) {
+      tripMeta = (await wfQuery(
+        `SELECT TOP 1 TripId, TruckTypeId, WarehouseAckAt FROM wf.SalesTrip WITH (NOLOCK) WHERE TripId = @tripId`,
+        { tripId: { type: sql.Int, value: Number(tripId) } },
+      ).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+    }
+
+    const { findTruckPlateProfile } = require('../services/truck-plate-profile');
+    const { isPlaceholderPlate } = require('../services/plate-utils');
+    const plateProfile = hd.TruckPlate && !isPlaceholderPlate(hd.TruckPlate)
+      ? await findTruckPlateProfile(hd.TruckPlate).catch(() => null)
+      : null;
+
+    const resolvedTruckTypeId = tripMeta?.TruckTypeId || plateProfile?.truckTypeId || null;
+    let truckTypeRow = null;
+    if (resolvedTruckTypeId) {
+      if (plateProfile && plateProfile.truckTypeId === resolvedTruckTypeId) {
+        truckTypeRow = {
+          Id: plateProfile.truckTypeId,
+          Name: plateProfile.truckTypeName,
+          MaxWeightMain: plateProfile.maxWeightMain,
+          MaxWeightTrailer: plateProfile.maxWeightTrailer,
+        };
+      } else {
+        truckTypeRow = (await wfQuery(
+          `SELECT TOP 1 Id, Name, MaxWeightMain, MaxWeightTrailer FROM wf.TruckType WITH (NOLOCK) WHERE Id = @id`,
+          { id: { type: sql.NVarChar(50), value: String(resolvedTruckTypeId) } },
+        ).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+      }
+    }
+    const maxMain = truckTypeRow?.MaxWeightMain != null ? Number(truckTypeRow.MaxWeightMain) : null;
+    const maxTrailer = truckTypeRow?.MaxWeightTrailer != null ? Number(truckTypeRow.MaxWeightTrailer) : null;
+    const isTrailerTruck = Number(maxTrailer || 0) > 0;
+    const warehouseConfirmed = Boolean(
+      tripMeta?.WarehouseAckAt ||
+      (plateProfile?.warehouseVerifiedAt && (!tripMeta?.TruckTypeId || String(tripMeta.TruckTypeId) === String(plateProfile.truckTypeId)))
+    );
+
+    res.json({
+      ...hd,
+      CustDocName: party?.CustDocName || null,
+      SplitSpecified: Boolean(hdrMeta?.SplitSpecified ?? hd.SplitSpecified ?? false),
+      TruckTypeId: resolvedTruckTypeId,
+      TruckTypeName: truckTypeRow?.Name || null,
+      MaxWeightMain: maxMain,
+      MaxWeightTrailer: maxTrailer,
+      IsTrailerTruck: isTrailerTruck,
+      WarehouseConfirmed: warehouseConfirmed,
+      lines,
+    });
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 

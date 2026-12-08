@@ -271,7 +271,8 @@
     "tests/warehouse-loading-plan-and-hold.test.js",
     "tests/external-api-keys.test.js",
     "tests/external-orders-v1.test.js",
-    "tests/external-openapi-contract.test.js"
+    "tests/external-openapi-contract.test.js",
+    "tests/explicit-split-and-warehouse-truck-type.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -433,6 +434,7 @@
     "tests/warehouse-loading-plan-and-hold.test.js",
     "tests/external-api-keys.test.js",
     "tests/external-orders-v1.test.js",
-    "tests/external-openapi-contract.test.js"
+    "tests/external-openapi-contract.test.js",
+    "tests/explicit-split-and-warehouse-truck-type.test.js"
   ]
 }

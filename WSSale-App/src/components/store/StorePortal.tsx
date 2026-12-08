@@ -87,15 +87,34 @@ function toVisualLoaderOrder(row: TripBoardRow, cust: TripCustomer, b: TripBooki
       loadSequence: l.loadSequence != null ? Number(l.loadSequence) : undefined,
       masterQty: l.masterQty != null ? Number(l.masterQty) : undefined,
       childQty: l.childQty != null ? Number(l.childQty) : undefined,
+      salesMasterQty: l.salesMasterQty != null ? Number(l.salesMasterQty) : null,
+      salesChildQty: l.salesChildQty != null ? Number(l.salesChildQty) : null,
       refControlTicketNo: l.refControlTicketNo || undefined,
       isControlTicketDrawn: Boolean(l.isControlTicketDrawn),
     })),
-    ...(b.truckTypeId ? { truckTypeId: b.truckTypeId } : {}),
+    splitSpecified: Boolean(b.splitSpecified),
+    truckTypeName: b.truckTypeName || row.truckTypeName || null,
+    truckTypeVerifiedByWarehouse: Boolean(row.truckTypeVerifiedByWarehouse),
+    isTrailerTruck: Boolean(b.isTrailerTruck ?? row.isTrailerTruck),
+    ...(b.truckTypeId ? { truckTypeId: b.truckTypeId } : row.truckTypeId ? { truckTypeId: row.truckTypeId } : {}),
   } as SalesOrder;
 }
 
-function WarehouseLineRow({ l }: { l: TripLine }) {
-  const split = Number(l.masterQty ?? 0) > 0 || Number(l.childQty ?? 0) > 0;
+function WarehouseLineRow({
+  l,
+  isTrailerTruck,
+  orderSplitSpecified,
+}: {
+  l: TripLine;
+  isTrailerTruck?: boolean;
+  orderSplitSpecified?: boolean;
+}) {
+  const showSplit = !l.isGiveaway && Boolean(
+    isTrailerTruck ||
+    orderSplitSpecified ||
+    l.splitSpecified ||
+    Number(l.childQty ?? 0) > 0,
+  );
   return (
     <tr className="border-t border-gray-100 hover:bg-gray-50/60">
       <td className="px-2 py-1.5 text-center text-gray-400 tabular-nums">
@@ -110,7 +129,7 @@ function WarehouseLineRow({ l }: { l: TripLine }) {
               <Gift size={9} /> ของแถม
             </span>
           )}
-          {split && (
+          {showSplit && (
             <span className="inline-flex items-center gap-0.5 rounded border border-indigo-200 bg-indigo-50 px-1 py-px text-[10px] text-indigo-700">
               <Layers size={9} /> แม่ {ton(l.masterQty)} / ลูก {ton(l.childQty)}
             </span>
@@ -677,6 +696,12 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                           <div className="min-w-0 flex-1">
                             <div className="font-bold text-sm text-gray-900 truncate flex items-center gap-1.5 flex-wrap">
                               <span>{t.tripCode ? `[${t.tripCode}] ` : ''}{t.transRegistration || 'ยังไม่ระบุรถ'}</span>
+                              {(t.truckTypeName || flatBookings.map(({ b }) => b.truckTypeName).find(Boolean)) && (
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-50 text-[#0C447C] border border-blue-200">
+                                  {t.truckTypeName || flatBookings.map(({ b }) => b.truckTypeName).find(Boolean)}
+                                  {t.truckTypeVerifiedByWarehouse ? ' ✓' : ''}
+                                </span>
+                              )}
                               {t.isStandalone && (
                                 <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
                                   103 นอกทริป
@@ -851,7 +876,16 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                                         <th className="px-2 py-1 text-right font-medium">กระสอบ</th>
                                       </tr>
                                     </thead>
-                                    <tbody>{b.lines.map(l => <WarehouseLineRow key={`${l.memberId}-${l.listNo}`} l={l} />)}</tbody>
+                                    <tbody>
+                                      {b.lines.map(l => (
+                                        <WarehouseLineRow
+                                          key={`${l.memberId}-${l.listNo}`}
+                                          l={l}
+                                          isTrailerTruck={Boolean(b.isTrailerTruck ?? t.isTrailerTruck)}
+                                          orderSplitSpecified={Boolean(b.splitSpecified)}
+                                        />
+                                      ))}
+                                    </tbody>
                                   </table>
                                 </div>
                               )}

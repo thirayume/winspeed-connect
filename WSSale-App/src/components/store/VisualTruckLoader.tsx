@@ -16,16 +16,21 @@ import {
   type LoadingPlan,
 } from '../../services/api';
 import { formatNumber, formatQty } from '../../utils/number';
-import { appAlert, appPrompt } from '../ui/AppAlert';
+import { appAlert, appConfirm, appPrompt } from '../ui/AppAlert';
+import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { EditRequestModal } from '../sales/EditRequestModal';
 import { useAuthStore } from '../../store/auth-store';
 import {
   splitLinesToTruckBeds,
   aggregateBedsToSequences,
+  reSplitLineAcrossBeds,
+  detectSalesSplitDeviations,
   type CargoLineInput,
   type VisualBedBlock,
   type AggregatedLoadSequence,
 } from '../../utils/visualTruckPlan';
+
+const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 const STACKING_GUIDE_IMG = '/bag_stacking_guide_1782372817658.png';
 
@@ -65,6 +70,8 @@ export interface VisualTruckLoaderConfirmMeta {
   truckTypeId?: string;
   lines?: AggregatedLoadSequence[];
   resumeFromHold?: boolean;
+  splitOverrideAcknowledged?: boolean;
+  splitOverrideSummary?: string | null;
 }
 
 export interface VisualTruckLoaderProps {
@@ -114,6 +121,16 @@ export const VisualTruckLoader = ({
   const [viewMode, setViewMode] = useState<'diagram' | 'table'>('diagram');
   const [showStackingGuide, setShowStackingGuide] = useState(false);
   const [showEmergencyModal, setShowEmergencyModal] = useState(false);
+  const [splitModal, setSplitModal] = useState<{
+    baseKey: string;
+    goodName: string;
+    totalTon: number;
+    splitSpecified: boolean;
+    salesMasterQty: number;
+    salesChildQty: number;
+  } | null>(null);
+  const [splitMainInput, setSplitMainInput] = useState<number>(0);
+  const [splitTrailerInput, setSplitTrailerInput] = useState<number>(0);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -145,10 +162,10 @@ export const VisualTruckLoader = ({
 
       const hasVerifiedType = Boolean(
         tripPlanRes
-          ? tripPlanRes.trip?.warehouseAckAt ||
-            tripPlanRes.capacityInfo?.status === 'VERIFIED' ||
-            tripPlanRes.trip?.truckTypeId
-          : explicitTypeId,
+          ? (tripPlanRes.trip?.warehouseAckAt ||
+             tripPlanRes.capacityInfo?.plateProfileVerified ||
+             tripPlanRes.capacityInfo?.truckTypeVerifiedByWarehouse)
+          : Boolean(order?.truckTypeVerifiedByWarehouse),
       );
       setWarehouseTypeConfirmed(hasVerifiedType);
     } catch (e: any) {
@@ -180,6 +197,13 @@ export const VisualTruckLoader = ({
         isGiveaway: Boolean(r.isGiveaway),
         loadSequence: r.loadSequence != null ? Number(r.loadSequence) : null,
         split: r.split || null,
+        splitSpecified: Boolean(r.splitSpecified),
+        salesMasterQty: r.salesMasterQty != null
+          ? Number(r.salesMasterQty)
+          : (r.splitSpecified ? Number(r.split?.masterQty ?? r.masterQty ?? r.qtyTon ?? 0) : null),
+        salesChildQty: r.salesChildQty != null
+          ? Number(r.salesChildQty)
+          : (r.splitSpecified ? Number(r.split?.childQty ?? r.childQty ?? 0) : null),
         docuNo: r.docuNo || null,
         deliveryNo: r.deliveryNo || null,
         custName: r.custName || null,
@@ -204,6 +228,13 @@ export const VisualTruckLoader = ({
       loadSequence: l.loadSequence != null ? Number(l.loadSequence) : null,
       masterQty: l.masterQty ?? null,
       childQty: l.childQty ?? null,
+      splitSpecified: Boolean((order as any)?.splitSpecified),
+      salesMasterQty: l.salesMasterQty != null
+        ? Number(l.salesMasterQty)
+        : ((order as any)?.splitSpecified ? Number(l.masterQty ?? l.qtyTon ?? 0) : null),
+      salesChildQty: l.salesChildQty != null
+        ? Number(l.salesChildQty)
+        : ((order as any)?.splitSpecified ? Number(l.childQty ?? 0) : null),
       docuNo: order?.wfRef || null,
       custName: order?.custName || null,
       preSling: Boolean(order?.pSling),
@@ -271,13 +302,30 @@ export const VisualTruckLoader = ({
     setUnassigned(prev => (prev.some(l => l.uid === block.uid) ? prev : [...prev, block]));
   };
 
-  const handleDropToZone = (zone: 'main' | 'trailer', uid: string, targetIdx?: number) => {
+  const handleDropToZone = async (zone: 'main' | 'trailer', uid: string, targetIdx?: number) => {
     if (isViewOnly) return;
+    const wasInMain = assigned.main.some(b => b.uid === uid);
+    const wasInTrailer = assigned.trailer.some(b => b.uid === uid);
     const block =
       unassigned.find(b => b.uid === uid) ||
       assigned.main.find(b => b.uid === uid) ||
       assigned.trailer.find(b => b.uid === uid);
     if (!block) return;
+
+    const changedZone =
+      (wasInMain && zone === 'trailer') ||
+      (wasInTrailer && zone === 'main') ||
+      (!wasInMain && !wasInTrailer && (
+        (zone === 'main' && Number(block.salesChildQty || 0) > 0 && Number(block.salesMasterQty || 0) === 0) ||
+        (zone === 'trailer' && Number(block.salesMasterQty || 0) > 0 && Number(block.salesChildQty || 0) === 0)
+      ));
+
+    if (block.splitSpecified && changedZone) {
+      const ok = await appConfirm(
+        `⚠️ รายการ "${block.goodName}" ฝ่ายขายระบุพิกัดตัวแม่–ตัวลูกไว้ (แม่ ${formatQty(block.salesMasterQty ?? 0, 2)} ตัน / ลูก ${formatQty(block.salesChildQty ?? 0, 2)} ตัน)\n\nต้องการย้ายข้ามฝั่งหรือไม่?`,
+      );
+      if (!ok) return;
+    }
 
     setUnassigned(prev => prev.filter(b => b.uid !== uid));
     setAssigned(prev => {
@@ -290,6 +338,49 @@ export const VisualTruckLoader = ({
       return next;
     });
     setSelectedBlock(null);
+  };
+
+  const openSplitModal = (block: VisualBedBlock, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    const currentMain = round3(
+      assigned.main.filter(b => b.baseKey === block.baseKey).reduce((sum, b) => sum + b.qtyTon, 0),
+    );
+    const currentTrailer = round3(
+      assigned.trailer.filter(b => b.baseKey === block.baseKey).reduce((sum, b) => sum + b.qtyTon, 0),
+    );
+    const totalTon = round3(currentMain + currentTrailer) || round3(block.billTotalTon || block.qtyTon);
+    setSplitMainInput(currentMain);
+    setSplitTrailerInput(currentTrailer);
+    setSplitModal({
+      baseKey: block.baseKey,
+      goodName: block.goodName,
+      totalTon,
+      splitSpecified: Boolean(block.splitSpecified),
+      salesMasterQty: Number(block.salesMasterQty ?? block.billTotalTon ?? 0),
+      salesChildQty: Number(block.salesChildQty ?? 0),
+    });
+  };
+
+  const handleApplySplit = async () => {
+    if (!splitModal) return;
+    const nextMain = round3(Math.max(0, splitMainInput));
+    const nextTrailer = round3(Math.max(0, splitTrailerInput));
+    if (Math.abs(nextMain + nextTrailer - splitModal.totalTon) > 0.001) {
+      await appAlert(`ผลรวมตัวแม่ + ตัวลูกต้องเท่ากับ ${formatQty(splitModal.totalTon, 3)} ตัน`, 'warning');
+      return;
+    }
+    if (
+      splitModal.splitSpecified &&
+      (Math.abs(nextMain - splitModal.salesMasterQty) > 0.001 ||
+        Math.abs(nextTrailer - splitModal.salesChildQty) > 0.001)
+    ) {
+      const ok = await appConfirm(
+        `⚠️ รายการ "${splitModal.goodName}" ฝ่ายขายระบุไว้ แม่ ${formatQty(splitModal.salesMasterQty, 2)}t / ลูก ${formatQty(splitModal.salesChildQty, 2)}t\n\nต้องการปรับเป็น แม่ ${formatQty(nextMain, 2)}t / ลูก ${formatQty(nextTrailer, 2)}t หรือไม่?`,
+      );
+      if (!ok) return;
+    }
+    setAssigned(prev => reSplitLineAcrossBeds(prev.main, prev.trailer, splitModal.baseKey, nextMain, nextTrailer));
+    setSplitModal(null);
   };
 
   const handleConfirm = async () => {
@@ -326,6 +417,21 @@ export const VisualTruckLoader = ({
     }
 
     const aggregated = aggregateBedsToSequences(assigned.main, assigned.trailer);
+    const deviations = detectSalesSplitDeviations(rawCargoInputs, aggregated);
+    let splitOverrideAcknowledged = false;
+    let splitOverrideSummary: string | null = null;
+    if (deviations.length > 0) {
+      const summaryLines = deviations.map(
+        d => `• ${d.goodName}${d.docuNo ? ` (${d.docuNo})` : ''}: ขายระบุ แม่ ${formatQty(d.salesMasterQty, 2)}t / ลูก ${formatQty(d.salesChildQty, 2)}t → คลังจัด แม่ ${formatQty(d.actualMasterQty, 2)}t / ลูก ${formatQty(d.actualChildQty, 2)}t`,
+      );
+      const ok = await appConfirm(
+        `⚠️ มีรายการที่จัดโหลดต่างจากพิกัดตัวแม่–ตัวลูกที่ฝ่ายขายระบุไว้ (${deviations.length} รายการ):\n\n${summaryLines.join('\n')}\n\nต้องการยืนยันและบันทึกการปรับเปลี่ยนนี้หรือไม่?`,
+      );
+      if (!ok) return;
+      splitOverrideAcknowledged = true;
+      splitOverrideSummary = summaryLines.join(' | ');
+    }
+
     const seqMapping: Record<number, number> = {};
     for (const item of aggregated) {
       seqMapping[item.lineNum] = item.loadSequence;
@@ -347,6 +453,7 @@ export const VisualTruckLoader = ({
           overloadReason: reason,
           resumeFromHold: isAwaitingResume,
           markLoaded,
+          ...(splitOverrideAcknowledged ? { splitOverrideAcknowledged: true, splitOverrideSummary } : {}),
         });
         onSaved?.();
         onCancel();
@@ -355,6 +462,7 @@ export const VisualTruckLoader = ({
           truckTypeId: truckType.Id,
           lines: aggregated,
           resumeFromHold: isAwaitingResume,
+          ...(splitOverrideAcknowledged ? { splitOverrideAcknowledged: true, splitOverrideSummary } : {}),
         });
         onSaved?.();
       } else if (order?.id != null) {
@@ -368,6 +476,7 @@ export const VisualTruckLoader = ({
             childQty: a.childQty,
           })),
           resumeFromHold: isAwaitingResume,
+          ...(splitOverrideAcknowledged ? { splitOverrideAcknowledged: true, splitOverrideSummary } : {}),
         });
         onSaved?.();
         onCancel();
@@ -397,7 +506,7 @@ export const VisualTruckLoader = ({
           if (isViewOnly) return;
           e.preventDefault();
           const uid = e.dataTransfer.getData('uid');
-          if (uid) handleDropToZone(zone, uid);
+          if (uid) void handleDropToZone(zone, uid);
         }}
       >
         <div
@@ -442,7 +551,7 @@ export const VisualTruckLoader = ({
                     e.preventDefault();
                     e.stopPropagation();
                     const uid = e.dataTransfer.getData('uid');
-                    if (uid && uid !== block.uid) handleDropToZone(zone, uid, idx);
+                    if (uid && uid !== block.uid) void handleDropToZone(zone, uid, idx);
                   }}
                   className={cn(
                     'relative text-xs px-2.5 py-2 rounded shadow-sm flex flex-col gap-1 w-full border',
@@ -460,7 +569,7 @@ export const VisualTruckLoader = ({
                       <div className="font-bold leading-tight line-clamp-2" title={block.goodName}>
                         {block.goodName}
                       </div>
-                      {(block.docuNo || block.splitZone !== 'SINGLE') && (
+                      {(block.docuNo || block.splitZone !== 'SINGLE' || block.splitSpecified) && (
                         <div className="flex flex-wrap items-center gap-1 mt-1">
                           {block.docuNo && (
                             <span className="text-[10px] font-mono px-1 rounded bg-black/20">
@@ -477,22 +586,43 @@ export const VisualTruckLoader = ({
                               {block.splitZone === 'MAIN' ? 'ลงตัวแม่' : 'ลงตัวลูก'}
                             </span>
                           )}
+                          {block.splitSpecified && (
+                            <span
+                              data-testid="badge-sales-split-block"
+                              className="text-[10px] px-1.5 rounded bg-indigo-950/60 text-white font-semibold"
+                            >
+                              ขายระบุ: แม่ {formatQty(block.salesMasterQty ?? 0, 2)} / ลูก {formatQty(block.salesChildQty ?? 0, 2)}
+                            </span>
+                          )}
                         </div>
                       )}
                       {block.custName && (
                         <div className="text-[10px] opacity-90 truncate mt-0.5">{block.custName}</div>
                       )}
                     </div>
-                    {!isViewOnly && (
-                      <button
-                        type="button"
-                        onClick={e => handleUnassign(block, e)}
-                        className={cn('p-1 rounded-full shrink-0 transition-colors', color.hover)}
-                        title="นำออกจากช่อง"
-                      >
-                        <X size={12} />
-                      </button>
-                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {!isViewOnly && isTrailerTruck && (
+                        <button
+                          type="button"
+                          data-testid={`btn-split-block-${block.baseKey}`}
+                          onClick={e => openSplitModal(block, e)}
+                          className={cn('px-1.5 py-0.5 rounded text-[10px] font-bold bg-black/20 transition-colors', color.hover)}
+                          title="แบ่งน้ำหนักลงตัวแม่ / ตัวลูก"
+                        >
+                          แบ่งแม่/ลูก
+                        </button>
+                      )}
+                      {!isViewOnly && (
+                        <button
+                          type="button"
+                          onClick={e => handleUnassign(block, e)}
+                          className={cn('p-1 rounded-full shrink-0 transition-colors', color.hover)}
+                          title="นำออกจากช่อง"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className={cn('flex items-center justify-between text-[10px] font-medium px-2 py-1 rounded-sm mt-0.5', color.mute)}>
                     <span className="flex items-center gap-1 tabular-nums">
@@ -509,7 +639,7 @@ export const VisualTruckLoader = ({
           {selectedBlock && !draggedUid && !isViewOnly && (
             <button
               type="button"
-              onClick={() => handleDropToZone(zone, selectedBlock.uid)}
+              onClick={() => void handleDropToZone(zone, selectedBlock.uid)}
               className="w-full py-3 border-2 border-dashed border-blue-400 bg-blue-50 hover:bg-blue-100 rounded-lg text-blue-700 font-bold text-sm transition-colors flex items-center justify-center gap-2"
             >
               วาง <b>{selectedBlock.goodName}</b> ที่นี่
@@ -522,7 +652,12 @@ export const VisualTruckLoader = ({
 
   const plateLabel = planData?.trip?.transRegistration || order?.truckPlate || 'ยังไม่ระบุทะเบียน';
   const tripCodeLabel = planData?.trip?.tripCode || order?.tripCode || order?.wfRef || '';
-  const showTrailerBed = Boolean((truckType?.MaxWeightTrailer || 0) > 0 || assigned.trailer.length > 0);
+  const isTrailerTruck = Number(truckType?.MaxWeightTrailer || 0) > 0;
+  const showTrailerBed = isTrailerTruck;
+  const anySplitSpecified = useMemo(
+    () => Boolean(planData?.trip?.anySplitSpecified || (order as any)?.splitSpecified || rawCargoInputs.some(l => l.splitSpecified)),
+    [planData, order, rawCargoInputs],
+  );
   const mainWeight = assigned.main.reduce((acc, curr) => acc + curr.qtyTon, 0);
   const trailerWeight = assigned.trailer.reduce((acc, curr) => acc + curr.qtyTon, 0);
   const isOver = Boolean(
@@ -666,6 +801,16 @@ export const VisualTruckLoader = ({
               </span>
             )}
           </div>
+
+          {anySplitSpecified && (
+            <div
+              data-testid="banner-sales-split-specified"
+              className="rounded-xl border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs text-indigo-950 font-semibold flex items-center gap-2"
+            >
+              <Info size={15} className="text-indigo-600 shrink-0" />
+              <span>ฝ่ายขายระบุพิกัดตัวแม่–ตัวลูกไว้ — ยึดตามที่ระบุเป็นหลัก (ปรับได้แต่ระบบจะแจ้งเตือน)</span>
+            </div>
+          )}
 
           {isHoldPending && (
             <div
@@ -822,12 +967,21 @@ export const VisualTruckLoader = ({
                     data-testid="visual-loader-truck-type"
                     disabled={isViewOnly}
                     value={truckType?.Id || ''}
-                    onChange={e => {
+                    onChange={async e => {
                       const t = truckTypesList.find(x => String(x.Id) === e.target.value);
-                      if (t) {
-                        setTruckType(t);
-                        setWarehouseTypeConfirmed(true);
+                      if (!t) return;
+                      const nextIsTrailer = Number(t.MaxWeightTrailer || 0) > 0;
+                      const hasSalesChildSplit = rawCargoInputs.some(
+                        l => Boolean(l.splitSpecified) && Number(l.split?.childQty ?? l.childQty ?? 0) > 0,
+                      ) || assigned.trailer.some(b => Boolean(b.splitSpecified) && b.qtyTon > 0);
+                      if (!nextIsTrailer && hasSalesChildSplit) {
+                        const ok = await appConfirm(
+                          '⚠️ รถที่เลือกเป็นรถตอนเดียว (ไม่มีตัวลูก) แต่ฝ่ายขายระบุน้ำหนักลงตัวลูกไว้\n\nต้องการรวมสินค้าทั้งหมดลงตัวแม่/รถคันเดียวหรือไม่?',
+                        );
+                        if (!ok) return;
                       }
+                      setTruckType(t);
+                      setWarehouseTypeConfirmed(true);
                     }}
                     className="w-full max-w-sm px-3 py-2 rounded-lg border border-slate-300 bg-white shadow-sm text-xs sm:text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-slate-100"
                   >
@@ -982,6 +1136,130 @@ export const VisualTruckLoader = ({
             onSaved?.();
           }}
         />
+      )}
+
+      {splitModal && (
+        <div
+          data-testid="visual-loader-split-modal"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          onClick={() => setSplitModal(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-800">แบ่งน้ำหนักตัวแม่ / ตัวลูก</h3>
+                <div className="text-xs text-slate-500 mt-0.5">
+                  {splitModal.goodName} · ยอดในบิล {formatQty(splitModal.totalTon, 3)} ตัน
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSplitModal(null)}
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-4 space-y-3">
+              {splitModal.splitSpecified && (
+                <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900 font-semibold">
+                  ฝ่ายขายระบุไว้: ตัวแม่ {formatQty(splitModal.salesMasterQty, 2)} ตัน · ตัวลูก {formatQty(splitModal.salesChildQty, 2)} ตัน
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-blue-700 mb-1">ตัวแม่ (ตัน)</label>
+                  <ThaiNumberInput
+                    decimals="auto"
+                    maxDecimals={3}
+                    min={0}
+                    max={splitModal.totalTon}
+                    value={splitMainInput}
+                    onValueChange={val => {
+                      const nextMain = round3(Math.min(splitModal.totalTon, Math.max(0, Number(val ?? 0))));
+                      setSplitMainInput(nextMain);
+                      setSplitTrailerInput(round3(Math.max(0, splitModal.totalTon - nextMain)));
+                    }}
+                    onChange={() => {}}
+                    className="w-full h-9 px-2.5 rounded-lg border border-blue-200 bg-blue-50/40 text-sm font-mono font-bold text-blue-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-purple-700 mb-1">ตัวลูก (ตัน)</label>
+                  <ThaiNumberInput
+                    decimals="auto"
+                    maxDecimals={3}
+                    min={0}
+                    max={splitModal.totalTon}
+                    value={splitTrailerInput}
+                    onValueChange={val => {
+                      const nextTrailer = round3(Math.min(splitModal.totalTon, Math.max(0, Number(val ?? 0))));
+                      setSplitTrailerInput(nextTrailer);
+                      setSplitMainInput(round3(Math.max(0, splitModal.totalTon - nextTrailer)));
+                    }}
+                    onChange={() => {}}
+                    className="w-full h-9 px-2.5 rounded-lg border border-purple-200 bg-purple-50/40 text-sm font-mono font-bold text-purple-900 focus:outline-none focus:ring-2 focus:ring-purple-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const otherMain = assigned.main
+                      .filter(b => b.baseKey !== splitModal.baseKey)
+                      .reduce((sum, b) => sum + b.qtyTon, 0);
+                    const capMain = Number(truckType?.MaxWeightMain || 15);
+                    const remainingMain = Math.max(0, round3(capMain - otherMain));
+                    const nextMain = round3(Math.min(splitModal.totalTon, remainingMain));
+                    setSplitMainInput(nextMain);
+                    setSplitTrailerInput(round3(Math.max(0, splitModal.totalTon - nextMain)));
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700"
+                >
+                  เติมตัวแม่ที่เหลือ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSplitMainInput(splitModal.totalTon);
+                    setSplitTrailerInput(0);
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[11px] font-semibold text-blue-700"
+                >
+                  ลงตัวแม่ทั้งหมด
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSplitMainInput(0);
+                    setSplitTrailerInput(splitModal.totalTon);
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-purple-200 bg-purple-50 hover:bg-purple-100 text-[11px] font-semibold text-purple-700"
+                >
+                  ลงตัวลูกทั้งหมด
+                </button>
+              </div>
+            </div>
+            <div className="px-4 py-3 border-t border-slate-100 bg-slate-50 flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setSplitModal(null)}>
+                ยกเลิก
+              </Button>
+              <Button
+                data-testid="btn-apply-split-modal"
+                onClick={() => void handleApplySplit()}
+                className="bg-[#0C447C] hover:bg-[#0a3663] text-white"
+              >
+                ยืนยันแบ่งน้ำหนัก
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

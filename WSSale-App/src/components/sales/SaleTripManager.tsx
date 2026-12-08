@@ -34,6 +34,11 @@ interface GroupedTrip {
   tripId?: number;
   tripCode?: string;
   truckTypeId?: string | null;
+  truckTypeName?: string | null;
+  maxWeightMain?: number | null;
+  maxWeightTrailer?: number | null;
+  isTrailerTruck?: boolean;
+  truckTypeVerifiedByWarehouse?: boolean;
   dateDisplay: string;
   cust: string;
   custCount: number;
@@ -111,10 +116,11 @@ export function SaleTripManager({
       || g.orders.map(o => (o as any).truckTypeId || (o as any).TruckTypeId).find(Boolean);
     const tripKey = g.tripId ? `TRIP:${g.tripId}` : '';
     const plateKey = normalizePlateKey(g.truck);
-    const chosenId = (plateKey && selectedTruckTypeIdMap[plateKey])
+    const chosenId = (orderTypeId ? String(orderTypeId) : '')
+      || (plateKey && selectedTruckTypeIdMap[plateKey])
       || selectedTruckTypeIdMap[g.truck]
       || (tripKey && selectedTruckTypeIdMap[tripKey])
-      || (orderTypeId ? String(orderTypeId) : '');
+      || '';
     if (chosenId) {
       const matched = truckTypes.find(t => String(t.Id) === String(chosenId));
       if (matched) return matched;
@@ -236,11 +242,17 @@ export function SaleTripManager({
         const isQuoteLocked = !!linkedQuoteOrder;
         const hasValidPlate = Boolean(normalizePlateKey(g.truck));
         
-        // Capacity logic based on configured legal TruckType limit
+        // Capacity logic based on configured legal TruckType limit (prefer server-enriched fields first)
         const matchedTruckType = hasValidPlate ? resolveTruckTypeForGroup(g) : undefined;
-        const maxCapacity = matchedTruckType
-          ? truckTypeTotalTon(matchedTruckType)
-          : (g.totalTon > 16 ? 32 : 16);
+        const resolvedTruckTypeName = g.truckTypeName || g.orders.map(o => o.truckTypeName).find(Boolean) || matchedTruckType?.Name || null;
+        const serverMain = g.maxWeightMain ?? g.orders.map(o => o.truckMaxWeightMain).find(v => v != null) ?? null;
+        const serverTrailer = g.maxWeightTrailer ?? g.orders.map(o => o.truckMaxWeightTrailer).find(v => v != null) ?? null;
+        const serverMaxCapacity = serverMain != null ? Number(serverMain) + Number(serverTrailer || 0) : null;
+        const maxCapacity = serverMaxCapacity && serverMaxCapacity > 0
+          ? serverMaxCapacity
+          : matchedTruckType
+            ? truckTypeTotalTon(matchedTruckType)
+            : (g.totalTon > 16 ? 32 : 16);
         const rawPct = maxCapacity > 0 ? Math.round((g.totalTon / maxCapacity) * 100) : 0;
         const barWidthPct = Math.min(100, rawPct);
         let progressColor = 'bg-[#0C447C]';
@@ -323,7 +335,7 @@ export function SaleTripManager({
                 <div className="mt-2 space-y-1">
                   <div className="flex justify-between text-[10px] font-bold">
                     <span className="text-gray-500 flex items-center gap-1">
-                      <Activity size={10} /> น้ำหนักรวม{matchedTruckType ? ` · ${matchedTruckType.Name}` : ''}
+                      <Activity size={10} /> น้ำหนักรวม{resolvedTruckTypeName ? ` · ${resolvedTruckTypeName}` : ''}
                     </span>
                     <span className={rawPct > 100 ? 'text-red-600' : 'text-gray-700'}>
                       {g.totalTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} / {maxCapacity} ตัน ({rawPct}%)

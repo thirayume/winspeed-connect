@@ -386,6 +386,8 @@ export type SalesOrderLine = {
   loadSequence?: number;
   masterQty?: number;
   childQty?: number;
+  salesMasterQty?: number | null;
+  salesChildQty?: number | null;
 };
 
 export type SalesOrder = {
@@ -416,6 +418,15 @@ export type SalesOrder = {
   noTruckRequired?: boolean | number;
   isControlTicket?: boolean;
   pSling?: boolean;
+  splitSpecified?: boolean;
+  truckTypeId?: string | null;
+  truckTypeName?: string | null;
+  truckMaxWeightMain?: number | null;
+  truckMaxWeightTrailer?: number | null;
+  isTrailerTruck?: boolean;
+  truckTypeVerifiedByWarehouse?: boolean;
+  loadPlanStatus?: string | null;
+  warehouseAckAt?: string | null;
   remark?: string;
   status: SOStatus;
   salesUserId?: number;
@@ -1203,6 +1214,8 @@ export type PaperDocLine = {
   NetPricePerTon: number;
   IsGiveaway: boolean;
   LoadSequence: number | null;
+  MasterQty?: number | null;
+  ChildQty?: number | null;
 };
 export type PaperDocument = {
   Id: string;
@@ -1211,6 +1224,13 @@ export type PaperDocument = {
   CustName: string;
   CustDocName?: string | null;
   TruckPlate?: string;
+  TruckTypeId?: string | null;
+  TruckTypeName?: string | null;
+  MaxWeightMain?: number | null;
+  MaxWeightTrailer?: number | null;
+  IsTrailerTruck?: boolean;
+  SplitSpecified?: boolean;
+  WarehouseConfirmed?: boolean;
   ControlTicketNo?: string;
   Status: string;
   DeliveryDate?: string;

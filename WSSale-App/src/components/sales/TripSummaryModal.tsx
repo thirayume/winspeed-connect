@@ -326,6 +326,7 @@ export function TripSummaryModal({
           masterQty: mQty,
           childQty: cQty,
           preSling: !!(order as any).pSling,
+          splitSpecified: Boolean((order as any).splitSpecified),
           split: !isGw ? { masterQty: mQty, childQty: cQty } : null,
         });
       });
@@ -1532,14 +1533,20 @@ export function TripSummaryModal({
                       <span>{capacityInfo.truckTypeName || 'ยังไม่ระบุชนิดรถ'}</span>
                       {capacityInfo.maxWeightMain != null && (
                         <span className="ml-1 text-gray-600">
-                          (ตัวแม่ {capacityInfo.maxWeightMain} ตัน + ตัวลูก {capacityInfo.maxWeightTrailer} ตัน = พิกัดบรรทุก {capacityInfo.ratedCapacityTon} ตัน)
+                          {Number(capacityInfo.maxWeightTrailer || 0) > 0
+                            ? `(ตัวแม่ ${capacityInfo.maxWeightMain} ตัน + ตัวลูก ${capacityInfo.maxWeightTrailer} ตัน = พิกัดบรรทุก ${capacityInfo.ratedCapacityTon} ตัน)`
+                            : `(พิกัดบรรทุก ${capacityInfo.maxWeightMain} ตัน)`}
                         </span>
                       )}
                     </div>
                     <span className={`text-[10px] px-2 py-0.5 rounded font-bold ${
-                      capacityInfo.status === 'VERIFIED' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                      (capacityInfo.status === 'VERIFIED' || capacityInfo.truckTypeVerifiedByWarehouse || Boolean(warehouseAckAt))
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
                     }`}>
-                      {({ VERIFIED: 'ยืนยันชนิดรถแล้ว', UNVERIFIED: 'รอยืนยันชนิดรถโดยคลังสินค้า', UNKNOWN: 'รอยืนยันชนิดรถโดยคลังสินค้า' } as Record<string, string>)[capacityInfo.status] || capacityInfo.status}
+                      {(capacityInfo.status === 'VERIFIED' || capacityInfo.truckTypeVerifiedByWarehouse || Boolean(warehouseAckAt))
+                        ? 'ยืนยันชนิดรถแล้ว'
+                        : 'รอยืนยันชนิดรถโดยคลังสินค้า'}
                     </span>
                   </div>
 
@@ -1572,7 +1579,42 @@ export function TripSummaryModal({
               )}
 
               {/* Unified Compact Table of Load Plan & Item Summary */}
-              {displayPlanLines.length > 0 && (
+              {displayPlanLines.length > 0 && (() => {
+                const isWarehouseConfirmedPlan = Boolean(
+                  warehouseAckAt || ['WAREHOUSE_ACK', 'LOADING', 'COMPLETED'].includes(loadPlanStatus),
+                );
+                const isVerifiedType = Boolean(
+                  capacityInfo?.status === 'VERIFIED' ||
+                  capacityInfo?.truckTypeVerifiedByWarehouse ||
+                  warehouseAckAt,
+                );
+                const isTrailerTruck = capacityInfo ? Number(capacityInfo.maxWeightTrailer || 0) > 0 : true;
+                const hideSplitCols = isVerifiedType && !isTrailerTruck;
+                const anySplitSpecified = Boolean(
+                  displayPlanLines.some((r: any) => Boolean(r.splitSpecified) || Number(r.split?.childQty || 0) > 0) ||
+                  trip.orders.some(o => Boolean((o as any).splitSpecified)),
+                );
+                const splitPill = isWarehouseConfirmedPlan
+                  ? { label: 'ยืนยันตามแผนโหลดคลัง', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' }
+                  : anySplitSpecified
+                    ? { label: 'ฝ่ายขายระบุแม่–ลูก', cls: 'bg-indigo-100 text-indigo-800 border-indigo-200' }
+                    : { label: 'ยังไม่ระบุแม่–ลูก (รอคลังจัดโหลด)', cls: 'bg-slate-100 text-slate-600 border-slate-200' };
+
+                return (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span
+                      data-testid="trip-summary-split-status-pill"
+                      className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-bold ${splitPill.cls}`}
+                    >
+                      {splitPill.label}
+                    </span>
+                    {!isWarehouseConfirmedPlan && !anySplitSpecified && (
+                      <span className="text-[11px] text-gray-500">
+                        ฝ่ายขายไม่ได้ระบุน้ำหนักแยกตัวแม่–ตัวลูก (คลังจะจัดวางตอนยืนยันโหลด)
+                      </span>
+                    )}
+                  </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs border border-gray-100 rounded-xl overflow-hidden">
                     <thead className="bg-gray-50 text-gray-600 font-bold border-b border-gray-200">
@@ -1580,13 +1622,16 @@ export function TripSummaryModal({
                         <th className="py-1.5 px-2 text-center w-20">ลำดับ</th>
                         <th className="py-1.5 px-2">เอกสาร</th>
                         <th className="py-1.5 px-2">สินค้า / รหัสสินค้า</th>
-                        <th className="py-1.5 px-2 text-right">ตัวแม่ (ตัน)</th>
-                        <th className="py-1.5 px-2 text-right">ตัวลูก (ตัน)</th>
-                        <th className="py-1.5 px-2 text-right">รวม (ตัน)</th>
+                        {!hideSplitCols && <th className="py-1.5 px-2 text-right">ตัวแม่ (ตัน)</th>}
+                        {!hideSplitCols && <th className="py-1.5 px-2 text-right">ตัวลูก (ตัน)</th>}
+                        <th className="py-1.5 px-2 text-right">{hideSplitCols ? 'น้ำหนักรวม (ตัน)' : 'รวม (ตัน)'}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
-                      {displayPlanLines.map((row, idx) => (
+                      {displayPlanLines.map((row, idx) => {
+                        const rowHasExplicitSplit = Boolean(row.splitSpecified || Number(row.split?.childQty || 0) > 0);
+                        const showRowSplitNumbers = !row.isGiveaway && (isWarehouseConfirmedPlan || rowHasExplicitSplit);
+                        return (
                         <tr
                           key={`${row.memberKind || 'ROW'}-${row.memberId}-${row.listNo || idx}`}
                           draggable={isLoadInOrderMode && !busy && !isQuoteLocked}
@@ -1665,12 +1710,20 @@ export function TripSummaryModal({
                               )}
                             </div>
                           </td>
-                          <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap tabular-nums">
-                            {row.split?.masterQty != null ? formatQty(row.split.masterQty, 2) : '-'}
-                          </td>
-                          <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap tabular-nums">
-                            {row.split?.childQty != null ? formatQty(row.split.childQty, 2) : '-'}
-                          </td>
+                          {!hideSplitCols && (
+                            <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap tabular-nums">
+                              {showRowSplitNumbers && row.split?.masterQty != null
+                                ? formatQty(row.split.masterQty, 2)
+                                : <span className="text-gray-400">—</span>}
+                            </td>
+                          )}
+                          {!hideSplitCols && (
+                            <td className="py-1.5 px-2 text-right font-mono text-gray-700 whitespace-nowrap tabular-nums">
+                              {showRowSplitNumbers && row.split?.childQty != null
+                                ? formatQty(row.split.childQty, 2)
+                                : <span className="text-gray-400">—</span>}
+                            </td>
+                          )}
                           <td className="py-1.5 px-2 text-right whitespace-nowrap">
                             {row.isGiveaway ? (
                               <span className="font-mono font-bold text-amber-700 tabular-nums">
@@ -1690,11 +1743,14 @@ export function TripSummaryModal({
                             )}
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
-              )}
+                </div>
+                );
+              })()}
 
               {/* Compact Summary & Warehouse Action Footer */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">

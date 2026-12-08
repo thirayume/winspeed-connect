@@ -686,6 +686,8 @@ export const confirmLoading = (
       childQty?: number;
     }>;
     resumeFromHold?: boolean;
+    splitOverrideAcknowledged?: boolean;
+    splitOverrideSummary?: string | null;
   },
 ) =>
   req<{ id: number | string; status: SOStatus; truckTypeId?: string | null }>(`/so/${id}/load`, {
@@ -696,6 +698,8 @@ export const confirmLoading = (
       ...(options?.truckTypeId ? { truckTypeId: options.truckTypeId } : {}),
       ...(options?.lines ? { lines: options.lines } : {}),
       ...(options?.resumeFromHold ? { resumeFromHold: true } : {}),
+      ...(options?.splitOverrideAcknowledged ? { splitOverrideAcknowledged: true } : {}),
+      ...(options?.splitOverrideSummary != null ? { splitOverrideSummary: options.splitOverrideSummary } : {}),
     }),
   });
 
@@ -2859,6 +2863,9 @@ export type TripLine = {
   loadSequence: number | null;
   masterQty: number | null;
   childQty: number | null;
+  salesMasterQty?: number | null;
+  salesChildQty?: number | null;
+  splitSpecified?: boolean;
   refControlTicketNo: string | null;
   isControlTicketDrawn: boolean | number | null;
   giveawayApprovalStatus: string | null;
@@ -2903,7 +2910,10 @@ export type TripBooking = {
   aiNo?: string | null;
   deliveryNo?: string | null;
   deliverySoid?: number | null;
+  splitSpecified?: boolean;
   truckTypeId?: string | null;
+  truckTypeName?: string | null;
+  isTrailerTruck?: boolean;
   workflowStatus?: 'PENDING_APPROVAL' | 'CONFIRMED' | 'PICKING' | 'LOADED';
   totalTon: number;
   totalAmt?: number;
@@ -2944,6 +2954,13 @@ export type TripBoardRow = {
   loadPlanStatus?: string | null;
   loadPlanRevision?: number | null;
   warehouseAckAt?: string | null;
+  truckTypeId?: string | null;
+  truckTypeName?: string | null;
+  maxWeightMain?: number | null;
+  maxWeightTrailer?: number | null;
+  isTrailerTruck?: boolean;
+  truckTypeVerifiedByWarehouse?: boolean;
+  anySplitSpecified?: boolean;
 };
 
 export type MultiCustTripCustomerInfo = {
@@ -3051,6 +3068,9 @@ export type LoadingPlanRow = TripLine & {
   truckRemark: string | null;
   remark: string | null;
   split: { masterQty: number; childQty: number } | null;
+  splitSpecified?: boolean;
+  salesMasterQty?: number | null;
+  salesChildQty?: number | null;
 };
 
 export type LoadingPlanMember = {
@@ -3072,8 +3092,19 @@ export type LoadingPlan = {
   trip: TripBoardRow & {
     effectiveLoadPlanStatus?: string | null;
     truckTypeId?: string | null;
+    anySplitSpecified?: boolean;
   };
-  capacityInfo?: any;
+  capacityInfo?: {
+    truckTypeId?: string | null;
+    truckTypeName?: string | null;
+    maxWeightMain?: number | null;
+    maxWeightTrailer?: number | null;
+    status?: string | null;
+    plateProfileVerified?: boolean;
+    truckTypeVerifiedByWarehouse?: boolean;
+    isTrailerTruck?: boolean;
+    [key: string]: any;
+  };
   totals: {
     totalTon: number;
     excludedControlTicketTon?: number;
@@ -3143,6 +3174,8 @@ export const warehouseConfirmLoadPlan = (tripId: number | string, data: {
   resumeFromHold?: boolean;
   markLoaded?: boolean;
   note?: string;
+  splitOverrideAcknowledged?: boolean;
+  splitOverrideSummary?: string | null;
 }) => req<{
   tripId: number;
   loadPlanStatus: string;

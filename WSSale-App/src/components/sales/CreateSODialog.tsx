@@ -41,7 +41,8 @@ type DraftLine = SalesOrderLine & {
   matchedGiveawayFromName?: string;
   originalGoodBeforeGiveaway?: { goodId: string; goodCode?: string; goodName: string };
 };
-type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; pSling?: boolean; wfRef?: string; custId?: string; custCode?: string; custName?: string; custTypeId?: number | string | null; custTypeCode?: string | null; custTypeName?: string | null; defaultBillPrefix?: 'I' | 'K' | null; };
+type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; pSling?: boolean; splitSpecified?: boolean; wfRef?: string; custId?: string; custCode?: string; custName?: string; custTypeId?: number | string | null; custTypeCode?: string | null; custTypeName?: string | null; defaultBillPrefix?: 'I' | 'K' | null; };
+const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 const HISTORY_TAB = 'รายการที่เคยสั่งซื้อ';
 const GIVEAWAY_GROUP = 'ของแถม';
@@ -140,7 +141,7 @@ export function CreateSODialog({
   const [rebateAvailability,setRebateAvailability]=useState<{customerId:string;status:'loading'|'available'|'none'|'unavailable'}|null>(null);
   
   // Multi-Bill State
-  const [bills, setBills] = useState<DraftBill[]>([{ id: 'bill-1', soPrefix: 'I', lines: [], remark: '' }]);
+  const [bills, setBills] = useState<DraftBill[]>([{ id: 'bill-1', soPrefix: 'I', lines: [], remark: '', splitSpecified: false }]);
   const [activeBillId, setActiveBillId] = useState('bill-1');
   const [useControlTicket, setUseControlTicket] = useState(false);
   const [selectedTicketForDraw, setSelectedTicketForDraw] = useState('');
@@ -271,6 +272,7 @@ export function CreateSODialog({
           setSalesUserId(q.SalesUserId || '');
           
           if (q.TruckPlate) setTruckPlate(q.TruckPlate);
+          if ((q as any).TruckTypeId || (q as any).truckTypeId) setTruckTypeId(String((q as any).TruckTypeId || (q as any).truckTypeId));
           if (q.TranspId) setTranspId(q.TranspId);
           if (q.IsOwnTruck !== undefined) setIsOwnTruck(!!q.IsOwnTruck);
           if (q.NoTruckRequired !== undefined) setNoTruckRequired(!!q.NoTruckRequired);
@@ -281,6 +283,7 @@ export function CreateSODialog({
           
           const hasLoadSequence = (q.lines || []).some(l => l.LoadSequence && Number(l.LoadSequence) > 0);
           if (hasLoadSequence) setLoadInOrder(true);
+          const qSplitSpecified = Boolean((q as any).SplitSpecified ?? (q as any).splitSpecified ?? (q.lines || []).some(l => Number(l.ChildQty || 0) > 0));
           
           const qBillType = resolveCustomerBillType(q as any);
           const qSoPrefix: SOPrefix = (qBillType.defaultBillPrefix || ((q as any).SoPrefix === 'K' ? 'K' : 'I')) as SOPrefix;
@@ -300,6 +303,7 @@ export function CreateSODialog({
             billRemark: q.BillRemark || '',
             isControlTicket: false,
             pSling: !!q.PSling,
+            splitSpecified: qSplitSpecified,
             lines: (q.lines || []).map((l, i) => ({
               tempId: `${l.GoodId}-${i}`,
               lineNo: i + 1,
@@ -312,8 +316,8 @@ export function CreateSODialog({
               netPricePerTon: l.NetPricePerTon,
               isGiveaway: !!l.IsGiveaway,
               isControlTicketDrawn: false,
-              masterQty: l.MasterQty,
-              childQty: l.ChildQty,
+              masterQty: l.IsGiveaway ? 0 : (l.MasterQty ?? l.QtyTon),
+              childQty: l.IsGiveaway ? 0 : (l.ChildQty ?? 0),
               loadSequence: l.LoadSequence
             }))
           }]);
@@ -329,6 +333,9 @@ export function CreateSODialog({
         const soCustName = (so as any).custName || (so as any).CustName || '';
         const soCreditDays = (so as any).creditDays ?? (so as any).CreditDays ?? 0;
         setTruckPlate((so as any).truckPlate || (so as any).TruckPlate || '');
+        if ((so as any).truckTypeId || (so as any).TruckTypeId) {
+          setTruckTypeId(String((so as any).truckTypeId || (so as any).TruckTypeId));
+        }
         setControlTicketNo((so as any).controlTicketNo || (so as any).ControlTicketNo || '');
         setTranspId((so as any).transpId || (so as any).TranspId || '');
         setSalesUserId((so as any).salesUserId || (so as any).salesUserID || (so as any).SalesUserId || (so as any).SalesUserID || '');
@@ -336,7 +343,8 @@ export function CreateSODialog({
         setIsOwnTruck(!!(so as any).isOwnTruck);
         setNoTruckRequired(!!(so as any).noTruckRequired);
         setPSling(!!(so as any).pSling);
-        setLoadInOrder((so.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0));
+        setLoadInOrder((so.lines || []).some((l: any) => (l.loadSequence ?? l.LoadSequence) && Number(l.loadSequence ?? l.LoadSequence) > 0));
+        const soSplitSpecified = Boolean((so as any).splitSpecified ?? (so as any).SplitSpecified);
         const persistedIds = new Set<string | number>();
         (so.lines || []).forEach((l: any) => {
           const resId = l.couponReservationId || l.CouponReservationId;
@@ -352,6 +360,7 @@ export function CreateSODialog({
           soPrefix: so.soPrefix as SOPrefix,
           isControlTicket: Boolean(so.isControlTicket || so.truckPlate === 'ตั๋วคุม' || so.soPrefix === 'AI'),
           pSling: !!(so as any).pSling,
+          splitSpecified: soSplitSpecified,
           remark: so.remark || '',
           rebateDiscountAmt: canSeeRebate ? so.rebateDiscountAmt || 0 : 0,
           wfRef: (so as any).wfRef || (so as any).WfRef || '',
@@ -359,37 +368,46 @@ export function CreateSODialog({
           custId: soCustId,
           custCode: soCustCode,
           custName: soCustName,
-          lines: (so.lines || []).map((l: any, i: number) => ({
-            ...l,
-            tempId: `${l.goodId || l.GoodId}-${i}`,
-            goodId: String(l.goodId || l.GoodId),
-            goodName: l.goodName || l.GoodName,
-            goodCode: l.goodCode || l.GoodCode || '',
-            // ของแถมเก็บจำนวนชิ้นไว้ใน QtyBag ตั้งแต่ U-5 (QtyTon = 0)
-            qtyTon: (l.isGiveaway || l.IsGiveaway)
+          lines: (so.lines || []).map((l: any, i: number) => {
+            const isGiveaway = !!(l.isGiveaway || l.IsGiveaway);
+            const resolvedQty = isGiveaway
               ? (Number(l.qtyTon || l.QtyTon) || Number(l.qtyBag || l.QtyBag) || 0)
-              : (Number(l.qtyTon || l.QtyTon) || 0),
-            qtyBag: Number(l.qtyBag || l.QtyBag) || 0,
-            pricePerTon: Number(l.pricePerTon || l.PricePerTon) || 0,
-            netPricePerTon: Number(l.netPricePerTon || l.NetPricePerTon) || 0,
-            rebatePricingMode: ['POOL', 'CASH'].includes(l.rebatePricingMode || l.RebatePricingMode)
-              ? (l.rebatePricingMode || l.RebatePricingMode)
-              : (rebatePoolOn && !(l.isGiveaway || l.IsGiveaway) && !(l.isRebateTicket || l.IsRebateTicket) && !(l.isCouponDrawn || l.IsCouponDrawn) && !(l.isControlTicketDrawn || l.IsControlTicketDrawn)
-                  ? defaultRebatePricingMode
-                  : null),
-            lineNo: i + 1,
-            isGiveaway: !!(l.isGiveaway || l.IsGiveaway),
-            isControlTicketDrawn: !!(l.isControlTicketDrawn || l.IsControlTicketDrawn),
-            isCouponDrawn: !!(l.isCouponDrawn || l.IsCouponDrawn),
-            isRebateTicket: !!(l.isRebateTicket || l.IsRebateTicket),
-            refCouponDocuNo: l.refCouponDocuNo || l.RefCouponDocuNo,
-            couponReservationId: l.couponReservationId || l.CouponReservationId
-          }))
+              : (Number(l.qtyTon || l.QtyTon) || 0);
+            const rawMaster = l.masterQty ?? l.MasterQty;
+            const rawChild = l.childQty ?? l.ChildQty;
+            return {
+              ...l,
+              tempId: `${l.goodId || l.GoodId}-${i}`,
+              goodId: String(l.goodId || l.GoodId),
+              goodName: l.goodName || l.GoodName,
+              goodCode: l.goodCode || l.GoodCode || '',
+              // ของแถมเก็บจำนวนชิ้นไว้ใน QtyBag ตั้งแต่ U-5 (QtyTon = 0)
+              qtyTon: resolvedQty,
+              qtyBag: Number(l.qtyBag || l.QtyBag) || 0,
+              pricePerTon: Number(l.pricePerTon || l.PricePerTon) || 0,
+              netPricePerTon: Number(l.netPricePerTon || l.NetPricePerTon) || 0,
+              masterQty: isGiveaway ? 0 : (rawMaster != null ? Number(rawMaster) : resolvedQty),
+              childQty: isGiveaway ? 0 : (rawChild != null ? Number(rawChild) : 0),
+              loadSequence: l.loadSequence ?? l.LoadSequence,
+              rebatePricingMode: ['POOL', 'CASH'].includes(l.rebatePricingMode || l.RebatePricingMode)
+                ? (l.rebatePricingMode || l.RebatePricingMode)
+                : (rebatePoolOn && !isGiveaway && !(l.isRebateTicket || l.IsRebateTicket) && !(l.isCouponDrawn || l.IsCouponDrawn) && !(l.isControlTicketDrawn || l.IsControlTicketDrawn)
+                    ? defaultRebatePricingMode
+                    : null),
+              lineNo: i + 1,
+              isGiveaway,
+              isControlTicketDrawn: !!(l.isControlTicketDrawn || l.IsControlTicketDrawn),
+              isCouponDrawn: !!(l.isCouponDrawn || l.IsCouponDrawn),
+              isRebateTicket: !!(l.isRebateTicket || l.IsRebateTicket),
+              refCouponDocuNo: l.refCouponDocuNo || l.RefCouponDocuNo,
+              couponReservationId: l.couponReservationId || l.CouponReservationId
+            };
+          })
         }]);
       }).catch(failed).finally(complete);
     } else {
       setPersistedReservationIds(new Set());
-      setBills([{ id: 'bill-1', soPrefix: 'I', lines: [], remark: '', creditDays: 0, isControlTicket: false, pSling: false }]);
+      setBills([{ id: 'bill-1', soPrefix: 'I', lines: [], remark: '', creditDays: 0, isControlTicket: false, pSling: false, splitSpecified: false }]);
       setActiveBillId('bill-1');
       setTruckPlate(''); setTruckTypeId(activeTrip?.truckTypeId || ''); setTranspId(''); setSalesUserId('');
       setIsOwnTruck(false); 
@@ -816,10 +834,16 @@ export function CreateSODialog({
         const newNet = getNetPrice(good.GoodID, newQty);
         return {
           ...b,
-          lines: b.lines.map(l => l.tempId === existing.tempId 
-            ? { ...l, qtyTon: newQty, qtyBag: isGiveaway ? newQty : newQty * good.BagPerTon, netPricePerTon: newNet }
-            : l
-          )
+          lines: b.lines.map(l => {
+            if (l.tempId !== existing.tempId) return l;
+            if (isGiveaway) {
+              return { ...l, qtyTon: newQty, qtyBag: newQty, netPricePerTon: newNet, masterQty: 0, childQty: 0 };
+            }
+            const nextSplit = !b.splitSpecified || Number(l.childQty || 0) === 0
+              ? { masterQty: round3(newQty), childQty: 0 }
+              : {};
+            return { ...l, qtyTon: newQty, qtyBag: newQty * good.BagPerTon, netPricePerTon: newNet, ...nextSplit };
+          })
         };
       }
       const newLine: DraftLine = {
@@ -835,6 +859,8 @@ export function CreateSODialog({
         isGiveaway,
         isControlTicketDrawn: false,
         refControlTicketNo: undefined,
+        masterQty: isGiveaway ? 0 : 1,
+        childQty: 0,
         rebatePricingMode: rebatePoolOn && !isGiveaway ? defaultRebatePricingMode : null
       };
       return { ...b, lines: [newLine, ...b.lines] };
@@ -885,10 +911,13 @@ export function CreateSODialog({
         if (existing.maxQtyTon !== undefined && newQty > existing.maxQtyTon) return b;
         return {
           ...b,
-          lines: b.lines.map(l => l.tempId === existing.tempId 
-            ? { ...l, qtyTon: newQty, qtyBag: newQty * td.BagPerTon }
-            : l
-          )
+          lines: b.lines.map(l => {
+            if (l.tempId !== existing.tempId) return l;
+            const nextSplit = !b.splitSpecified || Number(l.childQty || 0) === 0
+              ? { masterQty: round3(newQty), childQty: 0 }
+              : {};
+            return { ...l, qtyTon: newQty, qtyBag: newQty * td.BagPerTon, ...nextSplit };
+          })
         };
       }
       
@@ -905,7 +934,9 @@ export function CreateSODialog({
         isGiveaway: false,
         isControlTicketDrawn: true,
         refControlTicketNo: ticketRef,
-        maxQtyTon: td.QtyTon
+        maxQtyTon: td.QtyTon,
+        masterQty: 1,
+        childQty: 0
       };
       return { ...b, lines: [newLine, ...b.lines] };
     }));
@@ -947,12 +978,11 @@ export function CreateSODialog({
             updated.qtyBag = updated.isGiveaway
               ? Math.max(1, Math.round(updated.qtyTon))
               : Math.round(updated.qtyTon * (good?.BagPerTon ?? 20));
-            // Default to mother = qtyTon only while compartment weights are still at default
-            if (
-              (!l.childQty || Number(l.childQty) === 0) &&
-              (l.masterQty === undefined || l.masterQty === null || Number(l.masterQty) === Number(l.qtyTon))
-            ) {
-              updated.masterQty = updated.qtyTon;
+            if (updated.isGiveaway) {
+              updated.masterQty = 0;
+              updated.childQty = 0;
+            } else if (!b.splitSpecified || Number(l.childQty || 0) === 0) {
+              updated.masterQty = round3(Number(updated.qtyTon || 0));
               updated.childQty = 0;
             }
             if (!updated.isControlTicketDrawn) {
@@ -971,12 +1001,16 @@ export function CreateSODialog({
               updated.qtyBag = pcs;
               updated.netPricePerTon = 0;
               updated.pricePerTon = 0;
+              updated.masterQty = 0;
+              updated.childQty = 0;
               updated.giveawayApprovalStatus = 'PENDING';
               updated.rebatePricingMode = null;
             } else {
               updated.qtyBag = Math.round(updated.qtyTon * (targetGood?.BagPerTon ?? 20));
               updated.netPricePerTon = fallbackNet;
               updated.pricePerTon = fallbackNet;
+              updated.masterQty = round3(Number(updated.qtyTon || 0));
+              updated.childQty = 0;
               updated.giveawayApprovalStatus = null;
               if (rebatePoolOn && !updated.rebatePricingMode) {
                 updated.rebatePricingMode = defaultRebatePricingMode;
@@ -1032,6 +1066,8 @@ export function CreateSODialog({
               qtyBag: qtyToAdd,
               pricePerTon: 0,
               netPricePerTon: 0,
+              masterQty: 0,
+              childQty: 0,
               giveawayApprovalStatus: 'PENDING',
               rebatePricingMode: null,
               originalGoodBeforeGiveaway: swappedFromDiffSku
@@ -1216,10 +1252,39 @@ export function CreateSODialog({
 
   function addNewBill() {
     const newId = `bill-${Date.now()}`;
-    setBills(prev => [...prev, { id: newId, soPrefix: 'I', lines: [], remark: '', isControlTicket: false, pSling: false, creditDays: 0 }]);
+    setBills(prev => [...prev, { id: newId, soPrefix: 'I', lines: [], remark: '', isControlTicket: false, pSling: false, splitSpecified: false, creditDays: 0 }]);
     setActiveBillId(newId);
     setBillCustSearch('');
     setIsBillCustOpen(false);
+  }
+
+  function toggleBillSplitSpecified(checked: boolean) {
+    setBills(prev => prev.map(b => {
+      if (b.id !== activeBillId) return b;
+      return {
+        ...b,
+        splitSpecified: checked,
+        lines: b.lines.map(l => {
+          if (l.isGiveaway) return { ...l, masterQty: 0, childQty: 0 };
+          const qty = round3(Number(l.qtyTon || 0));
+          if (!checked) {
+            return { ...l, masterQty: qty, childQty: 0 };
+          }
+          if (l.masterQty == null && l.childQty == null) {
+            return { ...l, masterQty: qty, childQty: 0 };
+          }
+          if (l.masterQty == null) {
+            const cq = round3(Math.max(0, Number(l.childQty || 0)));
+            return { ...l, masterQty: round3(Math.max(0, qty - cq)), childQty: cq };
+          }
+          if (l.childQty == null) {
+            const mq = round3(Math.max(0, Number(l.masterQty || 0)));
+            return { ...l, masterQty: mq, childQty: round3(Math.max(0, qty - mq)) };
+          }
+          return l;
+        }),
+      };
+    }));
   }
 
   async function removeBill(id: string) {
@@ -1362,6 +1427,25 @@ export function CreateSODialog({
     const emptyBills = bills.filter(b => b.lines.length === 0);
     if (emptyBills.length > 0) { setError(`มีบิลที่ยังไม่ได้เลือกสินค้า (${emptyBills.length} บิล)`); return; }
 
+    for (let billIdx = 0; billIdx < bills.length; billIdx++) {
+      const bill = bills[billIdx];
+      if (!bill.splitSpecified) continue;
+      const invalidLine = bill.lines.find(l => {
+        if (l.isGiveaway) return false;
+        const qty = Number(l.qtyTon || 0);
+        const mq = Number(l.masterQty ?? qty);
+        const cq = Number(l.childQty ?? 0);
+        return !Number.isFinite(mq) || !Number.isFinite(cq) || mq < 0 || cq < 0 || Math.abs(mq + cq - qty) > 0.001;
+      });
+      if (invalidLine) {
+        setActiveBillId(bill.id);
+        const msg = `บิลที่ ${billIdx + 1}: "${invalidLine.goodName}" ระบุน้ำหนักตัวแม่–ตัวลูกไม่ตรงกับยอดรวม (${formatQty(invalidLine.qtyTon, 3)} ตัน)`;
+        setError(msg);
+        await appAlert(msg, 'warning');
+        return;
+      }
+    }
+
     if (rebatePoolOn && !editingNative) {
       const missingModeBill = bills.find(b =>
         b.lines.some(l =>
@@ -1448,6 +1532,7 @@ export function CreateSODialog({
           isOwnTruck,
           noTruckRequired: Boolean(noTruckRequired),
           pSling: Boolean(b.pSling ?? pSling),
+          splitSpecified: Boolean(b.splitSpecified),
           loadInOrder,
           remark: b.remark || undefined,
           rebateDiscountAmt: canSeeRebate ? b.rebateDiscountAmt || 0 : 0,
@@ -1466,8 +1551,8 @@ export function CreateSODialog({
             isCouponDrawn: l.isCouponDrawn,
             refCouponDocuNo: l.refCouponDocuNo,
             couponReservationId: l.couponReservationId,
-            masterQty: l.masterQty,
-            childQty: l.childQty,
+            masterQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.masterQty ?? l.qtyTon ?? 0)) : round3(Number(l.qtyTon) || 0)),
+            childQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0),
             pieceQty: l.isGiveaway ? (Number(l.qtyTon) || 0) : undefined,
             loadSequence: loadInOrder ? (l.loadSequence || (lineIdx + 1)) : l.loadSequence
           }))
@@ -1503,6 +1588,7 @@ export function CreateSODialog({
             isOwnTruck,
             noTruckRequired: Boolean(noTruckRequired),
             pSling: Boolean(b.pSling),
+            splitSpecified: Boolean(b.splitSpecified),
             loadInOrder,
             remark: b.remark || undefined,
             rebateDiscountAmt: canSeeRebate ? b.rebateDiscountAmt || 0 : 0,
@@ -1521,8 +1607,8 @@ export function CreateSODialog({
               isCouponDrawn: l.isCouponDrawn,
               refCouponDocuNo: l.refCouponDocuNo,
               couponReservationId: l.couponReservationId,
-              masterQty: l.masterQty,
-              childQty: l.childQty,
+              masterQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.masterQty ?? l.qtyTon ?? 0)) : round3(Number(l.qtyTon) || 0)),
+              childQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0),
               pieceQty: l.isGiveaway ? (Number(l.qtyTon) || 0) : undefined,
               loadSequence: loadInOrder ? (l.loadSequence || (lineIdx + 1)) : l.loadSequence
             }))
@@ -1720,6 +1806,16 @@ export function CreateSODialog({
                     className="h-3.5 w-3.5 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
                   />
                   <span>ขึ้นของตามลำดับ</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-gray-700 bg-gray-50 hover:bg-gray-100 transition-colors border border-gray-200 rounded px-2 py-1 cursor-pointer" title="เปิดเพื่อระบุน้ำหนักขึ้นตัวแม่และตัวลูกแยกตามรายการของบิลที่เลือก">
+                  <input
+                    type="checkbox"
+                    data-testid="checkbox-split-specified"
+                    checked={Boolean(activeBill?.splitSpecified)}
+                    onChange={e => toggleBillSplitSpecified(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
+                  />
+                  <span>ระบุน้ำหนักตัวแม่–ตัวลูก</span>
                 </label>
 
                 <div
@@ -2614,44 +2710,73 @@ export function CreateSODialog({
                             <span className="text-[11px] text-gray-600 font-bold">{unitLabel}</span>
 
                             {/* Compact Mother / Child / Sequence group */}
-                            <div className="inline-flex items-center gap-1">
-                              <div className="flex items-center h-7 border border-blue-200 rounded-md px-1.5 bg-blue-50/60" title="ปริมาณขึ้นตัวแม่ (ตัน)">
-                                <span className="text-[10px] text-blue-600 font-bold mr-0.5">แม่</span>
-                                <ThaiNumberInput
-                                  decimals="auto"
-                                  maxDecimals={3}
-                                  min={0}
-                                  value={l.masterQty !== undefined && l.masterQty !== null ? l.masterQty : l.qtyTon}
-                                  onValueChange={val => {
-                                    const nextVal = val === null ? undefined : val;
-                                    updateActiveLine(l.tempId, { masterQty: nextVal });
-                                  }}
-                                  onChange={() => {}}
-                                  className="w-14 text-xs font-mono focus:outline-none bg-transparent text-blue-900 font-extrabold"
-                                />
+                            {(Boolean(activeBill?.splitSpecified && !l.isGiveaway) || loadInOrder) && (
+                              <div className="inline-flex items-center gap-1 flex-wrap">
+                                {Boolean(activeBill?.splitSpecified && !l.isGiveaway) && (() => {
+                                  const qty = round3(Number(l.qtyTon || 0));
+                                  const mq = round3(Number(l.masterQty ?? qty));
+                                  const cq = round3(Number(l.childQty ?? 0));
+                                  const splitMismatch = mq < 0 || cq < 0 || Math.abs(mq + cq - qty) > 0.001;
+                                  return (
+                                    <>
+                                      <div className={`flex items-center h-7 border rounded-md px-1.5 ${splitMismatch ? 'border-red-300 bg-red-50' : 'border-blue-200 bg-blue-50/60'}`} title="ปริมาณขึ้นตัวแม่ (ตัน)">
+                                        <span className="text-[10px] text-blue-600 font-bold mr-0.5">แม่</span>
+                                        <ThaiNumberInput
+                                          decimals="auto"
+                                          maxDecimals={3}
+                                          min={0}
+                                          value={l.masterQty !== undefined && l.masterQty !== null ? l.masterQty : l.qtyTon}
+                                          onValueChange={val => {
+                                            const clamped = round3(Math.min(qty, Math.max(0, Number(val ?? 0))));
+                                            const nextChild = round3(Math.max(0, qty - clamped));
+                                            updateActiveLine(l.tempId, { masterQty: clamped, childQty: nextChild });
+                                          }}
+                                          onChange={() => {}}
+                                          className="w-14 text-xs font-mono focus:outline-none bg-transparent text-blue-900 font-extrabold"
+                                        />
+                                      </div>
+                                      <div className={`flex items-center h-7 border rounded-md px-1.5 ${splitMismatch ? 'border-red-300 bg-red-50' : 'border-purple-200 bg-purple-50/60'}`} title="ปริมาณขึ้นตัวลูก (ตัน)">
+                                        <span className="text-[10px] text-purple-600 font-bold mr-0.5">ลูก</span>
+                                        <ThaiNumberInput
+                                          decimals="auto"
+                                          maxDecimals={3}
+                                          min={0}
+                                          value={l.childQty !== undefined && l.childQty !== null ? l.childQty : 0}
+                                          onValueChange={val => {
+                                            const clamped = round3(Math.min(qty, Math.max(0, Number(val ?? 0))));
+                                            const nextMaster = round3(Math.max(0, qty - clamped));
+                                            updateActiveLine(l.tempId, { masterQty: nextMaster, childQty: clamped });
+                                          }}
+                                          onChange={() => {}}
+                                          className="w-14 text-xs font-mono focus:outline-none bg-transparent text-purple-900 font-extrabold"
+                                        />
+                                      </div>
+                                      <span
+                                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                          splitMismatch
+                                            ? 'bg-red-100 text-red-700 border-red-300'
+                                            : cq > 0
+                                              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                              : 'bg-gray-100 text-gray-600 border-gray-200'
+                                        }`}
+                                      >
+                                        {splitMismatch
+                                          ? `แม่+ลูก ≠ ${formatQty(qty, 2)}t`
+                                          : cq > 0
+                                            ? `แม่ ${formatQty(mq, 2)} · ลูก ${formatQty(cq, 2)}`
+                                            : 'ตัวแม่ 100%'}
+                                      </span>
+                                    </>
+                                  );
+                                })()}
+                                {loadInOrder && (
+                                  <div className="flex items-center h-7 border border-amber-200 rounded-md px-1.5 bg-amber-50" title="ลำดับการขึ้นของ">
+                                    <span className="text-[10px] text-amber-700 font-bold mr-0.5">#</span>
+                                    <input type="number" min="1" value={l.loadSequence || ''} onChange={e => updateActiveLine(l.tempId, { loadSequence: e.target.value ? Number(e.target.value) : undefined })} className="w-6 text-center text-xs font-mono focus:outline-none bg-transparent text-amber-900 font-extrabold" placeholder="-" />
+                                  </div>
+                                )}
                               </div>
-                              <div className="flex items-center h-7 border border-purple-200 rounded-md px-1.5 bg-purple-50/60" title="ปริมาณขึ้นตัวลูก (ตัน)">
-                                <span className="text-[10px] text-purple-600 font-bold mr-0.5">ลูก</span>
-                                <ThaiNumberInput
-                                  decimals="auto"
-                                  maxDecimals={3}
-                                  min={0}
-                                  value={l.childQty !== undefined && l.childQty !== null ? l.childQty : 0}
-                                  onValueChange={val => {
-                                    const nextVal = val === null ? undefined : val;
-                                    updateActiveLine(l.tempId, { childQty: nextVal });
-                                  }}
-                                  onChange={() => {}}
-                                  className="w-14 text-xs font-mono focus:outline-none bg-transparent text-purple-900 font-extrabold"
-                                />
-                              </div>
-                              {loadInOrder && (
-                                <div className="flex items-center h-7 border border-amber-200 rounded-md px-1.5 bg-amber-50" title="ลำดับการขึ้นของ">
-                                  <span className="text-[10px] text-amber-700 font-bold mr-0.5">#</span>
-                                  <input type="number" min="1" value={l.loadSequence || ''} onChange={e => updateActiveLine(l.tempId, { loadSequence: e.target.value ? Number(e.target.value) : undefined })} className="w-6 text-center text-xs font-mono focus:outline-none bg-transparent text-amber-900 font-extrabold" placeholder="-" />
-                                </div>
-                              )}
-                            </div>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-1.5 justify-end">
@@ -2745,10 +2870,19 @@ export function CreateSODialog({
                     </div>
                     {activeBill && activeBill.lines.length > 0 && (() => {
                       const totalAmt = activeBill.lines.reduce((s, l) => s + (l.isControlTicketDrawn ? 0 : l.qtyTon * l.pricePerTon), 0);
+                      const billMasterTotal = activeBill.lines.filter(l => !l.isGiveaway).reduce((s, l) => s + Number(l.masterQty ?? l.qtyTon ?? 0), 0);
+                      const billChildTotal = activeBill.lines.filter(l => !l.isGiveaway).reduce((s, l) => s + Number(l.childQty ?? 0), 0);
                       return (
-                        <div className="flex items-baseline gap-1.5 shrink-0">
-                          <span className="text-[11px] text-gray-500">{activeBill.lines.some(l => l.rebatePricingMode) ? 'ยอดตามราคาขายที่ระบุ:' : 'ยอดรวมบิลนี้:'}</span>
-                          <span className="text-sm font-extrabold text-[#0C447C] tabular-nums">฿{formatMoney(totalAmt)}</span>
+                        <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+                          {activeBill.splitSpecified && (
+                            <span data-testid="bill-split-summary" className="text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded px-2 py-0.5 tabular-nums">
+                              ตัวแม่ {formatQty(billMasterTotal, 2)} ตัน · ตัวลูก {formatQty(billChildTotal, 2)} ตัน
+                            </span>
+                          )}
+                          <div className="flex items-baseline gap-1.5">
+                            <span className="text-[11px] text-gray-500">{activeBill.lines.some(l => l.rebatePricingMode) ? 'ยอดตามราคาขายที่ระบุ:' : 'ยอดรวมบิลนี้:'}</span>
+                            <span className="text-sm font-extrabold text-[#0C447C] tabular-nums">฿{formatMoney(totalAmt)}</span>
+                          </div>
                         </div>
                       );
                     })()}

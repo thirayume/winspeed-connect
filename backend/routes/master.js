@@ -2392,6 +2392,7 @@ router.put(
         truckPlate,
         truckTypeId,
         userId: req.user?.sub,
+        warehouseVerified: true,
       });
       res.json(profile);
     } catch (e) {

@@ -23,6 +23,9 @@ export type CargoLineInput = {
   masterQty?: number | null;
   childQty?: number | null;
   split?: { masterQty: number; childQty: number } | null;
+  splitSpecified?: boolean;
+  salesMasterQty?: number | null;
+  salesChildQty?: number | null;
   docuNo?: string | null;
   deliveryNo?: string | null;
   custName?: string | null;
@@ -48,6 +51,20 @@ export type VisualBedBlock = {
   preSling: boolean;
   refControlTicketNo: string | null;
   splitZone: 'MAIN' | 'TRAILER' | 'SINGLE';
+  splitSpecified?: boolean;
+  salesMasterQty?: number | null;
+  salesChildQty?: number | null;
+};
+
+export type SalesSplitDeviation = {
+  baseKey: string;
+  goodCode: string;
+  goodName: string;
+  docuNo: string | null;
+  salesMasterQty: number;
+  salesChildQty: number;
+  actualMasterQty: number;
+  actualChildQty: number;
 };
 
 export type AggregatedLoadSequence = {
@@ -85,6 +102,9 @@ export function splitLinesToTruckBeds(
     const mq = Number(l.split?.masterQty ?? l.masterQty ?? 0);
     const cq = Number(l.split?.childQty ?? l.childQty ?? 0);
     const loadSeq = l.loadSequence != null ? Number(l.loadSequence) : null;
+    const splitSpecified = Boolean(l.splitSpecified);
+    const salesMasterQty = l.salesMasterQty != null ? round3(Number(l.salesMasterQty)) : null;
+    const salesChildQty = l.salesChildQty != null ? round3(Number(l.salesChildQty)) : null;
 
     const mkBlock = (suffix: string, qtyTon: number, qtyBag: number, splitZone: 'MAIN' | 'TRAILER' | 'SINGLE'): VisualBedBlock => ({
       uid: suffix ? `${baseUid}::${suffix}` : baseUid,
@@ -104,7 +124,15 @@ export function splitLinesToTruckBeds(
       preSling: Boolean(l.preSling),
       refControlTicketNo: l.refControlTicketNo ?? null,
       splitZone,
+      splitSpecified,
+      salesMasterQty,
+      salesChildQty,
     });
+
+    if (!hasTrailer) {
+      main.push(mkBlock('', totalTon, totalBag, 'SINGLE'));
+      return;
+    }
 
     if (mq > 0 && cq > 0) {
       const mainBag = totalTon > 0 ? Math.round((totalBag * mq) / totalTon) : 0;
@@ -186,4 +214,148 @@ export function aggregateBedsToSequences(
   applyZone(trailerBlocks, 'TRAILER', 201);
 
   return Array.from(byLine.values()).sort((a, b) => a.loadSequence - b.loadSequence);
+}
+
+/**
+ * Splits or merges a single line item (`baseKey`) across Main and Trailer beds,
+ * preserving proportional bag counts and line metadata.
+ */
+export function reSplitLineAcrossBeds(
+  mainBlocks: VisualBedBlock[],
+  trailerBlocks: VisualBedBlock[],
+  baseKey: string,
+  newMainTon: number,
+  newTrailerTon: number,
+): { main: VisualBedBlock[]; trailer: VisualBedBlock[] } {
+  const matchingMain = mainBlocks.filter(b => b.baseKey === baseKey);
+  const matchingTrailer = trailerBlocks.filter(b => b.baseKey === baseKey);
+  const existing = [...matchingMain, ...matchingTrailer];
+  if (existing.length === 0) {
+    return { main: [...mainBlocks], trailer: [...trailerBlocks] };
+  }
+
+  const template = existing[0];
+  const baseUid = template.uid.replace(/::(main|trailer)$/, '');
+  const mainTon = Math.max(0, round3(Number(newMainTon || 0)));
+  const trailerTon = Math.max(0, round3(Number(newTrailerTon || 0)));
+  const totalBag = Math.max(0, existing.reduce((sum, b) => sum + Number(b.qtyBag || 0), 0));
+  const denom = mainTon + trailerTon > 0 ? mainTon + trailerTon : Number(template.billTotalTon || 0);
+
+  let nextMainBlock: VisualBedBlock | null = null;
+  let nextTrailerBlock: VisualBedBlock | null = null;
+
+  if (mainTon > 0 && trailerTon > 0) {
+    const mainBag = denom > 0 ? Math.round((totalBag * mainTon) / denom) : 0;
+    const trailerBag = Math.max(0, totalBag - mainBag);
+    nextMainBlock = {
+      ...template,
+      uid: `${baseUid}::main`,
+      qtyTon: mainTon,
+      qtyBag: mainBag,
+      splitZone: 'MAIN',
+    };
+    nextTrailerBlock = {
+      ...template,
+      uid: `${baseUid}::trailer`,
+      qtyTon: trailerTon,
+      qtyBag: trailerBag,
+      splitZone: 'TRAILER',
+    };
+  } else if (mainTon > 0) {
+    nextMainBlock = {
+      ...template,
+      uid: baseUid,
+      qtyTon: mainTon,
+      qtyBag: totalBag,
+      splitZone: 'SINGLE',
+    };
+  } else if (trailerTon > 0) {
+    nextTrailerBlock = {
+      ...template,
+      uid: `${baseUid}::trailer`,
+      qtyTon: trailerTon,
+      qtyBag: totalBag,
+      splitZone: 'TRAILER',
+    };
+  }
+
+  const replaceInBed = (blocks: VisualBedBlock[], replacement: VisualBedBlock | null) => {
+    let inserted = false;
+    const result: VisualBedBlock[] = [];
+    for (const b of blocks) {
+      if (b.baseKey === baseKey) {
+        if (!inserted && replacement) {
+          result.push(replacement);
+          inserted = true;
+        }
+      } else {
+        result.push(b);
+      }
+    }
+    if (!inserted && replacement) {
+      result.push(replacement);
+    }
+    return result;
+  };
+
+  return {
+    main: replaceInBed(mainBlocks, nextMainBlock),
+    trailer: replaceInBed(trailerBlocks, nextTrailerBlock),
+  };
+}
+
+/**
+ * Compares warehouse-arranged bed sequences against Sales-specified splits.
+ * Only inspects physical lines where `splitSpecified === true`.
+ */
+export function detectSalesSplitDeviations(
+  sourceLines: CargoLineInput[],
+  sequences: AggregatedLoadSequence[],
+): SalesSplitDeviation[] {
+  const seqByKey = new Map<string, AggregatedLoadSequence>();
+  for (const s of sequences || []) {
+    const mk = s.memberKind === 'DRAFT' ? 'DRAFT' : 'CONFIRMED';
+    const key = `${mk}#${String(s.memberId ?? '')}#${Number(s.lineNum)}`;
+    seqByKey.set(key, s);
+  }
+
+  const deviations: SalesSplitDeviation[] = [];
+  (sourceLines || []).forEach((l, idx) => {
+    if (l.isGiveaway || l.splitSpecified !== true) return;
+    const memberKind: 'DRAFT' | 'CONFIRMED' = l.memberKind === 'DRAFT' ? 'DRAFT' : 'CONFIRMED';
+    const memberId = String(l.memberId ?? '');
+    const lineNum = Number(l.lineNum ?? l.listNo ?? l.lineNo ?? idx + 1);
+    const baseKey = `${memberKind}#${memberId}#${lineNum}`;
+
+    const hasExplicitSales = l.salesMasterQty != null || l.salesChildQty != null;
+    const salesMasterQty = round3(
+      Number(hasExplicitSales ? (l.salesMasterQty ?? 0) : (l.split?.masterQty ?? l.masterQty ?? l.qtyTon ?? 0)),
+    );
+    const salesChildQty = round3(
+      Number(hasExplicitSales ? (l.salesChildQty ?? 0) : (l.split?.childQty ?? l.childQty ?? 0)),
+    );
+
+    const actual = seqByKey.get(baseKey);
+    if (!actual) return;
+    const actualMasterQty = round3(Number(actual.masterQty ?? 0));
+    const actualChildQty = round3(Number(actual.childQty ?? 0));
+
+    if (
+      Math.abs(actualMasterQty - salesMasterQty) > 0.001 ||
+      Math.abs(actualChildQty - salesChildQty) > 0.001
+    ) {
+      deviations.push({
+        baseKey,
+        goodCode: String(l.goodCode || ''),
+        goodName: String(l.goodName || ''),
+        docuNo: l.docuNo ?? null,
+        salesMasterQty,
+        salesChildQty,
+        actualMasterQty,
+        actualChildQty,
+      });
+    }
+  });
+
+  return deviations;
 }

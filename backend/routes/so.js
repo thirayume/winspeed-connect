@@ -403,6 +403,30 @@ const {
   findUncataloguedGiveawayLines,
   recordUncataloguedGiveawayIncidentsTx,
 } = require('../services/giveaway-quota');
+
+function validateCompartmentSplit(lines, splitSpecified) {
+  const enforceSum = Boolean(splitSpecified);
+  for (const l of (lines || [])) {
+    const isGw = Boolean(l?.isGiveaway);
+    const master = l?.masterQty === undefined || l?.masterQty === null
+      ? (isGw ? 0 : Number(l?.qtyTon))
+      : Number(l.masterQty);
+    const child = l?.childQty === undefined || l?.childQty === null
+      ? 0
+      : Number(l.childQty);
+    if (!Number.isFinite(master) || !Number.isFinite(child) || master < 0 || child < 0) {
+      return 'จำนวนแม่/ลูก ต้องไม่ติดลบ';
+    }
+    if (enforceSum && !isGw) {
+      const qtyTon = Number(l?.qtyTon || 0);
+      if (Math.abs((master + child) - qtyTon) > 0.001) {
+        const itemLabel = String(l?.goodName || l?.goodCode || l?.goodId || 'สินค้า').trim();
+        return `รายการ ${itemLabel}: น้ำหนักตัวแม่ (${master}) + ตัวลูก (${child}) ต้องเท่ากับจำนวนรวม (${qtyTon} ตัน)`;
+      }
+    }
+  }
+  return null;
+}
 const { getVisibleScope, scopeFilter, inScope } = require('../services/visible-scope');
 const { actorPerspective } = require('../services/business-identity');
 const { legacyCutoffInput, legacyCutoffSql } = require('../services/legacy-cutoff');
@@ -497,8 +521,8 @@ router.validateAndLockCouponReservations = validateAndLockCouponReservations;
  * **อ่าน dbo อย่างเดียว** — คัดลอกค่าเริ่มต้นออกมา ไม่เขียนกลับแม้แต่คอลัมน์เดียว
  * ทำงานซ้ำได้ (idempotent): ถ้ามีแถวอยู่แล้วจะไม่แตะของเดิม
  */
-async function ensureSalesOrderExt(soid) {
-  const r = await wfQuery(`
+async function ensureSalesOrderExt(soid, qFn = wfQuery) {
+  const r = await qFn(`
     INSERT INTO wf.SalesOrderExt (SOID, WfRef, SoPrefix, SalesUserId, CreditDays, TruckRemark, BillRemark, TranspId)
     SELECT CONVERT(VARCHAR(50), hd.SOID),
            hd.DocuNo,
@@ -525,7 +549,7 @@ async function ensureSalesOrderExt(soid) {
 
   // ผู้เรียกมักถือ so ที่อ่านมาก่อนแถวนี้จะเกิด ค่า SalesUserId ในมือจึงเป็น null
   // ส่งค่าที่เพิ่งได้กลับไปด้วย เพื่อไม่ให้ตกไปใช้ผู้ใช้ที่กดปุ่มแทนเจ้าของใบ
-  const cur = await wfQuery(`SELECT SalesUserId FROM wf.SalesOrderExt WHERE SOID=@id`,
+  const cur = await qFn(`SELECT SalesUserId FROM wf.SalesOrderExt WHERE SOID=@id`,
     { id: { type: sql.VarChar(50), value: String(soid) } });
   return { created, salesUserId: cur.recordset?.[0]?.SalesUserId ?? null };
 }
@@ -828,7 +852,8 @@ router.get('/', async (req, res) => {
           so.ImportedAt,
           so.SalesUserId,
           CAST(NULL AS VARCHAR(20)) AS OwnerEmpId,
-          CAST(0 AS BIT) AS AwaitingAi,CAST(NULL AS datetime2) AS DocuDate,CAST(0 AS int) AS DocuType
+          CAST(0 AS BIT) AS AwaitingAi,CAST(NULL AS datetime2) AS DocuDate,CAST(0 AS int) AS DocuType,
+          ISNULL(so.SplitSpecified, 0) AS SplitSpecified
         FROM wf.SalesOrder so WITH (NOLOCK)
         WHERE so.Status <> 'DELETED' AND so.Status <> 'CANCELLED' AND so.CreatedAt >= @globalStartUtc
 
@@ -848,7 +873,8 @@ router.get('/', async (req, res) => {
           ext.ImportedAt,
           ext.SalesUserId,
           CAST(hd.EmpID AS VARCHAR(20)) AS OwnerEmpId,
-          CAST(CASE WHEN hd.DocuType = 103 AND hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 1 ELSE 0 END AS BIT) AS AwaitingAi,CAST(hd.DocuDate AS datetime2) AS DocuDate,hd.DocuType
+          CAST(CASE WHEN hd.DocuType = 103 AND hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 1 ELSE 0 END AS BIT) AS AwaitingAi,CAST(hd.DocuDate AS datetime2) AS DocuDate,hd.DocuType,
+          ISNULL(ext.SplitSpecified, 0) AS SplitSpecified
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
           ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)${nativeHandoffJoinSql}
@@ -929,7 +955,8 @@ router.get('/', async (req, res) => {
           CASE WHEN pq.CreatedAt >= @globalStartUtc THEN pq.ValidUntil END AS LinkedQuoteValidUntil,
           CASE WHEN pq.Id IS NULL THEN NULL WHEN pq.CreatedAt >= @globalStartUtc THEN N'รอใบเสนอราคายืนยัน' ELSE N'มีใบเสนอราคาค้างก่อนวันเริ่มข้อมูล กรุณาติดต่อผู้ดูแล' END AS QuotationLockReason,
           CAST(NULL AS VARCHAR(20)) AS OwnerEmpId,
-          CAST(0 AS BIT) AS AwaitingAi,CAST(NULL AS datetime2) AS DocuDate,CAST(0 AS int) AS DocuType
+          CAST(0 AS BIT) AS AwaitingAi,CAST(NULL AS datetime2) AS DocuDate,CAST(0 AS int) AS DocuType,
+          ISNULL(so.SplitSpecified, 0) AS SplitSpecified
         FROM wf.SalesOrder so WITH (NOLOCK)
         OUTER APPLY (
           SELECT TOP 1 q.Id, q.QuoteNo, q.Status, q.Remark, q.ValidUntil, q.CreatedAt
@@ -981,7 +1008,8 @@ router.get('/', async (req, res) => {
           CASE WHEN pq.CreatedAt >= @globalStartUtc THEN pq.ValidUntil END AS LinkedQuoteValidUntil,
           CASE WHEN pq.Id IS NULL THEN NULL WHEN pq.CreatedAt >= @globalStartUtc THEN N'รอใบเสนอราคายืนยัน' ELSE N'มีใบเสนอราคาค้างก่อนวันเริ่มข้อมูล กรุณาติดต่อผู้ดูแล' END AS QuotationLockReason,
           CAST(hd.EmpID AS VARCHAR(20)) AS OwnerEmpId,
-          CAST(CASE WHEN hd.DocuType = 103 AND hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 1 ELSE 0 END AS BIT) AS AwaitingAi,CAST(hd.DocuDate AS datetime2) AS DocuDate,hd.DocuType
+          CAST(CASE WHEN hd.DocuType = 103 AND hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 1 ELSE 0 END AS BIT) AS AwaitingAi,CAST(hd.DocuDate AS datetime2) AS DocuDate,hd.DocuType,
+          ISNULL(ext.SplitSpecified, 0) AS SplitSpecified
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
           ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)${nativeHandoffJoinSql}
@@ -1077,6 +1105,8 @@ router.get('/', async (req, res) => {
           sol.QtyBag,
           sol.MasterQty,
           sol.ChildQty,
+          CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
+          CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
           sol.PricePerTon,
           sol.NetPricePerTon,
           CAST(sol.QtyTon * sol.PricePerTon AS DECIMAL(18,2)) AS LineAmount,
@@ -1103,26 +1133,28 @@ router.get('/', async (req, res) => {
           ISNULL(NULLIF(dt.GoodName, ''), g.GoodName1) AS GoodName,
           CAST(ISNULL(dt.GoodQty2, 0) AS DECIMAL(12,3)) AS QtyTon,
           CAST(0 AS INT) AS QtyBag,
-          dt.MasterQty,
-          dt.ChildQty,
+          ISNULL(le.MasterQty, dt.MasterQty) AS MasterQty,
+          ISNULL(le.ChildQty, dt.ChildQty) AS ChildQty,
+          le.SalesMasterQty,
+          le.SalesChildQty,
           CAST(ISNULL(dt.GoodPrice2, 0) AS DECIMAL(12,2)) AS PricePerTon,
-          CAST(ISNULL(ext.NetPricePerTon, dt.GoodPrice2) AS DECIMAL(12,2)) AS NetPricePerTon,
+          CAST(ISNULL(le.NetPricePerTon, dt.GoodPrice2) AS DECIMAL(12,2)) AS NetPricePerTon,
           CAST(ISNULL(dt.GoodAmnt, ISNULL(dt.GoodQty2, 0) * ISNULL(dt.GoodPrice2, 0)) AS DECIMAL(18,2)) AS LineAmount,
-          CAST(ISNULL(dt.GoodPrice2, 0) - ISNULL(ext.NetPricePerTon, dt.GoodPrice2) AS DECIMAL(18,2)) AS RebatePerTon,
-          CAST((ISNULL(dt.GoodPrice2, 0) - ISNULL(ext.NetPricePerTon, dt.GoodPrice2)) * ISNULL(dt.GoodQty2, 0) AS DECIMAL(18,2)) AS RebateAmount,
-          CAST(CASE WHEN ISNULL(ext.IsGiveaway, 0) = 1 OR ISNULL(dt.FreeFlag, 'N') = 'Y' THEN 1 ELSE 0 END AS BIT) AS IsGiveaway,
-          ext.GiveawayApprovalStatus,
-          ext.GiveawayApprovedBy,
-          ext.GiveawayApprovedAt,
-          ext.GiveawayApprovalNote,
-          ext.RefControlTicketNo,
-          ext.IsControlTicketDrawn,
-          ext.LoadSequence
+          CAST(ISNULL(dt.GoodPrice2, 0) - ISNULL(le.NetPricePerTon, dt.GoodPrice2) AS DECIMAL(18,2)) AS RebatePerTon,
+          CAST((ISNULL(dt.GoodPrice2, 0) - ISNULL(le.NetPricePerTon, dt.GoodPrice2)) * ISNULL(dt.GoodQty2, 0) AS DECIMAL(18,2)) AS RebateAmount,
+          CAST(CASE WHEN ISNULL(le.IsGiveaway, 0) = 1 OR ISNULL(dt.FreeFlag, 'N') = 'Y' THEN 1 ELSE 0 END AS BIT) AS IsGiveaway,
+          le.GiveawayApprovalStatus,
+          le.GiveawayApprovedBy,
+          le.GiveawayApprovedAt,
+          le.GiveawayApprovalNote,
+          le.RefControlTicketNo,
+          le.IsControlTicketDrawn,
+          le.LoadSequence
         FROM dbo.SODT dt WITH (NOLOCK)
         LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = dt.GoodID
-        LEFT JOIN wf.SalesOrderLineExt ext WITH (NOLOCK)
-          ON ext.SOID = CONVERT(VARCHAR(50), dt.SOID)
-         AND ext.ListNo = dt.ListNo
+        LEFT JOIN wf.SalesOrderLineExt le WITH (NOLOCK)
+          ON le.SOID = CAST(dt.SOID AS VARCHAR(50))
+         AND le.ListNo = dt.ListNo
         WHERE dt.SOID IN (${idParams})
 
         UNION ALL
@@ -1138,6 +1170,8 @@ router.get('/', async (req, res) => {
           gw.GiveawayPieces AS QtyBag,
           CAST(0 AS DECIMAL(12,3)) AS MasterQty,
           CAST(0 AS DECIMAL(12,3)) AS ChildQty,
+          CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
+          CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
           CAST(0 AS DECIMAL(12,2)) AS PricePerTon,
           CAST(0 AS DECIMAL(12,2)) AS NetPricePerTon,
           CAST(0 AS DECIMAL(18,2)) AS LineAmount,
@@ -1163,6 +1197,15 @@ router.get('/', async (req, res) => {
         (linesByso[line.soId] ??= []).push(line);
       }
       for (const o of orders) o.lines = linesByso[o.id] || [];
+      for (const o of orders) {
+        o.splitSpecified = Boolean(o.splitSpecified);
+        if (!o.importedDocuNo) {
+          for (const l of o.lines) {
+            l.salesMasterQty = (o.splitSpecified && !l.isGiveaway) ? (l.masterQty ?? null) : null;
+            l.salesChildQty = (o.splitSpecified && !l.isGiveaway) ? (l.childQty ?? null) : null;
+          }
+        }
+      }
     }
     // Which WinSpeed documents each bill has reached (103, 104 and tickets, 116, 107). The list is still
     // useful without it, so a failure here is logged and the page is returned without the stage.
@@ -1542,6 +1585,44 @@ router.get('/:id', async (req, res) => {
     if (!(await soVisibleTo(req.user, so))) return res.status(404).json({ message: `SO id ${req.params.id} ไม่พบ` });
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
     const lines = await getLines(so.Id, { isDraft: !so.ImportedDocuNo });
+    let hdrMeta = null;
+    if (!so.ImportedDocuNo) {
+      hdrMeta = (await wfQuery(
+        `SELECT TOP 1 TripId, SplitSpecified FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
+        { id: { type: sql.Int, value: Number(so.Id) } },
+      ).catch(() => wfQuery(
+        `SELECT TOP 1 TripId FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
+        { id: { type: sql.Int, value: Number(so.Id) } },
+      )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+    } else {
+      hdrMeta = (await wfQuery(
+        `SELECT TOP 1 TripId, SplitSpecified FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @id`,
+        { id: { type: sql.VarChar(50), value: String(so.Id) } },
+      ).catch(() => wfQuery(
+        `SELECT TOP 1 TripId FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @id`,
+        { id: { type: sql.VarChar(50), value: String(so.Id) } },
+      )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+    }
+    const splitSpecified = Boolean(so.SplitSpecified ?? hdrMeta?.SplitSpecified ?? false);
+    const resolvedTripId = so.TripId ?? hdrMeta?.TripId ?? null;
+
+    if (!so.ImportedDocuNo) {
+      for (const l of lines) {
+        l.SalesMasterQty = (splitSpecified && !l.IsGiveaway) ? (l.MasterQty ?? null) : null;
+        l.SalesChildQty = (splitSpecified && !l.IsGiveaway) ? (l.ChildQty ?? null) : null;
+      }
+    } else if (lines.length > 0) {
+      const salesSplitRows = (await wfQuery(
+        `SELECT ListNo, SalesMasterQty, SalesChildQty FROM wf.SalesOrderLineExt WITH (NOLOCK) WHERE SOID = @id`,
+        { id: { type: sql.VarChar(50), value: String(so.Id) } },
+      ).catch(() => ({ recordset: [] }))).recordset || [];
+      const salesSplitMap = new Map(salesSplitRows.map(sr => [Number(sr.ListNo), sr]));
+      for (const l of lines) {
+        const sr = salesSplitMap.get(Number(l.LineNum));
+        l.SalesMasterQty = l.IsGiveaway ? null : (sr?.SalesMasterQty ?? l.SalesMasterQty ?? null);
+        l.SalesChildQty = l.IsGiveaway ? null : (sr?.SalesChildQty ?? l.SalesChildQty ?? null);
+      }
+    }
     const auditR = await wfQuery(
       `SELECT a.*, u.DisplayName FROM wf.SalesOrderAudit a JOIN wf.AppUser u ON u.Id = a.UserId WHERE a.SoId = @id AND a.CreatedAt >= @globalStartUtc ORDER BY a.CreatedAt DESC`,
       { id: { type: sql.VarChar(50), value: String(so.Id) }, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } }
@@ -1609,10 +1690,57 @@ router.get('/:id', async (req, res) => {
       stageCarrier[0].wghd,
     );
 
+    const effectivePlate = stageCarrier[0].truckPlate ?? so.TruckPlate;
+    let tripMeta = null;
+    if (resolvedTripId) {
+      tripMeta = (await wfQuery(
+        `SELECT TOP 1 TripId, TruckTypeId, LoadPlanStatus, WarehouseAckAt FROM wf.SalesTrip WITH (NOLOCK) WHERE TripId = @tripId`,
+        { tripId: { type: sql.Int, value: Number(resolvedTripId) } },
+      ).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+    }
+    const { findTruckPlateProfile } = require('../services/truck-plate-profile');
+    const plateProfile = effectivePlate && !isPlaceholderPlate(effectivePlate)
+      ? await findTruckPlateProfile(effectivePlate).catch(() => null)
+      : null;
+    const resolvedTruckTypeId = tripMeta?.TruckTypeId || plateProfile?.truckTypeId || null;
+    let resolvedTypeRow = null;
+    if (resolvedTruckTypeId) {
+      if (plateProfile && plateProfile.truckTypeId === resolvedTruckTypeId) {
+        resolvedTypeRow = {
+          Id: plateProfile.truckTypeId,
+          Name: plateProfile.truckTypeName,
+          MaxWeightMain: plateProfile.maxWeightMain,
+          MaxWeightTrailer: plateProfile.maxWeightTrailer,
+        };
+      } else {
+        resolvedTypeRow = (await wfQuery(
+          `SELECT TOP 1 Id, Name, MaxWeightMain, MaxWeightTrailer FROM wf.TruckType WITH (NOLOCK) WHERE Id = @id`,
+          { id: { type: sql.NVarChar(50), value: String(resolvedTruckTypeId) } },
+        ).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+      }
+    }
+    const truckMaxWeightMain = resolvedTypeRow?.MaxWeightMain != null ? Number(resolvedTypeRow.MaxWeightMain) : null;
+    const truckMaxWeightTrailer = resolvedTypeRow?.MaxWeightTrailer != null ? Number(resolvedTypeRow.MaxWeightTrailer) : null;
+    const isTrailerTruck = Number(truckMaxWeightTrailer || 0) > 0;
+    const truckTypeVerifiedByWarehouse = Boolean(
+      tripMeta?.WarehouseAckAt ||
+      (plateProfile?.warehouseVerifiedAt && (!tripMeta?.TruckTypeId || tripMeta.TruckTypeId === plateProfile.truckTypeId))
+    );
+
     res.json(redactSoForRole(req, {
       ...camelizeRow(so),
+      tripId: resolvedTripId,
+      splitSpecified,
+      truckTypeId: resolvedTruckTypeId,
+      truckTypeName: resolvedTypeRow?.Name || null,
+      truckMaxWeightMain,
+      truckMaxWeightTrailer,
+      isTrailerTruck,
+      truckTypeVerifiedByWarehouse,
+      loadPlanStatus: tripMeta?.LoadPlanStatus || null,
+      warehouseAckAt: tripMeta?.WarehouseAckAt || null,
       status: reconciledStatus,
-      truckPlate: stageCarrier[0].truckPlate ?? so.TruckPlate,
+      truckPlate: effectivePlate,
       docuDate:party.NativeDocuDate||null,docuType:party.NativeDocuType||0,
       docStage: stageCarrier[0].docStage || null,
       aiNo: stageCarrier[0].aiNo ?? null,
@@ -1945,13 +2073,8 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
       validateBookingNotes(order);
       if (!order.custId || !order.lines?.length) return res.status(400).json({ message: 'custId และ lines จำเป็น' });
       if (!['I', 'K', 'AI'].includes(order.soPrefix)) return res.status(400).json({ message: 'soPrefix ต้องเป็น I / K / AI' });
-      for (const l of order.lines) {
-        const master = l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty);
-        const child = l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty);
-        if (master < 0 || child < 0) {
-          return res.status(400).json({ message: 'จำนวนแม่/ลูก ต้องไม่ติดลบ' });
-        }
-      }
+      const splitErr = validateCompartmentSplit(order.lines, Boolean(order.splitSpecified));
+      if (splitErr) return res.status(400).json({ message: splitErr });
     }
 
     // Owner, 22 Nov 2026: Rebate ticket lines (price 0) need the permission, the Pool and enough usable tickets per goods.
@@ -2109,12 +2232,13 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         soReq.input('priceApprovalStatus', sql.VarChar(20), orderNeedsApproval ? 'PENDING' : 'NONE');
         soReq.input('documentRevision', sql.Int,           1);
         soReq.input('pricingFingerprint', sql.VarChar(64), pricingFingerprint);
+        soReq.input('splitSpecified',   sql.Bit,           order.splitSpecified ? 1 : 0);
 
         const soR = await soReq.query(`
           INSERT INTO wf.SalesOrder
-            (WfRef, SoPrefix, CustId, CustName, TruckPlate, ControlTicketNo, DeliveryDate, RequestedAt, IsOwnTruck, NoTruckRequired, PSling, Remark, SalesUserId, EnteredByUserId, RebateDiscountAmt, Status, CreditDays, TruckRemark, BillRemark, TranspId, TripId, RequiresPriceApproval, PriceApprovalStatus, DocumentRevision, PricingFingerprint)
+            (WfRef, SoPrefix, CustId, CustName, TruckPlate, ControlTicketNo, DeliveryDate, RequestedAt, IsOwnTruck, NoTruckRequired, PSling, Remark, SalesUserId, EnteredByUserId, RebateDiscountAmt, Status, CreditDays, TruckRemark, BillRemark, TranspId, TripId, RequiresPriceApproval, PriceApprovalStatus, DocumentRevision, PricingFingerprint, SplitSpecified)
             OUTPUT inserted.Id
-          VALUES (@wfRef, @soPrefix, @custId, @custName, @truckPlate, @controlTicketNo, @deliveryDate, @requestedAt, @isOwnTruck, @noTruckRequired, @pSling, @remark, @salesUserId, @enteredByUserId, @rebateDiscountAmt, 'DRAFT', @creditDays, @truckRemark, @billRemark, @transpId, @tripId, @requiresPriceApproval, @priceApprovalStatus, @documentRevision, @pricingFingerprint)
+          VALUES (@wfRef, @soPrefix, @custId, @custName, @truckPlate, @controlTicketNo, @deliveryDate, @requestedAt, @isOwnTruck, @noTruckRequired, @pSling, @remark, @salesUserId, @enteredByUserId, @rebateDiscountAmt, 'DRAFT', @creditDays, @truckRemark, @billRemark, @transpId, @tripId, @requiresPriceApproval, @priceApprovalStatus, @documentRevision, @pricingFingerprint, @splitSpecified)
         `);
         const soId = soR.recordset[0].Id;
         createdIds.push(soId);
@@ -2507,13 +2631,9 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
     if (!order.lines?.length) return res.status(400).json({ message: 'ต้องมีรายการสินค้าอย่างน้อย 1 รายการ' });
     if (!['I', 'K', 'AI'].includes(order.soPrefix)) return res.status(400).json({ message: 'soPrefix ต้องเป็น I / K / AI' });
 
-    for (const l of order.lines) {
-      const master = l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty);
-      const child = l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty);
-      if (master < 0 || child < 0) {
-        return res.status(400).json({ message: 'จำนวนแม่/ลูก ต้องไม่ติดลบ' });
-      }
-    }
+    const splitSpecified = Boolean(order.splitSpecified);
+    const splitErr = validateCompartmentSplit(order.lines, splitSpecified);
+    if (splitErr) return res.status(400).json({ message: splitErr });
     await assertCustomerWithinWriteScope(req.user,order.custId);
     await require('../services/rebate-ticket-lines').validateDraftTicketLines(require('../services/rebate-sql').defaultRebateQuery,
       { user: req.user, custId: order.custId, lines: order.lines });
@@ -2620,7 +2740,9 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         soReq.input('truckRemark', sql.NVarChar(500), truckRemark || null);
         soReq.input('billRemark', sql.NVarChar(500), billRemark || null);
         soReq.input('transpId', sql.Int, transpId || null);
+        soReq.input('splitSpecified', sql.Bit, splitSpecified ? 1 : 0);
 
+        await ensureSalesOrderExt(so.Id, txQueryFn(tx));
         await soReq.query(`
           UPDATE dbo.SOHD
           SET CustID=@custId,
@@ -2646,6 +2768,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               TruckRemark=@truckRemark,
               BillRemark=@billRemark,
               TranspId=@transpId,
+              SplitSpecified=@splitSpecified,
               UpdatedAt=GETUTCDATE()
           WHERE SOID=@id;
         `);
@@ -2701,9 +2824,13 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           lr.input('lineNum', sql.Int, l.isGiveaway ? ++nextGiveawayNo : ++nextSaleNo);
           lr.input('goodId', sql.NVarChar(20), String(l.goodId));
           lr.input('goodName', sql.NVarChar(200), l.goodName ? String(l.goodName) : '');
+          const lineMasterQty = l.isGiveaway ? 0 : (l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty));
+          const lineChildQty = l.isGiveaway ? 0 : (l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty));
           lr.input('qtyTon', sql.Decimal(12,3), Number(l.qtyTon));
-          lr.input('masterQty', sql.Decimal(12,3), l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty));
-          lr.input('childQty', sql.Decimal(12,3), l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty));
+          lr.input('masterQty', sql.Decimal(12,3), lineMasterQty);
+          lr.input('childQty', sql.Decimal(12,3), lineChildQty);
+          lr.input('salesMasterQty', sql.Decimal(12,3), (!l.isGiveaway && splitSpecified) ? lineMasterQty : null);
+          lr.input('salesChildQty', sql.Decimal(12,3), (!l.isGiveaway && splitSpecified) ? lineChildQty : null);
           lr.input('pricePerTon', sql.Decimal(12,2), Number(l.pricePerTon));
           lr.input('netPricePerTon', sql.Decimal(12,2), checked[i].net);
           lr.input('isGiveaway', sql.Bit, l.isGiveaway ? 1 : 0);
@@ -2753,8 +2880,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             CROSS JOIN dbo.SOHD h
             WHERE g.GoodID = @goodId AND h.SOID = @soId;
 
-            INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, LoadSequence${giveawayApprovalInsertColumns(hasGiveawayApproval)})
-            VALUES (@soId, @lineNum, @netPricePerTon, @isGiveaway, 0, @refControlTicketNo, @isControlTicketDrawn, @masterQty, @childQty, @loadSequence${giveawayApprovalInsertValues(hasGiveawayApproval)});
+            INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, SalesMasterQty, SalesChildQty, LoadSequence${giveawayApprovalInsertColumns(hasGiveawayApproval)})
+            VALUES (@soId, @lineNum, @netPricePerTon, @isGiveaway, 0, @refControlTicketNo, @isControlTicketDrawn, @masterQty, @childQty, @salesMasterQty, @salesChildQty, @loadSequence${giveawayApprovalInsertValues(hasGiveawayApproval)});
           `);
         }
         await tx.request().input('SOID',sql.VarChar(50),String(so.Id)).execute('wf.usp_RefreshBookingHeader');
@@ -2925,6 +3052,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       soReq.input('priceApprovalStatus', sql.VarChar(20), pricingChanged ? (orderNeedsApproval ? 'PENDING' : 'NONE') : existingRow.PriceApprovalStatus);
       soReq.input('documentRevision',    sql.Int,           newRev);
       soReq.input('pricingFingerprint',  sql.VarChar(64),   pricingFingerprint);
+      soReq.input('splitSpecified',      sql.Bit,           splitSpecified ? 1 : 0);
 
       await soReq.query(`
         UPDATE wf.SalesOrder SET
@@ -2950,6 +3078,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           PriceApprovalStatus = @priceApprovalStatus,
           DocumentRevision = @documentRevision,
           PricingFingerprint = @pricingFingerprint,
+          SplitSpecified = @splitSpecified,
           UpdatedAt = GETUTCDATE()
         WHERE Id = @id
       `);
@@ -3530,19 +3659,39 @@ router.patch('/:id/load', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async (r
       }
     }
 
+    const isNonTrailerTruck = resolvedTruckType
+      ? !(Number(resolvedTruckType.MaxWeightTrailer || 0) > 0)
+      : false;
+
     const rawItems = Array.isArray(lines) && lines.length > 0
       ? lines
       : (Array.isArray(sequences) ? sequences : []);
+
+    let soLineMap = null;
+    if (isNonTrailerTruck && rawItems.length > 0) {
+      const existingLines = await getLines(so.Id, { isDraft: !so.ImportedDocuNo }).catch(() => []);
+      soLineMap = new Map(existingLines.map(el => [Number(el.LineNum), el]));
+    }
 
     for (const item of rawItems) {
       const lineNum = Number(item.lineNum ?? item.listNo);
       if (!Number.isInteger(lineNum) || lineNum <= 0) continue;
       const seqVal = item.seq ?? item.loadSequence;
       const seqNum = seqVal != null ? Number(seqVal) : null;
-      const mq = item.masterQty != null ? Number(item.masterQty) : null;
-      const cq = item.childQty != null ? Number(item.childQty) : null;
+      let mq = item.masterQty != null ? Number(item.masterQty) : null;
+      let cq = item.childQty != null ? Number(item.childQty) : null;
       if ((mq != null && mq < 0) || (cq != null && cq < 0)) {
         return res.status(400).json({ message: 'จำนวนตัวแม่/ตัวลูก ต้องไม่ติดลบ' });
+      }
+      if (isNonTrailerTruck) {
+        const srcLine = soLineMap?.get(lineNum);
+        if (srcLine) {
+          mq = srcLine.IsGiveaway ? 0 : Number(srcLine.QtyTon || 0);
+          cq = 0;
+        } else if (mq != null || cq != null) {
+          mq = Number(((mq || 0) + (cq || 0)).toFixed(3));
+          cq = 0;
+        }
       }
       await wfQuery(`
         IF EXISTS (SELECT 1 FROM wf.SalesOrderLineExt WHERE SOID=@id AND ListNo=@lineNum)
@@ -3595,7 +3744,25 @@ router.patch('/:id/load', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async (r
 
     if (resolvedTruckType && so.TruckPlate && !isPlaceholderPlate(so.TruckPlate)) {
       const { upsertTruckPlateProfile } = require('../services/truck-plate-profile');
-      await upsertTruckPlateProfile({ truckPlate: so.TruckPlate, truckTypeId: resolvedTruckType.Id, userId: req.user?.sub }).catch(() => {});
+      await upsertTruckPlateProfile({
+        truckPlate: so.TruckPlate,
+        truckTypeId: resolvedTruckType.Id,
+        userId: req.user?.sub,
+        warehouseVerified: true,
+      }).catch(() => {});
+    }
+
+    if (body.splitOverrideAcknowledged && body.splitOverrideSummary) {
+      await audit(
+        null,
+        so.Id,
+        req.user.sub,
+        'WAREHOUSE_SPLIT_OVERRIDE',
+        so.Status,
+        so.Status,
+        String(body.splitOverrideSummary).slice(0, 500),
+        req.ip,
+      );
     }
 
     const noteParts = [];

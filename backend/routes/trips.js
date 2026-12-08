@@ -32,6 +32,78 @@ const { readGlobalDataWindow } = require('../services/global-data-window-store')
 const {tripScopeSql,assertTripScopeInTransaction}=require('../services/trip-record-scope');
 const { hasColumn } = require('../services/request-context');
 const { isControlTicketPlate, isPlaceholderPlate, formatCutTicketPlate, notControlTicketPlateSql } = require('../services/plate-utils');
+const {
+  normalizePlateKey,
+  findTruckPlateProfile,
+  findTruckPlateProfilesByPlates,
+  upsertTruckPlateProfile,
+} = require('../services/truck-plate-profile');
+
+function resolveBoardTruckMeta(tripTruckTypeId, plate, warehouseAckAt, plateProfileMap, truckTypeMap) {
+  const plateKey = normalizePlateKey(plate);
+  const profile = plateKey ? plateProfileMap.get(plateKey) : null;
+  const resolvedTypeId = tripTruckTypeId || profile?.truckTypeId || null;
+  const tt = resolvedTypeId ? truckTypeMap.get(String(resolvedTypeId)) : null;
+  const truckTypeName = tt?.Name || (profile && profile.truckTypeId === resolvedTypeId ? profile.truckTypeName : null) || null;
+  const maxWeightMain = tt?.MaxWeightMain != null
+    ? Number(tt.MaxWeightMain)
+    : (profile && profile.truckTypeId === resolvedTypeId ? profile.maxWeightMain : null);
+  const maxWeightTrailer = tt?.MaxWeightTrailer != null
+    ? Number(tt.MaxWeightTrailer)
+    : (profile && profile.truckTypeId === resolvedTypeId ? profile.maxWeightTrailer : null);
+  const isTrailerTruck = Number(maxWeightTrailer || 0) > 0;
+  const truckTypeVerifiedByWarehouse = Boolean(
+    warehouseAckAt ||
+    (profile?.warehouseVerifiedAt && (!tripTruckTypeId || String(tripTruckTypeId) === String(profile.truckTypeId)))
+  );
+  return {
+    truckTypeId: resolvedTypeId,
+    truckTypeName,
+    maxWeightMain,
+    maxWeightTrailer,
+    isTrailerTruck,
+    truckTypeVerifiedByWarehouse,
+  };
+}
+
+async function enrichBoardCards(cards, qFn = readQuery) {
+  if (!cards || cards.length === 0) return cards;
+  const allPlates = cards.map(c => c.transRegistration).filter(Boolean);
+  const [plateProfileMap, truckTypesRes] = await Promise.all([
+    findTruckPlateProfilesByPlates(allPlates, qFn),
+    qFn(`SELECT Id, Name, MaxWeightMain, MaxWeightTrailer FROM wf.TruckType WITH (NOLOCK) WHERE IsActive = 1`).catch(() => ({ recordset: [] })),
+  ]);
+  const truckTypeMap = new Map((truckTypesRes.recordset || []).map(tt => [String(tt.Id), tt]));
+  for (const card of cards) {
+    const truckMeta = resolveBoardTruckMeta(
+      card.truckTypeId || null,
+      card.transRegistration,
+      card.warehouseAckAt || null,
+      plateProfileMap,
+      truckTypeMap,
+    );
+    card.truckTypeId = truckMeta.truckTypeId;
+    card.truckTypeName = truckMeta.truckTypeName;
+    card.maxWeightMain = truckMeta.maxWeightMain;
+    card.maxWeightTrailer = truckMeta.maxWeightTrailer;
+    card.isTrailerTruck = truckMeta.isTrailerTruck;
+    card.truckTypeVerifiedByWarehouse = truckMeta.truckTypeVerifiedByWarehouse;
+    card.warehouseAckAt = card.warehouseAckAt || null;
+
+    let anySplitSpecified = false;
+    for (const cust of card.customers || []) {
+      for (const b of cust.bookings || []) {
+        b.splitSpecified = Boolean(b.splitSpecified);
+        b.truckTypeId = truckMeta.truckTypeId;
+        b.truckTypeName = truckMeta.truckTypeName;
+        b.isTrailerTruck = truckMeta.isTrailerTruck;
+        if (b.splitSpecified) anySplitSpecified = true;
+      }
+    }
+    card.anySplitSpecified = anySplitSpecified;
+  }
+  return cards;
+}
 
 // Actions by trip id obey the same scope as the detail view (out of scope → 404)
 async function requireTripInScope(req, res, next) {
@@ -320,7 +392,9 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
       [membersRes, draftLinesRes, confLinesRes, weighRes, holdRes, tripApprovalsRes, minCustThreshold] = await Promise.all([
         readQuery(`SELECT m.*, document.DocuDate,
             CASE WHEN m.MemberKind = 'DRAFT' THEN 0 ELSE document.DocuType END AS DocuType,
-            draft.CreatedAt${memberExtraCols}
+            draft.CreatedAt,
+            ISNULL(draft.SplitSpecified, 0) AS DraftSplitSpecified,
+            ISNULL(ext.SplitSpecified, 0) AS ExtSplitSpecified${memberExtraCols}
           FROM wf.v_TripMember m
           LEFT JOIN dbo.SOHD document ON document.SOID = m.SOID
             AND m.MemberKind = 'CONFIRMED' AND document.DocuType = 103
@@ -339,6 +413,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  l.LineNum AS ListNo, l.GoodId, l.GoodCode, l.GoodName,
                  l.QtyTon, l.QtyBag, l.PricePerTon, l.NetPricePerTon, l.LineAmount,
                  l.IsGiveaway, l.LoadSequence, l.MasterQty, l.ChildQty,
+                 CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
+                 CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
                  l.RefControlTicketNo, l.IsControlTicketDrawn, l.GiveawayApprovalStatus
           FROM wf.SalesOrderLine l
           JOIN wf.SalesOrder o ON o.Id = l.SoId
@@ -358,6 +434,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  le.LoadSequence,
                  ISNULL(le.MasterQty, d.MasterQty) AS MasterQty,
                  ISNULL(le.ChildQty,  d.ChildQty)  AS ChildQty,
+                 le.SalesMasterQty,
+                 le.SalesChildQty,
                  le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
           FROM wf.SalesOrderExt e
           JOIN dbo.SODT d ON d.SOID = (
@@ -381,6 +459,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           SELECT e.TripId, 'CONFIRMED', CAST(le.SOID AS VARCHAR(50)), le.ListNo, le.GiveawayGoodId, le.GiveawayGoodCode, le.GiveawayGoodName,
                  CAST(0 AS DECIMAL(18,3)), CAST(le.GiveawayPieces AS DECIMAL(18,0)), CAST(0 AS DECIMAL(18,2)), le.NetPricePerTon,
                  CAST(0 AS DECIMAL(18,2)), le.IsGiveaway, le.LoadSequence, le.MasterQty, le.ChildQty,
+                 CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
+                 CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
                  le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
           FROM wf.SalesOrderExt e
           JOIN wf.SalesOrderLineExt le ON le.SOID = e.SOID AND le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL
@@ -554,6 +634,13 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           byCust.get(ck).custName = m.custName;
           byCust.get(ck)._hasPrimaryName = true;
         }
+        const bookingSplitSpecified = Boolean(m.draftSplitSpecified || m.extSplitSpecified || m.splitSpecified);
+        if (m.memberKind === 'DRAFT') {
+          for (const l of lines) {
+            l.salesMasterQty = (bookingSplitSpecified && !l.isGiveaway) ? (l.masterQty ?? null) : null;
+            l.salesChildQty = (bookingSplitSpecified && !l.isGiveaway) ? (l.childQty ?? null) : null;
+          }
+        }
         const wfMeta = bookingWorkflowMeta(m, t.truckTypeId || null);
         byCust.get(ck).bookings.push({
           memberKind: m.memberKind,
@@ -569,6 +656,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           status: m.status,
           soid: m.soid,
           deliveryDate: m.deliveryDate,
+          splitSpecified: bookingSplitSpecified,
           ...wfMeta,
           totalTon: Number(bookingTon.toFixed(3)),
           totalAmt: Number(bookingAmt.toFixed(2)),
@@ -622,6 +710,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
     }).filter(Boolean);
 
     if (!includeStandalone103) {
+      await enrichBoardCards(tripCards);
       return res.json({ data: tripCards });
     }
 
@@ -693,6 +782,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                so.CreatedAt, so.SoPrefix, so.CustId, RTRIM(cu.CustCode) AS CustCode, so.CustName,
                'DRAFT' AS Status, so.DeliveryDate, so.PickupDueDate, RTRIM(so.TruckPlate) AS TruckPlate,
                ISNULL(so.PSling, 0) AS PreSlingRequired, ISNULL(so.NoTruckRequired, 0) AS NoTruckRequired,
+               ISNULL(so.SplitSpecified, 0) AS SplitSpecified,
                so.SalesUserId, CAST(NULL AS INT) AS SOID
         FROM wf.SalesOrder so WITH (NOLOCK)
         LEFT JOIN dbo.EMCust cu WITH (NOLOCK) ON cu.CustID = CASE
@@ -717,6 +807,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                CAST(hd.CustID AS VARCHAR(20)) AS CustId, RTRIM(cu.CustCode) AS CustCode, RTRIM(hd.CustName) AS CustName,
                'CONFIRMED' AS Status, ext.DeliveryDate, ext.PickupDueDate, RTRIM(hd.TransRegistration) AS TruckPlate,
                ISNULL(ext.PSling, 0) AS PreSlingRequired, ISNULL(ext.NoTruckRequired, 0) AS NoTruckRequired,
+               ISNULL(ext.SplitSpecified, 0) AS SplitSpecified,
                ext.SalesUserId, hd.SOID${stNativeExtraCols}
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), hd.SOID)
@@ -763,6 +854,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                l.LineNum AS ListNo, l.GoodId, l.GoodCode, l.GoodName,
                l.QtyTon, l.QtyBag, l.PricePerTon, l.NetPricePerTon, l.LineAmount,
                l.IsGiveaway, l.LoadSequence, l.MasterQty, l.ChildQty,
+               CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
+               CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
                l.RefControlTicketNo, l.IsControlTicketDrawn, l.GiveawayApprovalStatus
         FROM wf.SalesOrderLine l WITH (NOLOCK)
         WHERE l.SoId IN (${stDraftIds.join(',')})
@@ -780,6 +873,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                le.LoadSequence,
                ISNULL(le.MasterQty, d.MasterQty) AS MasterQty,
                ISNULL(le.ChildQty, d.ChildQty) AS ChildQty,
+               le.SalesMasterQty,
+               le.SalesChildQty,
                le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
         FROM dbo.SODT d WITH (NOLOCK)
         LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = d.GoodID
@@ -789,6 +884,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
         SELECT 'CONFIRMED', CAST(le.SOID AS VARCHAR(50)), le.ListNo, le.GiveawayGoodId, le.GiveawayGoodCode, le.GiveawayGoodName,
                CAST(0 AS DECIMAL(18,3)), CAST(le.GiveawayPieces AS DECIMAL(18,0)), CAST(0 AS DECIMAL(18,2)), le.NetPricePerTon,
                CAST(0 AS DECIMAL(18,2)), le.IsGiveaway, le.LoadSequence, le.MasterQty, le.ChildQty,
+               CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
+               CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
                le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
         FROM wf.SalesOrderLineExt le WITH (NOLOCK)
         WHERE le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL AND le.SOID IN (${stNativeIds.map(id => `'${id}'`).join(',')})
@@ -902,6 +999,13 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           byCust.get(ck).custName = m.custName;
           byCust.get(ck)._hasPrimaryName = true;
         }
+        const bookingSplitSpecified = Boolean(m.splitSpecified);
+        if (m.memberKind === 'DRAFT') {
+          for (const l of lines) {
+            l.salesMasterQty = (bookingSplitSpecified && !l.isGiveaway) ? (l.masterQty ?? null) : null;
+            l.salesChildQty = (bookingSplitSpecified && !l.isGiveaway) ? (l.childQty ?? null) : null;
+          }
+        }
         const wfMeta = bookingWorkflowMeta(m);
         byCust.get(ck).bookings.push({
           memberKind: m.memberKind,
@@ -917,6 +1021,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           status: m.status,
           soid: m.soid,
           deliveryDate: m.deliveryDate,
+          splitSpecified: bookingSplitSpecified,
           ...wfMeta,
           totalTon: Number(bookingTon.toFixed(3)),
           totalAmt: Number(bookingAmt.toFixed(2)),
@@ -986,6 +1091,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
       if (da !== db) return da.localeCompare(db);
       return sortKeyCreated(b) - sortKeyCreated(a);
     });
+    await enrichBoardCards(combined);
 
     res.json({ data: combined });
   } catch (error) {
@@ -1004,7 +1110,7 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
     if (!trip.recordset[0]) return res.status(404).json({ message: 'ไม่พบ Trip นี้' });
 
     const orders = await wfQuery(`
-      SELECT o.Id, o.WfRef, o.SoPrefix, o.CustId, RTRIM(co.CustCode) AS CustCode, o.CustName, o.TruckPlate, o.Status, o.CreatedAt, o.NoTruckRequired, o.PSling, o.DeliveryDate, o.RequestedAt, o.PickupDueDate, o.TripId,CAST(NULL AS DATETIME) AS DocuDate,CAST(NULL AS SMALLINT) AS DocuType,CAST(NULL AS NVARCHAR(50)) AS ImportedDocuNo
+      SELECT o.Id, o.WfRef, o.SoPrefix, o.CustId, RTRIM(co.CustCode) AS CustCode, o.CustName, o.TruckPlate, o.Status, o.CreatedAt, o.NoTruckRequired, o.PSling, o.DeliveryDate, o.RequestedAt, o.PickupDueDate, o.TripId, ISNULL(o.SplitSpecified, 0) AS SplitSpecified, CAST(NULL AS DATETIME) AS DocuDate,CAST(NULL AS SMALLINT) AS DocuType,CAST(NULL AS NVARCHAR(50)) AS ImportedDocuNo
       FROM wf.SalesOrder o
       LEFT JOIN dbo.EMCust co WITH (NOLOCK)
         ON co.CustID = CASE
@@ -1017,7 +1123,7 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
         END
       WHERE o.TripId = @id AND o.Status NOT IN ('CANCELLED', 'DELETED')
       UNION ALL
-      SELECT soe.SOID AS Id, ISNULL(soe.WfRef, soh.DocuNo) AS WfRef, soe.SoPrefix, soh.CustID AS CustId, RTRIM(c.CustCode) AS CustCode, soh.CustName, soh.TransRegistration AS TruckPlate, 'CONFIRMED' AS Status, soh.DocuDate AS CreatedAt, soe.NoTruckRequired, soe.PSling, soe.DeliveryDate, soe.RequestedAt, soe.PickupDueDate, soe.TripId,soh.DocuDate,soh.DocuType,soh.DocuNo AS ImportedDocuNo
+      SELECT soe.SOID AS Id, ISNULL(soe.WfRef, soh.DocuNo) AS WfRef, soe.SoPrefix, soh.CustID AS CustId, RTRIM(c.CustCode) AS CustCode, soh.CustName, soh.TransRegistration AS TruckPlate, 'CONFIRMED' AS Status, soh.DocuDate AS CreatedAt, soe.NoTruckRequired, soe.PSling, soe.DeliveryDate, soe.RequestedAt, soe.PickupDueDate, soe.TripId, ISNULL(soe.SplitSpecified, 0) AS SplitSpecified, soh.DocuDate,soh.DocuType,soh.DocuNo AS ImportedDocuNo
       FROM wf.SalesOrderExt soe
       JOIN dbo.SOHD soh ON soh.SOID = soe.SOID
       LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustID = soh.CustID
@@ -1046,6 +1152,32 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
         console.warn('[trip-detail] wghd enrichment unavailable:', wghdErr.code || '', wghdErr.message);
       }
     }
+    const [plateProfileMap, truckTypesRes] = await Promise.all([
+      findTruckPlateProfilesByPlates([data.transRegistration].filter(Boolean), wfQuery),
+      wfQuery(`SELECT Id, Name, MaxWeightMain, MaxWeightTrailer FROM wf.TruckType WITH (NOLOCK) WHERE IsActive = 1`).catch(() => ({ recordset: [] })),
+    ]);
+    const truckTypeMap = new Map((truckTypesRes.recordset || []).map(tt => [String(tt.Id), tt]));
+    const truckMeta = resolveBoardTruckMeta(
+      data.truckTypeId || null,
+      data.transRegistration,
+      data.warehouseAckAt || null,
+      plateProfileMap,
+      truckTypeMap,
+    );
+    data.truckTypeId = truckMeta.truckTypeId;
+    data.truckTypeName = truckMeta.truckTypeName;
+    data.maxWeightMain = truckMeta.maxWeightMain;
+    data.maxWeightTrailer = truckMeta.maxWeightTrailer;
+    data.isTrailerTruck = truckMeta.isTrailerTruck;
+    data.truckTypeVerifiedByWarehouse = truckMeta.truckTypeVerifiedByWarehouse;
+    data.warehouseAckAt = data.warehouseAckAt || null;
+    for (const o of data.orders) {
+      o.splitSpecified = Boolean(o.splitSpecified);
+      o.truckTypeId = truckMeta.truckTypeId;
+      o.truckTypeName = truckMeta.truckTypeName;
+      o.isTrailerTruck = truckMeta.isTrailerTruck;
+    }
+    data.anySplitSpecified = data.orders.some(o => o.splitSpecified);
     data.multiCustApproval = await fetchTripMultiCustStatus({ tripId: data.tripId, members: data.orders,
       dataWindow:{utcInstant:ds.inputs.tripStartUtc.value} });
     res.json(data);
@@ -1064,6 +1196,10 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
 async function resolveVehicleCapacity(transRegistration, truckTypeId, clientCapacity) {
   let truckType = null;
   let fromPlateProfile = false;
+  const plateProfile = transRegistration && !isPlaceholderPlate(transRegistration)
+    ? await findTruckPlateProfile(transRegistration)
+    : null;
+
   if (truckTypeId) {
     const r = await wfQuery(`SELECT * FROM wf.TruckType WHERE Id = @id AND IsActive = 1`, {
       id: { type: sql.NVarChar(50), value: String(truckTypeId) }
@@ -1072,17 +1208,18 @@ async function resolveVehicleCapacity(transRegistration, truckTypeId, clientCapa
   }
 
   if (!truckType && transRegistration) {
-    const { findTruckPlateProfile } = require('../services/truck-plate-profile');
-    const profile = await findTruckPlateProfile(transRegistration);
-    if (profile) {
+    if (plateProfile) {
       fromPlateProfile = true;
+      const maxTrailer = Number(plateProfile.maxWeightTrailer || 0);
       return {
         status: 'VERIFIED',
-        truckTypeId: profile.truckTypeId,
-        truckTypeName: profile.truckTypeName,
-        maxWeightMain: profile.maxWeightMain,
-        maxWeightTrailer: profile.maxWeightTrailer,
-        ratedCapacityTon: profile.maxWeightTotal,
+        truckTypeId: plateProfile.truckTypeId,
+        truckTypeName: plateProfile.truckTypeName,
+        maxWeightMain: plateProfile.maxWeightMain,
+        maxWeightTrailer: plateProfile.maxWeightTrailer,
+        ratedCapacityTon: plateProfile.maxWeightTotal,
+        isTrailerTruck: maxTrailer > 0,
+        plateProfileVerified: Boolean(plateProfile.warehouseVerifiedAt),
         provenance: 'MASTER_TRUCK_PLATE_PROFILE'
       };
     }
@@ -1108,6 +1245,8 @@ async function resolveVehicleCapacity(transRegistration, truckTypeId, clientCapa
       maxWeightMain: mainWeight,
       maxWeightTrailer: trailerWeight,
       ratedCapacityTon: ratedPayload,
+      isTrailerTruck: trailerWeight > 0,
+      plateProfileVerified: Boolean(plateProfile?.warehouseVerifiedAt),
       provenance: fromPlateProfile ? 'MASTER_TRUCK_PLATE_PROFILE' : 'MASTER_TRUCK_TYPE'
     };
   }
@@ -1120,6 +1259,8 @@ async function resolveVehicleCapacity(transRegistration, truckTypeId, clientCapa
       maxWeightMain: null,
       maxWeightTrailer: null,
       ratedCapacityTon: Number(clientCapacity),
+      isTrailerTruck: false,
+      plateProfileVerified: false,
       provenance: 'CLIENT_DECLARED'
     };
   }
@@ -1131,6 +1272,8 @@ async function resolveVehicleCapacity(transRegistration, truckTypeId, clientCapa
     maxWeightMain: null,
     maxWeightTrailer: null,
     ratedCapacityTon: 0,
+    isTrailerTruck: false,
+    plateProfileVerified: false,
     provenance: 'NONE'
   };
 }
@@ -1320,6 +1463,9 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
         SELECT 'DRAFT' AS MemberKind, CAST(l.SoId AS VARCHAR(50)) AS MemberId,
                l.LineNum AS ListNo, l.GoodCode, l.GoodName, l.QtyTon, l.QtyBag,
                l.IsGiveaway, l.LoadSequence, l.MasterQty, l.ChildQty,
+               CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
+               CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
+               ISNULL(o.SplitSpecified, 0) AS SplitSpecified,
                l.RefControlTicketNo, o.PSling, o.TruckRemark, o.Remark,
                o.SoPrefix, o.TruckPlate, o.NoTruckRequired
         FROM wf.SalesOrderLine l
@@ -1334,6 +1480,9 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
                le.LoadSequence,
                ISNULL(le.MasterQty, d.MasterQty) AS MasterQty,
                ISNULL(le.ChildQty,  d.ChildQty)  AS ChildQty,
+               le.SalesMasterQty,
+               le.SalesChildQty,
+               ISNULL(e.SplitSpecified, 0) AS SplitSpecified,
                le.RefControlTicketNo, e.PSling, e.TruckRemark,
                CAST(s.Remark AS NVARCHAR(500)) AS Remark,
                e.SoPrefix, RTRIM(s.TransRegistration) AS TruckPlate, e.NoTruckRequired
@@ -1370,7 +1519,11 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
         UNION ALL
         SELECT 'CONFIRMED', CAST(le.SOID AS VARCHAR(50)), le.ListNo, le.GiveawayGoodCode, le.GiveawayGoodName,
                CAST(0 AS DECIMAL(18,3)), CAST(le.GiveawayPieces AS DECIMAL(18,0)), le.IsGiveaway, le.LoadSequence,
-               le.MasterQty, le.ChildQty, le.RefControlTicketNo, e.PSling, e.TruckRemark, NULL,
+               le.MasterQty, le.ChildQty,
+               CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
+               CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
+               ISNULL(e.SplitSpecified, 0) AS SplitSpecified,
+               le.RefControlTicketNo, e.PSling, e.TruckRemark, NULL,
                e.SoPrefix, RTRIM(s.TransRegistration), e.NoTruckRequired
         FROM wf.SalesOrderExt e
         JOIN wf.SalesOrderLineExt le ON le.SOID = e.SOID AND le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL
@@ -1384,6 +1537,20 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
         const m = memberInfo.get(l.memberKind + '#' + String(l.memberId)) || {};
         const isGw = !!l.isGiveaway;
         const pieceQty = isGw ? (Number(l.qtyBag || 0) || Math.round(Number(l.qtyTon || 0) * 20) || Number(l.qtyTon || 0)) : 0;
+        const splitSpecified = Boolean(l.splitSpecified);
+        const masterQtyNum = isGw ? 0 : Number(l.masterQty || 0);
+        const childQtyNum = isGw ? 0 : Number(l.childQty || 0);
+        const isDraftLine = String(l.memberKind || '').toUpperCase() === 'DRAFT';
+        const salesMasterQty = (!splitSpecified || isGw)
+          ? null
+          : isDraftLine
+            ? masterQtyNum
+            : (l.salesMasterQty != null ? Number(l.salesMasterQty) : (trip.warehouseAckAt ? null : masterQtyNum));
+        const salesChildQty = (!splitSpecified || isGw)
+          ? null
+          : isDraftLine
+            ? childQtyNum
+            : (l.salesChildQty != null ? Number(l.salesChildQty) : (trip.warehouseAckAt ? null : childQtyNum));
         return {
           ...l,
           docuNo: m.docuNo,
@@ -1395,12 +1562,15 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
           custId: m.custId,
           custName: m.custName,
           isGiveaway: isGw,
+          splitSpecified,
+          salesMasterQty,
+          salesChildQty,
           qtyPiece: pieceQty,
           qtyTon: isGw ? 0 : Number(l.qtyTon || 0),
           preSling: !!l.pSling,
           // แยกตัวแม่/ตัวลูกเป็นรายบรรทัด ตามที่ยืนยันไว้ว่าแยกที่ระดับ line (ของแถมไม่แยกตัวแม่เป็นตัน)
-          split: (!isGw && (Number(l.masterQty || 0) > 0 || Number(l.childQty || 0) > 0))
-            ? { masterQty: Number(l.masterQty || 0), childQty: Number(l.childQty || 0) }
+          split: (!isGw && (masterQtyNum > 0 || childQtyNum > 0))
+            ? { masterQty: masterQtyNum, childQty: childQtyNum }
             : null
         };
       });
@@ -1428,7 +1598,13 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
     const excludedControlTicketBills = new Set(ticketRows.map(r => `${r.memberKind}#${r.memberId}`)).size;
     
     // Resolve authoritative vehicle capacity
-    const capacityInfo = await resolveVehicleCapacity(trip.transRegistration, trip.truckTypeId, trip.truckCapacityTon);
+    const rawCapacityInfo = await resolveVehicleCapacity(trip.transRegistration, trip.truckTypeId, trip.truckCapacityTon);
+    const capacityInfo = {
+      ...rawCapacityInfo,
+      plateProfileVerified: Boolean(rawCapacityInfo.plateProfileVerified),
+      truckTypeVerifiedByWarehouse: Boolean(trip.warehouseAckAt || rawCapacityInfo.plateProfileVerified),
+      isTrailerTruck: Boolean(rawCapacityInfo.isTrailerTruck),
+    };
     const capacityTon = capacityInfo.ratedCapacityTon;
     const tolerancePct = Number(trip.tolerancePct ?? 5);
     const maxTon = capacityTon > 0 ? capacityTon : 0;
@@ -1517,7 +1693,8 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
         loadPlanRevision: trip.loadPlanRevision || 1,
         saleConfirmedAt: trip.saleConfirmedAt || null,
         warehouseAckAt: trip.warehouseAckAt || null,
-        truckTypeId: trip.truckTypeId || capacityInfo.truckTypeId
+        truckTypeId: trip.truckTypeId || capacityInfo.truckTypeId,
+        anySplitSpecified: enrichedPlan.some(r => Boolean(r.splitSpecified)),
       },
       capacityInfo,
       totals: {
@@ -1856,8 +2033,12 @@ router.post('/:id/load-plan/ack', requireRole('WAREHOUSE', 'MANAGER', 'ADMIN', '
     });
 
     if (result._plate && result.truckTypeId) {
-      const { upsertTruckPlateProfile } = require('../services/truck-plate-profile');
-      await upsertTruckPlateProfile({ truckPlate: result._plate, truckTypeId: result.truckTypeId, userId: req.user?.sub }).catch(() => {});
+      await upsertTruckPlateProfile({
+        truckPlate: result._plate,
+        truckTypeId: result.truckTypeId,
+        userId: req.user?.sub,
+        warehouseVerified: true,
+      }).catch(() => {});
     }
     const { _plate, ...publicResult } = result;
     res.json(publicResult);
@@ -1874,7 +2055,16 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
     return res.status(400).json({ message: 'รหัส Trip ไม่ถูกต้อง' });
   }
 
-  const { truckTypeId, sequences, overloadReason, resumeFromHold, markLoaded, note } = req.body || {};
+  const {
+    truckTypeId,
+    sequences,
+    overloadReason,
+    resumeFromHold,
+    markLoaded,
+    note,
+    splitOverrideAcknowledged,
+    splitOverrideSummary,
+  } = req.body || {};
   if (truckTypeId != null && (typeof truckTypeId !== 'string' || !truckTypeId.trim() || truckTypeId.length > 50)) {
     return res.status(400).json({ message: 'ชนิดรถไม่ถูกต้อง' });
   }
@@ -1938,12 +2128,22 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
       }
 
       const seqList = Array.isArray(sequences) ? sequences : [];
+      const isNonTrailer = !(Number(ttRow.MaxWeightTrailer || 0) > 0);
+      const round3 = (v) => Number((Number(v || 0)).toFixed(3));
+      const normalizedSeqs = [];
       for (const item of seqList) {
-        const mq = item.masterQty != null ? Number(item.masterQty) : null;
-        const cq = item.childQty != null ? Number(item.childQty) : null;
-        if ((mq != null && mq < 0) || (cq != null && cq < 0)) {
+        const rawMq = item.masterQty != null ? Number(item.masterQty) : null;
+        const rawCq = item.childQty != null ? Number(item.childQty) : null;
+        if ((rawMq != null && rawMq < 0) || (rawCq != null && rawCq < 0)) {
           throw Object.assign(new Error('จำนวนตัวแม่/ตัวลูก ต้องไม่ติดลบ'), { status: 400 });
         }
+        let mq = rawMq;
+        let cq = rawCq;
+        if (isNonTrailer && (mq != null || cq != null)) {
+          mq = round3((mq || 0) + (cq || 0));
+          cq = 0;
+        }
+        normalizedSeqs.push({ ...item, masterQty: mq, childQty: cq });
       }
 
       const nextStatus = liveState.weighing.phase === 'SHIPPED'
@@ -1954,7 +2154,9 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
       const currentRevision = Number(trip.LoadPlanRevision || 1);
       const changedType = String(resolvedTypeId) !== String(trip.TruckTypeId || '')
         || Number(resolvedCapacity) !== Number(trip.TruckCapacityTon || 0);
-      const nextRevision = currentRevision + (changedType || wasHold ? 1 : 0);
+      const hasSequences = normalizedSeqs.length > 0;
+      const nextRevision = currentRevision + (changedType || wasHold || hasSequences ? 1 : 0);
+      const snapshotJson = hasSequences ? JSON.stringify(normalizedSeqs) : null;
 
       await txQ(`
         UPDATE wf.SalesTrip
@@ -1963,7 +2165,8 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
             WarehouseAckBy = @userId,
             TruckTypeId = @truckTypeId,
             TruckCapacityTon = @cap,
-            LoadPlanRevision = @revision
+            LoadPlanRevision = @revision,
+            LoadPlanSnapshot = COALESCE(@snapshot, LoadPlanSnapshot)
         WHERE TripId = @tripId`,
         {
           tripId: { type: sql.Int, value: tripId },
@@ -1972,26 +2175,27 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
           truckTypeId: { type: sql.NVarChar(50), value: resolvedTypeId },
           cap: { type: sql.Decimal(18, 2), value: resolvedCapacity },
           revision: { type: sql.Int, value: nextRevision },
+          snapshot: { type: sql.NVarChar(sql.MAX), value: snapshotJson },
         },
       );
 
       let updatedLines = 0;
-      for (const item of seqList) {
+      for (const item of normalizedSeqs) {
         const mKind = String(item.memberKind || 'CONFIRMED').toUpperCase();
         const mId = String(item.memberId ?? '').trim();
         const lineNum = Number(item.lineNum ?? item.listNo);
         if (!mId || !Number.isInteger(lineNum) || lineNum <= 0) continue;
         const seqVal = item.loadSequence ?? item.seq;
         const seqNum = seqVal != null ? Number(seqVal) : null;
-        const mq = item.masterQty != null ? Number(item.masterQty) : null;
-        const cq = item.childQty != null ? Number(item.childQty) : null;
+        let mq = item.masterQty != null ? Number(item.masterQty) : null;
+        let cq = item.childQty != null ? Number(item.childQty) : null;
 
         if (mKind === 'DRAFT') {
           await txQ(`
             UPDATE wf.SalesOrderLine
             SET LoadSequence = COALESCE(@seq, LoadSequence),
-                MasterQty = COALESCE(@mq, MasterQty),
-                ChildQty = COALESCE(@cq, ChildQty)
+                MasterQty = ${isNonTrailer ? 'COALESCE(@mq, QtyTon)' : 'COALESCE(@mq, MasterQty)'},
+                ChildQty = ${isNonTrailer ? '0' : 'COALESCE(@cq, ChildQty)'}
             WHERE SoId = @soId AND LineNum = @lineNum`,
             {
               soId: { type: sql.Int, value: Number(mId) },
@@ -2002,16 +2206,26 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
             },
           );
         } else {
+          if (isNonTrailer && mq == null && /^\d+$/.test(mId)) {
+            const dtRow = (await txQ(
+              `SELECT TOP 1 GoodQty2, FreeFlag FROM dbo.SODT WITH (NOLOCK) WHERE SOID = @soidInt AND DocuType = 103 AND ListNo = @listNo`,
+              { soidInt: { type: sql.Int, value: Number(mId) }, listNo: { type: sql.Int, value: lineNum } },
+            )).recordset?.[0];
+            if (dtRow) {
+              mq = String(dtRow.FreeFlag || '').toUpperCase() === 'Y' ? 0 : Number(dtRow.GoodQty2 || 0);
+              cq = 0;
+            }
+          }
           await txQ(`
             IF EXISTS (SELECT 1 FROM wf.SalesOrderLineExt WHERE SOID = @soId AND ListNo = @lineNum)
               UPDATE wf.SalesOrderLineExt
               SET LoadSequence = COALESCE(@seq, LoadSequence),
                   MasterQty = COALESCE(@mq, MasterQty),
-                  ChildQty = COALESCE(@cq, ChildQty)
+                  ChildQty = ${isNonTrailer ? '0' : 'COALESCE(@cq, ChildQty)'}
               WHERE SOID = @soId AND ListNo = @lineNum
             ELSE
               INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, LoadSequence, MasterQty, ChildQty)
-              VALUES (@soId, @lineNum, @seq, @mq, @cq)`,
+              VALUES (@soId, @lineNum, @seq, @mq, ${isNonTrailer ? '0' : '@cq'})`,
             {
               soId: { type: sql.VarChar(50), value: mId },
               lineNum: { type: sql.Int, value: lineNum },
@@ -2096,6 +2310,17 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
         effectiveId: ids.effective,
       });
 
+      if (splitOverrideAcknowledged && splitOverrideSummary) {
+        await require('../services/trip-transaction-audit').logTripChange(tx, {
+          tripId,
+          action: 'WAREHOUSE_SPLIT_OVERRIDE',
+          before: null,
+          after: { summary: String(splitOverrideSummary).slice(0, 500) },
+          effectiveId: ids.effective,
+          reasonCode: 'WAREHOUSE_SPLIT_OVERRIDE',
+        });
+      }
+
       return {
         tripId,
         loadPlanStatus: nextStatus,
@@ -2115,8 +2340,12 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
     });
 
     if (result._plate && result.truckTypeId && !isPlaceholderPlate(result._plate)) {
-      const { upsertTruckPlateProfile } = require('../services/truck-plate-profile');
-      await upsertTruckPlateProfile({ truckPlate: result._plate, truckTypeId: result.truckTypeId, userId: req.user?.sub }).catch(() => {});
+      await upsertTruckPlateProfile({
+        truckPlate: result._plate,
+        truckTypeId: result.truckTypeId,
+        userId: req.user?.sub,
+        warehouseVerified: true,
+      }).catch(() => {});
     }
     broadcast('trip_updated', { tripId, action: 'warehouse_load_plan_confirmed' });
     for (const soidStr of result._loadedSoids || []) {

@@ -66,6 +66,13 @@ export type NormalizedSO = {
   custFax: string;
   truckPlate: string;
   transRegistration: string;
+  truckTypeId?: string | null;
+  truckTypeName?: string | null;
+  isTrailerTruck?: boolean;
+  truckTypeVerifiedByWarehouse?: boolean;
+  splitSpecified?: boolean;
+  loadPlanStatus?: string | null;
+  warehouseAckAt?: string | null;
   docuDate?: string;
   quotationNo: string;
   quotationDate?: string;
@@ -178,6 +185,19 @@ export function SOBookingDocModal({
             custFax: (doc as any).custFax || (doc as any).CustFax || '-',
             truckPlate: doc.truckPlate || (doc as any).TransRegistration || (doc as any).TruckPlate || '-',
             transRegistration: (doc as any).transRegistration || (doc as any).TransRegistration || doc.truckPlate || '-',
+            truckTypeId: (doc as any).truckTypeId ?? (doc as any).TruckTypeId ?? null,
+            truckTypeName: (doc as any).truckTypeName ?? (doc as any).TruckTypeName ?? null,
+            isTrailerTruck: Boolean(
+              (doc as any).isTrailerTruck ??
+              (doc as any).IsTrailerTruck ??
+              (Number((doc as any).truckMaxWeightTrailer ?? 0) > 0),
+            ),
+            truckTypeVerifiedByWarehouse: Boolean(
+              (doc as any).truckTypeVerifiedByWarehouse ?? (doc as any).warehouseAckAt,
+            ),
+            splitSpecified: Boolean((doc as any).splitSpecified ?? (doc as any).SplitSpecified),
+            loadPlanStatus: (doc as any).loadPlanStatus ?? null,
+            warehouseAckAt: (doc as any).warehouseAckAt ?? null,
             docuDate: (doc as any).docuDate || (doc as any).DocuDate || doc.createdAt || (doc as any).CreatedAt,
             quotationNo: (doc as any).quotationNo || (doc as any).QuotationNo || doc.linkedQuoteNo || '-',
             quotationDate: (doc as any).quotationDate || (doc as any).QuotationDate || doc.linkedQuoteValidUntil || undefined,
@@ -233,19 +253,28 @@ export function SOBookingDocModal({
   const fmtDate = (d?: string) => formatThaiDate(d);
 
   // Consolidated Items for Summary Attachment Page
-  const combinedItemsMap = new Map<string, { goodCode: string; goodName: string; totalTon: number; totalBag: number; isGiveaway: boolean }>();
+  const combinedItemsMap = new Map<string, { goodCode: string; goodName: string; totalTon: number; totalBag: number; totalMaster: number; totalChild: number; isGiveaway: boolean }>();
   orders.forEach(ord => {
     ord.lines.forEach(l => {
       const key = `${l.goodCode}${l.isGiveaway ? '#gift' : ''}`;
-      const existing = combinedItemsMap.get(key) || { goodCode: l.goodCode, goodName: l.goodName, totalTon: 0, totalBag: 0, isGiveaway: l.isGiveaway };
+      const existing = combinedItemsMap.get(key) || { goodCode: l.goodCode, goodName: l.goodName, totalTon: 0, totalBag: 0, totalMaster: 0, totalChild: 0, isGiveaway: l.isGiveaway };
       existing.totalTon += l.qtyTon;
       existing.totalBag += l.qtyBag;
+      existing.totalMaster += l.isGiveaway ? 0 : Number(l.masterQty ?? l.qtyTon ?? 0);
+      existing.totalChild += l.isGiveaway ? 0 : Number(l.childQty ?? 0);
       combinedItemsMap.set(key, existing);
     });
   });
   const consolidatedItems = Array.from(combinedItemsMap.values());
   const grandTotalTon = consolidatedItems.reduce((s, i) => s + i.totalTon, 0);
   const grandTotalBag = consolidatedItems.reduce((s, i) => s + (i.isGiveaway ? 0 : i.totalBag), 0);
+  const grandTotalMaster = consolidatedItems.reduce((s, i) => s + (i.isGiveaway ? 0 : i.totalMaster), 0);
+  const grandTotalChild = consolidatedItems.reduce((s, i) => s + (i.isGiveaway ? 0 : i.totalChild), 0);
+  const summaryTruckTypeName = orders.map(o => o.truckTypeName).find(Boolean) || null;
+  const summaryVerified = orders.some(o => Boolean(o.truckTypeVerifiedByWarehouse));
+  const summaryIsTrailer = orders.some(o => Boolean(o.isTrailerTruck));
+  const summaryConfirmedNonTrailer = summaryVerified && !summaryIsTrailer;
+  const showSummarySplitCols = summaryIsTrailer || orders.some(o => Boolean(o.splitSpecified) || o.lines.some(l => Number(l.childQty || 0) > 0));
 
   const mainTruckPlate = orders[0]?.truckPlate || orders[0]?.transRegistration || '-';
   const allRefNos = orders.map(o => o.wfRef).join(', ');
@@ -482,7 +511,14 @@ export function SOBookingDocModal({
                 {/* Trip Details Box */}
                 <div className="grid grid-cols-12 gap-2 text-xs mb-3">
                   <div className="col-span-8 border border-black rounded p-2.5 space-y-1">
-                    <div className="flex"><span className="font-bold w-24 shrink-0">ทะเบียนรถ:</span> <b className="text-base text-blue-900">{mainTruckPlate}</b></div>
+                    <div className="flex flex-wrap items-baseline gap-x-3">
+                      <div className="flex"><span className="font-bold w-24 shrink-0">ทะเบียนรถ:</span> <b className="text-base text-blue-900">{mainTruckPlate}</b></div>
+                      <div className="flex items-center gap-1">
+                        <span className="font-bold">ประเภทรถ:</span>
+                        <span className="font-bold text-gray-800">{summaryTruckTypeName || 'ยังไม่ระบุ'}</span>
+                        {summaryConfirmedNonTrailer && <span className="text-[11px] text-gray-600">(รถตอนเดียว)</span>}
+                      </div>
+                    </div>
                     <div className="flex"><span className="font-bold w-24 shrink-0">ลูกค้า/ปลายทาง:</span> <b className="text-sm">{orders[0]?.custName}</b></div>
                     <div className="flex"><span className="font-bold w-24 shrink-0">รายการบิลในทริป:</span> <span className="font-mono font-bold text-gray-800">{allRefNos}</span></div>
                   </div>
@@ -501,6 +537,8 @@ export function SOBookingDocModal({
                         <th className="py-2 px-2 border-r border-black w-12">ลำดับ</th>
                         <th className="py-2 px-2 border-r border-black w-36">รหัสสินค้า</th>
                         <th className="py-2 px-3 border-r border-black">รายการสินค้า</th>
+                        {showSummarySplitCols && <th className="py-2 px-2 border-r border-black w-20 text-right">ตัวแม่ (ตัน)</th>}
+                        {showSummarySplitCols && <th className="py-2 px-2 border-r border-black w-20 text-right">ตัวลูก (ตัน)</th>}
                         <th className="py-2 px-2 border-r border-black w-24 text-right">รวม (ตัน)</th>
                         <th className="py-2 px-2 border-r border-black w-24 text-right">รวม (กระสอบ)</th>
                         <th className="py-2 px-2 w-28 text-center">ตรวจรับขึ้นรถ</th>
@@ -512,6 +550,12 @@ export function SOBookingDocModal({
                           <td className="py-2 px-2 border-r border-black text-center font-mono">{idx + 1}</td>
                           <td className="py-2 px-2 border-r border-black font-mono font-bold">{item.goodCode}</td>
                           <td className="py-2 px-3 border-r border-black font-medium">{item.goodName}</td>
+                          {showSummarySplitCols && (
+                            <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{item.isGiveaway ? '-' : formatQty(item.totalMaster, 2)}</td>
+                          )}
+                          {showSummarySplitCols && (
+                            <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{item.isGiveaway ? '-' : formatQty(item.totalChild, 2)}</td>
+                          )}
                           <td className="py-2 px-2 border-r border-black text-right font-black text-sm tabular-nums">{item.isGiveaway ? '-' : formatQty(item.totalTon, 2)}</td>
                           <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{item.isGiveaway ? `${formatNumber(item.totalBag, 0)} ชิ้น (แถม)` : formatNumber(item.totalBag, 0)}</td>
                           <td className="py-2 px-2 text-center">
@@ -523,6 +567,12 @@ export function SOBookingDocModal({
                     <tfoot>
                       <tr className="border-t border-black font-bold text-xs bg-gray-50">
                         <td colSpan={3} className="py-2 px-3 text-right border-r border-black font-black">รวมน้ำหนักสินค้าทั้งหมดประจำรถคันนี้</td>
+                        {showSummarySplitCols && (
+                          <td className="py-2 px-2 text-right border-r border-black font-black text-sm tabular-nums">{formatQty(grandTotalMaster, 2)}</td>
+                        )}
+                        {showSummarySplitCols && (
+                          <td className="py-2 px-2 text-right border-r border-black font-black text-sm tabular-nums">{formatQty(grandTotalChild, 2)}</td>
+                        )}
                         <td className="py-2 px-2 text-right border-r border-black font-black text-sm text-blue-900 tabular-nums">{formatQty(grandTotalTon, 2)}</td>
                         <td className="py-2 px-2 text-right border-r border-black font-black text-sm tabular-nums">{formatNumber(grandTotalBag, 0)}</td>
                         <td className="py-2 px-2 text-center font-bold text-[10px]">ครบถ้วน</td>
@@ -605,6 +655,9 @@ export function SOBookingDocModal({
               {/* ────────────────────────────────────────────────────────── */}
               {orders.map((so, pageIdx) => {
                 const totalTon = so.lines.reduce((sum, l) => sum + (Number(l.qtyTon) || 0), 0);
+                const confirmedNonTrailer = Boolean(so.truckTypeVerifiedByWarehouse && !so.isTrailerTruck);
+                const pageTotalMaster = so.lines.reduce((sum, l) => sum + (l.isGiveaway ? 0 : (confirmedNonTrailer ? Number(l.qtyTon || 0) : Number(l.masterQty ?? l.qtyTon ?? 0))), 0);
+                const pageTotalChild = confirmedNonTrailer ? 0 : so.lines.reduce((sum, l) => sum + (l.isGiveaway ? 0 : Number(l.childQty ?? 0)), 0);
                 const qrUrl = qrCodeUrls[so.wfRef];
 
                 return (
@@ -674,6 +727,13 @@ export function SOBookingDocModal({
                         </div>
                         <div className="flex"><span className="font-bold w-24 shrink-0">วันที่กำหนดส่ง:</span> <span>{fmtDate(so.shipDate)}</span></div>
                         <div className="flex"><span className="font-bold w-24 shrink-0">ขนพร้อมทะเบียน:</span> <b className="text-xs">{so.truckPlate || so.transRegistration}</b></div>
+                        <div className="flex">
+                          <span className="font-bold w-24 shrink-0">ประเภทรถ:</span>
+                          <span className="font-bold text-xs">
+                            {so.truckTypeName || 'ยังไม่ระบุ'}
+                            {confirmedNonTrailer ? ' (รถตอนเดียว)' : ''}
+                          </span>
+                        </div>
                         <div className="flex gap-4">
                           <div><span className="font-bold">จำนวนวันเครดิต:</span> <span>{so.creditDays} วัน</span></div>
                         </div>
@@ -715,8 +775,12 @@ export function SOBookingDocModal({
                                 </td>
                                 <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{l.isGiveaway ? formatNumber(l.qtyBag, 0) : formatQty(l.qtyTon, 2)}</td>
                                 <td className="py-2 px-2 border-r border-black text-center">{l.isGiveaway ? 'ชิ้น (แถม)' : 'ตัน'}</td>
-                                <td className="py-2 px-2 border-r border-black text-right tabular-nums">{l.masterQty ? formatQty(l.masterQty, 2) : '-'}</td>
-                                <td className="py-2 px-2 text-right tabular-nums">{l.childQty ? formatQty(l.childQty, 2) : '-'}</td>
+                                <td className="py-2 px-2 border-r border-black text-right tabular-nums">
+                                  {l.isGiveaway ? '-' : confirmedNonTrailer ? formatQty(l.qtyTon, 2) : (l.masterQty != null ? formatQty(l.masterQty, 2) : '-')}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums">
+                                  {l.isGiveaway || confirmedNonTrailer ? '-' : (l.childQty != null ? formatQty(l.childQty, 2) : '-')}
+                                </td>
                               </tr>
                             ))
                           ) : (
@@ -730,7 +794,10 @@ export function SOBookingDocModal({
                             <td colSpan={2} className="py-2 px-3 text-right border-r border-black">ยอดรวมจำนวน</td>
                             <td className="py-2 px-2 text-right border-r border-black font-black text-sm tabular-nums">{formatQty(totalTon, 2)}</td>
                             <td className="py-2 px-2 text-center border-r border-black">ตัน</td>
-                            <td colSpan={2} className="py-2 px-2"></td>
+                            <td className="py-2 px-2 text-right border-r border-black tabular-nums">{formatQty(pageTotalMaster, 2)}</td>
+                            <td className="py-2 px-2 text-right tabular-nums">
+                              {confirmedNonTrailer ? <span className="text-[10px] text-gray-600">- (รถตอนเดียว)</span> : formatQty(pageTotalChild, 2)}
+                            </td>
                           </tr>
                         </tfoot>
                       </table>

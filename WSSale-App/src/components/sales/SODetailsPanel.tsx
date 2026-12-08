@@ -143,13 +143,27 @@ export function SODetailsPanel({
       <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 sm:space-y-5">
         {/* Info cards */}
         <div className="grid grid-cols-2 gap-3 text-sm">
-          {so.truckPlate && (
-            <div className="col-span-2 flex items-center gap-2 p-3 rounded-xl bg-gray-50 border border-gray-100">
-              <Truck size={15} className="text-gray-400 shrink-0" />
-              <div>
-                <p className="text-xs text-gray-400">ทะเบียนรถ</p>
-                <p className="font-mono font-bold text-gray-700">{so.truckPlate}</p>
+          {(so.truckPlate || so.truckTypeName) && (
+            <div className="col-span-2 flex items-center justify-between gap-2 p-3 rounded-xl bg-gray-50 border border-gray-100 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
+                <Truck size={15} className="text-gray-400 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs text-gray-400">ทะเบียนรถ</p>
+                  <p className="font-mono font-bold text-gray-700">{so.truckPlate || '—'}</p>
+                </div>
               </div>
+              {so.truckTypeName && (
+                <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                  <span className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-[#0C447C]">
+                    ประเภทรถ: {so.truckTypeName}
+                  </span>
+                  {(so.truckTypeVerifiedByWarehouse || so.warehouseAckAt) && (
+                    <span className="inline-flex items-center gap-0.5 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                      ✓ คลังยืนยันแล้ว
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           )}
           {so.controlTicketNo && (
@@ -328,7 +342,20 @@ export function SODetailsPanel({
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-50">
-                {(so.lines || []).map((l, i) => {
+                {(() => {
+                  const whConfirmed = Boolean(
+                    so.truckTypeVerifiedByWarehouse ||
+                    so.warehouseAckAt ||
+                    ['WAREHOUSE_ACK', 'LOADING', 'COMPLETED'].includes(String(so.loadPlanStatus || '')) ||
+                    so.isLoaded ||
+                    ['PICKING', 'LOADED', 'SHIPPED'].includes(String(so.status || '')),
+                  );
+                  const showSplitDetails = Boolean(
+                    (so.isTrailerTruck && whConfirmed) ||
+                    so.splitSpecified ||
+                    (so.lines || []).some(line => Number(line.childQty || 0) > 0),
+                  );
+                  return (so.lines || []).map((l, i) => {
                   const lineNum = (l as any).lineNum || l.lineNo || i + 1;
                   const giveawayStatus = l.giveawayApprovalStatus || (l.isGiveaway ? 'PENDING' : null);
                   const giveawayApproved = giveawayStatus === 'APPROVED';
@@ -337,6 +364,13 @@ export function SODetailsPanel({
                       <td className="px-3 py-2.5 whitespace-nowrap">
                         <div className="font-medium text-gray-800 text-xs">{l.goodCode}</div>
                         <div className="text-[10px] text-gray-400 truncate max-w-[140px]">{l.goodName}</div>
+                        {showSplitDetails && !l.isGiveaway && (
+                          <div className="mt-1">
+                            <span className="inline-flex items-center rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800 tabular-nums">
+                              ตัวแม่ {formatQty(l.masterQty ?? l.qtyTon ?? 0, 2)} / ตัวลูก {formatQty(l.childQty ?? 0, 2)} ตัน
+                            </span>
+                          </div>
+                        )}
                         {l.isGiveaway && (
                           <div className="mt-1 flex flex-wrap items-center gap-1.5">
                             <span className="text-[9px] text-green-600 font-bold">ของแถม</span>
@@ -414,7 +448,8 @@ export function SODetailsPanel({
                       </td>
                     </tr>
                   );
-                })}
+                  });
+                })()}
               </tbody>
             </table>
           </div>

@@ -59,7 +59,7 @@ const SCHEMA_FIXTURE = {
     'EnteredByUserId', 'TripId', 'PickupDueDays', 'PickupDueDate', 'PickupDueType',
     'ConfirmedAt', 'PickupPolicySnapshotId', 'RequiresPriceApproval',
     'PriceApprovalStatus', 'DocumentRevision', 'PricingFingerprint',
-    'AppliedRebateClaimId', 'ClaimDiscountAmt'
+    'AppliedRebateClaimId', 'ClaimDiscountAmt', 'SplitSpecified'
   ],
   SalesOrderExt: [
     'SOID', 'WfRef', 'SoPrefix', 'SalesUserId', 'ControlTicketNo', 'DeliveryDate',
@@ -69,7 +69,7 @@ const SCHEMA_FIXTURE = {
     'TranspId', 'IsUnlocked', 'NotifiedAt', 'EnteredByUserId', 'TripId',
     'PickupDueDate', 'PickupDueType', 'ConfirmedAt', 'PickupPolicySnapshotId',
     'SourceDraftId', 'AppliedRebateClaimId', 'ClaimDiscountAmt',
-    'VerifiedBy', 'VerifiedAt'
+    'VerifiedBy', 'VerifiedAt', 'SplitSpecified'
   ],
   SalesOrderLine: [
     'Id', 'SoId', 'LineNum', 'GoodId', 'GoodCode', 'GoodName', 'QtyTon', 'QtyBag',
@@ -88,7 +88,8 @@ const SCHEMA_FIXTURE = {
     'LoadSequence', 'RefControlTicketNo', 'IsControlTicketDrawn',
     'GiveawayApprovalStatus', 'GiveawayApprovedBy', 'GiveawayApprovedAt',
     'GiveawayApprovalNote', 'MasterQty', 'ChildQty',
-    'GiveawayGoodId', 'GiveawayGoodCode', 'GiveawayGoodName', 'GiveawayPieces'
+    'GiveawayGoodId', 'GiveawayGoodCode', 'GiveawayGoodName', 'GiveawayPieces',
+    'SalesMasterQty', 'SalesChildQty'
   ]
 };
 
