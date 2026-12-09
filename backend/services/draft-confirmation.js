@@ -11,7 +11,12 @@ const {linePieces}=require('./giveaway-quota');
 const {captureBookingOrigin}=require('./initial-booking-ai');
 const {assertPricesAboveCost,assertPriceBookLinesSellable}=require('./cost-authority');
 const {hasRole,canConfirmWithoutCounterVerify}=require('./role-capabilities');
-const {isControlTicketPlate,isPlaceholderPlate,formatCutTicketPlate,hasCutTicketLines}=require('./plate-utils');
+const {isControlTicketPlate,isPlaceholderPlate,isCutTicketLine,isMixedCutTicketLines,formatPlateForBillLines}=require('./plate-utils');
+const AI_APPROVER_ERROR_MESSAGES={
+  ND_AI_APPROVER_UNCONFIGURED:'ยังไม่ได้ตั้งค่าตำแหน่งผู้ลงนามอนุมัติ AI ในหน้าตั้งค่าระบบ (NATIVE_AI_APPROVER_POSITION)',
+  ND_AI_APPROVER_UNRESOLVED:'ไม่พบผู้ดำรงตำแหน่งผู้ลงนามอนุมัติ AI ที่ผูกกับรหัสพนักงาน WinSpeed',
+  ND_AI_APPROVER_AMBIGUOUS:'พบผู้ดำรงตำแหน่งผู้ลงนามอนุมัติ AI มากกว่า 1 คน กรุณาตรวจสอบผังองค์กร',
+};
 const fail=(message,status=400)=>{throw Object.assign(new Error(message),{status});};
 function assertLegacyRebateAllowed(so,env=process.env){
  const rebateDiscountAmt=Number(so.RebateDiscountAmt)||0;
@@ -72,10 +77,6 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
    const rawPlate = String(truckPlate === undefined ? so.TruckPlate || '' : truckPlate || '').trim();
    const cleanPlate = !isPlaceholderPlate(rawPlate) ? rawPlate : null;
    so.TruckPlate = cleanPlate;
-   await confirmationQuery('UPDATE wf.SalesOrder SET TruckPlate = @plate WHERE Id = @id', {
-     plate: { type: sql.NVarChar(30), value: so.TruckPlate },
-     id: { type: sql.Int, value: so.Id }
-   });
  }
  if (!so.TruckPlate && !isNoTruck) fail('ต้องระบุทะเบียนรถหรือไม่ใช้รถก่อนยืนยัน');
  const approvals=(await confirmationQuery('SELECT Status,DocumentRevision FROM wf.PriceApproval WITH (UPDLOCK,HOLDLOCK) WHERE SoId=@id',{id:{type:sql.Int,value:so.Id}})).recordset;
@@ -86,15 +87,14 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  if(quote)fail('ต้องยืนยันใบเสนอราคาก่อน');
  const lines=(await confirmationQuery('SELECT * FROM wf.SalesOrderLine WITH (UPDLOCK,HOLDLOCK) WHERE SoId=@id ORDER BY LineNum',{id:{type:sql.Int,value:so.Id}})).recordset;
  if(!lines.length)fail('ไม่พบรายการสินค้า');
- if (!isControlTicket && so.TruckPlate && hasCutTicketLines(lines)) {
-   const nextCutPlate = formatCutTicketPlate(so.TruckPlate, true, 30);
-   if (nextCutPlate !== so.TruckPlate) {
-     so.TruckPlate = nextCutPlate;
-     await confirmationQuery('UPDATE wf.SalesOrder SET TruckPlate = @plate WHERE Id = @id', {
-       plate: { type: sql.NVarChar(30), value: so.TruckPlate },
-       id: { type: sql.Int, value: so.Id },
-     });
+ if (!isControlTicket) {
+   if (so.TruckPlate) {
+     so.TruckPlate = formatPlateForBillLines(so.TruckPlate, lines, 30);
    }
+   await confirmationQuery('UPDATE wf.SalesOrder SET TruckPlate = @plate WHERE Id = @id', {
+     plate: { type: sql.NVarChar(30), value: so.TruckPlate },
+     id: { type: sql.Int, value: so.Id },
+   });
  }
  if(lines.every(l=>l.IsGiveaway))fail('บิลต้องมีสินค้าขายอย่างน้อย 1 รายการ ของแถมอย่างเดียวออกใบสั่งจองไม่ได้');
  if(lines.some(l=>l.IsGiveaway && l.GiveawayApprovalStatus!=='APPROVED'))fail('ของแถมยังไม่ได้รับอนุมัติ');
@@ -135,6 +135,11 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  }
  await assertPriceBookLinesSellable({ lines, asOfDate: so.DeliveryDate || null, queryFn: confirmationQuery });
  await assertPricesAboveCost({ lines, asOfDate: so.DeliveryDate || null, rebateDiscountAmt, queryFn: confirmationQuery });
+ const isMixedOrder = isMixedCutTicketLines(lines);
+ const sodtDraftLines = lines
+   .filter(l => !l.IsGiveaway && (!isMixedOrder || !isCutTicketLine(l)))
+   .sort((a, b) => Number(a.LineNum) - Number(b.LineNum));
+ const sodtLineNoMap = new Map(sodtDraftLines.map((l, idx) => [l, idx + 1]));
  let rebatePriceDecisions=null, rebateQuery=null;
  if(process.env.REBATE_POOL_103_ENABLED==='true') {
    const missingModeLines = lines.filter(l =>
@@ -163,11 +168,17 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
        l.RebatePricingMode = defaultMode;
      }
    }
+   let nextExtraLineNo = sodtDraftLines.length;
+   const linesForRebate = lines.map(l => (
+     sodtLineNoMap.has(l)
+       ? { ...l, LineNum: sodtLineNoMap.get(l) }
+       : { ...l, LineNum: ++nextExtraLineNo }
+   ));
    const {transactionQuery:rebateTransactionQuery}=require('./rebate-sql');
    const {stageBookingInvoicePrices}=require('./rebate-booking-transaction');
    rebateQuery=rebateTransactionQuery(confirmationTx,sql);
    try {
-     rebatePriceDecisions=await stageBookingInvoicePrices(rebateQuery,{draft:so,lines,
+     rebatePriceDecisions=await stageBookingInvoicePrices(rebateQuery,{draft:so,lines:linesForRebate,
        saleDate:getBangkokDateString(pickupResult.confirmedAt)});
    } catch (err) {
      if (err && typeof err === 'object') {
@@ -214,15 +225,24 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         aiReq.input('UserId', sql.Int, Number(req.user?.sub || req.user?.id || 0));
         aiReq.input('AuditUser', sql.NVarChar(100), auditUser(req.user));
         aiReq.output('AiNo', sql.VarChar(30));
-        const aiRes = await aiReq.execute('wf.usp_AutoIssueBookingAI');
-        const rawAi = aiRes?.output?.AiNo ?? aiRes?.recordset?.[0]?.AiNo ?? null;
-        issuedAiNo = rawAi ? String(rawAi).trim() : null;
+        try {
+          const aiRes = await aiReq.execute('wf.usp_AutoIssueBookingAI');
+          const rawAi = aiRes?.output?.AiNo ?? aiRes?.recordset?.[0]?.AiNo ?? null;
+          issuedAiNo = rawAi ? String(rawAi).trim() : null;
+        } catch (aiErr) {
+          const code = /\b(ND_AI_APPROVER_(?:UNCONFIGURED|UNRESOLVED|AMBIGUOUS))\b/.exec(String(aiErr?.message || ''))?.[1];
+          if (code && AI_APPROVER_ERROR_MESSAGES[code]) {
+            throw Object.assign(new Error(`${AI_APPROVER_ERROR_MESSAGES[code]} (${code})`), { status: 409, code });
+          }
+          throw aiErr;
+        }
       }
       if(rebatePriceDecisions && rebatePriceDecisions.length) {
         const {finalizeBookingPriceSnapshots}=require('./rebate-booking-transaction');
-        // Ticket / drawn lines (price 0) have no price decision; the 103 numbers its sale lines 1..n in draft order.
-        const ticketLineNos=lines.filter(l=>!l.IsGiveaway).sort((a,b)=>Number(a.LineNum)-Number(b.LineNum))
-          .map((l,i)=>(l.IsRebateTicket||l.IsCouponDrawn||l.IsControlTicketDrawn)?i+1:null).filter(Boolean);
+        // Ticket / drawn lines (price 0) in dbo.SODT have no price decision; excluded mixed cut-ticket lines never enter dbo.SODT.
+        const ticketLineNos = sodtDraftLines
+          .map((l, i) => (l.IsRebateTicket || (!isMixedOrder && isCutTicketLine(l))) ? i + 1 : null)
+          .filter(Boolean);
         await finalizeBookingPriceSnapshots(rebateQuery,{bookingId:newSoid,decisions:rebatePriceDecisions,ticketLineNos});
       }
       // Owner, 22 Nov 2026: a Rebate ticket line deducts its tickets when the 103 is issued (migration 258).
@@ -263,7 +283,11 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
 
       const normalDraftLines = lines
         .filter(l => !l.IsGiveaway)
-        .sort((a, b) => Number(a.LineNum) - Number(b.LineNum));
+        .sort((a, b) => {
+          const bucketA = (isMixedOrder && isCutTicketLine(a)) ? 1 : 0;
+          const bucketB = (isMixedOrder && isCutTicketLine(b)) ? 1 : 0;
+          return bucketA !== bucketB ? bucketA - bucketB : Number(a.LineNum) - Number(b.LineNum);
+        });
       const isSplitSpecified = Boolean(so.SplitSpecified);
       for (let idx = 0; idx < normalDraftLines.length; idx++) {
         const dl = normalDraftLines[idx];

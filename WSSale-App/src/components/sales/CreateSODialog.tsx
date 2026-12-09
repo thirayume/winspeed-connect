@@ -1487,7 +1487,7 @@ export function CreateSODialog({
     if (!activeBill) return [];
     const rebateAmt = canSeeRebate ? (Number(activeBill.rebateDiscountAmt) || 0) : 0;
     const netAmount = activeBill.lines.reduce(
-      (sum, l) => sum + (l.isGiveaway || l.isControlTicketDrawn ? 0 : (Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0)),
+      (sum, l) => sum + (l.isGiveaway || l.isControlTicketDrawn || l.isCouponDrawn ? 0 : (Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0)),
       0
     );
     return buildBookingDescriptionPreview({

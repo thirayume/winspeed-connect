@@ -81,6 +81,9 @@ export type NormalizedSO = {
   billTerms: string;
   remark: string;
   salesName: string;
+  approverName?: string | null;
+  approverEmpCode?: string | null;
+  appvDate?: string | null;
   lines: Array<{
     lineNo: number;
     goodId: string;
@@ -208,6 +211,9 @@ export function SOBookingDocModal({
             remark: doc.remark || (doc as any).Remark || '',
             // the bill's salesperson — never the person printing
             salesName: doc.salesName || (doc as any).SalesName || 'พนักงานขาย',
+            approverName: (doc as any).approverName || (doc as any).ApproverName || null,
+            approverEmpCode: (doc as any).approverEmpCode || (doc as any).ApproverEmpCode || null,
+            appvDate: (doc as any).appvDate || (doc as any).AppvDate || null,
             lines: rawLines.map((l: any, idx: number) => ({
               lineNo: l.lineNo || l.LineNum || idx + 1,
               goodId: l.goodId || l.GoodID || l.GoodId || '',
@@ -231,6 +237,9 @@ export function SOBookingDocModal({
         setOrders(normalizedList);
         if (normalizedList[0]?.salesName) {
           setSelectedSalesName(normalizedList[0].salesName);
+        }
+        if (normalizedList[0]?.approverName) {
+          setSelectedApproverName(normalizedList[0].approverName);
         }
 
         // Generate QR Codes
@@ -315,6 +324,15 @@ export function SOBookingDocModal({
     const u = usersList.find(u => u.DisplayName === empName || u.EmpName === empName);
     setSelectedWarehouseSig(u?.SignatureFile || '');
   };
+
+  useEffect(() => {
+    if (!selectedApproverName) return;
+    const empCode = orders[0]?.approverEmpCode || '';
+    const match = usersList.find(
+      u => u.DisplayName === selectedApproverName || u.EmpName === selectedApproverName || (empCode && u.EmpCode === empCode)
+    );
+    if (match?.SignatureFile) setSelectedApproverSig(match.SignatureFile);
+  }, [selectedApproverName, usersList, orders]);
 
   const showSalesBox = Boolean(headerConfig.signatureSalesLabel && headerConfig.signatureSalesLabel.trim() !== '');
   const showApproverBox = Boolean(headerConfig.signatureApprovedLabel && headerConfig.signatureApprovedLabel.trim() !== '');
@@ -414,6 +432,11 @@ export function SOBookingDocModal({
                     className="px-2 py-1 border border-gray-300 rounded bg-white text-xs font-medium"
                   >
                     <option value="">-- ไม่ระบุ --</option>
+                    {orders[0]?.approverName && !usersList.some(u => u.DisplayName === orders[0].approverName) && (
+                      <option value={orders[0].approverName}>
+                        {orders[0].approverName}{orders[0].approverEmpCode ? ` (${orders[0].approverEmpCode})` : ' (จาก AI)'}
+                      </option>
+                    )}
                     {usersList.map(u => (
                       <option key={u.Id} value={u.DisplayName}>{u.DisplayName} ({u.Role})</option>
                     ))}

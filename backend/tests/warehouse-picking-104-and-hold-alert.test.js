@@ -390,3 +390,18 @@ test('After 104 is issued, Sales submits Edit/Cancel request with Hold/No-Hold a
   assert.equal(mustHoldOn104.status, 200, JSON.stringify(mustHoldOn104.body));
   assert.equal(mustHoldOn104.body.holdTruck, true);
 });
+
+test('Warehouse picking maps ND_AI_APPROVER_* and PICKING_PURE_CUT_TICKET_NO_104 to HTTP 409 Thai messages', () => {
+  const { pickingErrorToHttp } = require('../services/warehouse-picking-104');
+  for (const code of [
+    'ND_AI_APPROVER_UNCONFIGURED',
+    'ND_AI_APPROVER_UNRESOLVED',
+    'ND_AI_APPROVER_AMBIGUOUS',
+    'PICKING_PURE_CUT_TICKET_NO_104',
+  ]) {
+    const mapped = pickingErrorToHttp(new Error(`SQL error: ${code}`));
+    assert.equal(mapped.status, 409, `${code} must map to HTTP 409`);
+    assert.equal(mapped.code, code);
+    assert.ok(mapped.message.includes(code));
+  }
+});

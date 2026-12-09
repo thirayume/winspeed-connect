@@ -685,6 +685,9 @@ test('7. Cut-ticket trip confirmation appends " (ตัดตั๋ว)" to truc
         }]
       };
     }
+    if (text.includes('PureCutCount')) {
+      return { recordset: [{ BillCount: 1, PureCutCount: 1 }] };
+    }
     if (text.includes('SELECT TOP 1 1 AS HasCut')) {
       return { recordset: [{ HasCut: 1 }] };
     }

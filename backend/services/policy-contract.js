@@ -406,6 +406,15 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     description: 'รหัสผู้ใช้งานผู้ช่วยผู้อนุมัติราคา/ต้นทุน (เลือกได้ 1 คน, เว้นว่างถ้าไม่แต่งตั้ง)',
     validator: (v) => v === '' || /^\d+$/.test(v),
   },
+  NATIVE_AI_APPROVER_POSITION: {
+    policyName: 'NATIVE_AI_APPROVER_POLICY',
+    type: 'STRING',
+    allowEmpty: false,
+    maxLength: 50,
+    default: 'EXEC-SALE',
+    description: 'รหัสตำแหน่งผังองค์กรผู้ลงนามอนุมัติเอกสาร AI (119) ใน WinSpeed (ค่าเริ่มต้น EXEC-SALE)',
+    validator: (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,50}$/.test(v.trim()),
+  },
 }));
 
 // Read one setting with its default; cached briefly because bill and board queries call it per request

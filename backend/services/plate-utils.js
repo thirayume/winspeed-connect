@@ -61,27 +61,72 @@ function formatCutTicketPlate(plate, hasCutTicket, maxLen = 30) {
 }
 
 /**
+ * Returns true if the line draws from an existing coupon or control ticket
+ * (excluding giveaways and rebate-ticket promo lines).
+ */
+function isCutTicketLine(l) {
+  if (!l || l.isGiveaway || l.IsGiveaway) return false;
+  return Boolean(
+    l.isCouponDrawn ||
+      l.IsCouponDrawn ||
+      l.couponReservationId ||
+      l.CouponReservationId ||
+      l.refCouponDocuNo ||
+      l.RefCouponDocuNo ||
+      l.isControlTicketDrawn ||
+      l.IsControlTicketDrawn ||
+      l.refControlTicketNo ||
+      l.RefControlTicketNo
+  );
+}
+
+/**
  * Checks whether any non-giveaway order line draws from a coupon, control ticket, or rebate ticket.
  */
 function hasCutTicketLines(lines) {
   if (!Array.isArray(lines)) return false;
   return lines.some((l) => {
     if (!l || l.isGiveaway || l.IsGiveaway) return false;
-    return Boolean(
-      l.isCouponDrawn ||
-        l.IsCouponDrawn ||
-        l.couponReservationId ||
-        l.CouponReservationId ||
-        l.refCouponDocuNo ||
-        l.RefCouponDocuNo ||
-        l.isControlTicketDrawn ||
-        l.IsControlTicketDrawn ||
-        l.refControlTicketNo ||
-        l.RefControlTicketNo ||
-        l.isRebateTicket ||
-        l.IsRebateTicket
-    );
+    return isCutTicketLine(l) || Boolean(l.isRebateTicket || l.IsRebateTicket);
   });
+}
+
+/**
+ * Returns true only when the bill has non-giveaway lines and EVERY non-giveaway line
+ * is a cut-ticket line (pure cut-ticket bill, 0 paid purchase lines).
+ * Mixed purchase + cut-ticket bills return false (they use a plain plate + remark).
+ */
+function isPureCutTicketLines(lines) {
+  if (!Array.isArray(lines)) return false;
+  const nonGiveaway = lines.filter((l) => l && !l.isGiveaway && !l.IsGiveaway);
+  return nonGiveaway.length > 0 && nonGiveaway.every(isCutTicketLine);
+}
+
+/**
+ * Returns true when the bill mixes at least one commercial/paid/rebate-ticket line
+ * with at least one cut-ticket line.
+ */
+function isMixedCutTicketLines(lines) {
+  if (!Array.isArray(lines)) return false;
+  const nonGiveaway = lines.filter((l) => l && !l.isGiveaway && !l.IsGiveaway);
+  return nonGiveaway.some(isCutTicketLine) && nonGiveaway.some((l) => !isCutTicketLine(l));
+}
+
+/**
+ * Formats a truck plate according to WinSpeed convention:
+ * - Pure cut-ticket bill -> "<plate> (ตัดตั๋ว)"
+ * - Paid or mixed purchase + cut-ticket bill -> plain plate (strips any stale "(ตัดตั๋ว)")
+ */
+function formatPlateForBillLines(plate, lines, maxLen = 30) {
+  const trimmed = String(plate || '').trim();
+  if (!trimmed || isPlaceholderPlate(trimmed)) {
+    return trimmed;
+  }
+  const plain = stripCutTicketSuffix(trimmed);
+  if (isPureCutTicketLines(lines)) {
+    return formatCutTicketPlate(plain, true, maxLen);
+  }
+  return plain.slice(0, maxLen);
 }
 
 /** SQL condition matching all control-ticket plate variants (`LIKE N'ตั๋วคุม%'`). */
@@ -100,7 +145,11 @@ module.exports = {
   isPlaceholderPlate,
   stripCutTicketSuffix,
   formatCutTicketPlate,
+  isCutTicketLine,
   hasCutTicketLines,
+  isPureCutTicketLines,
+  isMixedCutTicketLines,
+  formatPlateForBillLines,
   isControlTicketPlateSql,
   notControlTicketPlateSql,
 };

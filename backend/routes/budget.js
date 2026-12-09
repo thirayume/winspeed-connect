@@ -102,7 +102,13 @@ router.get('/org-directory',async(req,res)=>{
   if(!access.mayUseBudget(req.user)&&!hasPermission(req.user,'settings.manage'))return res.status(403).json({message:'ไม่มีสิทธิ์ดูข้อมูลผังองค์กรงบประมาณ'});
   const [posRes,userRes]=await Promise.all([
    wfQuery(`SELECT PositionCode, PositionName, ReportsTo, Tier, OrgUnit, DefaultRole FROM wf.OrgPosition WITH (NOLOCK) WHERE IsActive = 1 AND Tier IN (1, 2, 3) ORDER BY Tier ASC, PositionName ASC, PositionCode ASC`),
-   wfQuery(`SELECT u.Id, u.Username, u.DisplayName, u.Role, u.PositionCode, p.PositionName, p.Tier, p.OrgUnit FROM wf.AppUser u WITH (NOLOCK) JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = u.PositionCode WHERE ${activeAppUserSql('u')} AND p.IsActive = 1 AND p.Tier IN (1, 2, 3) ORDER BY p.Tier ASC, p.PositionName ASC, u.DisplayName ASC, u.Id ASC`),
+   wfQuery(`SELECT u.Id, u.Username, u.DisplayName, u.Role, u.PositionCode, p.PositionName, p.Tier, p.OrgUnit,
+                   e.EmpID AS EmpId, RTRIM(e.EmpCode) AS EmpCode
+            FROM wf.AppUser u WITH (NOLOCK)
+            JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = u.PositionCode
+            LEFT JOIN dbo.EMEmp e WITH (NOLOCK) ON LTRIM(RTRIM(ISNULL(u.EmpId, N''))) = CONVERT(nvarchar(20), e.EmpID)
+            WHERE ${activeAppUserSql('u')} AND p.IsActive = 1 AND p.Tier IN (1, 2, 3)
+            ORDER BY p.Tier ASC, p.PositionName ASC, u.DisplayName ASC, u.Id ASC`),
   ]);
   const positions=posRes.recordset||[];
   const managers=userRes.recordset||[];
@@ -124,7 +130,7 @@ router.get('/org-directory',async(req,res)=>{
    managers,
    positions:positions.map(p=>({
     ...p,
-    holders:managers.filter(u=>u.PositionCode===p.PositionCode).map(u=>({id:u.Id,username:u.Username,displayName:u.DisplayName})),
+    holders:managers.filter(u=>u.PositionCode===p.PositionCode).map(u=>({id:u.Id,username:u.Username,displayName:u.DisplayName,empId:u.EmpId??null,empCode:u.EmpCode||null})),
    })),
    signerPositions:{
     requester:String(reqPos||'AMD-MKT'),

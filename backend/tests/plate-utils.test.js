@@ -6,7 +6,11 @@ const {
   isPlaceholderPlate,
   stripCutTicketSuffix,
   formatCutTicketPlate,
+  isCutTicketLine,
   hasCutTicketLines,
+  isPureCutTicketLines,
+  isMixedCutTicketLines,
+  formatPlateForBillLines,
   isControlTicketPlateSql,
   notControlTicketPlateSql,
 } = require('../services/plate-utils');
@@ -54,4 +58,32 @@ test('hasCutTicketLines ignores giveaways and detects coupon/control-ticket/reba
 test('SQL helpers match LIKE N\'ตั๋วคุม%\' and NOT LIKE N\'ตั๋วคุม%\'', () => {
   assert.equal(isControlTicketPlateSql('hd.TransRegistration'), "LTRIM(RTRIM(ISNULL(hd.TransRegistration, N''))) LIKE N'ตั๋วคุม%'");
   assert.equal(notControlTicketPlateSql('hd.TransRegistration'), "LTRIM(RTRIM(ISNULL(hd.TransRegistration, N''))) NOT LIKE N'ตั๋วคุม%'");
+});
+
+test('isCutTicketLine, isPureCutTicketLines, isMixedCutTicketLines, and formatPlateForBillLines distinguish mixed vs pure cut-ticket bills', () => {
+  const paidLine = { isGiveaway: false, pricePerTon: 18000 };
+  const couponLine = { isGiveaway: false, isCouponDrawn: true, couponReservationId: 16, pricePerTon: 0 };
+  const ctrlLine = { IsGiveaway: 0, IsControlTicketDrawn: 1, RefControlTicketNo: 'K69-00001', PricePerTon: 0 };
+  const giveawayLine = { isGiveaway: true, isCouponDrawn: false, pricePerTon: 0 };
+  const rebateTicketLine = { isGiveaway: false, isRebateTicket: true, pricePerTon: 0 };
+
+  assert.equal(isCutTicketLine(paidLine), false);
+  assert.equal(isCutTicketLine(couponLine), true);
+  assert.equal(isCutTicketLine(ctrlLine), true);
+  assert.equal(isCutTicketLine(giveawayLine), false);
+  assert.equal(isCutTicketLine(rebateTicketLine), false);
+
+  // Pure cut-ticket bill -> appends (ตัดตั๋ว)
+  assert.equal(isPureCutTicketLines([couponLine, giveawayLine]), true);
+  assert.equal(isMixedCutTicketLines([couponLine, giveawayLine]), false);
+  assert.equal(formatPlateForBillLines('ชบ 74-1771', [couponLine, giveawayLine], 30), 'ชบ 74-1771 (ตัดตั๋ว)');
+
+  // Mixed purchase + cut-ticket bill -> plain plate, strips stale (ตัดตั๋ว)
+  assert.equal(isPureCutTicketLines([paidLine, couponLine, giveawayLine]), false);
+  assert.equal(isMixedCutTicketLines([paidLine, couponLine, giveawayLine]), true);
+  assert.equal(formatPlateForBillLines('ชบ 74-1771  (ตัดตั๋ว)', [paidLine, couponLine], 30), 'ชบ 74-1771');
+
+  // Paid + rebate-ticket promo line is NOT cut-ticket
+  assert.equal(isMixedCutTicketLines([paidLine, rebateTicketLine]), false);
+  assert.equal(formatPlateForBillLines('กข 1234', [paidLine, rebateTicketLine], 30), 'กข 1234');
 });

@@ -82,7 +82,7 @@ export type BudgetOrgPosition = {
   ReportsTo: string | null;
   Tier: number;
   OrgUnit?: string;
-  holders?: { id: number; username: string; displayName: string }[];
+  holders?: { id: number; username: string; displayName: string; empId?: number | null; empCode?: string | null }[];
 };
 
 export type ResolvedBudgetSigner = {

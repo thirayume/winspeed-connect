@@ -16,6 +16,9 @@ export type BookingDescriptionPreviewLine = {
   pricePerTon?: number | null;
   isControlTicketDrawn?: boolean;
   refControlTicketNo?: string | null;
+  isCouponDrawn?: boolean;
+  couponReservationId?: number | null;
+  refCouponDocuNo?: string | null;
 };
 
 export type BookingDescriptionPreviewInput = {
@@ -102,17 +105,45 @@ function formatMoney2(value: number): string {
   });
 }
 
+function isCutTicketPreviewLine(line: BookingDescriptionPreviewLine): boolean {
+  if (!line || line.isGiveaway) return false;
+  return Boolean(
+    line.isCouponDrawn ||
+      line.couponReservationId ||
+      line.refCouponDocuNo ||
+      line.isControlTicketDrawn ||
+      line.refControlTicketNo
+  );
+}
+
+function formatCleanTon(qty: number | null | undefined): string {
+  const num = Number(qty ?? 0);
+  if (!Number.isFinite(num)) return '0';
+  return num.toFixed(3).replace(/\.?0+$/, '');
+}
+
 /**
- * Exact mirror of SQL wf.usp_WriteBookingDescription (Migration 309).
+ * Exact mirror of SQL wf.usp_WriteBookingDescription (Migration 312).
  */
 export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewInput): string[] {
   const out: string[] = [];
   const lines = Array.isArray(input.lines) ? input.lines : [];
+  const nonGiveaway = lines.filter((l) => !l.isGiveaway);
+  const cutTicketLines = nonGiveaway.filter(isCutTicketPreviewLine);
+  const isMixedCutTicket = cutTicketLines.length > 0 && cutTicketLines.length < nonGiveaway.length;
+  const isPureCutTicket = cutTicketLines.length > 0 && cutTicketLines.length === nonGiveaway.length;
 
   // Group 1: Truck plate + per-bill flags on one line
   const rawPlate = String(input.truckPlate ?? '').trim();
+  const strippedPlate = rawPlate.replace(/\s*\(\s*ตัดตั๋ว\s*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
   const cleanPlate =
-    input.isControlTicket || UNASSIGNED_PLATES.has(rawPlate) ? '' : rawPlate;
+    input.isControlTicket || UNASSIGNED_PLATES.has(rawPlate) || UNASSIGNED_PLATES.has(strippedPlate)
+      ? ''
+      : isPureCutTicket
+        ? rawPlate.includes('ตัดตั๋ว')
+          ? rawPlate
+          : `${strippedPlate} (ตัดตั๋ว)`.trim()
+        : strippedPlate;
   const group1 = [
     cleanPlate,
     input.pSling ? 'ขึ้นพีสลิง' : '',
@@ -123,6 +154,16 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
     .join(' ');
   if (group1) {
     out.push(...wrapBookingText(group1, MAX_LINE_LEN));
+  }
+
+  // Group 1b: Mixed purchase + cut-ticket lines (mirrors WinSpeed 'รับพร้อม <สินค้า> <จำนวน> ตัน ตัดตั๋ว')
+  if (isMixedCutTicket) {
+    for (const ct of cutTicketLines) {
+      const goodName = String(ct.goodName ?? ct.goodCode ?? '').trim();
+      if (!goodName) continue;
+      const lineText = `รับพร้อม ${goodName} ${formatCleanTon(ct.qtyTon)} ตัน ตัดตั๋ว`;
+      out.push(...wrapBookingText(lineText, MAX_LINE_LEN));
+    }
   }
 
   // Group 2: Loading order (sale lines only, sorted by loadSequence then original index)
@@ -220,7 +261,7 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
         : lines.reduce(
             (sum, l) =>
               sum +
-              (l.isGiveaway || l.isControlTicketDrawn
+              (l.isGiveaway || l.isControlTicketDrawn || l.isCouponDrawn
                 ? 0
                 : (Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0)),
             0

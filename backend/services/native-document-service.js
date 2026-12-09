@@ -55,10 +55,53 @@ async function readSource(q,tx,type,sourceId,user,lines,data){
  if(type===116)return source.redemption(q,tx,sourceId,user,lines,data);
  return source.invoice(q,sourceId,user,lines,data);
 }
+async function resolveConfiguredAiApprover(q) {
+  const settingRows = (await q(
+    `SELECT TOP 1 SettingValue FROM wf.SystemSetting WITH (HOLDLOCK) WHERE SettingKey = N'NATIVE_AI_APPROVER_POSITION'`
+  )).recordset || [];
+  let posCode = 'EXEC-SALE';
+  if (settingRows.length > 0) {
+    posCode = String(settingRows[0]?.SettingValue || '').trim();
+    if (!posCode) fail('ND_AI_APPROVER_UNCONFIGURED', 409);
+  }
+  const posRows = (await q(
+    `SELECT TOP 1 PositionCode FROM wf.OrgPosition WITH (HOLDLOCK) WHERE PositionCode = @pos AND ISNULL(IsActive, 1) = 1`,
+    { pos: input(sql.VarChar(50), posCode) }
+  )).recordset || [];
+  if (!posRows.length) fail('ND_AI_APPROVER_UNRESOLVED', 409);
+
+  // Do NOT filter MustChangePassword = 0: executive signers who have not logged into Sale-App
+  // still hold official WinSpeed AI signing authority.
+  const holders = (await q(
+    `SELECT DISTINCT e.EmpID AS empId, RTRIM(e.EmpCode) AS empCode, e.EmpName AS empName
+     FROM wf.AppUser u WITH (HOLDLOCK)
+     JOIN dbo.EMEmp e WITH (HOLDLOCK)
+       ON LTRIM(RTRIM(ISNULL(u.EmpId, N''))) = CONVERT(nvarchar(20), e.EmpID)
+     WHERE u.PositionCode = @pos
+       AND ISNULL(u.IsActive, 0) = 1
+       AND UPPER(ISNULL(u.Role, N'')) <> N'SEPARATION'
+       AND UPPER(ISNULL(u.RoleCode, N'')) <> N'SEPARATION'
+       AND NOT EXISTS (
+         SELECT 1 FROM wf.UserRole ur WITH (NOLOCK)
+         WHERE ur.UserId = u.Id AND UPPER(ur.RoleCode) = N'SEPARATION'
+       )
+       AND ISNULL(e.EmpStatus, '1') = '1'
+       AND e.EmpResignDate IS NULL
+       AND ISNULL(e.EmpName, N'') NOT LIKE N'%ไม่ใช้%'
+       AND ISNULL(e.EmpName, N'') NOT LIKE N'%ยกเลิก%'`,
+    { pos: input(sql.VarChar(50), posCode) }
+  )).recordset || [];
+
+  if (holders.length === 0) fail('ND_AI_APPROVER_UNRESOLVED', 409);
+  if (holders.length > 1) fail('ND_AI_APPROVER_AMBIGUOUS', 409);
+  return { positionCode: posCode, empId: Number(holders[0].empId), empCode: holders[0].empCode, empName: holders[0].empName };
+}
+
 async function assertAiApprover(q,who,row){
  const listed=(await q('SELECT IsEnabled FROM wf.NativeApproverEmployee WITH(UPDLOCK,HOLDLOCK) WHERE EmpID=@emp',{emp:input(sql.Int,who.empId)})).recordset?.[0];
  if(!listed?.IsEnabled)fail('ND_APPROVER_NOT_LISTED',403);
  if((Number(row.SalesUserId)===who.effective||Number(row.EmpID)===who.empId)&&!adminApprovesOwn(approvalIdentity(who.user)))fail('ND_SELF_APPROVAL',403);
+ await resolveConfiguredAiApprover(q);
 }
 async function approveAllowed(q,who,request){
  if(request.DocuType===104)return requirePermission(q,who,'credit.approve-native');
@@ -251,4 +294,4 @@ function httpError(e){
   ?e.code:messages.map(item=>/\b((?:ND_|BRIDGE_|NATIVE_116_)[A-Z0-9_]+)\b/.exec(String(item?.message||''))?.[1]).find(Boolean);
  return {status:e.status||(code?409:503),code:code||'ND_OPERATION_FAILED'};
 }
-module.exports={nativeDocument,queryFor,liveUser,permission,requirePermission,approveAllowed,planXml,nativeProof,assertInvoiceCutProof,httpError};
+module.exports={nativeDocument,queryFor,liveUser,permission,requirePermission,approveAllowed,planXml,nativeProof,assertInvoiceCutProof,resolveConfiguredAiApprover,httpError};

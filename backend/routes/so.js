@@ -32,7 +32,7 @@ const {initialBookingAi,aiHttpError,assertInitialAiShipmentReady}=require('../se
 const {initialDelivery,deliveryHttpError}=require('../services/initial-delivery');
 const { supersedeStaleTripApprovalsOnMembershipChange } = require('../services/trip-multi-cust-approval');
 const {initialManualRedemption,manualRedemptionHttpError}=require('../services/initial-manual-redemption');
-const { isControlTicketPlate, isPlaceholderPlate, formatCutTicketPlate, hasCutTicketLines, isControlTicketPlateSql, notControlTicketPlateSql } = require('../services/plate-utils');
+const { isControlTicketPlate, isPlaceholderPlate, stripCutTicketSuffix, isCutTicketLine, isMixedCutTicketLines, formatPlateForBillLines, isControlTicketPlateSql, notControlTicketPlateSql } = require('../services/plate-utils');
 const {initialInvoice,invoiceHttpError}=require('../services/initial-invoice');
 
 const _has141Cache = new Set();
@@ -179,6 +179,54 @@ async function hasGiveawayApprovalColumns() {
   const present = Number(r.recordset?.[0]?.HasColumns || 0) === 1;
   giveawayApprovalColumns.set(key, present);
   return present;
+}
+
+const excludedCutTicketColumnsCache = new Map();
+async function hasExcludedCutTicketColumns() {
+  try {
+    const db = require('../db');
+    const key = JSON.stringify([db.getTarget?.() || '', db.getDbName?.() || '']);
+    if (excludedCutTicketColumnsCache.has(key)) return excludedCutTicketColumnsCache.get(key);
+    const r = await wfQuery(`
+      SELECT CASE WHEN EXISTS (
+        SELECT 1
+        FROM sys.columns c
+        JOIN sys.tables t ON t.object_id = c.object_id
+        JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE s.name = N'wf' AND t.name = N'SalesOrderLineExt' AND c.name = N'ExcludedGoodId'
+      ) THEN 1 ELSE 0 END AS HasColumns
+    `);
+    const present = Number(r.recordset?.[0]?.HasColumns || 0) === 1;
+    if (present) excludedCutTicketColumnsCache.set(key, true);
+    return present;
+  } catch {
+    return false;
+  }
+}
+
+function sortOrderLinesWithBuckets(lines, pairedItems = null) {
+  if (!isMixedCutTicketLines(lines)) {
+    return {
+      lines: lines || [],
+      paired: pairedItems ? [...pairedItems] : undefined,
+    };
+  }
+  const bucketOf = (l) => {
+    if (l?.isGiveaway || l?.IsGiveaway) return 2;
+    if (isCutTicketLine(l)) return 1;
+    return 0;
+  };
+  const indexed = (lines || []).map((line, idx) => ({
+    line,
+    paired: pairedItems ? pairedItems[idx] : undefined,
+    idx,
+    bucket: bucketOf(line),
+  }));
+  indexed.sort((a, b) => (a.bucket !== b.bucket ? a.bucket - b.bucket : a.idx - b.idx));
+  return {
+    lines: indexed.map((item) => item.line),
+    paired: pairedItems ? indexed.map((item) => item.paired) : undefined,
+  };
 }
 
 const quoteSourceTableCache = new Map();
@@ -590,34 +638,66 @@ async function getLines(soId, { isDraft = false } = {}) {
     }
   }
 
-  // Enrich with Coupon and Beneficiary fields from wf.SalesOrderLine & wf.CouponReservation (Q7)
-  if (isDraft && r.recordset && r.recordset.length > 0) {
-    const numId = Number(idValue);
-    if (!isNaN(numId)) {
+  // Enrich with Coupon and Beneficiary fields from wf.SalesOrderLine (draft) or wf.SalesOrderLineExt + wf.CouponReservation (confirmed)
+  if (r.recordset && r.recordset.length > 0) {
+    if (isDraft) {
+      const numId = Number(idValue);
+      if (!isNaN(numId)) {
+        const couponLines = (await wfQuery(`
+          SELECT 
+            cl.LineNum, cl.CouponReservationId, cl.RefCouponDocuNo, cl.IsCouponDrawn, cl.RebatePricingMode,
+            cr.BeneficiaryCustId, cr.OwnerCustId,
+            ben.CustCode AS BeneficiaryCustCode, ben.CustName AS BeneficiaryCustName,
+            own.CustCode AS OwnerCustCode, own.CustName AS OwnerCustName
+          FROM wf.SalesOrderLine cl WITH (NOLOCK)
+          LEFT JOIN wf.CouponReservation cr WITH (NOLOCK) ON cr.Id = cl.CouponReservationId
+          LEFT JOIN dbo.EMCust ben WITH (NOLOCK) ON ben.CustID = CASE WHEN ISNUMERIC(cr.BeneficiaryCustId) = 1 THEN CAST(cr.BeneficiaryCustId AS INT) END
+          LEFT JOIN dbo.EMCust own WITH (NOLOCK) ON own.CustID = CASE WHEN ISNUMERIC(cr.OwnerCustId) = 1 THEN CAST(cr.OwnerCustId AS INT) END
+          WHERE cl.SoId = @soId
+        `, { soId: { type: sql.Int, value: numId } })).recordset || [];
+
+        if (couponLines.length > 0) {
+          const cMap = new Map(couponLines.map(cl => [Number(cl.LineNum), cl]));
+          for (const line of r.recordset) {
+            const match = cMap.get(Number(line.LineNum));
+            if (match) {
+              line.RebatePricingMode = match.RebatePricingMode ?? null;
+              line.CouponReservationId = match.CouponReservationId;
+              line.RefCouponDocuNo = match.RefCouponDocuNo;
+              line.IsCouponDrawn = match.IsCouponDrawn;
+              line.BeneficiaryCustId = match.BeneficiaryCustId;
+              line.BeneficiaryCustCode = match.BeneficiaryCustCode;
+              line.BeneficiaryCustName = match.BeneficiaryCustName;
+              line.OwnerCustId = match.OwnerCustId;
+              line.OwnerCustCode = match.OwnerCustCode;
+              line.OwnerCustName = match.OwnerCustName;
+            }
+          }
+        }
+      }
+    } else if (await hasExcludedCutTicketColumns()) {
       const couponLines = (await wfQuery(`
-        SELECT 
-          cl.LineNum, cl.CouponReservationId, cl.RefCouponDocuNo, cl.IsCouponDrawn, cl.RebatePricingMode,
+        SELECT
+          ext.ListNo AS LineNum, ext.CouponReservationId, ext.RefCouponDocuNo, ext.IsCouponDrawn,
           cr.BeneficiaryCustId, cr.OwnerCustId,
           ben.CustCode AS BeneficiaryCustCode, ben.CustName AS BeneficiaryCustName,
           own.CustCode AS OwnerCustCode, own.CustName AS OwnerCustName
-        FROM wf.SalesOrderLine cl WITH (NOLOCK)
-        LEFT JOIN wf.CouponReservation cr WITH (NOLOCK) ON cr.Id = cl.CouponReservationId
+        FROM wf.SalesOrderLineExt ext WITH (NOLOCK)
+        LEFT JOIN wf.CouponReservation cr WITH (NOLOCK) ON cr.Id = ext.CouponReservationId
         LEFT JOIN dbo.EMCust ben WITH (NOLOCK) ON ben.CustID = CASE WHEN ISNUMERIC(cr.BeneficiaryCustId) = 1 THEN CAST(cr.BeneficiaryCustId AS INT) END
         LEFT JOIN dbo.EMCust own WITH (NOLOCK) ON own.CustID = CASE WHEN ISNUMERIC(cr.OwnerCustId) = 1 THEN CAST(cr.OwnerCustId AS INT) END
-        WHERE cl.SoId = @soId
-      `, { soId: { type: sql.Int, value: numId } })).recordset || [];
-      
+        WHERE ext.SOID = @soIdStr
+          AND (ISNULL(ext.IsCouponDrawn, 0) = 1 OR ext.CouponReservationId IS NOT NULL)
+      `, { soIdStr: { type: sql.VarChar(50), value: String(idValue) } }).catch(() => ({ recordset: [] }))).recordset || [];
+
       if (couponLines.length > 0) {
-        const cMap = new Map(couponLines.map(cl => [cl.LineNum, cl]));
+        const cMap = new Map(couponLines.map(cl => [Number(cl.LineNum), cl]));
         for (const line of r.recordset) {
-          const match = cMap.get(line.LineNum);
+          const match = cMap.get(Number(line.LineNum));
           if (match) {
-            // Draft and native IDs can overlap. Only apply the draft mode
-            // when the caller already established the record is a draft.
-            if (isDraft) line.RebatePricingMode = match.RebatePricingMode ?? null;
-            line.CouponReservationId = match.CouponReservationId;
-            line.RefCouponDocuNo = match.RefCouponDocuNo;
-            line.IsCouponDrawn = match.IsCouponDrawn;
+            line.CouponReservationId = match.CouponReservationId ?? line.CouponReservationId ?? null;
+            line.RefCouponDocuNo = match.RefCouponDocuNo ?? line.RefCouponDocuNo ?? null;
+            line.IsCouponDrawn = Boolean(match.IsCouponDrawn ?? line.IsCouponDrawn);
             line.BeneficiaryCustId = match.BeneficiaryCustId;
             line.BeneficiaryCustCode = match.BeneficiaryCustCode;
             line.BeneficiaryCustName = match.BeneficiaryCustName;
@@ -1094,6 +1174,7 @@ router.get('/', async (req, res) => {
         return;
       }
       const idParams = ids.map((_, i) => `@id${i}`).join(',');
+      const includeExcludedCutTicketLines = await hasExcludedCutTicketColumns();
       const lr = await wfQuery(
         `
         SELECT
@@ -1188,7 +1269,45 @@ router.get('/', async (req, res) => {
           gw.LoadSequence
         FROM wf.SalesOrderLineExt gw WITH (NOLOCK)
         WHERE gw.IsGiveaway = 1 AND gw.GiveawayGoodId IS NOT NULL
-          AND gw.SOID IN (${ids.map((_, i) => `CONVERT(VARCHAR(50), @id${i})`).join(',')})
+          AND gw.SOID IN (${ids.map((_, i) => `CONVERT(VARCHAR(50), @id${i})`).join(',')})${includeExcludedCutTicketLines ? `
+
+        UNION ALL
+
+        -- mixed purchase + cut-ticket: excluded cut-ticket lines stay in wf.SalesOrderLineExt (migration 312)
+        SELECT
+          CAST(ct.SOID AS VARCHAR(50)) AS SoId,
+          ct.ListNo AS LineNum,
+          ct.ExcludedGoodId AS GoodId,
+          ct.ExcludedGoodCode AS GoodCode,
+          ct.ExcludedGoodName AS GoodName,
+          ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(12,3))) AS QtyTon,
+          ISNULL(ct.ExcludedQtyBag, CAST(ROUND(ISNULL(ct.ExcludedQtyTon, 0) * 20, 0) AS INT)) AS QtyBag,
+          ISNULL(ct.MasterQty, ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(12,3)))) AS MasterQty,
+          ISNULL(ct.ChildQty, CAST(0 AS DECIMAL(12,3))) AS ChildQty,
+          ct.SalesMasterQty,
+          ct.SalesChildQty,
+          CAST(0 AS DECIMAL(12,2)) AS PricePerTon,
+          ISNULL(ct.NetPricePerTon, CAST(0 AS DECIMAL(12,2))) AS NetPricePerTon,
+          CAST(0 AS DECIMAL(18,2)) AS LineAmount,
+          CAST(0 AS DECIMAL(18,2)) AS RebatePerTon,
+          CAST(0 AS DECIMAL(18,2)) AS RebateAmount,
+          CAST(0 AS BIT) AS IsGiveaway,
+          ct.GiveawayApprovalStatus,
+          ct.GiveawayApprovedBy,
+          ct.GiveawayApprovedAt,
+          ct.GiveawayApprovalNote,
+          ct.RefControlTicketNo,
+          ct.IsControlTicketDrawn,
+          ct.LoadSequence
+        FROM wf.SalesOrderLineExt ct WITH (NOLOCK)
+        WHERE ISNULL(ct.IsGiveaway, 0) = 0
+          AND (ISNULL(ct.IsCouponDrawn, 0) = 1 OR ISNULL(ct.IsControlTicketDrawn, 0) = 1)
+          AND ct.ExcludedGoodId IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM dbo.SODT d2 WITH (NOLOCK)
+            WHERE CONVERT(VARCHAR(50), d2.SOID) = ct.SOID AND d2.ListNo = ct.ListNo
+          )
+          AND ct.SOID IN (${ids.map((_, i) => `CONVERT(VARCHAR(50), @id${i})`).join(',')})` : ''}
         ORDER BY SoId, LineNum
         `,
         Object.fromEntries(ids.map((id, i) => [`id${i}`, { type: sql.Int, value: Number(id) }]))
@@ -1642,6 +1761,10 @@ router.get('/:id', async (req, res) => {
       SELECT (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @uid) AS SalesName,
              (SELECT CONVERT(varchar(10),DocuDate,23) FROM dbo.SOHD WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS NativeDocuDate,
              (SELECT DocuType FROM dbo.SOHD WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS NativeDocuType,
+             (SELECT TOP 1 Appvid FROM dbo.SOHD WITH (NOLOCK) WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS AppvEmpId,
+             (SELECT TOP 1 RTRIM(ae.EmpCode) FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp ae WITH (NOLOCK) ON ae.EmpID = h.Appvid WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104)) AS ApproverEmpCode,
+             (SELECT TOP 1 LTRIM(RTRIM(ISNULL(ae.EmpName, N''))) FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp ae WITH (NOLOCK) ON ae.EmpID = h.Appvid WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104)) AS ApproverName,
+             (SELECT TOP 1 CONVERT(varchar(10), AppvDate, 23) FROM dbo.SOHD WITH (NOLOCK) WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS AppvDate,
              RTRIM(c.CustCode) AS CustCode,
              c.CustAddr1, c.CustAddr2, c.Amphur, c.Province, c.PostCode, c.ContTel, c.ContTel1,
              c.BillState, c.BillDay, c.BillDate, c.BillWeek,
@@ -1653,6 +1776,33 @@ router.get('/:id', async (req, res) => {
       nativeNo:{type:sql.NVarChar(50),value:so.ImportedDocuNo||null},
       cid: { type: sql.Int, value: /^\d+$/.test(String(so.CustId || '')) ? Number(so.CustId) : null },
     })).recordset?.[0] || {};
+    let resolvedApproverEmpId = party.AppvEmpId ?? null;
+    let resolvedApproverEmpCode = party.ApproverEmpCode || null;
+    let resolvedApproverName = String(party.ApproverName || '').trim() || null;
+    if (!resolvedApproverName) {
+      try {
+        const cfgPos = String(await require('../services/policy-contract').getSettingValue('NATIVE_AI_APPROVER_POSITION').catch(() => 'EXEC-SALE') || '').trim();
+        if (cfgPos) {
+          const holderRow = (await wfQuery(`
+            SELECT TOP 1 e.EmpID AS EmpId, RTRIM(e.EmpCode) AS EmpCode, LTRIM(RTRIM(COALESCE(NULLIF(e.EmpName, N''), u.DisplayName, N''))) AS ApproverName
+            FROM wf.AppUser u WITH (NOLOCK)
+            JOIN dbo.EMEmp e WITH (NOLOCK) ON LTRIM(RTRIM(ISNULL(u.EmpId, N''))) = CONVERT(nvarchar(20), e.EmpID)
+            WHERE u.PositionCode = @pos
+              AND ISNULL(u.IsActive, 0) = 1
+              AND UPPER(ISNULL(u.Role, N'')) <> N'SEPARATION'
+              AND UPPER(ISNULL(u.RoleCode, N'')) <> N'SEPARATION'
+              AND ISNULL(e.EmpStatus, '1') = '1'
+              AND e.EmpResignDate IS NULL
+            ORDER BY u.Id ASC
+          `, { pos: { type: sql.VarChar(50), value: cfgPos } })).recordset?.[0];
+          if (holderRow?.ApproverName) {
+            resolvedApproverEmpId = resolvedApproverEmpId ?? holderRow.EmpId ?? null;
+            resolvedApproverEmpCode = resolvedApproverEmpCode || holderRow.EmpCode || null;
+            resolvedApproverName = String(holderRow.ApproverName).trim() || null;
+          }
+        }
+      } catch { /* non-fatal fallback */ }
+    }
     const phone = [party.ContTel1, party.ContTel].map(v => String(v || '').trim()).find(v => v && !/^tax/i.test(v)) || null;
     const custAddress = [party.CustAddr1, party.CustAddr2, party.Amphur, party.Province, party.PostCode]
       .map(v => String(v || '').trim()).filter(Boolean).join(' ') || null;
@@ -1745,6 +1895,10 @@ router.get('/:id', async (req, res) => {
       docuDate:party.NativeDocuDate||null,docuType:party.NativeDocuType||0,
       docStage: stageCarrier[0].docStage || null,
       aiNo: stageCarrier[0].aiNo ?? null,
+      appvEmpId: resolvedApproverEmpId,
+      approverEmpCode: resolvedApproverEmpCode,
+      approverName: resolvedApproverName,
+      appvDate: party.AppvDate || null,
       deliveryNo: stageCarrier[0].deliveryNo ?? null,
       deliverySoid: stageCarrier[0].deliverySoid ?? null,
       wghd: stageCarrier[0].wghd || null,
@@ -1980,8 +2134,10 @@ router.assertQuoteConvertibleForTest = assertQuoteConvertible;
 async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeId, excludeSoId, user }) {
   const tid = Number(tripId);
   if (!Number.isInteger(tid) || tid <= 0) return;
-  const cleanPlate = !isPlaceholderPlate(truckPlate)
-    ? String(truckPlate).trim() || null
+  const trimmedPlate = String(truckPlate || '').trim();
+  const basePlate = trimmedPlate ? stripCutTicketSuffix(trimmedPlate) : '';
+  const cleanPlate = basePlate && !isPlaceholderPlate(basePlate)
+    ? basePlate
     : null;
   const cleanTypeId = truckTypeId ? String(truckTypeId).trim() : null;
   if (!cleanPlate && !cleanTypeId) return;
@@ -2033,18 +2189,23 @@ async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeI
     .input('excl', sql.Int, Number(excludeSoId) || 0)
     .input('plate', sql.NVarChar(30), nextPlate)
     .query(`
-      SELECT Id, WfRef, DeliveryDate, CustId${has292 ? ', ReservedSOID' : ''}
+      SELECT Id, WfRef, DeliveryDate, CustId, TruckPlate${has292 ? ', ReservedSOID' : ''}
       FROM wf.SalesOrder WITH (UPDLOCK, HOLDLOCK)
       WHERE TripId = @tid AND Id <> @excl AND Status = 'DRAFT'
         AND ISNULL(NoTruckRequired, 0) = 0 AND SoPrefix <> 'AI'
         AND ${notControlTicketPlateSql('TruckPlate')}
-        AND ISNULL(TruckPlate, N'') <> @plate
     `)).recordset || [];
 
   for (const sib of siblings) {
+    const sibLines = (await tx.request().input('sid', sql.Int, sib.Id).query(`
+      SELECT IsGiveaway, IsCouponDrawn, CouponReservationId, RefCouponDocuNo, IsControlTicketDrawn, RefControlTicketNo
+      FROM wf.SalesOrderLine WITH (NOLOCK) WHERE SoId = @sid
+    `)).recordset || [];
+    const sibPlate = formatPlateForBillLines(nextPlate, sibLines, 30);
+    if (String(sib.TruckPlate || '') === String(sibPlate || '')) continue;
     await tx.request()
       .input('id', sql.Int, sib.Id)
-      .input('plate', sql.NVarChar(30), nextPlate)
+      .input('plate', sql.NVarChar(30), sibPlate)
       .query(`UPDATE wf.SalesOrder SET TruckPlate = @plate, UpdatedAt = GETUTCDATE() WHERE Id = @id`);
     if (has292 && sib.ReservedSOID) {
       await syncDraftNative103(tx, {
@@ -2127,7 +2288,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         .sort((a, b) => a - b);
       for (const tripToJoin of tripsToJoin) await require('../services/trip-membership-lock').lockTripForMembership(tx, tripToJoin,req.user);
       for (const order of orders) {
-        const { soPrefix, custId, custName, controlTicketNo, deliveryDate, requestedAt, isOwnTruck, noTruckRequired, pSling, remark, lines, salesUserId: impersonatedId, rebateDiscountAmt, convertFromQuoteId, creditDays, truckRemark, billRemark, transpId, loadInOrder } = order;
+        let { soPrefix, custId, custName, controlTicketNo, deliveryDate, requestedAt, isOwnTruck, noTruckRequired, pSling, remark, lines, salesUserId: impersonatedId, rebateDiscountAmt, convertFromQuoteId, creditDays, truckRemark, billRemark, transpId, loadInOrder } = order;
         const truckPlate = order.truckPlate || null;
 
         // R6-1: Sanitize client-supplied lines by stripping private internal markers
@@ -2147,7 +2308,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
 
         // Evaluate line prices against authoritative server master (dbo.EMSetPriceDT / HD)
         let orderNeedsApproval = false;
-        const lineEvaluations = [];
+        let lineEvaluations = [];
         const discountLimits = await readDiscountLimits();
         for (let lIdx = 0; lIdx < lines.length; lIdx++) {
           const l = lines[lIdx];
@@ -2162,6 +2323,8 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         // Owner, 18 Nov 2026: prices move in steps of 100 baht, and a discount beyond the maximum cannot be saved.
         const priceRule = priceRuleError(lineEvaluations, discountLimits);
         if (priceRule) throw priceRule;
+
+        ({ lines, paired: lineEvaluations } = sortOrderLinesWithBuckets(lines, lineEvaluations));
 
         // Generate a native-compatible reference above all used suffixes.
         const effectiveCreateRebate = normalizeRebateDiscount(req, rebateDiscountAmt);
@@ -2194,8 +2357,8 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
             effectiveTruckPlate = String(tripPlateRow.TransRegistration).trim() || null;
           }
         }
-        if (!isControlTicket && effectiveTruckPlate && hasCutTicketLines(lines)) {
-          effectiveTruckPlate = formatCutTicketPlate(effectiveTruckPlate, true, 30);
+        if (!isControlTicket && effectiveTruckPlate) {
+          effectiveTruckPlate = formatPlateForBillLines(effectiveTruckPlate, lines, 30);
         }
 
         soReq.input('truckPlate',       sql.NVarChar(30),  effectiveTruckPlate);
@@ -2479,7 +2642,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         if (!createdTrip && order.tripId && !isControlTicket && !effectiveNoTruckRequired && (effectiveTruckPlate || order.truckTypeId)) {
           await syncTripTruckToSiblingDrafts(tx, {
             tripId: order.tripId,
-            truckPlate: effectiveTruckPlate,
+            truckPlate: stripCutTicketSuffix(effectiveTruckPlate),
             truckTypeId: order.truckTypeId,
             excludeSoId: soId,
             user: req.user,
@@ -2685,11 +2848,12 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         const { transactionQuery: rebateTransactionQuery } = require('../services/rebate-sql');
         const { assertBookingSnapshotEditable } = require('../services/rebate-booking-snapshot');
         await assertBookingSnapshotEditable(rebateTransactionQuery(tx, sql), so.Id);
-        const { soPrefix, custId, custName, controlTicketNo, deliveryDate, requestedAt, isOwnTruck, noTruckRequired, pSling, remark, lines, rebateDiscountAmt, creditDays, truckRemark, billRemark, transpId } = order;
+        let { soPrefix, custId, custName, controlTicketNo, deliveryDate, requestedAt, isOwnTruck, noTruckRequired, pSling, remark, lines, rebateDiscountAmt, creditDays, truckRemark, billRemark, transpId } = order;
         const truckPlate = order.truckPlate || null;
         stripPrivateLineFields(lines);
         if (lines.length && lines.every(l => l.isGiveaway)) throw Object.assign(new Error('บิลต้องมีสินค้าขายอย่างน้อย 1 รายการ ของแถมอย่างเดียวออกใบสั่งจองไม่ได้'), { status: 400 });
-        const checked = await checkUnlockedNativeEdit(tx, req, so, order, beforeLines);
+        let checked = await checkUnlockedNativeEdit(tx, req, so, order, beforeLines);
+        ({ lines, paired: checked } = sortOrderLinesWithBuckets(lines, checked));
         // a user who cannot see rebate amounts keeps the rebate already applied to the bill (it was reset to 0)
         const safeRebateDiscountAmt = canViewRebateAmounts(req.user)
           ? normalizeRebateDiscount(req, rebateDiscountAmt)
@@ -2722,8 +2886,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             effectiveTruckPlate = String(tripPlateRow.TransRegistration).trim() || null;
           }
         }
-        if (!isControlTicket && effectiveTruckPlate && hasCutTicketLines(lines)) {
-          effectiveTruckPlate = formatCutTicketPlate(effectiveTruckPlate, true, 30);
+        if (!isControlTicket && effectiveTruckPlate) {
+          effectiveTruckPlate = formatPlateForBillLines(effectiveTruckPlate, lines, 30);
         }
 
         soReq.input('truckPlate', sql.NVarChar(30), effectiveTruckPlate);
@@ -2774,20 +2938,20 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         `);
 
         if (targetTripId && Number.isInteger(targetTripId) && targetTripId > 0 && !isControlTicket && !effectiveNoTruckRequired && effectiveTruckPlate) {
+          const tripBasePlate = stripCutTicketSuffix(effectiveTruckPlate);
           const tripRow = (await tx.request().input('tid', sql.Int, targetTripId).query(`
             SELECT TripId, Status, TransRegistration FROM wf.SalesTrip WITH (UPDLOCK, HOLDLOCK) WHERE TripId = @tid
           `)).recordset?.[0];
           if (tripRow && ['DRAFT', 'CONFIRMED'].includes(tripRow.Status)) {
-            if (String(tripRow.TransRegistration || '') !== String(effectiveTruckPlate)) {
+            if (String(tripRow.TransRegistration || '') !== String(tripBasePlate)) {
               await tx.request()
                 .input('tid', sql.Int, targetTripId)
-                .input('plate', sql.NVarChar(50), effectiveTruckPlate)
+                .input('plate', sql.NVarChar(50), tripBasePlate)
                 .query(`UPDATE wf.SalesTrip SET TransRegistration = @plate, WarehouseAckAt = NULL, WarehouseAckBy = NULL, DocumentRevision = DocumentRevision + 1 WHERE TripId = @tid`);
             }
             const sibExts = (await tx.request()
               .input('tid', sql.Int, targetTripId)
               .input('excl', sql.VarChar(50), String(so.Id))
-              .input('plate', sql.NVarChar(30), effectiveTruckPlate)
               .query(`
                 SELECT e.SOID
                 FROM wf.SalesOrderExt e WITH (UPDLOCK, HOLDLOCK)
@@ -2797,12 +2961,21 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
                   AND ISNULL(e.IsDeleted, 0) = 0 AND ISNULL(e.NoTruckRequired, 0) = 0
                   AND ISNULL(e.SoPrefix, '') <> 'AI'
                   AND ${notControlTicketPlateSql('h.TransRegistration')}
-                  AND ISNULL(h.TransRegistration, N'') <> @plate
               `)).recordset || [];
             for (const sib of sibExts) {
+              const sibLines = (await tx.request().input('sid', sql.VarChar(50), String(sib.SOID)).query(`
+                SELECT ISNULL(le.IsGiveaway, CASE WHEN dt.FreeFlag = 'Y' THEN 1 ELSE 0 END) AS IsGiveaway,
+                       ISNULL(le.IsCouponDrawn, 0) AS IsCouponDrawn,
+                       ISNULL(le.IsControlTicketDrawn, 0) AS IsControlTicketDrawn,
+                       le.RefControlTicketNo
+                FROM dbo.SODT dt WITH (NOLOCK)
+                LEFT JOIN wf.SalesOrderLineExt le WITH (NOLOCK) ON le.SOID = CONVERT(VARCHAR(50), dt.SOID) AND le.ListNo = dt.ListNo
+                WHERE CONVERT(VARCHAR(50), dt.SOID) = @sid AND dt.DocuType = 103
+              `)).recordset || [];
+              const sibPlate = formatPlateForBillLines(tripBasePlate, sibLines, 30);
               await tx.request()
                 .input('sibId', sql.VarChar(50), String(sib.SOID))
-                .input('plate', sql.NVarChar(30), effectiveTruckPlate)
+                .input('plate', sql.NVarChar(30), sibPlate)
                 .query(`
                   UPDATE dbo.SOHD SET TransRegistration = @plate WHERE SOID = @sibId AND DocuType = 103;
                   UPDATE wf.SalesOrderExt SET UpdatedAt = GETUTCDATE() WHERE SOID = @sibId;
@@ -2815,20 +2988,29 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         await tx.request().input('id', sql.VarChar(50), so.Id).query(`DELETE FROM dbo.SODTRemark WHERE SOID=@id; DELETE FROM dbo.SODT WHERE SOID=@id; DELETE FROM wf.SalesOrderLineExt WHERE SOID=@id;`);
 
         const hasGiveawayApproval = await hasGiveawayApprovalColumns();
-        // sale lines keep 1..n in dbo.SODT; a giveaway stays out of the WinSpeed document, numbered after them (migration 165)
-        let nextSaleNo = 0;
-        let nextGiveawayNo = lines.filter(l => !l.isGiveaway).length;
+        const hasExcludedCols = await hasExcludedCutTicketColumns();
+        const isMixedOrder = isMixedCutTicketLines(lines);
+        // sale lines keep 1..n in dbo.SODT; excluded mixed cut-ticket lines and giveaways stay out of dbo.SODT in wf.SalesOrderLineExt
+        const sodtCount = lines.filter(l => !l.isGiveaway && (!isMixedOrder || !isCutTicketLine(l))).length;
+        const excludedCutCount = isMixedOrder ? lines.filter(l => !l.isGiveaway && isCutTicketLine(l)).length : 0;
+        let nextSodtNo = 0;
+        let nextExcludedCutNo = sodtCount;
+        let nextGiveawayNo = sodtCount + excludedCutCount;
         let saleSeq = 0;
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
+          const lineListNo = l.isGiveaway
+            ? ++nextGiveawayNo
+            : (isMixedOrder && isCutTicketLine(l) ? ++nextExcludedCutNo : ++nextSodtNo);
           const lr = tx.request();
           lr.input('soId', sql.VarChar(50), so.Id);
-          lr.input('lineNum', sql.Int, l.isGiveaway ? ++nextGiveawayNo : ++nextSaleNo);
+          lr.input('lineNum', sql.Int, lineListNo);
           lr.input('goodId', sql.NVarChar(20), String(l.goodId));
           lr.input('goodName', sql.NVarChar(200), l.goodName ? String(l.goodName) : '');
           const lineMasterQty = l.isGiveaway ? 0 : (l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty));
           const lineChildQty = l.isGiveaway ? 0 : (l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty));
           lr.input('qtyTon', sql.Decimal(12,3), Number(l.qtyTon));
+          lr.input('qtyBag', sql.Int, Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));
           lr.input('masterQty', sql.Decimal(12,3), lineMasterQty);
           lr.input('childQty', sql.Decimal(12,3), lineChildQty);
           lr.input('salesMasterQty', sql.Decimal(12,3), (!l.isGiveaway && splitSpecified) ? lineMasterQty : null);
@@ -2839,6 +3021,9 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           lr.input('freeFlag', sql.NVarChar(1), l.isGiveaway ? 'Y' : 'N');
           lr.input('refControlTicketNo', sql.NVarChar(30), l.refControlTicketNo || null);
           lr.input('isControlTicketDrawn', sql.Bit, l.isControlTicketDrawn ? 1 : 0);
+          lr.input('isCouponDrawn', sql.Bit, l.isCouponDrawn ? 1 : 0);
+          lr.input('couponReservationId', sql.Int, l.couponReservationId ? Number(l.couponReservationId) : null);
+          lr.input('refCouponDocuNo', sql.VarChar(50), l.refCouponDocuNo || null);
           if (hasGiveawayApproval) {
             const g = checked[i].giveaway;
             lr.input('giveawayApprovalStatus', sql.NVarChar(20), g ? g.status : null);
@@ -2862,6 +3047,34 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               SELECT @soId, @lineNum, @netPricePerTon, 1, 0, @refControlTicketNo, @isControlTicketDrawn, 0, 0, @loadSequence, @goodId, g.GoodCode, COALESCE(NULLIF(@goodName, ''), g.GoodName1), @pieces${giveawayApprovalInsertValues(hasGiveawayApproval)}
               FROM dbo.EMGood g WHERE g.GoodID = @goodId;
             `);
+            continue;
+          }
+
+          if (isMixedOrder && isCutTicketLine(l) && hasExcludedCols) {
+            lr.input('goodCode', sql.NVarChar(50), l.goodCode ? String(l.goodCode) : null);
+            await lr.query(`
+              INSERT INTO wf.SalesOrderLineExt (
+                SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn,
+                MasterQty, ChildQty, SalesMasterQty, SalesChildQty, LoadSequence,
+                IsCouponDrawn, CouponReservationId, RefCouponDocuNo,
+                ExcludedGoodId, ExcludedGoodCode, ExcludedGoodName, ExcludedQtyTon, ExcludedQtyBag
+                ${giveawayApprovalInsertColumns(hasGiveawayApproval)}
+              )
+              SELECT
+                @soId, @lineNum, @netPricePerTon, 0, 0, @refControlTicketNo, @isControlTicketDrawn,
+                @masterQty, @childQty, @salesMasterQty, @salesChildQty, @loadSequence,
+                @isCouponDrawn, @couponReservationId, @refCouponDocuNo,
+                @goodId, COALESCE(NULLIF(@goodCode, ''), g.GoodCode), COALESCE(NULLIF(@goodName, ''), g.GoodName1), @qtyTon, @qtyBag
+                ${giveawayApprovalInsertValues(hasGiveawayApproval)}
+              FROM dbo.EMGood g WHERE g.GoodID = @goodId;
+            `);
+            if (l.couponReservationId) {
+              await tx.request()
+                .input('resId', sql.Int, Number(l.couponReservationId))
+                .input('soIdStr', sql.VarChar(50), String(so.Id))
+                .input('lineNum', sql.Int, lineListNo)
+                .query(`UPDATE wf.CouponReservation SET LineNum = @lineNum, UpdatedAt = GETUTCDATE() WHERE Id = @resId AND CarrierSoId = @soIdStr`);
+            }
             continue;
           }
 
@@ -2889,9 +3102,16 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             CROSS JOIN dbo.SOHD h
             WHERE g.GoodID = @goodId AND h.SOID = @soId;
 
-            INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, SalesMasterQty, SalesChildQty, LoadSequence${giveawayApprovalInsertColumns(hasGiveawayApproval)})
-            VALUES (@soId, @lineNum, @netPricePerTon, @isGiveaway, 0, @refControlTicketNo, @isControlTicketDrawn, @masterQty, @childQty, @salesMasterQty, @salesChildQty, @loadSequence${giveawayApprovalInsertValues(hasGiveawayApproval)});
+            INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, SalesMasterQty, SalesChildQty, LoadSequence${hasExcludedCols ? ', IsCouponDrawn, CouponReservationId, RefCouponDocuNo' : ''}${giveawayApprovalInsertColumns(hasGiveawayApproval)})
+            VALUES (@soId, @lineNum, @netPricePerTon, @isGiveaway, 0, @refControlTicketNo, @isControlTicketDrawn, @masterQty, @childQty, @salesMasterQty, @salesChildQty, @loadSequence${hasExcludedCols ? ', @isCouponDrawn, @couponReservationId, @refCouponDocuNo' : ''}${giveawayApprovalInsertValues(hasGiveawayApproval)});
           `);
+          if (l.couponReservationId) {
+            await tx.request()
+              .input('resId', sql.Int, Number(l.couponReservationId))
+              .input('soIdStr', sql.VarChar(50), String(so.Id))
+              .input('lineNum', sql.Int, lineListNo)
+              .query(`UPDATE wf.CouponReservation SET LineNum = @lineNum, UpdatedAt = GETUTCDATE() WHERE Id = @resId AND CarrierSoId = @soIdStr`);
+          }
         }
         await tx.request().input('SOID',sql.VarChar(50),String(so.Id)).execute('wf.usp_RefreshBookingHeader');
         await tx.request().input('SOID',sql.VarChar(50),String(so.Id)).execute('wf.usp_WriteBookingDescription');
@@ -2925,7 +3145,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
     }
 
     await wfTransaction(async tx => {
-      const { soPrefix, custId, custName, controlTicketNo, deliveryDate, requestedAt, isOwnTruck, noTruckRequired, pSling, remark, lines, rebateDiscountAmt, creditDays, truckRemark, billRemark, transpId } = order;
+      let { soPrefix, custId, custName, controlTicketNo, deliveryDate, requestedAt, isOwnTruck, noTruckRequired, pSling, remark, lines, rebateDiscountAmt, creditDays, truckRemark, billRemark, transpId } = order;
       await assertCustomerWithinWriteScope(req.user,custId,txQueryFn(tx));
       const truckPlate = order.truckPlate || null;
 
@@ -2943,7 +3163,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
 
       // Evaluate line prices against authoritative server master (dbo.EMSetPriceDT / HD)
       let orderNeedsApproval = false;
-      const lineEvaluations = [];
+      let lineEvaluations = [];
       const discountLimits = await readDiscountLimits();
       for (let lIdx = 0; lIdx < lines.length; lIdx++) {
         const l = lines[lIdx];
@@ -2955,6 +3175,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           needsApproval = true;
         }
       }
+
+      ({ lines, paired: lineEvaluations } = sortOrderLinesWithBuckets(lines, lineEvaluations));
 
       const has141 = await checkMigration141();
       const has292 = await checkMigration292(txQueryFn(tx));
@@ -2991,8 +3213,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       let effectiveTruckPlate = isControlTicket
         ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput : 'ตั๋วคุม')
         : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
-      if (!isControlTicket && effectiveTruckPlate && hasCutTicketLines(lines)) {
-        effectiveTruckPlate = formatCutTicketPlate(effectiveTruckPlate, true, 30);
+      if (!isControlTicket && effectiveTruckPlate) {
+        effectiveTruckPlate = formatPlateForBillLines(effectiveTruckPlate, lines, 30);
       }
       const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
 
@@ -3239,7 +3461,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       if (effectiveTripId && Number(effectiveTripId) > 0 && !isControlTicket && !effectiveNoTruckRequired && (effectiveTruckPlate || order.truckTypeId)) {
         await syncTripTruckToSiblingDrafts(tx, {
           tripId: effectiveTripId,
-          truckPlate: effectiveTruckPlate,
+          truckPlate: stripCutTicketSuffix(effectiveTruckPlate),
           truckTypeId: order.truckTypeId,
           excludeSoId: so.Id,
           user: req.user,

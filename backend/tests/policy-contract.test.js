@@ -227,3 +227,17 @@ test('policy-contract: validates REBATE_DEFAULT_PRICING_MODE enum (POOL / CASH)'
 function payloadHasError(errors, pattern) {
   return errors.some(e => pattern.test(e));
 }
+
+test('policy-contract: validates NATIVE_AI_APPROVER_POSITION non-empty position code (default EXEC-SALE)', () => {
+  assert.equal(POLICY_DEFINITIONS.NATIVE_AI_APPROVER_POSITION.default, 'EXEC-SALE');
+
+  const ok = validateSetting('NATIVE_AI_APPROVER_POSITION', 'EXEC-SALE');
+  assert.equal(ok.valid, true);
+  assert.equal(ok.formattedValue, 'EXEC-SALE');
+
+  const empty = validateSetting('NATIVE_AI_APPROVER_POSITION', '   ');
+  assert.equal(empty.valid, false);
+
+  const badChars = validateSetting('NATIVE_AI_APPROVER_POSITION', 'EXEC SALE!');
+  assert.equal(badChars.valid, false);
+});

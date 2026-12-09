@@ -125,6 +125,7 @@ export function SystemSettingsModal({
   const [pricingMakerAssistantUserId, setPricingMakerAssistantUserId] = useState<string>('');
   const [pricingApproverPos, setPricingApproverPos] = useState<string>('EXEC-PUR');
   const [pricingApproverAssistantUserId, setPricingApproverAssistantUserId] = useState<string>('');
+  const [nativeAiApproverPos, setNativeAiApproverPos] = useState<string>('EXEC-SALE');
   const [allActiveUsers, setAllActiveUsers] = useState<AdminUser[]>([]);
 
   // Concurrency & Original Settings Tracking
@@ -230,6 +231,7 @@ export function SystemSettingsModal({
             setPricingMakerAssistantUserId(String(raw.PRICING_MAKER_ASSISTANT_USER_ID ?? set.PRICING_MAKER_ASSISTANT_USER_ID ?? ''));
             setPricingApproverPos(String(raw.PRICING_APPROVER_POSITION ?? set.PRICING_APPROVER_POSITION ?? 'EXEC-PUR'));
             setPricingApproverAssistantUserId(String(raw.PRICING_APPROVER_ASSISTANT_USER_ID ?? set.PRICING_APPROVER_ASSISTANT_USER_ID ?? ''));
+            setNativeAiApproverPos(String(raw.NATIVE_AI_APPROVER_POSITION ?? set.NATIVE_AI_APPROVER_POSITION ?? 'EXEC-SALE'));
             try {
               const supJson = JSON.parse(String(raw.BUDGET_SECTION_SUPERVISORS_JSON ?? set.BUDGET_SECTION_SUPERVISORS_JSON ?? '{}'));
               setBudgetSupervisors(supJson && typeof supJson === 'object' && !Array.isArray(supJson) ? supJson : {});
@@ -405,6 +407,7 @@ export function SystemSettingsModal({
         PRICING_MAKER_ASSISTANT_USER_ID: pricingMakerAssistantUserId.trim(),
         PRICING_APPROVER_POSITION: pricingApproverPos.trim() || 'EXEC-PUR',
         PRICING_APPROVER_ASSISTANT_USER_ID: pricingApproverAssistantUserId.trim(),
+        NATIVE_AI_APPROVER_POSITION: nativeAiApproverPos.trim() || 'EXEC-SALE',
       };
 
       // Only submit dirty (modified) keys
@@ -930,6 +933,66 @@ export function SystemSettingsModal({
                           </select>
                         </div>
                       </div>
+                    </div>
+                  </div>
+
+                  {/* Card 5: ผู้ลงนามอนุมัติเอกสารใบสั่งจอง (AI / 119) */}
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3 shadow-2xs">
+                    <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-amber-950 flex items-start gap-2">
+                      <ShieldAlert size={16} className="text-amber-700 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold text-amber-900 mb-0.5">ผู้ลงนามอนุมัติเอกสารใบสั่งจอง (AI / 119) ใน WinSpeed</div>
+                        ระบบจะลงชื่อผู้ดำรงตำแหน่งนี้ในช่อง <code className="font-mono text-[11px]">dbo.SOHD.Appvid</code> สำหรับเอกสารอนุมัติ AI ทุกใบ (ส่วนผู้กดทำรายการจริงยังคงถูกบันทึกใน Audit Trail) และจะบล็อกการออก AI ทันทีหากตำแหน่งว่าง ซ้ำซ้อน หรือยังไม่ผูก EmpID
+                      </div>
+                    </div>
+
+                    <div className="max-w-lg">
+                      <label className="block text-[11px] font-semibold text-gray-600 mb-1">
+                        ตำแหน่งหลักตามผังองค์กร — <span className="font-normal">NATIVE_AI_APPROVER_POSITION</span>
+                      </label>
+                      <select
+                        aria-label="ตำแหน่งผู้ลงนามอนุมัติเอกสาร AI"
+                        value={nativeAiApproverPos}
+                        onChange={e => setNativeAiApproverPos(e.target.value)}
+                        className="w-full p-2 rounded-xl border border-gray-300 bg-white font-semibold text-gray-800 focus:border-[#0C447C] outline-none"
+                      >
+                        {(budgetOrgDirectory?.positions || []).map(p => (
+                          <option key={p.PositionCode} value={p.PositionCode}>
+                            {p.PositionName} ({p.PositionCode})
+                          </option>
+                        ))}
+                        {!(budgetOrgDirectory?.positions || []).some(p => p.PositionCode === nativeAiApproverPos) && (
+                          <option value={nativeAiApproverPos}>{nativeAiApproverPos}</option>
+                        )}
+                      </select>
+                      {(() => {
+                        const pos = (budgetOrgDirectory?.positions || []).find(p => p.PositionCode === nativeAiApproverPos);
+                        const holders = pos?.holders || [];
+                        const missingEmp = holders.some(h => !h.empId);
+                        const failClosed = holders.length !== 1 || missingEmp;
+                        return (
+                          <div className="mt-2 space-y-1.5">
+                            <div className="text-[11px] text-slate-700">
+                              ผู้ลงนามที่จะใช้บนเอกสาร AI:{' '}
+                              <span className="font-bold">
+                                {holders.length > 0
+                                  ? holders.map(h => `${h.displayName} (@${h.username}${h.empCode ? ` · ${h.empCode}` : ' · ยังไม่ผูก EmpID'})`).join(', ')
+                                  : 'ยังไม่มีผู้ครองตำแหน่ง'}
+                              </span>
+                            </div>
+                            {failClosed && (
+                              <div className="flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-semibold text-red-700">
+                                <AlertCircle size={13} className="shrink-0" />
+                                {holders.length === 0
+                                  ? 'คำเตือน Fail-Closed: ตำแหน่งนี้ยังไม่มีผู้ดำรงตำแหน่ง การออก AI จะถูกระงับจนกว่าจะตั้งค่าครบถ้วน'
+                                  : holders.length > 1
+                                    ? 'คำเตือน Fail-Closed: พบผู้ดำรงตำแหน่งมากกว่า 1 คน การออก AI จะถูกระงับเพื่อป้องกันการลงนามซ้ำซ้อน'
+                                    : 'คำเตือน Fail-Closed: ผู้ดำรงตำแหน่งยังไม่มีรหัสพนักงาน WinSpeed (EmpID)'}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>

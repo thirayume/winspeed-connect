@@ -25,6 +25,10 @@ const ERROR_MESSAGES = {
   ND_NUMBER_EXHAUSTED: 'เลขที่เอกสาร AI หรือ 104 เต็มช่วงที่กำหนดแล้ว กรุณาติดต่อผู้ดูแล',
   ND_PACKAGING_INVALID: 'ขนาดบรรจุหรือจำนวนกระสอบของสินค้าไม่ลงตัว กรุณาตรวจสอบข้อมูลสินค้า (GoodWeight)',
   ND_ZERO_LINE_UNVERIFIED: 'พบรายการราคา 0 บาทที่ยังไม่มีหลักฐานการตัดตั๋ว/รีเบท',
+  PICKING_PURE_CUT_TICKET_NO_104: 'บิลตัดตั๋วล้วนไม่ออกใบสั่งขาย (104) กรุณาออกใบเบิกตัดตั๋ว (116) แทน',
+  ND_AI_APPROVER_UNCONFIGURED: 'ยังไม่ได้ตั้งค่าตำแหน่งผู้ลงนามอนุมัติ AI ในหน้าตั้งค่าระบบ (NATIVE_AI_APPROVER_POSITION)',
+  ND_AI_APPROVER_UNRESOLVED: 'ไม่พบผู้ดำรงตำแหน่งผู้ลงนามอนุมัติ AI ที่ผูกกับรหัสพนักงาน WinSpeed',
+  ND_AI_APPROVER_AMBIGUOUS: 'พบผู้ดำรงตำแหน่งผู้ลงนามอนุมัติ AI มากกว่า 1 คน กรุณาตรวจสอบผังองค์กร',
   ND_DELIVERY_SOURCE_CHANGED: 'ข้อมูลหัวเอกสารใบสั่งจองมีการเปลี่ยนแปลง กรุณาตรวจสอบเอกสารอีกครั้ง',
   ND_DELIVERY_LINES_CHANGED: 'ข้อมูลรายการสินค้าในใบสั่งจองไม่พร้อมออก 104 (ตรวจสอบหน่วยตัน/บรรจุภัณฑ์/ExpnID)',
   ND_TARGET_NOT_READY: 'ระบบฐานข้อมูลปลายทางยังไม่พร้อมใช้งานการออก 104 อัตโนมัติ',
@@ -198,6 +202,15 @@ async function startPickingAndIssue104({ soid, wfRef, createdAt, user, ip }, dep
       JOIN dbo.EMGood g WITH (HOLDLOCK) ON g.GoodID = d.GoodID
       WHERE d.SOID = @soid
       ORDER BY d.ListNo`, { soid: input(sql.Int, idNum) })).recordset || [];
+
+    if (row.lines.length > 0 && row.lines.every(l => Number(l.price) === 0 && !l.rebateTicketVerified)) {
+      const bookingPlate = String(
+        (await q(`SELECT TOP 1 TransRegistration FROM dbo.SOHD WITH (NOLOCK) WHERE SOID = @soid`, { soid: input(sql.Int, idNum) })).recordset?.[0]?.TransRegistration || ''
+      ).trim();
+      if (bookingPlate.includes('ตัดตั๋ว')) {
+        throw fail('PICKING_PURE_CUT_TICKET_NO_104', ERROR_MESSAGES.PICKING_PURE_CUT_TICKET_NO_104, 409);
+      }
+    }
 
     const plan = planDelivery(row);
     const xml = planXml(plan, idNum);

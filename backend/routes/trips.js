@@ -31,7 +31,30 @@ const { actorPerspective, businessIds } = require('../services/business-identity
 const { readGlobalDataWindow } = require('../services/global-data-window-store');
 const {tripScopeSql,assertTripScopeInTransaction}=require('../services/trip-record-scope');
 const { hasColumn } = require('../services/request-context');
-const { isControlTicketPlate, isPlaceholderPlate, formatCutTicketPlate, notControlTicketPlateSql } = require('../services/plate-utils');
+const { isControlTicketPlate, isPlaceholderPlate, stripCutTicketSuffix, formatCutTicketPlate, notControlTicketPlateSql } = require('../services/plate-utils');
+
+const excludedCutTicketColumnsCache = new Map();
+async function hasExcludedCutTicketColumns() {
+  try {
+    const db = require('../db');
+    const key = JSON.stringify([db.getTarget?.() || '', db.getDbName?.() || '']);
+    if (excludedCutTicketColumnsCache.has(key)) return excludedCutTicketColumnsCache.get(key);
+    const r = await wfQuery(`
+      SELECT CASE WHEN EXISTS (
+        SELECT 1
+        FROM sys.columns c
+        JOIN sys.tables t ON t.object_id = c.object_id
+        JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE s.name = N'wf' AND t.name = N'SalesOrderLineExt' AND c.name = N'ExcludedGoodId'
+      ) THEN 1 ELSE 0 END AS HasColumns
+    `);
+    const present = Number(r.recordset?.[0]?.HasColumns || 0) === 1;
+    if (present) excludedCutTicketColumnsCache.set(key, true);
+    return present;
+  } catch {
+    return false;
+  }
+}
 const {
   normalizePlateKey,
   findTruckPlateProfile,
@@ -393,6 +416,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           LEFT JOIN wf.AppUser  u  ON u.Id = r.RequestedBy
           WHERE r.Status = 'PENDING' AND r.TripId IN (${idList})`;
 
+      const includeExcludedCutTicketLines = await hasExcludedCutTicketColumns();
       [membersRes, draftLinesRes, confLinesRes, weighRes, holdRes, tripApprovalsRes, minCustThreshold] = await Promise.all([
         readQuery(`SELECT m.*, document.DocuDate,
             CASE WHEN m.MemberKind = 'DRAFT' THEN 0 ELSE document.DocuType END AS DocuType,
@@ -469,7 +493,28 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           FROM wf.SalesOrderExt e
           JOIN wf.SalesOrderLineExt le ON le.SOID = e.SOID AND le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL
           LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON CONVERT(VARCHAR(50), h.SOID) = e.SOID AND h.DocuType = 103
-          WHERE e.TripId IN (${idList}) AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')`),
+          WHERE e.TripId IN (${idList}) AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')${includeExcludedCutTicketLines ? `
+          UNION ALL
+          SELECT e.TripId, 'CONFIRMED', CAST(ct.SOID AS VARCHAR(50)), ct.ListNo, ct.ExcludedGoodId, ct.ExcludedGoodCode, ct.ExcludedGoodName,
+                 ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(18,3))),
+                 ISNULL(ct.ExcludedQtyBag, CAST(ROUND(ISNULL(ct.ExcludedQtyTon, 0) * 20, 0) AS DECIMAL(18,0))),
+                 CAST(0 AS DECIMAL(18,2)), ct.NetPricePerTon,
+                 CAST(0 AS DECIMAL(18,2)), CAST(0 AS BIT), ct.LoadSequence,
+                 ISNULL(ct.MasterQty, ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(12,3)))),
+                 ISNULL(ct.ChildQty, CAST(0 AS DECIMAL(12,3))),
+                 ct.SalesMasterQty, ct.SalesChildQty,
+                 ct.RefControlTicketNo, ct.IsControlTicketDrawn, ct.GiveawayApprovalStatus
+          FROM wf.SalesOrderExt e
+          JOIN wf.SalesOrderLineExt ct ON ct.SOID = e.SOID
+          LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON CONVERT(VARCHAR(50), h.SOID) = e.SOID AND h.DocuType = 103
+          WHERE e.TripId IN (${idList}) AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')
+            AND ISNULL(ct.IsGiveaway, 0) = 0
+            AND (ISNULL(ct.IsCouponDrawn, 0) = 1 OR ISNULL(ct.IsControlTicketDrawn, 0) = 1)
+            AND ct.ExcludedGoodId IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM dbo.SODT d2 WITH (NOLOCK)
+              WHERE CONVERT(VARCHAR(50), d2.SOID) = ct.SOID AND d2.ListNo = ct.ListNo AND d2.DocuType = 103
+            )` : ''}`),
 
         // สถานะรถจาก WGHD — 1 ลงทะเบียน · 2 กำลังโหลด · 3 ชั่งออกแล้ว
         readQuery(weighSql, { tripStartDate: bs.inputs.tripStartDate }),
@@ -852,6 +897,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
       ...Array.from(stDeliveryToBooking.keys()).map(id => `'${id}'`),
     ])];
 
+    const includeExcludedStandaloneLines = stNativeIds.length ? await hasExcludedCutTicketColumns() : false;
     const [stDraftLinesRes, stNativeLinesRes, stWeighRes, stHoldRes] = await Promise.all([
       stDraftIds.length ? readQuery(`
         SELECT 'DRAFT' AS MemberKind, CAST(l.SoId AS VARCHAR(50)) AS MemberId,
@@ -892,7 +938,26 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
                le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
         FROM wf.SalesOrderLineExt le WITH (NOLOCK)
-        WHERE le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL AND le.SOID IN (${stNativeIds.map(id => `'${id}'`).join(',')})
+        WHERE le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL AND le.SOID IN (${stNativeIds.map(id => `'${id}'`).join(',')})${includeExcludedStandaloneLines ? `
+        UNION ALL
+        SELECT 'CONFIRMED', CAST(ct.SOID AS VARCHAR(50)), ct.ListNo, ct.ExcludedGoodId, ct.ExcludedGoodCode, ct.ExcludedGoodName,
+               ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(18,3))),
+               ISNULL(ct.ExcludedQtyBag, CAST(ROUND(ISNULL(ct.ExcludedQtyTon, 0) * 20, 0) AS DECIMAL(18,0))),
+               CAST(0 AS DECIMAL(18,2)), ct.NetPricePerTon,
+               CAST(0 AS DECIMAL(18,2)), CAST(0 AS BIT), ct.LoadSequence,
+               ISNULL(ct.MasterQty, ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(12,3)))),
+               ISNULL(ct.ChildQty, CAST(0 AS DECIMAL(12,3))),
+               ct.SalesMasterQty, ct.SalesChildQty,
+               ct.RefControlTicketNo, ct.IsControlTicketDrawn, ct.GiveawayApprovalStatus
+        FROM wf.SalesOrderLineExt ct WITH (NOLOCK)
+        WHERE ISNULL(ct.IsGiveaway, 0) = 0
+          AND (ISNULL(ct.IsCouponDrawn, 0) = 1 OR ISNULL(ct.IsControlTicketDrawn, 0) = 1)
+          AND ct.ExcludedGoodId IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM dbo.SODT d2 WITH (NOLOCK)
+            WHERE CONVERT(VARCHAR(50), d2.SOID) = ct.SOID AND d2.ListNo = ct.ListNo AND d2.DocuType = 103
+          )
+          AND ct.SOID IN (${stNativeIds.map(id => `'${id}'`).join(',')})` : ''}
       `) : Promise.resolve({ recordset: [] }),
 
       stWeighCheckIds.length ? readQuery(`
@@ -1532,7 +1597,29 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
         FROM wf.SalesOrderExt e
         JOIN wf.SalesOrderLineExt le ON le.SOID = e.SOID AND le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL
         LEFT JOIN dbo.SOHD s WITH (NOLOCK) ON CONVERT(VARCHAR(50), s.SOID) = e.SOID AND s.DocuType = 103
-        WHERE e.TripId = @id AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (s.DocuType = 103 AND ISNULL(s.DocuStatus, '') = 'C')`, { id })
+        WHERE e.TripId = @id AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (s.DocuType = 103 AND ISNULL(s.DocuStatus, '') = 'C')${(await hasExcludedCutTicketColumns()) ? `
+        UNION ALL
+        SELECT 'CONFIRMED', CAST(ct.SOID AS VARCHAR(50)), ct.ListNo, ct.ExcludedGoodCode, ct.ExcludedGoodName,
+               ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(18,3))),
+               ISNULL(ct.ExcludedQtyBag, CAST(ROUND(ISNULL(ct.ExcludedQtyTon, 0) * 20, 0) AS DECIMAL(18,0))),
+               CAST(0 AS BIT), ct.LoadSequence,
+               ISNULL(ct.MasterQty, ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(12,3)))),
+               ISNULL(ct.ChildQty, CAST(0 AS DECIMAL(12,3))),
+               ct.SalesMasterQty, ct.SalesChildQty,
+               ISNULL(e.SplitSpecified, 0) AS SplitSpecified,
+               ct.RefControlTicketNo, e.PSling, e.TruckRemark, NULL,
+               e.SoPrefix, RTRIM(s.TransRegistration), e.NoTruckRequired
+        FROM wf.SalesOrderExt e
+        JOIN wf.SalesOrderLineExt ct ON ct.SOID = e.SOID
+        LEFT JOIN dbo.SOHD s WITH (NOLOCK) ON CONVERT(VARCHAR(50), s.SOID) = e.SOID AND s.DocuType = 103
+        WHERE e.TripId = @id AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (s.DocuType = 103 AND ISNULL(s.DocuStatus, '') = 'C')
+          AND ISNULL(ct.IsGiveaway, 0) = 0
+          AND (ISNULL(ct.IsCouponDrawn, 0) = 1 OR ISNULL(ct.IsControlTicketDrawn, 0) = 1)
+          AND ct.ExcludedGoodId IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM dbo.SODT d2 WITH (NOLOCK)
+            WHERE CONVERT(VARCHAR(50), d2.SOID) = ct.SOID AND d2.ListNo = ct.ListNo AND d2.DocuType = 103
+          )` : ''}`, { id })
     ]);
 
     const memberInfo = new Map(members.map(m => [m.memberKind + '#' + String(m.memberId), m]));
@@ -1795,7 +1882,19 @@ router.put('/:id/load-plan', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'A
         SELECT CAST(le.SOID AS VARCHAR(50)), le.ListNo, CAST(0 AS DECIMAL(18,3)), le.GiveawayGoodName
         FROM wf.SalesOrderExt e
         JOIN wf.SalesOrderLineExt le ON le.SOID = e.SOID AND le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL
+        WHERE e.TripId = @tripId${(await hasExcludedCutTicketColumns()) ? `
+        UNION ALL
+        SELECT CAST(ct.SOID AS VARCHAR(50)), ct.ListNo, ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(18,3))), ct.ExcludedGoodName
+        FROM wf.SalesOrderExt e
+        JOIN wf.SalesOrderLineExt ct ON ct.SOID = e.SOID
         WHERE e.TripId = @tripId
+          AND ISNULL(ct.IsGiveaway, 0) = 0
+          AND (ISNULL(ct.IsCouponDrawn, 0) = 1 OR ISNULL(ct.IsControlTicketDrawn, 0) = 1)
+          AND ct.ExcludedGoodId IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM dbo.SODT d2 WITH (NOLOCK)
+            WHERE CONVERT(VARCHAR(50), d2.SOID) = ct.SOID AND d2.ListNo = ct.ListNo AND d2.DocuType = 103
+          )` : ''}
       `);
 
       const lineMap = new Map();
@@ -2771,24 +2870,40 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
     }
   }
 
-  // Match WinSpeed legacy convention: tag truck plate with " (ตัดตั๋ว)" when any selected bill draws coupons/tickets.
-  if (!isAllControlTicket && cleanTruckPlate && numericIds.length > 0) {
+  // Match WinSpeed legacy convention: tag trip plate with " (ตัดตั๋ว)" ONLY when all selected bills
+  // are pure cut-ticket bills; individual drafts still format their own plate inside confirmDraft.
+  const baseTruckPlate = !isAllControlTicket && cleanTruckPlate
+    ? stripCutTicketSuffix(cleanTruckPlate)
+    : cleanTruckPlate;
+  cleanTruckPlate = baseTruckPlate;
+  if (!isAllControlTicket && baseTruckPlate && numericIds.length > 0) {
     const idListCut = numericIds.join(',');
     try {
       const cutCheckRes = await wfQuery(`
-        SELECT TOP 1 1 AS HasCut
+        SELECT
+          COUNT(DISTINCT BillKey) AS BillCount,
+          SUM(CASE WHEN HasCut = 1 AND HasNonCut = 0 THEN 1 ELSE 0 END) AS PureCutCount
         FROM (
-          SELECT 1 AS X FROM wf.SalesOrderLine WITH (NOLOCK)
-          WHERE SoId IN (${idListCut}) AND ISNULL(IsGiveaway, 0) = 0
-            AND (ISNULL(IsCouponDrawn, 0) = 1 OR ISNULL(IsControlTicketDrawn, 0) = 1 OR ISNULL(IsRebateTicket, 0) = 1)
+          SELECT
+            'D#' + CONVERT(varchar(30), SoId) AS BillKey,
+            MAX(CASE WHEN ISNULL(IsGiveaway, 0) = 0 AND (ISNULL(IsCouponDrawn, 0) = 1 OR ISNULL(IsControlTicketDrawn, 0) = 1) THEN 1 ELSE 0 END) AS HasCut,
+            MAX(CASE WHEN ISNULL(IsGiveaway, 0) = 0 AND ISNULL(IsCouponDrawn, 0) = 0 AND ISNULL(IsControlTicketDrawn, 0) = 0 THEN 1 ELSE 0 END) AS HasNonCut
+          FROM wf.SalesOrderLine WITH (NOLOCK)
+          WHERE SoId IN (${idListCut})
+          GROUP BY SoId
           UNION ALL
-          SELECT 1 AS X FROM wf.SalesOrderLineExt WITH (NOLOCK)
-          WHERE SOID IN (${idListCut}) AND ISNULL(IsGiveaway, 0) = 0
-            AND (ISNULL(IsCouponDrawn, 0) = 1 OR ISNULL(IsControlTicketDrawn, 0) = 1 OR ISNULL(IsRebateTicket, 0) = 1)
-        ) u
+          SELECT
+            'E#' + CONVERT(varchar(30), SOID) AS BillKey,
+            MAX(CASE WHEN ISNULL(IsGiveaway, 0) = 0 AND (ISNULL(IsCouponDrawn, 0) = 1 OR ISNULL(IsControlTicketDrawn, 0) = 1) THEN 1 ELSE 0 END) AS HasCut,
+            MAX(CASE WHEN ISNULL(IsGiveaway, 0) = 0 AND ISNULL(IsCouponDrawn, 0) = 0 AND ISNULL(IsControlTicketDrawn, 0) = 0 THEN 1 ELSE 0 END) AS HasNonCut
+          FROM wf.SalesOrderLineExt WITH (NOLOCK)
+          WHERE SOID IN (${idListCut})
+          GROUP BY SOID
+        ) bills
       `);
-      if (cutCheckRes.recordset?.length > 0) {
-        cleanTruckPlate = formatCutTicketPlate(cleanTruckPlate, true, 30);
+      const stats = cutCheckRes.recordset?.[0];
+      if (Number(stats?.BillCount || 0) > 0 && Number(stats?.PureCutCount || 0) === Number(stats?.BillCount || 0)) {
+        cleanTruckPlate = formatCutTicketPlate(baseTruckPlate, true, 30);
       }
     } catch { /* fallback quietly if mock stub or legacy schema omits optional columns */ }
   }
@@ -3056,7 +3171,7 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
       for (const m of [...confirmedMembers].sort((a,b)=>Number(a.MemberId)-Number(b.MemberId))) {
         if (m.MemberKind === 'DRAFT') {
           const confirmedSo = await confirmDraft({tx,draftId:Number(m.MemberId),user:req.user,ip:req.ip,
-            expectedTripId:tripId,explicitPickup:targetPickupDate,truckPlate:cleanTruckPlate});
+            expectedTripId:tripId,explicitPickup:targetPickupDate,truckPlate:baseTruckPlate});
           if (confirmedSo?.isControlTicket && Number.isSafeInteger(Number(confirmedSo.id)) && Number(confirmedSo.id) > 0) {
             confirmedControlTickets.push({
               soid: Number(confirmedSo.id),

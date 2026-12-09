@@ -89,7 +89,10 @@ const SCHEMA_FIXTURE = {
     'GiveawayApprovalStatus', 'GiveawayApprovedBy', 'GiveawayApprovedAt',
     'GiveawayApprovalNote', 'MasterQty', 'ChildQty',
     'GiveawayGoodId', 'GiveawayGoodCode', 'GiveawayGoodName', 'GiveawayPieces',
-    'SalesMasterQty', 'SalesChildQty'
+    'SalesMasterQty', 'SalesChildQty',
+    // Added by migration 312 (excluded mixed cut-ticket lines)
+    'IsCouponDrawn', 'CouponReservationId', 'RefCouponDocuNo',
+    'ExcludedGoodId', 'ExcludedGoodCode', 'ExcludedGoodName', 'ExcludedQtyTon', 'ExcludedQtyBag'
   ]
 };
 
