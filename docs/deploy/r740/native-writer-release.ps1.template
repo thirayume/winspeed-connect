@@ -196,7 +196,7 @@ try{
   foreach($order in $payload.orders){$row=@($actual|Where-Object {$_.name -eq $order.name});$field=if($order.event -eq 'DELETE'){'FirstDelete'}else{'LastInsert'}
    if($row.Count -ne 1 -or [int]$row[0].$field -ne 1){throw 'NATIVE_RELEASE_POST_TRIGGER_ORDER_MISMATCH'}}
  }
- $values.plan=$approvedPlan;$values.action=$payload.action;$values.release=[Guid]::NewGuid();$values.baseline=($payload.originalHooks|ConvertTo-Json -Depth 6 -Compress)
+ $values.plan=$approvedPlan;$values.action=$payload.action;$values.release=[Guid]::NewGuid();$values.baseline=(ConvertTo-Json -InputObject @($payload.originalHooks) -Depth 6 -Compress)
  $values.before=($plan.state|ConvertTo-Json -Depth 9 -Compress)
  $values.after=([ordered]@{writerEnabled=($payload.action -eq 'ENABLE');bridgeEnabled=($bridgeEnabled -and ($payload.action -eq 'ENABLE' -or $plan.state.businessHistory -gt 0));native116Policy=$payload.native116;
   triggerOrder=@($actual|Select-Object TableName,name,FirstDelete,LastInsert,FirstUpdate);fingerprints=$fingerprints;guardMode=$plan.state.guardMode;sourceRevision=$payload.sourceRevision;parentReleaseId=$payload.refreshParentReleaseId}|ConvertTo-Json -Depth 9 -Compress)

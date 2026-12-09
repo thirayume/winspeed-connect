@@ -193,6 +193,9 @@ test('decoupled v3 native-writer-release and native-writer-refresh operate witho
   assert.equal(refreshed.refreshParentReleaseId, refreshInput.release.ReleaseId);
   assert.equal(refreshed.bridgeEnabled, false);
 
+  const templateSql = fs.readFileSync(path.join(ROOT, 'docs/deploy/r740/native-writer-release.ps1.template'), 'utf8');
+  assert.match(templateSql, /ConvertTo-Json\s+-InputObject\s+@\(\$payload\.originalHooks\)/);
+
   for (const bad of [
     { expectedBridge: true },
     { bridge: { Enabled: 1, ModulesHash: DECOUPLED_MODULE_HASH } },
