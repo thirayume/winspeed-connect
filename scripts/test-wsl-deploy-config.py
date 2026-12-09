@@ -450,14 +450,29 @@ class R740ComposeGuardTests(unittest.TestCase):
     def test_launcher_exports_all_reviewed_native_flags(self):
         launcher = (ROOT / "docs/deploy/r740/r740-deploy.sh").read_text(encoding="utf-8")
         pin_line = next(line for line in launcher.splitlines() if line.startswith("readonly PIN_KEYS="))
+        expected_flags = {
+            "NATIVE_BOOKING_AI_ENABLED": "true",
+            "NATIVE_DELIVERY_104_ENABLED": "true",
+            "NATIVE_MANUAL_116_ENABLED": "true",
+            "NATIVE_INVOICE_107_ENABLED": "true",
+            "NATIVE_COUPON_BRIDGE_ENABLED": "false",
+            "NATIVE_COUPON_BRIDGE_DIRECT_ENABLED": "false",
+        }
         for environment in ("uat", "prod"):
             models, target_path = self.fixture(environment)
-            for key in ("NATIVE_BOOKING_AI_ENABLED", "NATIVE_DELIVERY_104_ENABLED",
-                        "NATIVE_MANUAL_116_ENABLED", "NATIVE_INVOICE_107_ENABLED", "NATIVE_COUPON_BRIDGE_ENABLED", "NATIVE_COUPON_BRIDGE_DIRECT_ENABLED"):
+            for key, expected_value in expected_flags.items():
                 self.assertIn(" " + key + " ", pin_line)
                 app = models["resolved"]["services"]["backend"]["environment"]
                 self.assertIn(key + "=" + app[key], target_path.read_text(encoding="utf-8"))
-                self.assertEqual(app[key], "true", "Candidate parity requires v3 plus its bridge; live activation is separate.")
+                self.assertEqual(app[key], expected_value)
+
+    def test_decoupled_v3_rejects_direct_without_bridge(self):
+        models, target_path = self.fixture("uat")
+        app = models["resolved"]["services"]["backend"]["environment"]
+        app["NATIVE_COUPON_BRIDGE_DIRECT_ENABLED"] = "true"
+        result = self.validate(models, target_path)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NATIVE_COUPON_BRIDGE_DIRECT_ENABLED does not match the target file", result.stdout)
 
 
 class R740UatReaderRemapTests(unittest.TestCase):

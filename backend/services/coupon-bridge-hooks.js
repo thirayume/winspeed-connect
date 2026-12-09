@@ -46,8 +46,12 @@ const definitions=specs.map(([name,table,event,body])=>({name,table,sql:wrap(nam
 // SQL Server 2008 stores ALTER TRIGGER's definition with CREATE TRIGGER.
 const digest=s=>createHash('sha256').update(s.replace(/^ALTER TRIGGER /,'CREATE TRIGGER ').replace(/\r\n/g,'\n')).digest('hex');
 const moduleHash=digest(JSON.stringify(definitions.map(d=>[d.table.toLowerCase(),d.name.toLowerCase(),digest(d.sql)])));
-function expectedTriggers(baseline){return baseline.map(row=>{
- const changed=definitions.find(d=>d.table.toLowerCase()===row[0]&&d.name.toLowerCase()===row[1]);
- return changed?[row[0],row[1],0,digest(changed.sql)]:row;
-});}
+function expectedTriggers(baseline){
+ const rows=baseline.map(row=>{
+  const changed=definitions.find(d=>d.table.toLowerCase()===row[0]&&d.name.toLowerCase()===row[1]);
+  return changed?[row[0],row[1],0,digest(changed.sql)]:row;
+ });
+ for(const d of definitions)if(!rows.some(r=>r[0]===d.table.toLowerCase()&&r[1]===d.name.toLowerCase()))rows.push([d.table.toLowerCase(),d.name.toLowerCase(),0,digest(d.sql)]);
+ return rows.sort((a,b)=>a[0]+'|'+a[1]<b[0]+'|'+b[1]?-1:a[0]+'|'+a[1]>b[0]+'|'+b[1]?1:0);
+}
 module.exports={definitions,moduleHash,expectedTriggers};

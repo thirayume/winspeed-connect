@@ -174,6 +174,7 @@ docs/deploy/r740/sql/*
 !docs/deploy/r740/sql/one-off/
 docs/deploy/r740/sql/one-off/*
 !docs/deploy/r740/sql/one-off/2026-11-24-secondary-usage-counters.sql
+!docs/deploy/r740/sql/one-off/2026-12-09-decouple-winspeed-native-triggers.sql
 !docs/deploy/r740/sql/r740-company-principals-dbwins_worldfert2.sql
 !docs/deploy/r740/sql/r740-company-backup-dbwins_worldfert9.sql
 !docs/deploy/r740/sql/r740-company-backup-dbwins_worldfert2.sql

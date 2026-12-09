@@ -40,13 +40,14 @@ function Read-Plan{
  foreach($m in $payload.migrations){$hit=@($ledger|Where-Object {$_.FileName -eq $m.file});if($hit.Count -ne 1 -or $hit[0].Checksum -ne $m.hash){throw 'NATIVE_RELEASE_LEDGER_MISMATCH'}}
  $actual=Rows $payload.metadataQuery;$fingerprints=@()
  foreach($r in $actual){if(-not $r.definition){throw 'NATIVE_RELEASE_METADATA_INVISIBLE'};$fingerprints+=,@($r.TableName.ToLower(),$r.name.ToLower(),[int]$r.is_disabled,(Hash $r.definition))}
+ $bridgeEnabled=($payload.PSObject.Properties['bridgeEnabled'] -and $payload.bridgeEnabled -eq $true)
  $baseline=Matches $fingerprints $payload.baseline;$bridge=Matches $fingerprints $payload.expected
  $legacy=$false
- if($payload.native116.enabled -and $payload.priorExpected){$legacy=Matches $fingerprints $payload.priorExpected}
+ if($bridgeEnabled -and $payload.native116.enabled -and $payload.priorExpected){$legacy=Matches $fingerprints $payload.priorExpected}
  $priorDirect=$false
- if($payload.native116.enabled -and $payload.priorDirectExpected){$priorDirect=Matches $fingerprints $payload.priorDirectExpected}
+ if($bridgeEnabled -and $payload.native116.enabled -and $payload.priorDirectExpected){$priorDirect=Matches $fingerprints $payload.priorDirectExpected}
  if(-not $baseline -and -not $bridge -and -not $legacy -and -not $priorDirect){throw 'NATIVE_RELEASE_METADATA_DRIFT'}
- if($payload.native116.enabled -and ($bridge -or $priorDirect)){
+ if($bridgeEnabled -and $payload.native116.enabled -and ($bridge -or $priorDirect)){
   foreach($order in $payload.orders){$row=@($actual|Where-Object {$_.name -eq $order.name});$field=if($order.event -eq 'DELETE'){'FirstDelete'}else{'LastInsert'}
    if($row.Count -ne 1 -or [int]$row[0].$field -ne 1){throw 'NATIVE_RELEASE_TRIGGER_ORDER_DRIFT'}}
  }
@@ -82,14 +83,16 @@ function Read-Plan{
   $events=Rows "SELECT AfterJson FROM wf.ChangeEvent WHERE EntityType='NATIVE_WRITER_RELEASE' AND EntityId=@id" @{id=$payload.refreshParentReleaseId}
   if($events.Count -ne 1){throw 'NATIVE_RELEASE_REFRESH_SOURCE_AUDIT_REQUIRED'}
   $sourceState=$events[0].AfterJson|ConvertFrom-Json
-  if($sourceState.sourceRevision -cne $payload.sourceRevision -or $sourceState.writerEnabled -ne $true -or $sourceState.bridgeEnabled -ne $true){throw 'NATIVE_RELEASE_REFRESH_SOURCE_REVISION_CHANGED'}
+  if($sourceState.sourceRevision -cne $payload.sourceRevision -or $sourceState.writerEnabled -ne $true -or [bool]$sourceState.bridgeEnabled -ne $bridgeEnabled){throw 'NATIVE_RELEASE_REFRESH_SOURCE_REVISION_CHANGED'}
  }
  $bridgeContract=Rows "SELECT Enabled,ModulesHash FROM wf.CouponBridgeContract WHERE Version='116-BRIDGE-v1'"
- if($bridgeContract.Count -ne 1 -or ($bridgeContract[0].Enabled -and $bridgeContract[0].ModulesHash -ne $payload.moduleHash -and
+ if(-not $bridgeEnabled){
+  if($bridgeContract.Count -ne 1 -or $bridgeContract[0].Enabled){throw 'NATIVE_RELEASE_BRIDGE_CONTRACT_CHANGED'}
+ }elseif($bridgeContract.Count -ne 1 -or ($bridgeContract[0].Enabled -and $bridgeContract[0].ModulesHash -ne $payload.moduleHash -and
   -not($legacy -and $bridgeContract[0].ModulesHash -eq $payload.priorModuleHash) -and
   -not($priorDirect -and $bridgeContract[0].ModulesHash -eq $payload.priorDirectModuleHash))){throw 'NATIVE_RELEASE_BRIDGE_CONTRACT_CHANGED'}
  $nativePolicy=Rows "SELECT Enabled,ModulesHash,wf.fn_Native116HooksReady() HooksReady,ProgramName,CONVERT(varchar(172),LoginSid,1) LoginSidHex,ApprovedById FROM wf.Native116Contract WHERE Version='NATIVE-116-DIRECT-v1'"
- if($nativePolicy.Count -ne 1 -or ($nativePolicy[0].Enabled -and -not $payload.native116.enabled)){throw 'NATIVE_RELEASE_PROTOCOL_DOWNGRADE_FORBIDDEN'}
+ if($nativePolicy.Count -ne 1 -or ($nativePolicy[0].Enabled -and (-not $bridgeEnabled -or -not $payload.native116.enabled))){throw 'NATIVE_RELEASE_PROTOCOL_DOWNGRADE_FORBIDDEN'}
  if($legacy -and $nativePolicy[0].Enabled){throw 'NATIVE_RELEASE_DIRECT_STATE_INCONSISTENT'}
  if($nativePolicy[0].Enabled -and (($nativePolicy[0].ModulesHash -cne $payload.moduleHash -and
   -not($priorDirect -and $nativePolicy[0].ModulesHash -ceq $payload.priorDirectModuleHash)) -or $nativePolicy[0].HooksReady -ne 1)){throw 'NATIVE_RELEASE_DIRECT_ATTESTATION_CHANGED'}
@@ -100,19 +103,19 @@ function Read-Plan{
    $nativePolicy[0].ProgramName -cne $payload.native116.programName -or
    $nativePolicy[0].LoginSidHex.ToLower() -cne $payload.native116.loginSidHex -or $nativePolicy[0].ApprovedById -ne $payload.approverId){throw 'NATIVE_RELEASE_REFRESH_DIRECT_POLICY_CHANGED'}
  }
- if($payload.action -eq 'DISABLE' -and -not $bridge){throw 'NATIVE_RELEASE_NOT_ACTIVE'}
+ if($payload.action -eq 'DISABLE' -and (($bridgeEnabled -and -not $bridge) -or (-not $bridgeEnabled -and ($contract.Count -eq 0 -or -not $contract[0].IsEnabled)))){throw 'NATIVE_RELEASE_NOT_ACTIVE'}
  $first=(Rows "SELECT COUNT(*) Conflicts FROM sys.triggers WHERE parent_id=OBJECT_ID('dbo.WFCoupon') AND OBJECTPROPERTY(object_id,'ExecIsFirstUpdateTrigger')=1 AND name<>'WF_CouponNativeConsume'")[0].Conflicts
- if($first){throw 'NATIVE_RELEASE_TRIGGER_ORDER_CONFLICT'}
- if($payload.native116.enabled){
+ if($bridgeEnabled -and $first){throw 'NATIVE_RELEASE_TRIGGER_ORDER_CONFLICT'}
+ if($bridgeEnabled -and $payload.native116.enabled){
   $firstHead=(Rows "SELECT COUNT(*) Conflicts FROM sys.triggers WHERE parent_id=OBJECT_ID('dbo.WFRedemtionHD') AND OBJECTPROPERTY(object_id,'ExecIsFirstDeleteTrigger')=1 AND name<>'WF_CouponNativeEditHeadHook'")[0].Conflicts
   $lastAudit=(Rows "SELECT COUNT(*) Conflicts FROM sys.triggers WHERE parent_id=OBJECT_ID('dbo.SMAudit') AND OBJECTPROPERTY(object_id,'ExecIsLastInsertTrigger')=1 AND name<>'WF_Native116AuditHook'")[0].Conflicts
   if($firstHead -or $lastAudit){throw 'NATIVE_RELEASE_TRIGGER_ORDER_CONFLICT'}
  }
  $state=[ordered]@{server=$identity.ServerName;database=$identity.DbName;dbId=$identity.DbId;action=$payload.action;sourceRevision=$payload.sourceRevision;sourceHash=$payload.sourceHash;
   approverId=$payload.approverId;actorId=$payload.actorId;reason=$payload.reason;readerPrincipal=$reader.PrincipalName;readerHash=(Hash $reader.Body);fingerprints=$fingerprints;
-  writerContract=$contract;bridgeContract=$bridgeContract;native116Policy=$nativePolicy;desiredNative116Policy=$payload.native116;busy=$busy;
+  writerContract=$contract;bridgeContract=$bridgeContract;native116Policy=$nativePolicy;bridgeEnabled=$bridgeEnabled;desiredNative116Policy=$payload.native116;busy=$busy;
   triggerOrder=@($actual|Select-Object TableName,name,FirstDelete,LastInsert,FirstUpdate)}
- $state.sourceProtocol=if($bridge){'CURRENT'}elseif($priorDirect){'PRIOR_DIRECT'}elseif($legacy){'LEGACY_BRIDGE'}else{'BASELINE'}
+ $state.sourceProtocol=if(-not $bridgeEnabled){'DECOUPLED'}elseif($bridge){'CURRENT'}elseif($priorDirect){'PRIOR_DIRECT'}elseif($legacy){'LEGACY_BRIDGE'}else{'BASELINE'}
  $state.releaseCount=(Rows 'SELECT COUNT(*) Total FROM wf.NativeWriterRelease')[0].Total
  $state.businessHistory=(Rows 'SELECT (SELECT COUNT(*) FROM wf.NativeDocumentReceipt)+(SELECT COUNT(*) FROM wf.CouponBridgeDocument)+(SELECT COUNT(*) FROM wf.Native116Stage) Total')[0].Total
  $state.guardMode=if($state.businessHistory -gt 0){'RETAIN_HISTORY_GUARDS'}else{'PRISTINE_BASELINE'}
@@ -129,8 +132,18 @@ try{
  $plan=Read-Plan
  if($payload.refreshParentReleaseId){$approvedPlan=$plan.hash}
  if($plan.hash -ne $approvedPlan){throw 'NATIVE_RELEASE_PLAN_CHANGED'}
+ $bridgeEnabled=$plan.state.bridgeEnabled
  $values=@{server=$payload.server;policy=$payload.policy;metadata=$payload.metadataHash;module=$payload.moduleHash;approver=[int]$payload.approverId;actor=[int]$payload.actorId;reason=$payload.reason}
- if($payload.action -eq 'ENABLE'){
+ if(-not $bridgeEnabled){
+  if($payload.action -eq 'ENABLE'){
+   Exec "UPDATE wf.NativeWriterContract SET IsEnabled=1,MetadataHash=@metadata,ApprovedById=@approver,ApprovedActorId=@actor,ApprovedAtUtc=GETUTCDATE(),Evidence=@reason
+    WHERE ServerName=@server AND DatabaseName=DB_NAME() AND PolicyVersion=@policy;
+    IF @@ROWCOUNT=0 INSERT wf.NativeWriterContract(ServerName,DatabaseName,PolicyVersion,MetadataHash,IsEnabled,ApprovedById,ApprovedActorId,ApprovedAtUtc,Evidence)
+     VALUES(@server,DB_NAME(),@policy,@metadata,1,@approver,@actor,GETUTCDATE(),@reason);" $values
+  }else{
+   Exec "UPDATE wf.NativeWriterContract SET IsEnabled=0 WHERE ServerName=@server AND DatabaseName=DB_NAME() AND PolicyVersion=@policy;" $values
+  }
+ }elseif($payload.action -eq 'ENABLE'){
   if(-not $payload.refreshParentReleaseId){
    foreach($hook in $payload.hooks){
     if($hook.name -eq 'WF_Native116AuditHook' -and -not (Rows "SELECT OBJECT_ID('dbo.WF_Native116AuditHook','TR') Id")[0].Id){Exec $hook.sql.Replace('ALTER TRIGGER ','CREATE TRIGGER ')}else{Exec $hook.sql}
@@ -177,15 +190,15 @@ try{
  }
  $actual=Rows $payload.metadataQuery;$fingerprints=@()
  foreach($r in $actual){$fingerprints+=,@($r.TableName.ToLower(),$r.name.ToLower(),[int]$r.is_disabled,(Hash $r.definition))}
- $expected=if($payload.action -eq 'ENABLE' -or $plan.state.businessHistory -gt 0){$payload.expected}else{$payload.baseline}
+ $expected=if(-not $bridgeEnabled){$payload.expected}elseif($payload.action -eq 'ENABLE' -or $plan.state.businessHistory -gt 0){$payload.expected}else{$payload.baseline}
  if(-not (Matches $fingerprints $expected)){throw 'NATIVE_RELEASE_POST_METADATA_MISMATCH'}
- if($payload.native116.enabled -and ($payload.action -eq 'ENABLE' -or $plan.state.businessHistory -gt 0)){
+ if($bridgeEnabled -and $payload.native116.enabled -and ($payload.action -eq 'ENABLE' -or $plan.state.businessHistory -gt 0)){
   foreach($order in $payload.orders){$row=@($actual|Where-Object {$_.name -eq $order.name});$field=if($order.event -eq 'DELETE'){'FirstDelete'}else{'LastInsert'}
    if($row.Count -ne 1 -or [int]$row[0].$field -ne 1){throw 'NATIVE_RELEASE_POST_TRIGGER_ORDER_MISMATCH'}}
  }
  $values.plan=$approvedPlan;$values.action=$payload.action;$values.release=[Guid]::NewGuid();$values.baseline=($payload.originalHooks|ConvertTo-Json -Depth 6 -Compress)
  $values.before=($plan.state|ConvertTo-Json -Depth 9 -Compress)
- $values.after=([ordered]@{writerEnabled=($payload.action -eq 'ENABLE');bridgeEnabled=($payload.action -eq 'ENABLE' -or $plan.state.businessHistory -gt 0);native116Policy=$payload.native116;
+ $values.after=([ordered]@{writerEnabled=($payload.action -eq 'ENABLE');bridgeEnabled=($bridgeEnabled -and ($payload.action -eq 'ENABLE' -or $plan.state.businessHistory -gt 0));native116Policy=$payload.native116;
   triggerOrder=@($actual|Select-Object TableName,name,FirstDelete,LastInsert,FirstUpdate);fingerprints=$fingerprints;guardMode=$plan.state.guardMode;sourceRevision=$payload.sourceRevision;parentReleaseId=$payload.refreshParentReleaseId}|ConvertTo-Json -Depth 9 -Compress)
  $values.parent=if($payload.refreshParentReleaseId){[Guid]$payload.refreshParentReleaseId}else{[DBNull]::Value}
  Exec "INSERT wf.NativeWriterRelease(ReleaseId,ParentReleaseId,Action,ServerName,DatabaseName,PlanHash,ModulesHash,BaselineHooksJson,ApprovedById,ActorId,Reason,SqlLogin)

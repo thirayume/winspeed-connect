@@ -251,70 +251,10 @@
       "dc31eefc51b42da16bc025eafbf20d9eb1212d254163b11eee29018faac9842d"
     ],
     [
-      "wfcoupon",
-      "wf_couponnativeconsume",
-      1,
-      "b887f2aab239cdf782873d1e2a22e2a04b400a23ab58a0ea14e18c73e86722c8"
-    ],
-    [
-      "wfcoupon",
-      "wf_couponnativeeditbalancehook",
-      1,
-      "59622cfaf5be31ed32bfc970f1589b02ef2c1423f2c92289b40289700f3bbf5a"
-    ],
-    [
-      "wfcoupon",
-      "wf_couponnativeeditholdguard",
-      1,
-      "ea54bf70a81a48d338e0962070c08e30533ab165a8f888612d78c7773fe07326"
-    ],
-    [
-      "wfcoupon",
-      "wf_couponreservationguard",
-      1,
-      "c95bfc8d7e1737d0797020957d906d464f59acf4534248d2846f3864e5827026"
-    ],
-    [
-      "wfredemtiondt",
-      "wf_couponevidencedetailfence",
-      1,
-      "647a13804f046b554698df918be80fb7033528e48ca8cf5233c3f5689464998f"
-    ],
-    [
-      "wfredemtiondt",
-      "wf_couponevidenceinsertfence",
-      1,
-      "1448976bac011b0e7f6eb6506c6835e54788a1c0a71ad09645acfc69ddb36470"
-    ],
-    [
-      "wfredemtiondt",
-      "wf_couponnativeeditdetailhook",
-      1,
-      "e56dc96b1272d8f1a4445a3e8b9adf097ac18ff048753bee001696d94c12f127"
-    ],
-    [
-      "wfredemtiondt",
-      "wf_couponprepareevidence",
-      1,
-      "09dfa171509f8ad030057121f2b8cb293b7006678009a6230156d3e8e2630f88"
-    ],
-    [
       "wfredemtionhd",
       "td_wfredemtionhd",
       0,
       "dc5f1c84bab140ce7aa733e3effce8b75faa1e4ac32cd860b3daac0ea7a226c1"
-    ],
-    [
-      "wfredemtionhd",
-      "wf_couponevidenceheaderfence",
-      1,
-      "10483e95fcf9fa95e4da936d5d2dedf89a3453839f8ea01613e826a488cc176f"
-    ],
-    [
-      "wfredemtionhd",
-      "wf_couponnativeeditheadhook",
-      1,
-      "0229ce490f7812512f1e35217b2f2a23c7bb0fbaabe7f32fa8aff4f366444c55"
     ]
   ]
 }

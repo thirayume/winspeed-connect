@@ -72,7 +72,7 @@ test('approved source amendments use current bridge proof; pending or tampered p
 test('all known hooks are replaced explicitly and native trigger fingerprints remain unchanged',()=>{
  const hooks=require('../services/coupon-bridge-hooks'),baseline=require('../services/native-document-metadata.json').triggers;
  const expected=hooks.expectedTriggers(baseline);
- assert.equal(hooks.definitions.length,4);assert.equal(expected.length,baseline.length);
- for(let i=0;i<baseline.length;i++)if(!hooks.definitions.some(d=>d.name.toLowerCase()===baseline[i][1]))assert.deepEqual(expected[i],baseline[i]);
+ assert.equal(hooks.definitions.length,4);assert.equal(expected.length,baseline.length+4);
+ for(let i=0;i<baseline.length;i++)assert.deepEqual(expected.find(r=>r[0]===baseline[i][0]&&r[1]===baseline[i][1]),baseline[i]);
  for(const d of hooks.definitions){assert.match(d.sql,/ROLLBACK TRANSACTION/);assert.doesNotMatch(d.sql,/DISABLE TRIGGER/);}
 });

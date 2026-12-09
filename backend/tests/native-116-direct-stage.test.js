@@ -35,7 +35,7 @@ test('a native SQL fence rolls back and reports typed 409 even without the lock-
 });
 test('candidate native hooks preserve every native definition and explicitly pin admission/capture order',()=>{
  const hooks=require('../services/native-116-direct-hooks'),baseline=require('../services/native-document-metadata.json').triggers;
- const result=hooks.expectedTriggers(baseline);assert.equal(result.length,baseline.length+1);
+ const result=hooks.expectedTriggers(baseline);assert.equal(result.length,baseline.length+5);
  for(const row of baseline)if(!hooks.definitions.some(d=>d.name.toLowerCase()===row[1]))assert.deepEqual(result.find(r=>r[0]===row[0]&&r[1]===row[1]),row);
  assert.deepEqual(hooks.orders,[{name:'WF_CouponNativeEditHeadHook',event:'DELETE',order:'First'},{name:'WF_Native116AuditHook',event:'INSERT',order:'Last'}]);
  assert.match(hooks.moduleHash,/^[a-f0-9]{64}$/);

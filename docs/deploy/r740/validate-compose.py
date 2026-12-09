@@ -94,8 +94,6 @@ def main():
     writer_version = target.get("NATIVE_DOCUMENT_WRITER_VERSION", "legacy")
     if writer_version not in ("legacy", "v3"):
         stop("target native document writer must be legacy or v3.")
-    if writer_version == "v3" and target.get("NATIVE_COUPON_BRIDGE_ENABLED") != "true":
-        stop("The operational v3 target requires the reviewed coupon bridge.")
     if target.get("NATIVE_COUPON_BRIDGE_DIRECT_ENABLED") == "true" and (writer_version != "v3" or target.get("NATIVE_COUPON_BRIDGE_ENABLED") != "true"):
         stop("Native direct 116 requires the reviewed v3 bridge.")
     if str(app.get("NATIVE_DOCUMENT_WRITER_VERSION", "legacy")) != writer_version:
