@@ -274,7 +274,8 @@
     "tests/external-openapi-contract.test.js",
     "tests/explicit-split-and-warehouse-truck-type.test.js",
     "tests/booking-description-packed-and-draft.test.js",
-    "tests/winspeed-trigger-decouple.test.js"
+    "tests/winspeed-trigger-decouple.test.js",
+    "tests/phase2-conflict-and-smid.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -439,6 +440,7 @@
     "tests/external-openapi-contract.test.js",
     "tests/explicit-split-and-warehouse-truck-type.test.js",
     "tests/booking-description-packed-and-draft.test.js",
-    "tests/winspeed-trigger-decouple.test.js"
+    "tests/winspeed-trigger-decouple.test.js",
+    "tests/phase2-conflict-and-smid.test.js"
   ]
 }

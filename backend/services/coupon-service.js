@@ -393,15 +393,20 @@ async function getCouponsForCustomer(customerId, options = {}) {
     const allOwnerBenes = beneficiariesMap.get(String(r.ownerCustId || '')) || [];
     r.beneficiaries = allOwnerBenes.filter(b => b.Scope === 'ALL' || b.Scope === String(r.goodId));
 
-    // PB-3: Clamp availableQty >= 0 and add overcutNotice if native < reserved
+    // PB-3: Clamp availableQty >= 0 and add overcutNotice + explicit conflict/shortfall flags if native < reserved
     const rawAvail = Number(r.availableQty || 0);
+    const nativeQty = Number(r.nativeRemainingQty || 0);
+    const resQty = Number(r.reservedQty || 0);
     r.availableQty = Math.max(0, rawAvail);
     r.sourceConflict = sourceConflicts.has(Number(r.couponId));
+    r.hasShortfall = nativeQty < resQty;
+    r.shortfallQty = r.hasShortfall ? Number((resQty - nativeQty).toFixed(4)) : 0;
+    r.hasConflict = Boolean(r.sourceConflict || r.hasShortfall || nativeQty < 0);
     if (r.sourceConflict) {
       r.availableQty = 0;
       r.overcutNotice = 'รอตรวจใบขนที่เปลี่ยนหรือไม่ครบ';
     }
-    if (Number(r.nativeRemainingQty || 0) < Number(r.reservedQty || 0)) {
+    if (r.hasShortfall) {
       r.overcutNotice ||= 'รอตรวจการตัดตั๋ว';
     }
 
@@ -1006,6 +1011,96 @@ async function reconcileCoupon(couponId, options = {}) {
   const hasDoubleCount = matchResult.doubleCountedQty > 0;
   const conflict = sourceConflict || hasShortfall || hasDoubleCount || matchResult.ambiguous.length > 0;
 
+  const activeReservations = res.map(row => {
+    const visible = carrierVisible.get(String(row.Id)) === true;
+    return {
+      id: Number(row.Id),
+      couponId: Number(row.CouponId),
+      carrierSoId: visible ? row.CarrierSoId : null,
+      carrierDocuNo: visible ? row.CarrierDocuNo : null,
+      tripId: visible ? row.TripId : null,
+      reservedQty: Number(row.ReservedQty || 0),
+      consumedQty: Number(row.ConsumedQty || 0),
+      remainingReservedQty: Number(row.RemainingReservedQty != null ? row.RemainingReservedQty : (row.ReservedQty || 0)),
+      tripPlate: visible ? (row.TripPlate || null) : null,
+      beneficiaryCustId: row.BeneficiaryCustId != null ? String(row.BeneficiaryCustId) : null,
+      beneficiaryName: row.BeneficiaryName || null,
+      beneficiaryCode: row.BeneficiaryCode || null,
+      createdAt: row.CreatedAt || null,
+      carrierDocumentHidden: !visible,
+    };
+  });
+
+  const nativeMovements = cuts.map(row => {
+    const visible = cutVisible.get(String(row.RedemtionID)) === true;
+    const rawDate = row.DocuDate ? String(row.DocuDate).slice(0, 10) : null;
+    return {
+      type: 'REDEMPTION_116',
+      label: 'ตัดตั๋ว (116)',
+      docuId: visible ? Number(row.RedemtionID) : null,
+      docuNo: visible ? (row.DocuNo || row.RedemptionDocuNo || null) : null,
+      docuDate: visible ? rawDate : null,
+      qty: Number(row.GoodQty || 0),
+      documentHidden: !visible,
+    };
+  });
+
+  if (hasShortfall || nativeRema < 0) {
+    try {
+      const crRows = (await wfQuery(`
+        SELECT cr.DocuID, inv.DocuNo, CONVERT(VARCHAR(10), inv.DocuDate, 120) AS DocuDate,
+               CAST(ISNULL(cr.GoodQty, 0) AS DECIMAL(12, 4)) AS GoodQty,
+               CASE WHEN inv.DocuDate >= @globalStartDate THEN 1 ELSE 0 END AS WithinWindow
+        FROM dbo.WFCrCoupon cr WITH (NOLOCK)
+        JOIN dbo.SOInvHD inv WITH (NOLOCK) ON inv.SOInvID = cr.DocuID
+        WHERE cr.CouponID = @cid
+          AND inv.Docutype = 109
+          AND ISNULL(inv.DocuStatus, 'N') <> 'C'
+        ORDER BY inv.DocuDate DESC, cr.DocuID DESC
+      `, { cid: { type: sql.Int, value: cId }, globalStartDate: { type: sql.Date, value: dataWindow.businessDate } })).recordset || [];
+      for (const row of crRows) {
+        const visible = Number(row.WithinWindow) === 1;
+        nativeMovements.push({
+          type: 'CREDIT_NOTE_RETURN',
+          label: 'คืนตั๋ว (Credit Note 109)',
+          docuId: visible ? Number(row.DocuID) : null,
+          docuNo: visible ? (row.DocuNo || null) : null,
+          docuDate: visible ? (row.DocuDate || null) : null,
+          qty: Number(row.GoodQty || 0),
+          documentHidden: !visible,
+        });
+      }
+    } catch {
+      // Non-fatal fallback for minimal test/mock schemas
+    }
+    try {
+      const clearRows = (await wfQuery(`
+        SELECT dt.DocuID, hd.DocuNo, CONVERT(VARCHAR(10), hd.DocuDate, 120) AS DocuDate,
+               CAST(ISNULL(dt.ClearQty, 0) AS DECIMAL(12, 4)) AS ClearQty,
+               CASE WHEN hd.DocuDate >= @globalStartDate THEN 1 ELSE 0 END AS WithinWindow
+        FROM dbo.WFClearCouponDT dt WITH (NOLOCK)
+        JOIN dbo.WFClearCouponHD hd WITH (NOLOCK) ON hd.DocuID = dt.DocuID
+        WHERE dt.CouponID = @cid
+          AND ISNULL(hd.DocuStatus, 'N') <> 'C'
+        ORDER BY hd.DocuDate DESC, dt.DocuID DESC
+      `, { cid: { type: sql.Int, value: cId }, globalStartDate: { type: sql.Date, value: dataWindow.businessDate } })).recordset || [];
+      for (const row of clearRows) {
+        const visible = Number(row.WithinWindow) === 1;
+        nativeMovements.push({
+          type: 'COUPON_CLEAR',
+          label: 'ล้างตั๋ว (WinSpeed)',
+          docuId: visible ? Number(row.DocuID) : null,
+          docuNo: visible ? (row.DocuNo || null) : null,
+          docuDate: visible ? (row.DocuDate || null) : null,
+          qty: Number(row.ClearQty || 0),
+          documentHidden: !visible,
+        });
+      }
+    } catch {
+      // Non-fatal fallback for minimal test/mock schemas
+    }
+  }
+
   const rawAvailable = nativeRema - activeReserved;
   const rawAdjusted = nativeRema - (activeReserved - matchResult.doubleCountedQty);
 
@@ -1023,6 +1118,8 @@ async function reconcileCoupon(couponId, options = {}) {
     doubleCountedQty: matchResult.doubleCountedQty,
     doubleCountedReservations,
     ambiguousCuts,
+    activeReservations,
+    nativeMovements,
     adjustedAvailableQty: sourceConflict ? 0 : Math.max(0, Number(rawAdjusted.toFixed(4))),
     overcutNotice: sourceConflict ? 'รอตรวจใบขนที่เปลี่ยนหรือไม่ครบ' : conflict ? 'รอตรวจการตัดตั๋ว' : null,
   };

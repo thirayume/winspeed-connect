@@ -6,6 +6,9 @@ import {
   fetchControlTicketDraws,
   fetchControlTicketTrace,
   updateControlTicketExpiry,
+  reconcileCoupon,
+  cancelCouponReservation,
+  type CouponReconcileResult,
 } from '../../services/api';
 import type { ControlTicketDraw } from '../../types';
 import { NativeTraceFinance } from './NativeTraceFinance';
@@ -36,6 +39,10 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
   const [draws, setDraws] = useState<ControlTicketDraw[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [expiryNotice, setExpiryNotice] = useState('');
+  const [conflictCount, setConflictCount] = useState(0);
+  const [reconcile, setReconcile] = useState<CouponReconcileResult | null>(null);
+  const [cancellingResId, setCancellingResId] = useState<number | null>(null);
+  const [conflictActionError, setConflictActionError] = useState<string | null>(null);
 
   // Trace Modal state
   const [traceModal, setTraceModal] = useState<{ isOpen: boolean; loading: boolean; data: any | null }>({
@@ -73,15 +80,25 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
     setLoading(true);
     setLoadError('');
     try {
-      const ticketResp = await fetchControlTickets({
+      const [ticketResp, conflictResp] = await Promise.all([
+        fetchControlTickets({
           tab,
           expiry:tab==='ALERTS'?expiryFilter:undefined,
           q: q.trim() || undefined,
           page,
           pageSize,
           paginated: true,
-        });
+        }),
+        !warningsOnly
+          ? fetchControlTickets({ tab: 'UNKNOWN', page: 1, pageSize: 1, paginated: true }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
       if (request !== loadRequest.current) return;
+      if (conflictResp && typeof conflictResp.total === 'number') {
+        setConflictCount(conflictResp.total);
+      } else if (Array.isArray(conflictResp)) {
+        setConflictCount(conflictResp.length);
+      }
       if (ticketResp && ticketResp.data) {
         setTickets(ticketResp.data);
         setTotalCount(ticketResp.total);
@@ -113,20 +130,39 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
 
   async function open(t: any) {
     setSel(t);
+    setReconcile(null);
+    setConflictActionError(null);
     setDetailLoading(true);
     try {
       const exactId = t.exactId || t.CouponID || t.SOID;
       const entityType = t.entityType || (t.CouponID ? 'COUPON' : undefined);
-      const [ls, ds] = await Promise.all([
+      const [ls, ds, rec] = await Promise.all([
         fetchControlTicketDetails(t.CouponNo || t.DocuNo, { exactId, entityType }) as Promise<Line[]>,
         fetchControlTicketDraws(t.CouponNo || t.DocuNo, { exactId, entityType }),
+        t.CouponID != null ? reconcileCoupon(Number(t.CouponID)).catch(() => null) : Promise.resolve(null),
       ]);
       setLines(ls);
       setDraws(ds);
+      setReconcile(rec);
     } catch (e) {
       console.error(e);
     }
     setDetailLoading(false);
+  }
+
+  async function handleReleaseConflictReservation(reservationId: number) {
+    if (!sel) return;
+    if (!window.confirm(`ยืนยันปล่อยยอดจอง #${reservationId} เนื่องจากยอดตั๋วใน WinSpeed ลดลงหรือไม่?`)) return;
+    setCancellingResId(reservationId);
+    setConflictActionError(null);
+    try {
+      await cancelCouponReservation(reservationId, 'ยกเลิกยอดจองเนื่องจากยอดตั๋วใน WinSpeed ลดลง');
+      await Promise.all([open(sel), load()]);
+    } catch (err: any) {
+      setConflictActionError(err?.message || 'ไม่สามารถปล่อยยอดจองได้ กรุณาตรวจสอบสิทธิ์หรือสถานะการจอง');
+    } finally {
+      setCancellingResId(null);
+    }
   }
 
   async function handleOpenTrace(docuNo: string, e?: React.MouseEvent, exactId?: number, entityType?: string) {
@@ -191,7 +227,7 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
         <div className="flex min-w-0 items-center gap-3">
           {sel && (
             <button
-              onClick={() => setSel(null)}
+              onClick={() => { setSel(null); setReconcile(null); setConflictActionError(null); }}
               className="h-8 w-8 flex items-center justify-center rounded-lg border border-gray-200 hover:bg-gray-50"
             >
               <ChevronLeft size={16} />
@@ -278,16 +314,40 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
               </button>
               {!warningsOnly&&<button
                 onClick={() => { setTab('UNKNOWN'); setPage(1); }}
-                className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
+                className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
                   tab === 'UNKNOWN'
                     ? 'border-[#0C447C] text-[#0C447C]'
                     : 'border-transparent text-gray-500 hover:text-gray-700'
                 }`}
               >
-                รอตรวจสอบ (Review)
+                <span>รอตรวจสอบ (Review)</span>
+                {conflictCount > 0 && (
+                  <span className="px-1.5 py-0.5 text-[11px] font-bold rounded-full bg-red-600 text-white">
+                    {conflictCount}
+                  </span>
+                )}
               </button>}
               {allowHierarchy&&<button className={`px-4 py-2 text-sm whitespace-nowrap border-b-2 ${tab==='CUSTOMERS'?'border-[#0C447C] text-[#0C447C]':'border-transparent text-gray-500'}`} onClick={()=>{setTab('CUSTOMERS');setPage(1);}}>รายชื่อตามสังกัด</button>}
             </div>
+            {!warningsOnly && tab !== 'CUSTOMERS' && conflictCount > 0 && (
+              <div role="alert" className="px-5 py-3 bg-red-50 border-b border-red-200 text-red-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle size={16} className="text-red-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">พบตั๋วคุม {conflictCount} รายการที่ยอดคงเหลือใน WinSpeed น้อยกว่ายอดจองใน Sale-App</div>
+                    <div className="text-red-700">อาจเกิดจากการคืนตั๋ว (Credit Note 109), ล้างตั๋ว หรือตัดตั๋วตรงใน WinSpeed — กรุณาตรวจสอบและปรับ/ยกเลิกยอดจองค้าง</div>
+                  </div>
+                </div>
+                {tab !== 'UNKNOWN' && (
+                  <button
+                    onClick={() => { setTab('UNKNOWN'); setPage(1); }}
+                    className="px-3 py-1.5 rounded-lg bg-red-600 text-white font-bold hover:bg-red-700 whitespace-nowrap self-start sm:self-center"
+                  >
+                    ดูรายการที่ต้องตรวจสอบ ({conflictCount})
+                  </button>
+                )}
+              </div>
+            )}
             {tab==='CUSTOMERS'?<VoucherPage/>:<>
             {tab==='ALERTS'&&<div className="px-5 py-3 bg-amber-50 text-sm space-y-2">
               <p>อายุมาตรฐาน {expiryPolicy.lifeDays} วัน · เตือนล่วงหน้า {expiryPolicy.warningDays} วัน · หมดอายุแล้วยังใช้ได้ พร้อมบันทึก audit เมื่อใช้</p>
@@ -339,12 +399,13 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
                       const expStatus = t.expiryStatus || t.expiry?.status || 'UNKNOWN';
                       const unit = t.GoodUnitName || 'ไม่ระบุ';
                       const stableKey = t.entityKey || (t.CouponID ? `coupon:${t.CouponID}` : `booking:${t.SOID}:${t.ListNo || 1}`);
+                      const isConflictRow = Boolean(t.hasConflict || t.hasShortfall || available < 0 || nativeRem < 0);
 
                       return (
                         <tr
                           key={stableKey}
                           onClick={() => {if(!warningsOnly)open(t);}}
-                          className="hover:bg-blue-50/40 cursor-pointer transition-colors"
+                          className={`${isConflictRow ? 'bg-red-50/40 hover:bg-red-50/70' : 'hover:bg-blue-50/40'} cursor-pointer transition-colors`}
                         >
                           <td className="px-4 py-2.5 whitespace-nowrap">
                             <div className="font-mono font-bold text-[#0C447C] flex items-center gap-1.5">
@@ -385,9 +446,18 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
                           </td>
                           <td className="px-4 py-2.5 text-right whitespace-nowrap font-bold tabular-nums">
                             {t.AvailableQtyTon != null ? (
-                              <span className={available > 0 ? 'text-green-600' : 'text-gray-400'}>
-                                {formatQty(available, 2)} <span className="text-[10px] text-gray-400">{unit}</span>
-                              </span>
+                              isConflictRow ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-100 text-red-700 text-xs font-bold">
+                                  <AlertCircle size={12} />
+                                  {t.hasShortfall || available < 0
+                                    ? `ขาด ${formatQty(t.shortfallQty || Math.abs(available), 2)} ${unit}`
+                                    : `${formatQty(available, 2)} ${unit}`}
+                                </span>
+                              ) : (
+                                <span className={available > 0 ? 'text-green-600' : 'text-gray-400'}>
+                                  {formatQty(available, 2)} <span className="text-[10px] text-gray-400">{unit}</span>
+                                </span>
+                              )
                             ) : (
                               <span className="text-gray-400 text-xs font-normal">รอออกตั๋ว</span>
                             )}
@@ -440,8 +510,105 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
               <Stat label={`ออกตั๋วทั้งหมด (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={formatQty(Number(sel.IssuedQtyTon || sel.TotalQtyTon || 0), 2)} color="#0C447C" />
               <Stat label={`คงเหลือในคลัง (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={formatQty(Number(sel.NativeRemainingQtyTon != null ? sel.NativeRemainingQtyTon : rem(sel)), 2)} color="#3B82F6" />
               <Stat label={`จองค้าง (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={formatQty(Number(sel.ReservedQtyTon || 0), 2)} color="#D97706" />
-              <Stat label={`พร้อมใช้ (${sel.GoodUnitName || 'ไม่ระบุ'})`} value={formatQty(Number(sel.AvailableQtyTon != null ? sel.AvailableQtyTon : rem(sel)), 2)} color="#059669" />
+              <Stat
+                label={`พร้อมใช้ (${sel.GoodUnitName || 'ไม่ระบุ'})`}
+                value={formatQty(Number(sel.AvailableQtyTon != null ? sel.AvailableQtyTon : rem(sel)), 2)}
+                color={sel.hasConflict || sel.hasShortfall || Number(sel.AvailableQtyTon ?? rem(sel)) < 0 ? '#DC2626' : '#059669'}
+              />
             </div>
+            {(reconcile?.hasConflict || reconcile?.hasShortfall || sel.hasConflict || sel.hasShortfall) && (
+              <div className="bg-red-50 border border-red-200 rounded-2xl p-4 space-y-4">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle size={18} className="text-red-600 shrink-0 mt-0.5" />
+                  <div className="space-y-1 text-xs text-red-900">
+                    <div className="font-bold text-sm">ยอดตั๋ว WinSpeed ขัดแย้งกับยอดจองใน Sale-App</div>
+                    <div>
+                      WinSpeed คงเหลือจริง{' '}
+                      <strong>{formatQty(Number(reconcile?.nativeRemaQty ?? sel.NativeRemainingQtyTon ?? 0), 2)}</strong>{' '}
+                      · ยอดจองค้างใน Sale-App{' '}
+                      <strong>{formatQty(Number(reconcile?.activeReservedQty ?? sel.ReservedQtyTon ?? 0), 2)}</strong>{' '}
+                      {(reconcile?.hasShortfall || sel.hasShortfall) && (
+                        <>
+                          · <span className="font-bold text-red-700">ขาด {formatQty(Number(reconcile?.shortfallQty ?? sel.shortfallQty ?? 0), 2)} {sel.GoodUnitName || 'หน่วย'}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                {conflictActionError && (
+                  <div role="alert" className="p-2.5 rounded-xl bg-white border border-red-300 text-xs text-red-700 font-medium">
+                    {conflictActionError}
+                  </div>
+                )}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="bg-white rounded-xl border border-red-100 p-3 space-y-2">
+                    <div className="text-xs font-bold text-gray-700">ความเคลื่อนไหวฝั่ง WinSpeed</div>
+                    {reconcile?.nativeMovements && reconcile.nativeMovements.length > 0 ? (
+                      <div className="space-y-1.5 text-xs">
+                        {reconcile.nativeMovements.map((m, idx) => (
+                          <div key={`${m.type}-${m.docuId ?? idx}`} className="flex items-center justify-between py-1 border-b border-gray-50 last:border-b-0">
+                            <div>
+                              <span className="font-semibold text-gray-800">{m.label}</span>
+                              {m.docuNo && <span className="ml-2 font-mono text-[#0C447C]">{m.docuNo}</span>}
+                              {m.docuDate && <span className="ml-2 text-gray-400">{formatThaiDate(m.docuDate)}</span>}
+                              {m.documentHidden && <span className="ml-2 text-gray-400">(นอกช่วงวันที่แสดง)</span>}
+                            </div>
+                            <span className="font-mono font-bold text-red-700 tabular-nums">{formatQty(m.qty, 2)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-gray-400">ไม่พบเอกสารลดยอดเพิ่มเติมในช่วงข้อมูลที่แสดง</p>
+                    )}
+                  </div>
+                  <div className="bg-white rounded-xl border border-red-100 p-3 space-y-2">
+                    <div className="text-xs font-bold text-gray-700">รายการจองค้างใน Sale-App</div>
+                    {reconcile?.activeReservations && reconcile.activeReservations.length > 0 ? (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead className="text-gray-400 border-b border-gray-100">
+                            <tr>
+                              <th className="py-1 text-left">ID / ใบจอง</th>
+                              <th className="py-1 text-left">ทะเบียน / ผู้รับสิทธิ์</th>
+                              <th className="py-1 text-right">จองค้าง</th>
+                              <th className="py-1 text-right">จัดการ</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-50">
+                            {reconcile.activeReservations.map(r => (
+                              <tr key={r.id}>
+                                <td className="py-1.5 font-mono">
+                                  <div>#{r.id}</div>
+                                  <div className="text-[11px] text-[#0C447C]">{r.carrierDocuNo || '-'}</div>
+                                </td>
+                                <td className="py-1.5 text-gray-700">
+                                  <div>{r.tripPlate || '-'}</div>
+                                  <div className="text-[11px] text-gray-500">{r.beneficiaryName || r.beneficiaryCustId || '-'}</div>
+                                </td>
+                                <td className="py-1.5 text-right font-mono font-bold text-amber-700 tabular-nums">
+                                  {formatQty(r.remainingReservedQty, 2)}
+                                </td>
+                                <td className="py-1.5 text-right">
+                                  <button
+                                    disabled={cancellingResId === r.id}
+                                    onClick={() => handleReleaseConflictReservation(r.id)}
+                                    className="px-2 py-1 rounded-lg bg-red-600 text-white font-bold hover:bg-red-700 disabled:opacity-50"
+                                  >
+                                    {cancellingResId === r.id ? 'กำลังปล่อย...' : 'ปล่อยยอดจอง'}
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-gray-400">ไม่พบรายการจองค้างที่เปิดอยู่</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 flex flex-col justify-between">
               <div className="text-xs text-gray-400">สถานะอายุตั๋ว</div>
               <div className="mt-1 flex items-center justify-between">

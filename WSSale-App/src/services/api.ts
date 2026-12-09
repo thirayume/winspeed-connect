@@ -3693,16 +3693,54 @@ export type CouponReservationResult = {
   idempotent?: boolean;
 };
 
+export type CouponReconcileReservation = {
+  id: number;
+  couponId: number;
+  carrierSoId: string | number | null;
+  carrierDocuNo: string | null;
+  tripId: number | null;
+  reservedQty: number;
+  consumedQty: number;
+  remainingReservedQty: number;
+  tripPlate: string | null;
+  beneficiaryCustId: string | null;
+  beneficiaryName: string | null;
+  beneficiaryCode: string | null;
+  createdAt: string | null;
+  carrierDocumentHidden?: boolean;
+};
+
+export type CouponNativeMovement = {
+  type: 'CREDIT_NOTE_RETURN' | 'COUPON_CLEAR' | 'REDEMPTION_116' | string;
+  label: string;
+  docuId: number | null;
+  docuNo: string | null;
+  docuDate: string | null;
+  qty: number;
+  documentHidden?: boolean;
+};
+
 export type CouponReconcileResult = {
   couponId: number;
-  sourceDocuNo: string;
-  nativeRemainingQty: number;
+  couponNo?: string;
+  sourceDocuNo?: string;
+  nativeRemaQty?: number;
+  nativeRemainingQty?: number;
   activeReservedQty: number;
-  nativeRedeemedQty: number;
+  nativeRedeemedQty?: number;
   availableQty: number;
+  adjustedAvailableQty?: number;
+  sourceConflict?: boolean;
   hasConflict: boolean;
-  conflictDetails: string | null;
-  reservations: any[];
+  hasShortfall?: boolean;
+  shortfallQty?: number;
+  hasDoubleCount?: boolean;
+  doubleCountedQty?: number;
+  overcutNotice?: string | null;
+  conflictDetails?: string | null;
+  reservations?: any[];
+  activeReservations?: CouponReconcileReservation[];
+  nativeMovements?: CouponNativeMovement[];
 };
 
 export const fetchAvailableCoupons = (custId: string, goodId?: number) => {

@@ -384,12 +384,19 @@ async function readControlTickets(user,params={}) {
             ? `booking:${r.SOID}:${r.ListNo || 1}`
             : `draft:${r.SOID}:${r.ListNo || 1}`);
 
+      const hasShortfall = isCoupon && r.NativeRemainingQtyTon != null && Number(r.NativeRemainingQtyTon) < Number(r.ReservedQtyTon || 0);
+      const shortfallQty = hasShortfall ? Number((Number(r.ReservedQtyTon || 0) - Number(r.NativeRemainingQtyTon || 0)).toFixed(3)) : 0;
+      const hasConflict = Boolean(hasShortfall || (isCoupon && r.NativeRemainingQtyTon != null && Number(r.NativeRemainingQtyTon) < 0));
+
       const {ControlExpiryDate,TicketExpiryDate,ExpiryIssueDate,ControlExpiryRows,...visibleRow}=r;
       return {
         ...visibleRow,
         entityType,
         exactId,
         entityKey,
+        hasShortfall,
+        shortfallQty,
+        hasConflict,
         BalanceState: balanceState,
         Lifecycle: lifecycle,
         ExpiryState: expiryState,
