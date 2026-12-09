@@ -205,7 +205,7 @@ test('the trip confirm keeps FR-022 fallback for non-exempt roles and locks IsUn
 
 test('a new trip limits WinSpeed members to unlinked bookings within the data window', () => {
   const src = require('fs').readFileSync(require.resolve('../routes/trips'), 'utf8');
-  assert.match(src, /UPDATE e SET TripId=@tripId, UpdatedAt=SYSUTCDATETIME\(\)/);
+  assert.match(src, /UPDATE e SET TripId=@tripId, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE\(\)/);
   assert.match(src, /e\.SOID=@soid AND e\.TripId IS NULL AND h\.DocuDate>=@startDate/);
   assert.match(src, /\$\{nativeEffective\.sql\} AND \$\{nativeActor\.sql\}/);
 });

@@ -1,8 +1,10 @@
 import { useCan } from '../../utils/capabilities';
 import { DocumentDate } from '../common/DocumentDate';
+import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
+import { deriveSaleOwners, isCreatedOnBehalf } from '../../utils/recordTrace';
 import { useState, useEffect, useRef } from 'react';
 import { X, Truck, Package, Clock, FileText, CheckCircle2, ShieldAlert, Printer, Edit, AlertTriangle, Plus, Send, Users, Check, Undo2, ArrowUp, ArrowDown, GripVertical } from 'lucide-react';
-import type { SalesOrder, EMGood, TruckType } from '../../types';
+import type { SaleOwnerSummary, SalesOrder, EMGood, TruckType } from '../../types';
 import { useErpStore } from '../../store/erp-store';
 import { useTripStore } from '../../store/trip-store';
 import { useAppStore } from '../../store/app-store';
@@ -46,7 +48,26 @@ export function TripSummaryModal({
 }: {
   isOpen: boolean;
   onClose: () => void;
-  trip: { tripId?: number; tripCode?: string; dateDisplay: string; cust: string; custCount?: number; truck: string; orders: SalesOrder[]; totalAmt: number; totalTon: number } | null;
+  trip: {
+    tripId?: number;
+    tripCode?: string;
+    dateDisplay: string;
+    cust: string;
+    custCount?: number;
+    truck: string;
+    orders: SalesOrder[];
+    totalAmt: number;
+    totalTon: number;
+    saleOwners?: SaleOwnerSummary[];
+    createdBy?: number | null;
+    createdByName?: string | null;
+    createdByActorName?: string | null;
+    createdAt?: string | null;
+    updatedBy?: number | null;
+    updatedByName?: string | null;
+    updatedByActorName?: string | null;
+    updatedAt?: string | null;
+  } | null;
   onUpdate?: () => void;
   onEditBill?: (soId: string | number) => void;
   onAddBill?: () => void;
@@ -83,6 +104,18 @@ export function TripSummaryModal({
   const [truckTypesList, setTruckTypesList] = useState<TruckType[]>([]);
   const [warehouseTruckTypeId, setWarehouseTruckTypeId] = useState<string>('');
   const [serverCustCodeByOrderId, setServerCustCodeByOrderId] = useState<Record<string, string>>({});
+  const [serverTripTrace, setServerTripTrace] = useState<{
+    saleOwners?: SaleOwnerSummary[];
+    createdBy?: number | null;
+    createdByName?: string | null;
+    createdByActorName?: string | null;
+    createdAt?: string | null;
+    updatedBy?: number | null;
+    updatedByName?: string | null;
+    updatedByActorName?: string | null;
+    updatedAt?: string | null;
+  } | null>(null);
+  const [serverOrderTraceById, setServerOrderTraceById] = useState<Record<string, Partial<SalesOrder>>>({});
   const [isLoadInOrderMode, setIsLoadInOrderMode] = useState<boolean>(false);
   const [loadSequenceDirty, setLoadSequenceDirty] = useState<boolean>(false);
   const [draggedPlanIdx, setDraggedPlanIdx] = useState<number | null>(null);
@@ -119,6 +152,8 @@ export function TripSummaryModal({
     setTripLoaded(false);
     setMultiCustApproval(null);
     setServerCustCodeByOrderId({});
+    setServerTripTrace(null);
+    setServerOrderTraceById({});
     setShowMultiCustForm(false);
     setMultiCustApproveMode(null);
     setLoadSequenceDirty(false);
@@ -163,12 +198,41 @@ export function TripSummaryModal({
           setTripPickupDueDate(res.pickupDueDate ? res.pickupDueDate.split('T')[0] : '');
           setMultiCustApproval(res.multiCustApproval || null);
           const nextCodeMap: Record<string, string> = {};
+          const nextOrderTraceMap: Record<string, Partial<SalesOrder>> = {};
           for (const ord of (res.orders || [])) {
-            if (ord?.id != null && ord?.custCode) {
-              nextCodeMap[String(ord.id)] = String(ord.custCode);
+            if (ord?.id != null) {
+              if (ord.custCode) nextCodeMap[String(ord.id)] = String(ord.custCode);
+              nextOrderTraceMap[String(ord.id)] = {
+                salesUserId: ord.salesUserId ?? null,
+                salesName: ord.salesName ?? null,
+                salesEmpCode: ord.salesEmpCode ?? null,
+                enteredByUserId: ord.enteredByUserId ?? null,
+                createdByUserId: ord.createdByUserId ?? ord.enteredByUserId ?? null,
+                createdByName: ord.createdByName ?? null,
+                createdByActorUserId: ord.createdByActorUserId ?? null,
+                createdByActorName: ord.createdByActorName ?? null,
+                createdAt: ord.createdAt ?? undefined,
+                updatedByUserId: ord.updatedByUserId ?? null,
+                updatedByName: ord.updatedByName ?? null,
+                updatedByActorUserId: ord.updatedByActorUserId ?? null,
+                updatedByActorName: ord.updatedByActorName ?? null,
+                updatedAt: ord.updatedAt ?? null,
+              };
             }
           }
           setServerCustCodeByOrderId(nextCodeMap);
+          setServerOrderTraceById(nextOrderTraceMap);
+          setServerTripTrace({
+            saleOwners: res.saleOwners,
+            createdBy: res.createdBy ?? res.createdByUserId ?? null,
+            createdByName: res.createdByName ?? null,
+            createdByActorName: res.createdByActorName ?? null,
+            createdAt: res.createdAt ?? null,
+            updatedBy: res.updatedBy ?? res.updatedByUserId ?? null,
+            updatedByName: res.updatedByName ?? null,
+            updatedByActorName: res.updatedByActorName ?? null,
+            updatedAt: res.updatedAt ?? null,
+          });
           if (res.multiCustApproval?.minCustomers) {
             setMinCustThreshold(res.multiCustApproval.minCustomers);
           }
@@ -915,22 +979,64 @@ export function TripSummaryModal({
   // Unlock requests are only needed after leaving 103 (picking / 104+)
   const hasActionableBills = trip.orders.some(o => !isDirectEditable103(o) && ['CONFIRMED', 'PICKING'].includes(o.status));
 
+  const resolvedTripCreatedBy = serverTripTrace?.createdBy ?? trip.createdBy ?? null;
+  const resolvedTripCreatedByName = serverTripTrace?.createdByName ?? trip.createdByName ?? null;
+  const resolvedTripCreatedByActorName = serverTripTrace?.createdByActorName ?? trip.createdByActorName ?? null;
+  const resolvedTripCreatedAt = serverTripTrace?.createdAt ?? trip.createdAt ?? null;
+  const resolvedTripUpdatedBy = serverTripTrace?.updatedBy ?? trip.updatedBy ?? null;
+  const resolvedTripUpdatedByName = serverTripTrace?.updatedByName ?? trip.updatedByName ?? null;
+  const resolvedTripUpdatedByActorName = serverTripTrace?.updatedByActorName ?? trip.updatedByActorName ?? null;
+  const resolvedTripUpdatedAt = serverTripTrace?.updatedAt ?? trip.updatedAt ?? null;
+  const resolvedTripOwners = deriveSaleOwners(
+    serverTripTrace?.saleOwners?.length
+      ? serverTripTrace.saleOwners
+      : trip.saleOwners?.length
+        ? trip.saleOwners
+        : trip.orders.map(o => ({ ...o, ...(serverOrderTraceById[String(o.id ?? '')] || {}) })),
+    resolvedTripCreatedByName ? { userId: resolvedTripCreatedBy, displayName: resolvedTripCreatedByName } : null,
+  );
+  const resolvedTripOnBehalf =
+    resolvedTripOwners.length === 1 &&
+    isCreatedOnBehalf(
+      resolvedTripOwners[0].userId,
+      resolvedTripCreatedBy,
+      resolvedTripOwners[0].displayName,
+      resolvedTripCreatedByName,
+    );
+
   return (
     <>
       <div className="fixed inset-0 bg-black/50 z-50 flex items-end sm:items-center justify-center sm:p-4 animate-in fade-in duration-200" onClick={handleRequestClose} data-testid="trip-summary-modal">
         <div className="bg-[#F1EFE8] w-full h-[90vh] sm:w-[96vw] sm:h-[96vh] sm:rounded-2xl flex flex-col overflow-hidden shadow-2xl animate-in slide-in-from-bottom-4 sm:slide-in-from-bottom-0 sm:zoom-in-95" onClick={e => e.stopPropagation()}>
           
-          <div className="flex items-center justify-between px-4 py-3 sm:px-6 sm:py-4 border-b border-blue-800 bg-[#0C447C] text-white shrink-0">
-            <div>
-              <h2 className="text-base sm:text-xl font-bold flex items-center gap-2">
-                <Truck size={20} className="sm:w-6 sm:h-6" />
-                เที่ยวรถ {trip.tripCode ? `[${trip.tripCode}]` : ''} · {serverPlate || 'ยังไม่ระบุรถ'}
-              </h2>
+          <div className="flex items-center justify-between gap-2 px-4 py-3 sm:px-6 sm:py-4 border-b border-blue-800 bg-[#0C447C] text-white shrink-0">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base sm:text-xl font-bold flex items-center gap-2">
+                  <Truck size={20} className="sm:w-6 sm:h-6 shrink-0" />
+                  <span>เที่ยวรถ {trip.tripCode ? `[${trip.tripCode}]` : ''} · {serverPlate || 'ยังไม่ระบุรถ'}</span>
+                </h2>
+                <SaleOwnerBadge owners={resolvedTripOwners} variant="dark" createdOnBehalf={resolvedTripOnBehalf} />
+                <RecordTracePopover
+                  mode="trip"
+                  variant="dark"
+                  align="left"
+                  saleOwners={resolvedTripOwners}
+                  createdByUserId={resolvedTripCreatedBy}
+                  createdByName={resolvedTripCreatedByName}
+                  createdByActorName={resolvedTripCreatedByActorName}
+                  createdAt={resolvedTripCreatedAt}
+                  updatedByUserId={resolvedTripUpdatedBy}
+                  updatedByName={resolvedTripUpdatedByName}
+                  updatedByActorName={resolvedTripUpdatedByActorName}
+                  updatedAt={resolvedTripUpdatedAt}
+                />
+              </div>
               <p className="text-xs sm:text-sm text-blue-200 mt-0.5 sm:mt-1">
                 ลูกค้า {distinctTripCustCount} ราย · รวมบิล {trip.orders.length} ใบ (น้ำหนักบรรทุกจริง {physicalCargoTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน{controlTicketTon > 0 ? ` · ซื้อตั๋วคุมล่วงหน้า ${controlTicketTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน (ไม่นับน้ำหนักรถ)` : ''})
               </p>
             </div>
-            <button onClick={handleRequestClose} disabled={busy || savingTruckType} data-testid="btn-close-trip-summary" className="text-white/80 hover:text-white rounded-full p-2 hover:bg-white/10 transition-colors disabled:opacity-50">
+            <button onClick={handleRequestClose} disabled={busy || savingTruckType} data-testid="btn-close-trip-summary" className="text-white/80 hover:text-white rounded-full p-2 hover:bg-white/10 transition-colors disabled:opacity-50 shrink-0">
               <X size={20} className="sm:w-6 sm:h-6" />
             </button>
           </div>
@@ -1871,6 +1977,35 @@ export function TripSummaryModal({
                               <div className={`text-[9px] font-bold px-2 py-0.5 rounded-full border ${SO_STATUS_META[order.status]?.badgeClass || 'bg-gray-100 text-gray-600 border-gray-200'}`}>
                                 {soStatusLabel(displayStatus(order))}
                               </div>
+                              {(() => {
+                                const trace = serverOrderTraceById[String(order.id ?? '')];
+                                const salesUserId = trace?.salesUserId ?? order.salesUserId ?? null;
+                                const salesName = trace?.salesName ?? order.salesName ?? null;
+                                const createdByUserId = trace?.createdByUserId ?? order.createdByUserId ?? order.enteredByUserId ?? order.createdBy ?? null;
+                                const createdByName = trace?.createdByName ?? order.createdByName ?? null;
+                                const createdByActorName = trace?.createdByActorName ?? order.createdByActorName ?? null;
+                                const createdAt = trace?.createdAt ?? order.createdAt ?? null;
+                                const updatedByUserId = trace?.updatedByUserId ?? order.updatedByUserId ?? order.updatedBy ?? null;
+                                const updatedByName = trace?.updatedByName ?? order.updatedByName ?? null;
+                                const updatedByActorName = trace?.updatedByActorName ?? order.updatedByActorName ?? null;
+                                const updatedAt = trace?.updatedAt ?? order.updatedAt ?? null;
+                                return (
+                                  <RecordTracePopover
+                                    mode="bill"
+                                    align="right"
+                                    salesUserId={salesUserId}
+                                    salesName={salesName}
+                                    createdByUserId={createdByUserId}
+                                    createdByName={createdByName}
+                                    createdByActorName={createdByActorName}
+                                    createdAt={createdAt}
+                                    updatedByUserId={updatedByUserId}
+                                    updatedByName={updatedByName}
+                                    updatedByActorName={updatedByActorName}
+                                    updatedAt={updatedAt}
+                                  />
+                                );
+                              })()}
                             </div>
                             {/* which WinSpeed document this bill has reached: 103, 104 and tickets, 116, 107 */}
                             <DocStageChip stage={order.docStage} className="items-end" />
@@ -1906,10 +2041,24 @@ export function TripSummaryModal({
                           <div className="text-gray-600 font-medium truncate" title={order.custName}>
                             ลูกค้า: <span className="font-semibold text-gray-800">{(order.custCode || serverCustCodeByOrderId[String(order.id ?? '')] || order.custId) ? `[${order.custCode || serverCustCodeByOrderId[String(order.id ?? '')] || order.custId}] ` : ''}{order.custName || '-'}</span>
                           </div>
-                          <div className="flex flex-wrap items-center gap-x-4 text-[11px] text-gray-500">
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-gray-500">
                             <div>
                               เครดิต: <span className="font-semibold text-gray-700">{(order as any).creditDays != null ? `${(order as any).creditDays} วัน` : '-'}</span>
                             </div>
+                            {(() => {
+                              const trace = serverOrderTraceById[String(order.id ?? '')];
+                              const salesName = trace?.salesName ?? order.salesName ?? null;
+                              const salesUserId = trace?.salesUserId ?? order.salesUserId ?? null;
+                              const createdByUserId = trace?.createdByUserId ?? order.createdByUserId ?? order.enteredByUserId ?? order.createdBy ?? null;
+                              const createdByName = trace?.createdByName ?? order.createdByName ?? null;
+                              return (
+                                <SaleOwnerBadge
+                                  salesName={salesName}
+                                  variant="inline"
+                                  createdOnBehalf={isCreatedOnBehalf(salesUserId, createdByUserId, salesName, createdByName)}
+                                />
+                              );
+                            })()}
                           </div>
                         </div>
                         

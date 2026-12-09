@@ -59,7 +59,9 @@ const SCHEMA_FIXTURE = {
     'EnteredByUserId', 'TripId', 'PickupDueDays', 'PickupDueDate', 'PickupDueType',
     'ConfirmedAt', 'PickupPolicySnapshotId', 'RequiresPriceApproval',
     'PriceApprovalStatus', 'DocumentRevision', 'PricingFingerprint',
-    'AppliedRebateClaimId', 'ClaimDiscountAmt', 'SplitSpecified'
+    'AppliedRebateClaimId', 'ClaimDiscountAmt', 'SplitSpecified',
+    // Added by migration 314 (record owner and audit trace)
+    'EnteredActorUserId', 'UpdatedBy', 'UpdatedActorUserId'
   ],
   SalesOrderExt: [
     'SOID', 'WfRef', 'SoPrefix', 'SalesUserId', 'ControlTicketNo', 'DeliveryDate',
@@ -69,7 +71,9 @@ const SCHEMA_FIXTURE = {
     'TranspId', 'IsUnlocked', 'NotifiedAt', 'EnteredByUserId', 'TripId',
     'PickupDueDate', 'PickupDueType', 'ConfirmedAt', 'PickupPolicySnapshotId',
     'SourceDraftId', 'AppliedRebateClaimId', 'ClaimDiscountAmt',
-    'VerifiedBy', 'VerifiedAt', 'SplitSpecified'
+    'VerifiedBy', 'VerifiedAt', 'SplitSpecified',
+    // Added by migration 314 (record owner and audit trace)
+    'EnteredActorUserId', 'UpdatedBy', 'UpdatedActorUserId'
   ],
   SalesOrderLine: [
     'Id', 'SoId', 'LineNum', 'GoodId', 'GoodCode', 'GoodName', 'QtyTon', 'QtyBag',

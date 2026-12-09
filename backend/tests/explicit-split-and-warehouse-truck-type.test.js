@@ -143,7 +143,7 @@ const db = h.installDbStub(({ text, inputs }) => {
   if (/SELECT TOP 1 TripId, TruckTypeId, LoadPlanStatus, WarehouseAckAt FROM wf\.SalesTrip/i.test(q)) return [{ ...state.trip }];
   if (/SELECT TOP 1 TripId, TruckTypeId, WarehouseAckAt FROM wf\.SalesTrip/i.test(q)) return [{ ...state.trip }];
   if (/FROM wf\.SalesTrip t/i.test(q)) return [{ ...state.trip }];
-  if (/SELECT \* FROM wf\.SalesTrip st/i.test(q)) return [{ ...state.trip }];
+  if (/FROM wf\.SalesTrip st\b/i.test(q)) return [{ ...state.trip }];
   if (/FROM wf\.v_TripMember/i.test(q)) {
     return [
       { TripId: 88, MemberKind: 'CONFIRMED', MemberId: '97002', SOID: 97002, DocuNo: 'I69-07002', SoPrefix: 'I', CustId: '1141', CustName: 'ร้านทดสอบ', Status: 'CONFIRMED', ExtSplitSpecified: state.soConfirmed.SplitSpecified },

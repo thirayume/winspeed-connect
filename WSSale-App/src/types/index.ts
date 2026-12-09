@@ -390,6 +390,13 @@ export type SalesOrderLine = {
   salesChildQty?: number | null;
 };
 
+export type SaleOwnerSummary = {
+  userId?: number | null;
+  empId?: number | null;
+  empCode?: string | null;
+  displayName: string;
+};
+
 export type SalesOrder = {
   docuDate?:string|null;
   docuType?:number;
@@ -429,8 +436,21 @@ export type SalesOrder = {
   warehouseAckAt?: string | null;
   remark?: string;
   status: SOStatus;
-  salesUserId?: number;
-  salesName?: string;
+  salesUserId?: number | null;
+  salesName?: string | null;
+  salesEmpCode?: string | null;
+  enteredByUserId?: number | null;
+  createdByUserId?: number | null;
+  createdBy?: number | null;
+  createdByName?: string | null;
+  createdByActorUserId?: number | null;
+  createdByActorName?: string | null;
+  updatedByUserId?: number | null;
+  updatedBy?: number | null;
+  updatedByName?: string | null;
+  updatedByActorUserId?: number | null;
+  updatedByActorName?: string | null;
+  updatedAt?: string | null;
   rebateDiscountAmt?: number;
   importFilePath?: string;
   importedDocuNo?: string;
@@ -1087,7 +1107,16 @@ export type Quotation = {
   ValidUntil?: string;
   Status: QuoteStatus;
   SalesUserId?: number | null;
-  SalesName?: string;
+  SalesName?: string | null;
+  EnteredByUserId?: number | null;
+  EnteredActorUserId?: number | null;
+  CreatedByName?: string | null;
+  CreatedByActorName?: string | null;
+  UpdatedBy?: number | null;
+  UpdatedActorUserId?: number | null;
+  UpdatedByName?: string | null;
+  UpdatedByActorName?: string | null;
+  UpdatedAt?: string | null;
   ConvertedSoId?: number;
   ConvertedWfRef?: string | null;
   WinspeedQuoteSOID?: number | null;

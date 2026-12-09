@@ -51,7 +51,7 @@ test('a WinSpeed quotation needs its QC and a single conversion', async () => {
 test('the bill route runs the check and converts only an accepted quotation', () => {
   const src = require('fs').readFileSync(require.resolve('../routes/so'), 'utf8');
   assert.match(src, /if \(convertFromQuoteId\) await assertQuoteConvertible\(tx, req, convertFromQuoteId, custId\);/);
-  assert.match(src, /UPDATE wf\.Quotation SET Status='CONVERTED', ConvertedSoId=@soId, UpdatedAt=GETUTCDATE\(\) WHERE Id=@quoteId AND Status='ACCEPTED'/);
+  assert.match(src, /UPDATE wf\.Quotation SET Status='CONVERTED', ConvertedSoId=@soId, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE\(\) WHERE Id=@quoteId AND Status='ACCEPTED'/);
 });
 
 test('the raw convert route is retired', async () => {

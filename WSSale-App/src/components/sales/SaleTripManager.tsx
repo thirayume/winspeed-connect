@@ -6,7 +6,9 @@ import { bulkCancelDeleteSO, deleteTrip, fetchTrip, fetchTruckPlateProfiles, fet
 import { appAlert } from '../ui/AppAlert';
 import { useExport } from '../../hooks/useExport';
 import { SOCancelDeleteModal } from '../common/SOCancelDeleteModal';
-import type { SalesOrder, TruckType } from '../../types';
+import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
+import type { SaleOwnerSummary, SalesOrder, TruckType } from '../../types';
+import { deriveSaleOwners, isCreatedOnBehalf } from '../../utils/recordTrace';
 import { displayStatus, soStatusLabel } from '../../constants/soStatus';
 import { formatMoney } from '../../utils/number';
 import { isControlTicketPlate, isRealTruckPlate, stripCutTicketSuffix } from '../../utils/plate';
@@ -47,6 +49,15 @@ interface GroupedTrip {
   totalAmt: number;
   totalTon: number;
   ticketTon?: number;
+  saleOwners?: SaleOwnerSummary[];
+  createdBy?: number | null;
+  createdByName?: string | null;
+  createdByActorName?: string | null;
+  createdAt?: string | null;
+  updatedBy?: number | null;
+  updatedByName?: string | null;
+  updatedByActorName?: string | null;
+  updatedAt?: string | null;
 }
 
 export function SaleTripManager({
@@ -260,21 +271,42 @@ export function SaleTripManager({
         else if (rawPct > 90) progressColor = 'bg-amber-500';
         else if (rawPct < 50) progressColor = 'bg-blue-400';
 
+        const tripOwners = deriveSaleOwners(
+          g.saleOwners && g.saleOwners.length > 0 ? g.saleOwners : g.orders,
+          g.createdByName ? { userId: g.createdBy ?? null, displayName: g.createdByName } : null,
+        );
+        const tripOnBehalf =
+          tripOwners.length === 1 &&
+          isCreatedOnBehalf(tripOwners[0].userId, g.createdBy, tripOwners[0].displayName, g.createdByName);
+
         return (
           <div key={idx} className="rounded-2xl border border-gray-200/80 shadow-sm bg-white flex flex-col overflow-hidden hover:shadow-md transition-shadow">
             {/* Header */}
             <div className="px-4 py-3 border-b border-gray-100 bg-gradient-to-r from-gray-50 to-white flex flex-col gap-2 shrink-0">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 flex-wrap">
                   <SOStatusBadge status={displayStatus(g.orders[0])} isUnlockRequested={unlockRequests.some(r => g.orders.some(o => r.SoId === o.id))} />
                   <div className="text-[11px] font-bold text-[#0C447C] flex items-center gap-1 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-100/50">
                     <Clock size={10} /> {g.dateDisplay}
                   </div>
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                   <div className="text-sm font-black text-[#0C447C] tabular-nums">
                     ฿{formatMoney(g.totalAmt)}
                   </div>
+                  <RecordTracePopover
+                    mode="trip"
+                    align="right"
+                    saleOwners={tripOwners}
+                    createdByUserId={g.createdBy ?? null}
+                    createdByName={g.createdByName ?? null}
+                    createdByActorName={g.createdByActorName ?? null}
+                    createdAt={g.createdAt ?? null}
+                    updatedByUserId={g.updatedBy ?? null}
+                    updatedByName={g.updatedByName ?? null}
+                    updatedByActorName={g.updatedByActorName ?? null}
+                    updatedAt={g.updatedAt ?? null}
+                  />
                   <button
                     disabled={isQuoteLocked}
                     onClick={() => {
@@ -318,8 +350,11 @@ export function SaleTripManager({
                       </button>
                     )}
                   </div>
-                  <div className="text-xs text-gray-500 mt-0.5">
-                    {g.orders.length.toLocaleString('th-TH')} บิล{g.custCount > 1 ? <span className="ml-1 font-semibold text-blue-700">· {g.custCount} ลูกค้า</span> : ''}
+                  <div className="text-xs text-gray-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>
+                      {g.orders.length.toLocaleString('th-TH')} บิล{g.custCount > 1 ? <span className="ml-1 font-semibold text-blue-700">· {g.custCount} ลูกค้า</span> : ''}
+                    </span>
+                    <SaleOwnerBadge owners={tripOwners} variant="pill" createdOnBehalf={tripOnBehalf} />
                   </div>
                 </div>
                 <button 
@@ -415,8 +450,8 @@ export function SaleTripManager({
                     >
                       {order.custCode ? `[${order.custCode}] ` : ''}{customersMap[order.custId] || order.custName || order.custId || 'ไม่ระบุลูกค้า'}
                     </div>
-                    <div className="flex items-center justify-between text-xs text-gray-500">
-                      <div className="flex items-center gap-2">
+                    <div className="flex items-center justify-between gap-2 text-xs text-gray-500">
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
                         <span className="font-semibold text-gray-700 tabular-nums">
                           {orderTon.toLocaleString('th-TH', { minimumFractionDigits: 0, maximumFractionDigits: 3 })} ตัน
                         </span>
@@ -428,7 +463,31 @@ export function SaleTripManager({
                             <Gift size={10} /> ของแถม
                           </span>
                         )}
+                        <SaleOwnerBadge
+                          salesName={order.salesName}
+                          variant="inline"
+                          createdOnBehalf={isCreatedOnBehalf(
+                            order.salesUserId,
+                            order.createdByUserId ?? order.enteredByUserId ?? order.createdBy,
+                            order.salesName,
+                            order.createdByName,
+                          )}
+                        />
                       </div>
+                      <RecordTracePopover
+                        mode="bill"
+                        align="right"
+                        salesUserId={order.salesUserId ?? null}
+                        salesName={order.salesName ?? null}
+                        createdByUserId={order.createdByUserId ?? order.enteredByUserId ?? order.createdBy ?? null}
+                        createdByName={order.createdByName ?? null}
+                        createdByActorName={order.createdByActorName ?? null}
+                        createdAt={order.createdAt ?? null}
+                        updatedByUserId={order.updatedByUserId ?? order.updatedBy ?? null}
+                        updatedByName={order.updatedByName ?? null}
+                        updatedByActorName={order.updatedByActorName ?? null}
+                        updatedAt={order.updatedAt ?? null}
+                      />
                     </div>
                     {isControlTicket ? (
                       (order.status === 'PICKING' ||

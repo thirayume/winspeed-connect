@@ -16,9 +16,23 @@ function runWithUser(user, fn) {
 }
 function currentOrgBranch(){return als.getStore()?.orgBranch||null;}
 
+/** Effective user id of the current request (the impersonated user under Access As, or the user themself). */
+function currentEffectiveId() {
+  return als.getStore()?.effectiveId ?? null;
+}
+
 /** Actor user id of the current request (the admin behind Access As, or the user themself). */
 function currentActorId() {
   return als.getStore()?.actorId ?? null;
+}
+
+/** Both effective and actor user ids for the current request context. */
+function currentIdentity() {
+  const store = als.getStore();
+  return {
+    effectiveId: store?.effectiveId ?? null,
+    actorId: store?.actorId ?? null,
+  };
 }
 
 // Column checks are cached per process: the audit columns only appear after migration 144.
@@ -37,4 +51,4 @@ async function hasColumn(queryFn, table, column) {
   return present;
 }
 
-module.exports = { runWithUser, currentActorId, currentOrgBranch, hasColumn };
+module.exports = { runWithUser, currentEffectiveId, currentActorId, currentIdentity, currentOrgBranch, hasColumn };

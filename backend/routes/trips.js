@@ -31,6 +31,12 @@ const { actorPerspective, businessIds } = require('../services/business-identity
 const { readGlobalDataWindow } = require('../services/global-data-window-store');
 const {tripScopeSql,assertTripScopeInTransaction}=require('../services/trip-record-scope');
 const { hasColumn } = require('../services/request-context');
+const {
+  resolveActorIfDifferent,
+  resolveTraceStamp,
+  dedupeSaleOwners,
+  extractTraceFields,
+} = require('../services/record-trace');
 const { isControlTicketPlate, isPlaceholderPlate, stripCutTicketSuffix, formatCutTicketPlate, notControlTicketPlateSql } = require('../services/plate-utils');
 
 const excludedCutTicketColumnsCache = new Map();
@@ -191,6 +197,10 @@ router.get('/', requireCapability('trip.view'), async (req, res) => {
     Object.assign(inputs, ts.inputs);
     const result = await wfQuery(`
       SELECT t.*, u.DisplayName AS CreatedByName,
+             DATEADD(hour, -7, t.CreatedAt) AS CreatedAtUtc,
+             uCreAct.DisplayName AS CreatedByActorName,
+             uUpd.DisplayName AS UpdatedByName,
+             uUpdAct.DisplayName AS UpdatedByActorName,
              (
                (SELECT COUNT(*) FROM wf.SalesOrder so_cnt WITH (NOLOCK) WHERE so_cnt.TripId = t.TripId AND so_cnt.Status NOT IN ('CANCELLED', 'DELETED'))
                + (SELECT COUNT(*) FROM wf.SalesOrderExt ext_cnt WITH (NOLOCK)
@@ -199,11 +209,65 @@ router.get('/', requireCapability('trip.view'), async (req, res) => {
              ) AS OrderCount
       FROM wf.SalesTrip t
       LEFT JOIN wf.AppUser u ON u.Id = t.CreatedBy
+      LEFT JOIN wf.AppUser uCreAct ON uCreAct.Id = t.CreatedActorUserId
+      LEFT JOIN wf.AppUser uUpd ON uUpd.Id = t.UpdatedBy
+      LEFT JOIN wf.AppUser uUpdAct ON uUpdAct.Id = t.UpdatedActorUserId
       ${where}
       ORDER BY t.CreatedAt DESC
     `, inputs);
 
-    res.json({ data: camelizeRows(result.recordset || []) });
+    const rows = camelizeRows(result.recordset || []);
+    const tripIdList = rows.map(r => Number(r.tripId)).filter(Number.isInteger).join(',');
+    const ownersByTrip = new Map();
+    if (tripIdList) {
+      const ownerRes = await wfQuery(`
+        SELECT m.TripId, m.SalesUserId,
+               COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
+               RTRIM(eSale.EmpCode) AS SalesEmpCode,
+               COALESCE(eSale.EmpID, hd.EmpID) AS SalesEmpId
+        FROM wf.v_TripMember m
+        LEFT JOIN dbo.SOHD hd WITH (NOLOCK) ON hd.SOID = m.SOID AND m.MemberKind = 'CONFIRMED' AND hd.DocuType = 103
+        LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = m.MemberId AND m.MemberKind = 'CONFIRMED'
+        LEFT JOIN wf.SalesOrder draft WITH (NOLOCK) ON CONVERT(VARCHAR(50), draft.Id) = m.MemberId AND m.MemberKind = 'DRAFT'
+        LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = m.SalesUserId
+        LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = COALESCE(
+          CASE WHEN uSale.EmpId IS NOT NULL AND LTRIM(RTRIM(uSale.EmpId)) <> '' AND LTRIM(RTRIM(uSale.EmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(uSale.EmpId))) <= 9
+               THEN CAST(LTRIM(RTRIM(uSale.EmpId)) AS INT) ELSE NULL END,
+          hd.EmpID
+        )
+        WHERE m.TripId IN (${tripIdList})
+          AND ISNULL(m.Status, '') NOT IN ('CANCELLED', 'DELETED')
+          AND NOT (m.MemberKind = 'DRAFT' AND ISNULL(draft.Status, '') IN ('CANCELLED', 'DELETED'))
+          AND NOT (m.MemberKind = 'CONFIRMED' AND (ISNULL(ext.IsDeleted, 0) = 1 OR ISNULL(hd.DocuStatus, '') = 'C'))
+      `).catch(() => ({ recordset: [] }));
+      for (const o of ownerRes.recordset || []) {
+        const k = String(o.TripId);
+        if (!ownersByTrip.has(k)) ownersByTrip.set(k, []);
+        ownersByTrip.get(k).push({
+          userId: o.SalesUserId,
+          empId: o.SalesEmpId,
+          empCode: o.SalesEmpCode,
+          displayName: o.SalesName,
+        });
+      }
+    }
+
+    const data = rows.map(r => {
+      const trace = extractTraceFields(r, { isTrip: true });
+      const { createdAtUtc, ...rest } = r;
+      return {
+        ...rest,
+        ...trace,
+        createdBy: trace.createdByUserId,
+        updatedBy: trace.updatedByUserId,
+        saleOwners: dedupeSaleOwners(
+          ownersByTrip.get(String(r.tripId)) || [],
+          trace.createdByName ? { userId: trace.createdByUserId, displayName: trace.createdByName } : null
+        ),
+      };
+    });
+
+    res.json({ data });
   } catch (error) {
     console.error('[trips]', error);
     res.status(error.status || 500).json({ message: error.message });
@@ -286,9 +350,16 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
     where += ` AND ${bs.sql}`;
     Object.assign(inputs, bs.inputs);
     const tripsRes = await readQuery(`
-      SELECT t.*, u.DisplayName AS CreatedByName
+      SELECT t.*, u.DisplayName AS CreatedByName,
+             DATEADD(hour, -7, t.CreatedAt) AS CreatedAtUtc,
+             uCreAct.DisplayName AS CreatedByActorName,
+             uUpd.DisplayName AS UpdatedByName,
+             uUpdAct.DisplayName AS UpdatedByActorName
       FROM wf.SalesTrip t
       LEFT JOIN wf.AppUser u ON u.Id = t.CreatedBy
+      LEFT JOIN wf.AppUser uCreAct ON uCreAct.Id = t.CreatedActorUserId
+      LEFT JOIN wf.AppUser uUpd ON uUpd.Id = t.UpdatedBy
+      LEFT JOIN wf.AppUser uUpdAct ON uUpdAct.Id = t.UpdatedActorUserId
       ${where}
       ORDER BY ISNULL(t.PickupDueDate, '9999-12-31'), t.CreatedAt DESC
     `, inputs);
@@ -420,7 +491,19 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
       [membersRes, draftLinesRes, confLinesRes, weighRes, holdRes, tripApprovalsRes, minCustThreshold] = await Promise.all([
         readQuery(`SELECT m.*, document.DocuDate,
             CASE WHEN m.MemberKind = 'DRAFT' THEN 0 ELSE document.DocuType END AS DocuType,
-            draft.CreatedAt,
+            COALESCE(draft.CreatedAt, ext.CreatedAt, CAST(document.DocuDate AS DATETIME2)) AS CreatedAt,
+            COALESCE(draft.UpdatedAt, ext.UpdatedAt) AS UpdatedAt,
+            COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
+            RTRIM(eSale.EmpCode) AS SalesEmpCode,
+            COALESCE(eSale.EmpID, document.EmpID) AS SalesEmpId,
+            COALESCE(draft.EnteredByUserId, ext.EnteredByUserId) AS EnteredByUserId,
+            uEnt.DisplayName AS CreatedByName,
+            COALESCE(draft.EnteredActorUserId, ext.EnteredActorUserId) AS EnteredActorUserId,
+            uEntAct.DisplayName AS CreatedByActorName,
+            COALESCE(draft.UpdatedBy, ext.UpdatedBy) AS UpdatedBy,
+            uUpd.DisplayName AS UpdatedByName,
+            COALESCE(draft.UpdatedActorUserId, ext.UpdatedActorUserId) AS UpdatedActorUserId,
+            uUpdAct.DisplayName AS UpdatedByActorName,
             ISNULL(draft.SplitSpecified, 0) AS DraftSplitSpecified,
             ISNULL(ext.SplitSpecified, 0) AS ExtSplitSpecified${memberExtraCols}
           FROM wf.v_TripMember m
@@ -429,7 +512,17 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = m.MemberId
             AND m.MemberKind = 'CONFIRMED'
           LEFT JOIN wf.SalesOrder draft ON CONVERT(VARCHAR(50), draft.Id) = m.MemberId
-            AND m.MemberKind = 'DRAFT'${memberExtraApply}
+            AND m.MemberKind = 'DRAFT'
+          LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = m.SalesUserId
+          LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = COALESCE(
+            CASE WHEN uSale.EmpId IS NOT NULL AND LTRIM(RTRIM(uSale.EmpId)) <> '' AND LTRIM(RTRIM(uSale.EmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(uSale.EmpId))) <= 9
+                 THEN CAST(LTRIM(RTRIM(uSale.EmpId)) AS INT) ELSE NULL END,
+            document.EmpID
+          )
+          LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = COALESCE(draft.EnteredByUserId, ext.EnteredByUserId)
+          LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = COALESCE(draft.EnteredActorUserId, ext.EnteredActorUserId)
+          LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = COALESCE(draft.UpdatedBy, ext.UpdatedBy)
+          LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = COALESCE(draft.UpdatedActorUserId, ext.UpdatedActorUserId)${memberExtraApply}
           WHERE m.TripId IN (${idList})
             AND ISNULL(m.Status, '') NOT IN ('CANCELLED', 'DELETED')
             AND NOT (m.MemberKind = 'DRAFT' AND ISNULL(draft.Status, '') IN ('CANCELLED', 'DELETED'))
@@ -691,6 +784,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           }
         }
         const wfMeta = bookingWorkflowMeta(m, t.truckTypeId || null);
+        const bookingTrace = extractTraceFields(m);
         byCust.get(ck).bookings.push({
           memberKind: m.memberKind,
           memberId: m.memberId,
@@ -700,12 +794,12 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           docuNo: m.docuNo,
           docuDate: m.docuDate || null,
           docuType: m.docuType ?? null,
-          createdAt: m.createdAt || null,
           soPrefix: m.soPrefix,
           status: m.status,
           soid: m.soid,
           deliveryDate: m.deliveryDate,
           splitSpecified: bookingSplitSpecified,
+          ...bookingTrace,
           ...wfMeta,
           totalTon: Number(bookingTon.toFixed(3)),
           totalAmt: Number(bookingAmt.toFixed(2)),
@@ -730,8 +824,26 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
         minCustomers: minCustThreshold,
       });
 
+      const tripTrace = extractTraceFields(t, { isTrip: true });
+      const { createdAtUtc: _tripCreatedAtUtc, ...tripBase } = t;
+      const saleOwners = dedupeSaleOwners(
+        mem.map(m => ({
+          userId: m.salesUserId,
+          empId: m.salesEmpId,
+          empCode: m.salesEmpCode,
+          displayName: m.salesName,
+        })),
+        tripTrace.createdByName
+          ? { userId: tripTrace.createdByUserId, displayName: tripTrace.createdByName }
+          : null
+      );
+
       return {
-        ...t,
+        ...tripBase,
+        ...tripTrace,
+        createdBy: tripTrace.createdByUserId,
+        updatedBy: tripTrace.updatedByUserId,
+        saleOwners,
         isStandalone: false,
         totalAmt: Number(plannedAmt.toFixed(2)),
         capacity: {
@@ -828,15 +940,35 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
       (!warehouseQueue && (!status || status === 'DRAFT')) ? readQuery(`
         SELECT CAST(so.Id AS VARCHAR(50)) AS MemberId, 'DRAFT' AS MemberKind,
                so.WfRef AS DocuNo, CAST(NULL AS DATETIME) AS DocuDate, 0 AS DocuType,
-               so.CreatedAt, so.SoPrefix, so.CustId, RTRIM(cu.CustCode) AS CustCode, so.CustName,
+               so.CreatedAt, so.UpdatedAt, so.SoPrefix, so.CustId, RTRIM(cu.CustCode) AS CustCode, so.CustName,
                'DRAFT' AS Status, so.DeliveryDate, so.PickupDueDate, RTRIM(so.TruckPlate) AS TruckPlate,
                ISNULL(so.PSling, 0) AS PreSlingRequired, ISNULL(so.NoTruckRequired, 0) AS NoTruckRequired,
                ISNULL(so.SplitSpecified, 0) AS SplitSpecified,
-               so.SalesUserId, CAST(NULL AS INT) AS SOID
+               so.SalesUserId,
+               COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
+               RTRIM(eSale.EmpCode) AS SalesEmpCode,
+               eSale.EmpID AS SalesEmpId,
+               so.EnteredByUserId,
+               uEnt.DisplayName AS CreatedByName,
+               so.EnteredActorUserId,
+               uEntAct.DisplayName AS CreatedByActorName,
+               so.UpdatedBy,
+               uUpd.DisplayName AS UpdatedByName,
+               so.UpdatedActorUserId,
+               uUpdAct.DisplayName AS UpdatedByActorName,
+               CAST(NULL AS INT) AS SOID
         FROM wf.SalesOrder so WITH (NOLOCK)
         LEFT JOIN dbo.EMCust cu WITH (NOLOCK) ON cu.CustID = CASE
           WHEN so.CustId IS NOT NULL AND LTRIM(RTRIM(so.CustId)) <> '' AND LTRIM(RTRIM(so.CustId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(so.CustId))) <= 9
           THEN CAST(LTRIM(RTRIM(so.CustId)) AS INT) ELSE NULL END
+        LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = so.SalesUserId
+        LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = CASE
+          WHEN uSale.EmpId IS NOT NULL AND LTRIM(RTRIM(uSale.EmpId)) <> '' AND LTRIM(RTRIM(uSale.EmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(uSale.EmpId))) <= 9
+          THEN CAST(LTRIM(RTRIM(uSale.EmpId)) AS INT) ELSE NULL END
+        LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = so.EnteredByUserId
+        LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = so.EnteredActorUserId
+        LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = so.UpdatedBy
+        LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = so.UpdatedActorUserId
         WHERE so.TripId IS NULL
           AND so.Status NOT IN ('CANCELLED', 'DELETED')
           AND so.CreatedAt >= @tripStartUtc
@@ -852,15 +984,38 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                CAST(hd.SOID AS VARCHAR(50)) AS MemberId, 'CONFIRMED' AS MemberKind,
                RTRIM(hd.DocuNo) AS DocuNo, hd.DocuDate, hd.DocuType,
                ISNULL(ext.CreatedAt, CAST(hd.DocuDate AS DATETIME2)) AS CreatedAt,
+               ext.UpdatedAt,
                ISNULL(ext.SoPrefix, CASE WHEN LEFT(hd.DocuNo, 2) = 'AI' THEN 'AI' WHEN LEFT(hd.DocuNo, 1) IN ('I', 'K') THEN LEFT(hd.DocuNo, 1) ELSE 'W' END) AS SoPrefix,
                CAST(hd.CustID AS VARCHAR(20)) AS CustId, RTRIM(cu.CustCode) AS CustCode, RTRIM(hd.CustName) AS CustName,
                'CONFIRMED' AS Status, ext.DeliveryDate, ext.PickupDueDate, RTRIM(hd.TransRegistration) AS TruckPlate,
                ISNULL(ext.PSling, 0) AS PreSlingRequired, ISNULL(ext.NoTruckRequired, 0) AS NoTruckRequired,
                ISNULL(ext.SplitSpecified, 0) AS SplitSpecified,
-               ext.SalesUserId, hd.SOID${stNativeExtraCols}
+               ext.SalesUserId,
+               COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
+               RTRIM(eSale.EmpCode) AS SalesEmpCode,
+               COALESCE(eSale.EmpID, hd.EmpID) AS SalesEmpId,
+               ext.EnteredByUserId,
+               uEnt.DisplayName AS CreatedByName,
+               ext.EnteredActorUserId,
+               uEntAct.DisplayName AS CreatedByActorName,
+               ext.UpdatedBy,
+               uUpd.DisplayName AS UpdatedByName,
+               ext.UpdatedActorUserId,
+               uUpdAct.DisplayName AS UpdatedByActorName,
+               hd.SOID${stNativeExtraCols}
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), hd.SOID)
-        LEFT JOIN dbo.EMCust cu WITH (NOLOCK) ON cu.CustID = hd.CustID${stNativeApply}
+        LEFT JOIN dbo.EMCust cu WITH (NOLOCK) ON cu.CustID = hd.CustID
+        LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = ext.SalesUserId
+        LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = COALESCE(
+          CASE WHEN uSale.EmpId IS NOT NULL AND LTRIM(RTRIM(uSale.EmpId)) <> '' AND LTRIM(RTRIM(uSale.EmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(uSale.EmpId))) <= 9
+               THEN CAST(LTRIM(RTRIM(uSale.EmpId)) AS INT) ELSE NULL END,
+          hd.EmpID
+        )
+        LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = ext.EnteredByUserId
+        LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = ext.EnteredActorUserId
+        LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = ext.UpdatedBy
+        LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = ext.UpdatedActorUserId${stNativeApply}
         WHERE hd.DocuType = 103
           AND hd.DocuDate >= @tripStartDate
           AND ${legacyCutoffSql('hd')}
@@ -1076,6 +1231,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           }
         }
         const wfMeta = bookingWorkflowMeta(m);
+        const stTrace = extractTraceFields(m);
         byCust.get(ck).bookings.push({
           memberKind: m.memberKind,
           memberId: m.memberId,
@@ -1085,12 +1241,12 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           docuNo: m.docuNo,
           docuDate: m.docuDate || null,
           docuType: m.docuType ?? null,
-          createdAt: m.createdAt || null,
           soPrefix: m.soPrefix,
           status: m.status,
           soid: m.soid,
           deliveryDate: m.deliveryDate,
           splitSpecified: bookingSplitSpecified,
+          ...stTrace,
           ...wfMeta,
           totalTon: Number(bookingTon.toFixed(3)),
           totalAmt: Number(bookingAmt.toFixed(2)),
@@ -1105,6 +1261,20 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
         return null;
       }
 
+      const stTraces = g.rows.map(m => extractTraceFields(m));
+      const primaryCreatedTrace = stTraces.find(tr => tr.createdByName || tr.createdAt) || stTraces[0] || extractTraceFields(null);
+      const latestUpdatedTrace = stTraces
+        .filter(tr => tr.updatedByName && tr.updatedAt)
+        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())[0] || null;
+      const stSaleOwners = dedupeSaleOwners(
+        g.rows.map(m => ({
+          userId: m.salesUserId,
+          empId: m.salesEmpId,
+          empCode: m.salesEmpCode,
+          displayName: m.salesName,
+        }))
+      );
+
       return {
         tripId: `STANDALONE:${g.gKey}`,
         tripCode: '',
@@ -1114,8 +1284,19 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
         pickupDueDate: g.pickupDueDate,
         preSlingRequired: g.preSlingRequired,
         tripRemark: null,
-        createdByName: null,
-        createdAt: g.createdAt,
+        createdBy: primaryCreatedTrace.createdByUserId,
+        createdByUserId: primaryCreatedTrace.createdByUserId,
+        createdByName: primaryCreatedTrace.createdByName,
+        createdByActorUserId: primaryCreatedTrace.createdByActorUserId,
+        createdByActorName: primaryCreatedTrace.createdByActorName,
+        createdAt: primaryCreatedTrace.createdAt || g.createdAt,
+        updatedBy: latestUpdatedTrace?.updatedByUserId ?? null,
+        updatedByUserId: latestUpdatedTrace?.updatedByUserId ?? null,
+        updatedByName: latestUpdatedTrace?.updatedByName ?? null,
+        updatedByActorUserId: latestUpdatedTrace?.updatedByActorUserId ?? null,
+        updatedByActorName: latestUpdatedTrace?.updatedByActorName ?? null,
+        updatedAt: latestUpdatedTrace?.updatedAt ?? null,
+        saleOwners: stSaleOwners,
         isStandalone: true,
         totalAmt: Number(plannedAmt.toFixed(2)),
         capacity: {
@@ -1173,13 +1354,40 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
 router.get('/:id', requireCapability('trip.view'), async (req, res) => {
   try {
     const ds = await tripScopeSql(req.user, 'st');
-    const trip = await wfQuery(`SELECT * FROM wf.SalesTrip st WHERE st.TripId = @id AND st.Status NOT IN ('DELETED', 'CANCELLED') AND ${ds.sql}`, {
+    const trip = await wfQuery(`
+      SELECT st.*,
+             DATEADD(hour, -7, st.CreatedAt) AS CreatedAtUtc,
+             uCre.DisplayName AS CreatedByName,
+             uCreAct.DisplayName AS CreatedByActorName,
+             uUpd.DisplayName AS UpdatedByName,
+             uUpdAct.DisplayName AS UpdatedByActorName
+      FROM wf.SalesTrip st
+      LEFT JOIN wf.AppUser uCre ON uCre.Id = st.CreatedBy
+      LEFT JOIN wf.AppUser uCreAct ON uCreAct.Id = st.CreatedActorUserId
+      LEFT JOIN wf.AppUser uUpd ON uUpd.Id = st.UpdatedBy
+      LEFT JOIN wf.AppUser uUpdAct ON uUpdAct.Id = st.UpdatedActorUserId
+      WHERE st.TripId = @id AND st.Status NOT IN ('DELETED', 'CANCELLED') AND ${ds.sql}`, {
       id: { type: sql.Int, value: req.params.id }, ...ds.inputs,
     });
     if (!trip.recordset[0]) return res.status(404).json({ message: 'ไม่พบ Trip นี้' });
 
     const orders = await wfQuery(`
-      SELECT o.Id, o.WfRef, o.SoPrefix, o.CustId, RTRIM(co.CustCode) AS CustCode, o.CustName, o.TruckPlate, o.Status, o.CreatedAt, o.NoTruckRequired, o.PSling, o.DeliveryDate, o.RequestedAt, o.PickupDueDate, o.TripId, ISNULL(o.SplitSpecified, 0) AS SplitSpecified, CAST(NULL AS DATETIME) AS DocuDate,CAST(NULL AS SMALLINT) AS DocuType,CAST(NULL AS NVARCHAR(50)) AS ImportedDocuNo
+      SELECT o.Id, o.WfRef, o.SoPrefix, o.CustId, RTRIM(co.CustCode) AS CustCode, o.CustName, o.TruckPlate, o.Status,
+             o.CreatedAt, o.UpdatedAt, o.NoTruckRequired, o.PSling, o.DeliveryDate, o.RequestedAt, o.PickupDueDate, o.TripId,
+             ISNULL(o.SplitSpecified, 0) AS SplitSpecified, CAST(NULL AS DATETIME) AS DocuDate, CAST(NULL AS SMALLINT) AS DocuType,
+             CAST(NULL AS NVARCHAR(50)) AS ImportedDocuNo,
+             o.SalesUserId,
+             COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
+             RTRIM(eSale.EmpCode) AS SalesEmpCode,
+             eSale.EmpID AS SalesEmpId,
+             o.EnteredByUserId,
+             uEnt.DisplayName AS CreatedByName,
+             o.EnteredActorUserId,
+             uEntAct.DisplayName AS CreatedByActorName,
+             o.UpdatedBy,
+             uUpd.DisplayName AS UpdatedByName,
+             o.UpdatedActorUserId,
+             uUpdAct.DisplayName AS UpdatedByActorName
       FROM wf.SalesOrder o
       LEFT JOIN dbo.EMCust co WITH (NOLOCK)
         ON co.CustID = CASE
@@ -1190,19 +1398,73 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
           THEN CAST(LTRIM(RTRIM(o.CustId)) AS INT)
           ELSE NULL
         END
+      LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = o.SalesUserId
+      LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = CASE
+        WHEN uSale.EmpId IS NOT NULL AND LTRIM(RTRIM(uSale.EmpId)) <> '' AND LTRIM(RTRIM(uSale.EmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(uSale.EmpId))) <= 9
+        THEN CAST(LTRIM(RTRIM(uSale.EmpId)) AS INT) ELSE NULL END
+      LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = o.EnteredByUserId
+      LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = o.EnteredActorUserId
+      LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = o.UpdatedBy
+      LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = o.UpdatedActorUserId
       WHERE o.TripId = @id AND o.Status NOT IN ('CANCELLED', 'DELETED')
       UNION ALL
-      SELECT soe.SOID AS Id, ISNULL(soe.WfRef, soh.DocuNo) AS WfRef, soe.SoPrefix, soh.CustID AS CustId, RTRIM(c.CustCode) AS CustCode, soh.CustName, soh.TransRegistration AS TruckPlate, 'CONFIRMED' AS Status, soh.DocuDate AS CreatedAt, soe.NoTruckRequired, soe.PSling, soe.DeliveryDate, soe.RequestedAt, soe.PickupDueDate, soe.TripId, ISNULL(soe.SplitSpecified, 0) AS SplitSpecified, soh.DocuDate,soh.DocuType,soh.DocuNo AS ImportedDocuNo
+      SELECT soe.SOID AS Id, ISNULL(soe.WfRef, soh.DocuNo) AS WfRef, soe.SoPrefix, soh.CustID AS CustId, RTRIM(c.CustCode) AS CustCode, soh.CustName, soh.TransRegistration AS TruckPlate, 'CONFIRMED' AS Status,
+             COALESCE(soe.CreatedAt, CAST(soh.DocuDate AS DATETIME2)) AS CreatedAt, soe.UpdatedAt, soe.NoTruckRequired, soe.PSling, soe.DeliveryDate, soe.RequestedAt, soe.PickupDueDate, soe.TripId,
+             ISNULL(soe.SplitSpecified, 0) AS SplitSpecified, soh.DocuDate, soh.DocuType, soh.DocuNo AS ImportedDocuNo,
+             soe.SalesUserId,
+             COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
+             RTRIM(eSale.EmpCode) AS SalesEmpCode,
+             COALESCE(eSale.EmpID, soh.EmpID) AS SalesEmpId,
+             soe.EnteredByUserId,
+             uEnt.DisplayName AS CreatedByName,
+             soe.EnteredActorUserId,
+             uEntAct.DisplayName AS CreatedByActorName,
+             soe.UpdatedBy,
+             uUpd.DisplayName AS UpdatedByName,
+             soe.UpdatedActorUserId,
+             uUpdAct.DisplayName AS UpdatedByActorName
       FROM wf.SalesOrderExt soe
       JOIN dbo.SOHD soh ON soh.SOID = soe.SOID
       LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustID = soh.CustID
+      LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = soe.SalesUserId
+      LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = COALESCE(
+        CASE WHEN uSale.EmpId IS NOT NULL AND LTRIM(RTRIM(uSale.EmpId)) <> '' AND LTRIM(RTRIM(uSale.EmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(uSale.EmpId))) <= 9
+             THEN CAST(LTRIM(RTRIM(uSale.EmpId)) AS INT) ELSE NULL END,
+        soh.EmpID
+      )
+      LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = soe.EnteredByUserId
+      LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = soe.EnteredActorUserId
+      LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = soe.UpdatedBy
+      LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = soe.UpdatedActorUserId
       WHERE soe.TripId = @id
         AND ISNULL(soe.IsDeleted, 0) = 0
         AND NOT (soh.DocuType = 103 AND ISNULL(soh.DocuStatus, '') = 'C')
     `, { id: { type: sql.Int, value: req.params.id } });
 
-    const data = camelizeRow(trip.recordset[0]);
-    data.orders = camelizeRows(orders.recordset || []);
+    const rawTrip = camelizeRow(trip.recordset[0]);
+    const tripTrace = extractTraceFields(rawTrip, { isTrip: true });
+    const { createdAtUtc: _detailCreatedAtUtc, ...tripBase } = rawTrip;
+    const data = {
+      ...tripBase,
+      ...tripTrace,
+      createdBy: tripTrace.createdByUserId,
+      updatedBy: tripTrace.updatedByUserId,
+    };
+    data.orders = camelizeRows(orders.recordset || []).map(o => ({
+      ...o,
+      ...extractTraceFields(o),
+    }));
+    data.saleOwners = dedupeSaleOwners(
+      data.orders.map(o => ({
+        userId: o.salesUserId,
+        empId: o.salesEmpId,
+        empCode: o.salesEmpCode,
+        displayName: o.salesName,
+      })),
+      tripTrace.createdByName
+        ? { userId: tripTrace.createdByUserId, displayName: tripTrace.createdByName }
+        : null
+    );
     if (data.orders.some(o => o.importedDocuNo)) {
       try {
         const dataWindow = await readGlobalDataWindow();
@@ -1505,15 +1767,43 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
     const id = { type: sql.Int, value: req.params.id };
 
     const tripRes = await wfQuery(`
-      SELECT t.*, u.DisplayName AS CreatedByName
-      FROM wf.SalesTrip t LEFT JOIN wf.AppUser u ON u.Id = t.CreatedBy
+      SELECT t.*, u.DisplayName AS CreatedByName,
+             DATEADD(hour, -7, t.CreatedAt) AS CreatedAtUtc,
+             uCreAct.DisplayName AS CreatedByActorName,
+             uUpd.DisplayName AS UpdatedByName,
+             uUpdAct.DisplayName AS UpdatedByActorName
+      FROM wf.SalesTrip t
+      LEFT JOIN wf.AppUser u ON u.Id = t.CreatedBy
+      LEFT JOIN wf.AppUser uCreAct ON uCreAct.Id = t.CreatedActorUserId
+      LEFT JOIN wf.AppUser uUpd ON uUpd.Id = t.UpdatedBy
+      LEFT JOIN wf.AppUser uUpdAct ON uUpdAct.Id = t.UpdatedActorUserId
       WHERE t.TripId = @id AND t.Status NOT IN ('DELETED', 'CANCELLED')`, { id });
     if (!tripRes.recordset[0]) return res.status(404).json({ message: 'ไม่พบ Trip นี้' });
-    const trip = camelizeRow(tripRes.recordset[0]);
+    const rawPlanTrip = camelizeRow(tripRes.recordset[0]);
+    const planTripTrace = extractTraceFields(rawPlanTrip, { isTrip: true });
+    const { createdAtUtc: _planCreatedAtUtc, ...planTripBase } = rawPlanTrip;
+    const trip = {
+      ...planTripBase,
+      ...planTripTrace,
+      createdBy: planTripTrace.createdByUserId,
+      updatedBy: planTripTrace.updatedByUserId,
+    };
 
     const membersRes = await wfQuery(`SELECT m.*, document.DocuDate,
         CASE WHEN m.MemberKind = 'DRAFT' THEN 0 ELSE document.DocuType END AS DocuType,
-        draft.CreatedAt
+        COALESCE(draft.CreatedAt, ext.CreatedAt, CAST(document.DocuDate AS DATETIME2)) AS CreatedAt,
+        COALESCE(draft.UpdatedAt, ext.UpdatedAt) AS UpdatedAt,
+        COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
+        RTRIM(eSale.EmpCode) AS SalesEmpCode,
+        COALESCE(eSale.EmpID, document.EmpID) AS SalesEmpId,
+        COALESCE(draft.EnteredByUserId, ext.EnteredByUserId) AS EnteredByUserId,
+        uEnt.DisplayName AS CreatedByName,
+        COALESCE(draft.EnteredActorUserId, ext.EnteredActorUserId) AS EnteredActorUserId,
+        uEntAct.DisplayName AS CreatedByActorName,
+        COALESCE(draft.UpdatedBy, ext.UpdatedBy) AS UpdatedBy,
+        uUpd.DisplayName AS UpdatedByName,
+        COALESCE(draft.UpdatedActorUserId, ext.UpdatedActorUserId) AS UpdatedActorUserId,
+        uUpdAct.DisplayName AS UpdatedByActorName
       FROM wf.v_TripMember m
       LEFT JOIN dbo.SOHD document ON document.SOID = m.SOID
         AND m.MemberKind = 'CONFIRMED' AND document.DocuType = 103
@@ -1521,11 +1811,35 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
         AND m.MemberKind = 'CONFIRMED'
       LEFT JOIN wf.SalesOrder draft ON CONVERT(VARCHAR(50), draft.Id) = m.MemberId
         AND m.MemberKind = 'DRAFT'
+      LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = m.SalesUserId
+      LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = COALESCE(
+        CASE WHEN uSale.EmpId IS NOT NULL AND LTRIM(RTRIM(uSale.EmpId)) <> '' AND LTRIM(RTRIM(uSale.EmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(uSale.EmpId))) <= 9
+             THEN CAST(LTRIM(RTRIM(uSale.EmpId)) AS INT) ELSE NULL END,
+        document.EmpID
+      )
+      LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = COALESCE(draft.EnteredByUserId, ext.EnteredByUserId)
+      LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = COALESCE(draft.EnteredActorUserId, ext.EnteredActorUserId)
+      LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = COALESCE(draft.UpdatedBy, ext.UpdatedBy)
+      LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = COALESCE(draft.UpdatedActorUserId, ext.UpdatedActorUserId)
       WHERE m.TripId = @id
         AND ISNULL(m.Status, '') NOT IN ('CANCELLED', 'DELETED')
         AND NOT (m.MemberKind = 'DRAFT' AND ISNULL(draft.Status, '') IN ('CANCELLED', 'DELETED'))
         AND NOT (m.MemberKind = 'CONFIRMED' AND (ISNULL(ext.IsDeleted, 0) = 1 OR ISNULL(document.DocuStatus, '') = 'C'))`, { id });
-    const members = camelizeRows(membersRes.recordset || []);
+    const members = camelizeRows(membersRes.recordset || []).map(m => ({
+      ...m,
+      ...extractTraceFields(m),
+    }));
+    trip.saleOwners = dedupeSaleOwners(
+      members.map(m => ({
+        userId: m.salesUserId,
+        empId: m.salesEmpId,
+        empCode: m.salesEmpCode,
+        displayName: m.salesName,
+      })),
+      planTripTrace.createdByName
+        ? { userId: planTripTrace.createdByUserId, displayName: planTripTrace.createdByName }
+        : null
+    );
 
     const [draftRes, confRes] = await Promise.all([
       wfQuery(`
@@ -2001,6 +2315,7 @@ router.put('/:id/load-plan', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'A
         .input('tripId', sql.Int, tripId)
         .input('rev', sql.Int, nextRevision)
         .input('userId', sql.Int, ids.effective)
+        .input('actorDiff', sql.Int, resolveActorIfDifferent(ids.effective, ids.actor))
         .input('snapshot', sql.NVarChar(sql.MAX), snapshot)
         .input('truckTypeId', sql.NVarChar(50), nextTruckTypeId)
         .input('truckCapacityTon', sql.Decimal(18, 2), nextCapacityTon)
@@ -2014,7 +2329,10 @@ router.put('/:id/load-plan', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'A
               WarehouseAckBy = NULL,
               LoadPlanSnapshot = @snapshot,
               TruckTypeId = @truckTypeId,
-              TruckCapacityTon = COALESCE(@truckCapacityTon, TruckCapacityTon)
+              TruckCapacityTon = COALESCE(@truckCapacityTon, TruckCapacityTon),
+              UpdatedBy = @userId,
+              UpdatedActorUserId = @actorDiff,
+              UpdatedAt = GETUTCDATE()
           WHERE TripId = @tripId
         `);
 
@@ -2109,6 +2427,7 @@ router.post('/:id/load-plan/ack', requireRole('WAREHOUSE', 'MANAGER', 'ADMIN', '
       await tx.request()
         .input('tripId', sql.Int, tripId)
         .input('userId', sql.Int, ids.effective)
+        .input('actorDiff', sql.Int, resolveActorIfDifferent(ids.effective, ids.actor))
         .input('truckTypeId', sql.NVarChar(50), resolvedTypeId)
         .input('cap', sql.Decimal(18, 2), resolvedCapacity)
         .input('revision',sql.Int,nextRevision)
@@ -2118,7 +2437,10 @@ router.post('/:id/load-plan/ack', requireRole('WAREHOUSE', 'MANAGER', 'ADMIN', '
               WarehouseAckAt = GETUTCDATE(),
               WarehouseAckBy = @userId,
               TruckTypeId = COALESCE(@truckTypeId, TruckTypeId),
-              TruckCapacityTon = COALESCE(@cap, TruckCapacityTon),LoadPlanRevision=@revision
+              TruckCapacityTon = COALESCE(@cap, TruckCapacityTon),LoadPlanRevision=@revision,
+              UpdatedBy = @userId,
+              UpdatedActorUserId = @actorDiff,
+              UpdatedAt = GETUTCDATE()
           WHERE TripId = @tripId
         `);
 
@@ -2263,6 +2585,7 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
       const nextRevision = currentRevision + (changedType || wasHold || hasSequences ? 1 : 0);
       const snapshotJson = hasSequences ? JSON.stringify(normalizedSeqs) : null;
 
+      const whActorDiff = resolveActorIfDifferent(ids.effective, ids.actor);
       await txQ(`
         UPDATE wf.SalesTrip
         SET LoadPlanStatus = @nextStatus,
@@ -2271,12 +2594,16 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
             TruckTypeId = @truckTypeId,
             TruckCapacityTon = @cap,
             LoadPlanRevision = @revision,
-            LoadPlanSnapshot = COALESCE(@snapshot, LoadPlanSnapshot)
+            LoadPlanSnapshot = COALESCE(@snapshot, LoadPlanSnapshot),
+            UpdatedBy = @userId,
+            UpdatedActorUserId = @actorDiff,
+            UpdatedAt = GETUTCDATE()
         WHERE TripId = @tripId`,
         {
           tripId: { type: sql.Int, value: tripId },
           nextStatus: { type: sql.VarChar(30), value: nextStatus },
           userId: { type: sql.Int, value: ids.effective },
+          actorDiff: { type: sql.Int, value: whActorDiff },
           truckTypeId: { type: sql.NVarChar(50), value: resolvedTypeId },
           cap: { type: sql.Decimal(18, 2), value: resolvedCapacity },
           revision: { type: sql.Int, value: nextRevision },
@@ -2375,8 +2702,12 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
             );
           }
           await txQ(
-            `UPDATE wf.SalesOrderExt SET IsLoaded = 1, UpdatedAt = GETUTCDATE() WHERE SOID = @soIdStr`,
-            { soIdStr: { type: sql.VarChar(50), value: soidStr } },
+            `UPDATE wf.SalesOrderExt SET IsLoaded = 1, UpdatedBy = @userId, UpdatedActorUserId = @actorDiff, UpdatedAt = GETUTCDATE() WHERE SOID = @soIdStr`,
+            {
+              soIdStr: { type: sql.VarChar(50), value: soidStr },
+              userId: { type: sql.Int, value: ids.effective },
+              actorDiff: { type: sql.Int, value: whActorDiff },
+            },
           );
           const auditParts = [];
           if (wasHold) auditParts.push('แจ้งดำเนินการต่อหลัง HOLD');
@@ -2532,17 +2863,19 @@ router.post('/', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LE
       const masterCapacity = capacityInfo.ratedCapacityTon > 0 ? capacityInfo.ratedCapacityTon : (Number(truckCapacityTon) || null);
       resolvedTruckTypeId = capacityInfo.truckTypeId || req.body?.truckTypeId || null;
 
+      const createActorDiff = resolveActorIfDifferent(who.effective, who.actor);
       tripReq.input('truckCapacityTon', sql.Decimal(18,2), masterCapacity || null);
       tripReq.input('truckTypeId', sql.NVarChar(50), resolvedTruckTypeId);
       tripReq.input('createdBy', sql.Int, who.effective);
+      tripReq.input('createdActor', sql.Int, createActorDiff);
       tripReq.input('tripRemark',sql.NVarChar(500),req.body?.remark ?? null);
       tripReq.input('preSling',sql.Bit,!!req.body?.pSling);
       tripReq.input('pickupDueDate', sql.Date, targetDate ? new Date(targetDate) : null);
 
       const tripRes = await tripReq.query(`
-        INSERT INTO wf.SalesTrip (TripCode, TransRegistration, DriverName, TruckCapacityTon, TruckTypeId, CreatedBy, PickupDueDate, DocumentRevision, TripRemark, PreSlingRequired)
+        INSERT INTO wf.SalesTrip (TripCode, TransRegistration, DriverName, TruckCapacityTon, TruckTypeId, CreatedBy, CreatedActorUserId, PickupDueDate, DocumentRevision, TripRemark, PreSlingRequired)
         OUTPUT inserted.TripId
-        VALUES (@tripCode, @transRegistration, @driverName, @truckCapacityTon, @truckTypeId, @createdBy, @pickupDueDate, 1, @tripRemark, @preSling)
+        VALUES (@tripCode, @transRegistration, @driverName, @truckCapacityTon, @truckTypeId, @createdBy, @createdActor, @pickupDueDate, 1, @tripRemark, @preSling)
       `);
       newTripId = tripRes.recordset[0].TripId;
 
@@ -2570,8 +2903,12 @@ router.post('/', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LE
           addInputs(soReq, { ...draftEffective.inputs, ...draftActor.inputs });
           if (Number(exists.DraftCount) === 1) {
             soReq.input('plate', sql.NVarChar(30), cleanPlate);
+            soReq.input('updatedBy', sql.Int, who.effective);
+            soReq.input('updatedActor', sql.Int, createActorDiff);
             const linked = await soReq.query(`UPDATE o SET TripId=@tripId,
                 TruckPlate=CASE WHEN @plate IS NOT NULL AND ISNULL(o.NoTruckRequired,0)=0 AND o.SoPrefix<>'AI' AND ISNULL(o.TruckPlate,N'')<>N'ตั๋วคุม' THEN @plate ELSE o.TruckPlate END,
+                UpdatedBy=@updatedBy,
+                UpdatedActorUserId=@updatedActor,
                 UpdatedAt=GETUTCDATE()
               FROM wf.SalesOrder o
               WHERE o.Id=@soId AND o.TripId IS NULL AND o.CreatedAt>=@startUtc
@@ -2606,9 +2943,11 @@ router.post('/', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LE
             .input('tripId', sql.Int, newTripId)
             .input('soid', sql.VarChar(50), String(Number(orderId)))
             .input('id', sql.Int, Number(orderId))
-            .input('startDate', sql.Date, dataWindow.businessDate);
+            .input('startDate', sql.Date, dataWindow.businessDate)
+            .input('updatedBy', sql.Int, who.effective)
+            .input('updatedActor', sql.Int, createActorDiff);
           addInputs(nativeReq, { ...nativeEffective.inputs, ...nativeActor.inputs });
-          const linked = await nativeReq.query(`UPDATE e SET TripId=@tripId, UpdatedAt=SYSUTCDATETIME()
+          const linked = await nativeReq.query(`UPDATE e SET TripId=@tripId, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE()
             FROM wf.SalesOrderExt e JOIN dbo.SOHD h ON h.SOID=@id AND h.DocuType=103
             WHERE e.SOID=@soid AND e.TripId IS NULL AND h.DocuDate>=@startDate
               AND ${nativeEffective.sql} AND ${nativeActor.sql}`);
@@ -2724,6 +3063,7 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
       const cap = await resolveVehicleCapacity(cleanPlate, requestedTypeId, body.truckCapacityTon ?? trip.TruckCapacityTon);
       const resolvedTypeId = body.truckTypeId === '' ? null : (cap.truckTypeId || requestedTypeId || null);
       const resolvedCap = body.truckTypeId === '' ? null : (cap.ratedCapacityTon || trip.TruckCapacityTon || null);
+      const editStamp = resolveTraceStamp(req.user);
       await tx.request().input('id',sql.Int,tripId).input('plate',sql.NVarChar(50),cleanPlate)
         .input('driver',sql.NVarChar(100),body.driverName === undefined ? trip.DriverName : body.driverName)
         .input('cap',sql.Decimal(18,2),resolvedCap)
@@ -2731,17 +3071,22 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
         .input('pickupDueDate',sql.Date,nextPickupDueDate)
         .input('tripRemark',sql.NVarChar(500),body.remark === undefined ? trip.TripRemark : body.remark)
         .input('preSling',sql.Bit,body.pSling === undefined ? trip.PreSlingRequired : !!body.pSling)
+        .input('updatedBy',sql.Int,editStamp.userId)
+        .input('updatedActor',sql.Int,editStamp.actorUserId)
         .query(`UPDATE wf.SalesTrip SET TransRegistration=@plate, DriverName=@driver, PickupDueDate=@pickupDueDate, TripRemark=@tripRemark, PreSlingRequired=@preSling,
           TruckCapacityTon=@cap, TruckTypeId=@type, WarehouseAckAt=NULL, WarehouseAckBy=NULL,
-          DocumentRevision=DocumentRevision+1 WHERE TripId=@id`);
+          DocumentRevision=DocumentRevision+1, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE TripId=@id`);
       const { syncDraftNative103 } = require('../services/draft-native-103');
       for (const member of members) {
         const isTicket = Boolean(member.NoTruckRequired || member.SoPrefix === 'AI' || isControlTicketPlate(member.TruckPlate));
         await tx.request().input('id',sql.Int,member.Id)
           .input('plate',sql.NVarChar(30),isTicket ? member.TruckPlate : cleanPlate)
           .input('ps',sql.Bit,body.pSling === undefined ? null : !!body.pSling)
+          .input('updatedBy',sql.Int,editStamp.userId)
+          .input('updatedActor',sql.Int,editStamp.actorUserId)
           .query(`UPDATE wf.SalesOrder SET TruckPlate=@plate,
             PSling=COALESCE(@ps,PSling),
+            UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor,
             UpdatedAt=GETUTCDATE() WHERE Id=@id`);
         if (body.loadInOrder !== undefined) await tx.request().input('id',sql.Int,member.Id)
           .input('ordered',sql.Bit,!!body.loadInOrder).query(`UPDATE wf.SalesOrderLine
@@ -2768,7 +3113,9 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
         await tx.request()
           .input('soid', sql.VarChar(50), String(cm.SOID))
           .input('ps', sql.Bit, body.pSling === undefined ? null : !!body.pSling)
-          .query(`UPDATE wf.SalesOrderExt SET PSling=COALESCE(@ps,PSling), UpdatedAt=GETUTCDATE() WHERE SOID=@soid`);
+          .input('updatedBy', sql.Int, editStamp.userId)
+          .input('updatedActor', sql.Int, editStamp.actorUserId)
+          .query(`UPDATE wf.SalesOrderExt SET PSling=COALESCE(@ps,PSling), UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE SOID=@soid`);
         if (body.loadInOrder !== undefined) {
           await tx.request()
             .input('soid', sql.VarChar(50), String(cm.SOID))
@@ -3137,16 +3484,18 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
         const count = existingResiduals.length + 1;
         residualTripCode = `${baseCode}-R${count > 1 ? count : ''}`;
 
+        const resStamp = resolveTraceStamp(req.user);
         const resReq = tx.request();
         resReq.input('tripCode', sql.VarChar(50), residualTripCode);
         resReq.input('truckCapacityTon', sql.Decimal(18, 2), tripRow.TruckCapacityTon || null);
-        resReq.input('createdBy', sql.Int, req.user.sub);
+        resReq.input('createdBy', sql.Int, resStamp.userId || req.user.sub);
+        resReq.input('createdActor', sql.Int, resStamp.actorUserId);
         resReq.input('parentTripId', sql.Int, tripId);
 
         const rIns = await resReq.query(`
-          INSERT INTO wf.SalesTrip (TripCode, TransRegistration, DriverName, TruckCapacityTon, CreatedBy, Status, ParentTripId, IsResidual, DocumentRevision)
+          INSERT INTO wf.SalesTrip (TripCode, TransRegistration, DriverName, TruckCapacityTon, CreatedBy, CreatedActorUserId, Status, ParentTripId, IsResidual, DocumentRevision)
           OUTPUT inserted.TripId
-          VALUES (@tripCode, NULL, NULL, @truckCapacityTon, @createdBy, 'DRAFT', @parentTripId, 1, 1)
+          VALUES (@tripCode, NULL, NULL, @truckCapacityTon, @createdBy, @createdActor, 'DRAFT', @parentTripId, 1, 1)
         `);
         residualTripId = rIns.recordset[0].TripId;
 
@@ -3156,12 +3505,16 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
             await tx.request()
               .input('resTripId', sql.Int, residualTripId)
               .input('soId', sql.Int, Number(rm.MemberId))
-              .query(`UPDATE wf.SalesOrder SET TripId = @resTripId, TruckPlate = NULL WHERE Id = @soId`);
+              .input('updatedBy', sql.Int, resStamp.userId)
+              .input('updatedActor', sql.Int, resStamp.actorUserId)
+              .query(`UPDATE wf.SalesOrder SET TripId = @resTripId, TruckPlate = NULL, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @soId`);
           } else {
             await tx.request()
               .input('resTripId', sql.Int, residualTripId)
               .input('soid', sql.VarChar(50), String(rm.MemberId))
-              .query(`UPDATE wf.SalesOrderExt SET TripId = @resTripId WHERE SOID = @soid`);
+              .input('updatedBy', sql.Int, resStamp.userId)
+              .input('updatedActor', sql.Int, resStamp.actorUserId)
+              .query(`UPDATE wf.SalesOrderExt SET TripId = @resTripId, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE SOID = @soid`);
           }
         }
       }
@@ -3203,10 +3556,13 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
             throw err;
           }
           // Already CONFIRMED native member: DO NOT overwrite original SO PickupDueDate! Only set TripId (Finding 5)
+          const confMemStamp = resolveTraceStamp(req.user);
           await tx.request()
             .input('tripId', sql.Int, tripId)
             .input('soid', sql.VarChar(50), String(m.MemberId))
-            .query(`UPDATE wf.SalesOrderExt SET TripId = @tripId, UpdatedAt = SYSUTCDATETIME(),
+            .input('updatedBy', sql.Int, confMemStamp.userId)
+            .input('updatedActor', sql.Int, confMemStamp.actorUserId)
+            .query(`UPDATE wf.SalesOrderExt SET TripId = @tripId, UpdatedAt = GETUTCDATE(), UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor,
                       VerifiedBy = CASE WHEN IsUnlocked = 1 THEN NULL ELSE VerifiedBy END,
                       VerifiedAt = CASE WHEN IsUnlocked = 1 THEN NULL ELSE VerifiedAt END,
                       IsUnlocked = 0
@@ -3225,6 +3581,7 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
       }
 
       // 8. Update Trip to CONFIRMED
+      const confirmTripStamp = resolveTraceStamp(req.user);
       const confirmTripReq = tx.request();
       confirmTripReq.input('tripId', sql.Int, tripId);
       confirmTripReq.input('plate', sql.VarChar(50), cleanTruckPlate);
@@ -3232,7 +3589,8 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
       confirmTripReq.input('pDate', sql.Date, targetPickupDate ? new Date(targetPickupDate) : null);
       confirmTripReq.input('idemKey', sql.VarChar(100), idempotencyKey || null);
       confirmTripReq.input('payloadHash', sql.VarChar(64), canonicalPayloadHash);
-      confirmTripReq.input('userId', sql.Int, req.user?.sub || null);
+      confirmTripReq.input('userId', sql.Int, confirmTripStamp.userId);
+      confirmTripReq.input('actorDiff', sql.Int, confirmTripStamp.actorUserId);
 
       await confirmTripReq.query(`
         UPDATE wf.SalesTrip
@@ -3250,7 +3608,10 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
             END,
             LoadPlanRevision = ISNULL(LoadPlanRevision, 1),
             SaleConfirmedAt = ISNULL(SaleConfirmedAt, GETUTCDATE()),
-            SaleConfirmedBy = ISNULL(SaleConfirmedBy, @userId)
+            SaleConfirmedBy = ISNULL(SaleConfirmedBy, @userId),
+            UpdatedBy = @userId,
+            UpdatedActorUserId = @actorDiff,
+            UpdatedAt = GETUTCDATE()
         WHERE TripId = @tripId
       `);
     });
@@ -3384,12 +3745,16 @@ router.post('/:id/submit-plan', requireRole('SALES', 'COUNTER_SALES', 'ADMIN', '
         .input('tripId', sql.Int, tripId)
         .input('rev', sql.Int, rev)
         .input('uid', sql.Int, ids.effective)
+        .input('actorDiff', sql.Int, resolveActorIfDifferent(ids.effective, ids.actor))
         .query(`
           UPDATE wf.SalesTrip
           SET LoadPlanStatus = 'SALE_CONFIRMED',
               LoadPlanRevision = @rev,
               SaleConfirmedAt = ISNULL(SaleConfirmedAt, GETUTCDATE()),
-              SaleConfirmedBy = ISNULL(SaleConfirmedBy, @uid)
+              SaleConfirmedBy = ISNULL(SaleConfirmedBy, @uid),
+              UpdatedBy = @uid,
+              UpdatedActorUserId = @actorDiff,
+              UpdatedAt = GETUTCDATE()
           WHERE TripId = @tripId
         `);
 

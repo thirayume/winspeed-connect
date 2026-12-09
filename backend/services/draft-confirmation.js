@@ -12,6 +12,7 @@ const {captureBookingOrigin}=require('./initial-booking-ai');
 const {assertPricesAboveCost,assertPriceBookLinesSellable}=require('./cost-authority');
 const {hasRole,canConfirmWithoutCounterVerify}=require('./role-capabilities');
 const {isControlTicketPlate,isPlaceholderPlate,isCutTicketLine,isMixedCutTicketLines,formatPlateForBillLines}=require('./plate-utils');
+const {resolveTraceStamp}=require('./record-trace');
 const AI_APPROVER_ERROR_MESSAGES={
   ND_AI_APPROVER_UNCONFIGURED:'ยังไม่ได้ตั้งค่าตำแหน่งผู้ลงนามอนุมัติ AI ในหน้าตั้งค่าระบบ (NATIVE_AI_APPROVER_POSITION)',
   ND_AI_APPROVER_UNRESOLVED:'ไม่พบผู้ดำรงตำแหน่งผู้ลงนามอนุมัติ AI ที่ผูกกับรหัสพนักงาน WinSpeed',
@@ -51,6 +52,7 @@ async function lockConfirmationResource(tx, resource) {
 // Caller owns the transaction. Trip lock precedes sorted draft locks on both entry paths.
 async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,expectedTripId,explicitPickup,truckPlate}) {
  const req={user,ip}; const confirmationQuery=transactionQuery(confirmationTx);
+ const confirmStamp=resolveTraceStamp(user);
  await lockConfirmationResource(confirmationTx,'ConfirmSO_'+draftId);
  let so=(await confirmationQuery('SELECT * FROM wf.SalesOrder WITH (UPDLOCK,HOLDLOCK) WHERE Id=@id', {id:{type:sql.Int,value:Number(draftId)}})).recordset[0];
  if(!so || so.Status!=='DRAFT') fail('Draft already converted or unavailable',409);
@@ -69,8 +71,10 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
    const currentPlate = String(so.TruckPlate || '').trim();
    so.TruckPlate = isControlTicketPlate(currentPlate) ? currentPlate : 'ตั๋วคุม';
    so.NoTruckRequired = 1;
-   await confirmationQuery('UPDATE wf.SalesOrder SET NoTruckRequired = 1, TruckPlate = @plate WHERE Id = @id', {
+   await confirmationQuery('UPDATE wf.SalesOrder SET NoTruckRequired = 1, TruckPlate = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @id', {
      plate: { type: sql.NVarChar(30), value: so.TruckPlate },
+     updatedBy: { type: sql.Int, value: confirmStamp.userId },
+     updatedActor: { type: sql.Int, value: confirmStamp.actorUserId },
      id: { type: sql.Int, value: so.Id }
    });
  } else {
@@ -91,8 +95,10 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
    if (so.TruckPlate) {
      so.TruckPlate = formatPlateForBillLines(so.TruckPlate, lines, 30);
    }
-   await confirmationQuery('UPDATE wf.SalesOrder SET TruckPlate = @plate WHERE Id = @id', {
+   await confirmationQuery('UPDATE wf.SalesOrder SET TruckPlate = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @id', {
      plate: { type: sql.NVarChar(30), value: so.TruckPlate },
+     updatedBy: { type: sql.Int, value: confirmStamp.userId },
+     updatedActor: { type: sql.Int, value: confirmStamp.actorUserId },
      id: { type: sql.Int, value: so.Id },
    });
  }
@@ -115,7 +121,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
    const counterPassed=await bookCounterPassed(confirmationQuery,so.SoPrefix,so.WfRef);
    if(collision || counterPassed) {
      const previous=so.WfRef;so.WfRef=await allocateWorkflowRef(confirmationTx,so.SoPrefix);
-     await confirmationQuery('UPDATE wf.SalesOrder SET WfRef=@ref,UpdatedAt=GETUTCDATE() WHERE Id=@id',{ref:{type:sql.NVarChar(30),value:so.WfRef},id:{type:sql.Int,value:so.Id}});
+     await confirmationQuery('UPDATE wf.SalesOrder SET WfRef=@ref,UpdatedBy=@updatedBy,UpdatedActorUserId=@updatedActor,UpdatedAt=GETUTCDATE() WHERE Id=@id',{ref:{type:sql.NVarChar(30),value:so.WfRef},updatedBy:{type:sql.Int,value:confirmStamp.userId},updatedActor:{type:sql.Int,value:confirmStamp.actorUserId},id:{type:sql.Int,value:so.Id}});
      await audit(confirmationTx,so.Id,user.sub,'WFREF_REASSIGNED','DRAFT','DRAFT',previous+' -> '+so.WfRef,ip);
    }
  }
@@ -195,7 +201,10 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         SET PickupDueDate = @pDueDate,
             PickupDueType = @pDueType,
             ConfirmedAt = @confirmedAt,
-            PickupPolicySnapshotId = @pSnapId
+            PickupPolicySnapshotId = @pSnapId,
+            UpdatedBy = @updatedBy,
+            UpdatedActorUserId = @updatedActor,
+            UpdatedAt = GETUTCDATE()
         WHERE Id = @soId
       `, {
         soId: { type: sql.Int, value: so.Id },
@@ -203,6 +212,8 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         pDueType: { type: sql.VarChar(20), value: pickupResult.pickupDueType },
         confirmedAt: { type: sql.DateTime2, value: pickupResult.confirmedAt },
         pSnapId: { type: sql.Int, value: pickupResult.pickupPolicySnapshotId },
+        updatedBy: { type: sql.Int, value: confirmStamp.userId },
+        updatedActor: { type: sql.Int, value: confirmStamp.actorUserId },
       });
 
       // 2. เรียก Stored Procedure เพื่อย้ายข้อมูลจาก wf.SalesOrder ไป SOHD (Winspeed)
@@ -266,6 +277,9 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
             AppliedRebateClaimId = @appliedRebateClaimId,
             ClaimDiscountAmt = @claimDiscountAmt,
             SplitSpecified = @splitSpecified,
+            EnteredActorUserId = COALESCE(EnteredActorUserId, @enteredActorUserId),
+            UpdatedBy = @updatedBy,
+            UpdatedActorUserId = @updatedActor,
             UpdatedAt = GETUTCDATE()
         WHERE SOID = @newSoid;
       `, {
@@ -278,7 +292,10 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         noTruckRequired: { type: sql.Bit, value: isControlTicket ? 1 : (so.NoTruckRequired ? 1 : 0) },
         appliedRebateClaimId: { type: sql.Int, value: so.AppliedRebateClaimId ? Number(so.AppliedRebateClaimId) : null },
         claimDiscountAmt: { type: sql.Decimal(12, 2), value: Number(so.ClaimDiscountAmt || 0) },
-        splitSpecified: { type: sql.Bit, value: so.SplitSpecified ? 1 : 0 }
+        splitSpecified: { type: sql.Bit, value: so.SplitSpecified ? 1 : 0 },
+        enteredActorUserId: { type: sql.Int, value: so.EnteredActorUserId ? Number(so.EnteredActorUserId) : null },
+        updatedBy: { type: sql.Int, value: confirmStamp.userId },
+        updatedActor: { type: sql.Int, value: confirmStamp.actorUserId }
       });
 
       const normalDraftLines = lines
@@ -343,6 +360,8 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         UPDATE q
         SET q.Status = 'CONVERTED',
             q.ConvertedSoId = COALESCE(q.ConvertedSoId, @sourceSoId),
+            q.UpdatedBy = @updatedBy,
+            q.UpdatedActorUserId = @updatedActor,
             q.UpdatedAt = GETUTCDATE()
         FROM wf.Quotation q
         WHERE q.Status = 'ACCEPTED'
@@ -359,7 +378,11 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
             WHERE src.QuoteId = q.Id
               AND draftSo.Status = 'DRAFT'
           )
-      `, { sourceSoId: { type: sql.Int, value: so.Id } });
+      `, {
+        sourceSoId: { type: sql.Int, value: so.Id },
+        updatedBy: { type: sql.Int, value: confirmStamp.userId },
+        updatedActor: { type: sql.Int, value: confirmStamp.actorUserId },
+      });
     }
 
     // 2. (Moved to SHIPPED) ตั้ง Rebate accrual

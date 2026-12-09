@@ -13,9 +13,11 @@ import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
 import { isDirectEditable103 } from '../../utils/doc103';
 import { canViewRebateAmounts } from '../../utils/permissions';
-import { formatThaiDate } from '../../utils/date';
+import { formatThaiDate, formatThaiShortDateTime } from '../../utils/date';
 import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import {DocumentDate} from '../common/DocumentDate';
+import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
+import { formatTraceActorLabel, hasMeaningfulUpdate, isCreatedOnBehalf } from '../../utils/recordTrace';
 import { giveawayPieces } from '../../utils/giveaway';
 import type { SalesOrder } from '../../types';
 import { isControlTicketPlate } from '../../utils/plate';
@@ -130,6 +132,32 @@ export function SODetailsPanel({
             )}
           </div>
           <p className="text-xs text-gray-400 mt-0.5">{so.custName}</p><DocumentDate date={so.docuDate} draftDate={so.createdAt} isDraft={so.docuType === 0}/>
+          <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+            <SaleOwnerBadge
+              salesName={so.salesName}
+              variant="pill"
+              createdOnBehalf={isCreatedOnBehalf(
+                so.salesUserId,
+                so.createdByUserId ?? so.enteredByUserId ?? so.createdBy,
+                so.salesName,
+                so.createdByName,
+              )}
+            />
+            <RecordTracePopover
+              mode="bill"
+              align="left"
+              salesUserId={so.salesUserId ?? null}
+              salesName={so.salesName ?? null}
+              createdByUserId={so.createdByUserId ?? so.enteredByUserId ?? so.createdBy ?? null}
+              createdByName={so.createdByName ?? null}
+              createdByActorName={so.createdByActorName ?? null}
+              createdAt={so.createdAt ?? null}
+              updatedByUserId={so.updatedByUserId ?? so.updatedBy ?? null}
+              updatedByName={so.updatedByName ?? null}
+              updatedByActorName={so.updatedByActorName ?? null}
+              updatedAt={so.updatedAt ?? null}
+            />
+          </div>
           {/* which WinSpeed document this bill has reached, with the tonnes on its tickets */}
           <DocStageChip stage={so.docStage} showQuantities className="mt-1.5" />
         </div>
@@ -143,6 +171,59 @@ export function SODetailsPanel({
       <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 sm:space-y-5">
         {/* Info cards */}
         <div className="grid grid-cols-2 gap-3 text-sm">
+          {(() => {
+            const creatorId = so.createdByUserId ?? so.enteredByUserId ?? so.createdBy ?? null;
+            const updaterId = so.updatedByUserId ?? so.updatedBy ?? null;
+            const createdLabel = formatTraceActorLabel(so.createdByName, so.createdByActorName);
+            const createdTime = so.createdAt ? formatThaiShortDateTime(so.createdAt) : '';
+            const showUpdated = hasMeaningfulUpdate({
+              createdAt: so.createdAt,
+              updatedAt: so.updatedAt,
+              createdByUserId: creatorId,
+              updatedByUserId: updaterId,
+              createdByName: so.createdByName,
+              updatedByName: so.updatedByName,
+            });
+            const updatedLabel = showUpdated ? formatTraceActorLabel(so.updatedByName, so.updatedByActorName) : '';
+            const updatedTime = showUpdated && so.updatedAt ? formatThaiShortDateTime(so.updatedAt) : '';
+            const onBehalf = isCreatedOnBehalf(so.salesUserId, creatorId, so.salesName, so.createdByName);
+            if (!so.salesName && !createdLabel && !showUpdated) return null;
+            return (
+              <div className="col-span-2 rounded-xl bg-gray-50 border border-gray-100 p-3 text-xs space-y-1">
+                {so.salesName && (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-gray-400">ผู้ขาย:</span>
+                    <span className="font-semibold text-gray-800">{so.salesName}</span>
+                    {onBehalf && (
+                      <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-px text-[10px] font-bold text-amber-800">
+                        สร้างแทน
+                      </span>
+                    )}
+                  </div>
+                )}
+                {(createdLabel || (createdTime && createdTime !== '-')) && (
+                  <div className="flex items-center gap-1.5 flex-wrap text-gray-600">
+                    <span className="text-gray-400">สร้างโดย:</span>
+                    {createdLabel && <span className="font-medium text-gray-700">{createdLabel}</span>}
+                    {createdLabel && createdTime && createdTime !== '-' && <span className="text-gray-300">·</span>}
+                    {createdTime && createdTime !== '-' && <span className="font-mono text-[11px] text-gray-500">{createdTime}</span>}
+                  </div>
+                )}
+                {showUpdated && (
+                  <div className="flex items-center gap-1.5 flex-wrap text-gray-600">
+                    <span className="text-gray-400">แก้ไขล่าสุด:</span>
+                    <span className="font-medium text-gray-700">{updatedLabel}</span>
+                    {updatedTime && updatedTime !== '-' && (
+                      <>
+                        <span className="text-gray-300">·</span>
+                        <span className="font-mono text-[11px] text-gray-500">{updatedTime}</span>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           {(so.truckPlate || so.truckTypeName) && (
             <div className="col-span-2 flex items-center justify-between gap-2 p-3 rounded-xl bg-gray-50 border border-gray-100 flex-wrap">
               <div className="flex items-center gap-2 min-w-0">

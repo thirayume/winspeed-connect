@@ -20,7 +20,8 @@ import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { getBaseCustCode, getCustomerGroupKey } from '../../utils/customer-identity';
 import { CheckCircle } from 'lucide-react';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
-import type { SalesOrder, SOStatus } from '../../types';
+import type { SaleOwnerSummary, SalesOrder, SOStatus } from '../../types';
+import { deriveSaleOwners } from '../../utils/recordTrace';
 import { SO_STATUS_META, SO_STATUS_ORDER } from '../../constants/soStatus';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
@@ -74,6 +75,15 @@ type TripMetaSummary = {
   tripCode?: string;
   transRegistration?: string | null;
   truckTypeId?: string | null;
+  saleOwners?: SaleOwnerSummary[];
+  createdBy?: number | null;
+  createdByName?: string | null;
+  createdByActorName?: string | null;
+  createdAt?: string | null;
+  updatedBy?: number | null;
+  updatedByName?: string | null;
+  updatedByActorName?: string | null;
+  updatedAt?: string | null;
 };
 
 export const SalesPortal = () => {
@@ -208,6 +218,15 @@ export const SalesPortal = () => {
             tripCode: trip.tripCode,
             transRegistration: trip.transRegistration ?? null,
             truckTypeId: (trip as any).truckTypeId ?? null,
+            saleOwners: trip.saleOwners,
+            createdBy: trip.createdBy ?? trip.createdByUserId ?? null,
+            createdByName: trip.createdByName ?? null,
+            createdByActorName: trip.createdByActorName ?? null,
+            createdAt: trip.createdAt ?? null,
+            updatedBy: trip.updatedBy ?? trip.updatedByUserId ?? null,
+            updatedByName: trip.updatedByName ?? null,
+            updatedByActorName: trip.updatedByActorName ?? null,
+            updatedAt: trip.updatedAt ?? null,
           };
         }
         for (const cust of (trip.customers || [])) {
@@ -317,7 +336,28 @@ export const SalesPortal = () => {
     const visibleOrders = (hideCompleted107 && !bypassHideHandedOff)
       ? orders.filter(o => !isHandedOffToAccountingOrder(o) || canConfirmWghdPlate(o))
       : orders;
-    const map = new Map<string, { tripId?: number; tripCode?: string; truckTypeId?: string | null; dateDisplay: string; cust: string; custCount: number; truck: string; orders: SalesOrder[]; totalAmt: number; totalTon: number; ticketTon: number }>();
+    const map = new Map<string, {
+      tripId?: number;
+      tripCode?: string;
+      truckTypeId?: string | null;
+      dateDisplay: string;
+      cust: string;
+      custCount: number;
+      truck: string;
+      orders: SalesOrder[];
+      totalAmt: number;
+      totalTon: number;
+      ticketTon: number;
+      saleOwners?: SaleOwnerSummary[];
+      createdBy?: number | null;
+      createdByName?: string | null;
+      createdByActorName?: string | null;
+      createdAt?: string | null;
+      updatedBy?: number | null;
+      updatedByName?: string | null;
+      updatedByActorName?: string | null;
+      updatedAt?: string | null;
+    }>();
     for (const o of visibleOrders) {
       const dateRaw = o.deliveryDate ? o.deliveryDate.split('T')[0] : '9999-12-31';
       const dateDisplay = o.deliveryDate ? formatThaiDate(o.deliveryDate) : 'ไม่ระบุวันรับ';
@@ -396,6 +436,36 @@ export const SalesPortal = () => {
       g.cust = custGroups.size === 1
         ? Array.from(custGroups.values())[0]
         : `${custGroups.size} ลูกค้า`;
+
+      const fallbackCreator = meta?.createdByName
+        ? { userId: meta.createdBy ?? null, displayName: meta.createdByName }
+        : (g.orders[0]?.createdByName
+            ? { userId: g.orders[0].createdByUserId ?? g.orders[0].enteredByUserId ?? null, displayName: g.orders[0].createdByName }
+            : null);
+      g.saleOwners = deriveSaleOwners(
+        meta?.saleOwners && meta.saleOwners.length > 0 ? meta.saleOwners : g.orders,
+        fallbackCreator,
+      );
+      if (meta) {
+        g.createdBy = meta.createdBy ?? null;
+        g.createdByName = meta.createdByName ?? null;
+        g.createdByActorName = meta.createdByActorName ?? null;
+        g.createdAt = meta.createdAt ?? null;
+        g.updatedBy = meta.updatedBy ?? null;
+        g.updatedByName = meta.updatedByName ?? null;
+        g.updatedByActorName = meta.updatedByActorName ?? null;
+        g.updatedAt = meta.updatedAt ?? null;
+      } else if (g.orders.length === 1) {
+        const only = g.orders[0];
+        g.createdBy = only.createdByUserId ?? only.enteredByUserId ?? only.createdBy ?? null;
+        g.createdByName = only.createdByName ?? null;
+        g.createdByActorName = only.createdByActorName ?? null;
+        g.createdAt = only.createdAt ?? null;
+        g.updatedBy = only.updatedByUserId ?? only.updatedBy ?? null;
+        g.updatedByName = only.updatedByName ?? null;
+        g.updatedByActorName = only.updatedByActorName ?? null;
+        g.updatedAt = only.updatedAt ?? null;
+      }
     }
     const sorted = Array.from(map.values()); // preserve the server's full-page document order
     return sorted;

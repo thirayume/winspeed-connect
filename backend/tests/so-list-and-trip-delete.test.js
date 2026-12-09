@@ -5,7 +5,7 @@
  * 1. GET /api/so & GET /api/so/stats — valid T-SQL clause order (WHERE after OUTER APPLY) and no duplicate WHERE/AND clauses
  * 2. Native SO delete (bulk-cancel-delete & DELETE /api/so/:id) — MERGE wf.SalesOrderExt provides NOT NULL WfRef & SoPrefix
  * 3. DELETE /api/trips/:id — valid role/scope check (no unknown trip.create capability), blocks when active orders remain,
- *    and marks wf.SalesTrip Status = 'DELETED' without referencing non-existent UpdatedAt column.
+ *    and marks wf.SalesTrip Status = 'DELETED' with Migration 314 UpdatedBy/UpdatedActorUserId/UpdatedAt trace columns.
  */
 
 const test = require('node:test');
@@ -41,7 +41,7 @@ const db = h.installDbStub(({ text, inputs }) => {
   if (/SELECT TripId, Status FROM wf\.SalesTrip WITH \(UPDLOCK, HOLDLOCK\) WHERE TripId = @tripLockId/.test(text)) {
     return [53, 88].includes(Number(inputs.tripLockId)) ? [{ TripId: Number(inputs.tripLockId), Status: 'DRAFT' }] : [];
   }
-  if (/UPDATE wf\.SalesTrip SET Status = 'DELETED' WHERE TripId = @tripDeleteId/.test(text)) {
+  if (/UPDATE wf\.SalesTrip SET Status = 'DELETED'[\s\S]*WHERE TripId = @tripDeleteId/.test(text)) {
     return { recordset: [], rowsAffected: [1] };
   }
   if (/SELECT 1 AS ok FROM wf\.SalesTrip t/.test(text)) {
@@ -101,7 +101,7 @@ test('GET /api/so/stats excludes DELETED drafts on wf.SalesOrder', async () => {
   assert.ok(statsCall.text.includes("WHERE so.Status <> 'DELETED'"));
 });
 
-test('POST /api/so/bulk-cancel-delete native DELETE populates WfRef/SoPrefix on SalesOrderExt MERGE and omits SalesTrip.UpdatedAt', async () => {
+test('POST /api/so/bulk-cancel-delete native DELETE populates WfRef/SoPrefix on SalesOrderExt MERGE and stamps Migration 314 trace fields', async () => {
   tripActiveCount = 0;
   const before = db.calls.length;
   const r = await app.call('POST', '/api/so/bulk-cancel-delete', {
@@ -113,13 +113,14 @@ test('POST /api/so/bulk-cancel-delete native DELETE populates WfRef/SoPrefix on 
   const calls = db.calls.slice(before);
   const mergeCall = calls.find((c) => /MERGE wf\.SalesOrderExt AS target/i.test(c.text));
   assert.ok(mergeCall, 'MERGE wf.SalesOrderExt executed');
-  assert.ok(mergeCall.text.includes('INSERT (SOID, WfRef, SoPrefix, IsDeleted, DeletedAt, CreatedAt, UpdatedAt)'));
+  assert.ok(mergeCall.text.includes('INSERT (SOID, WfRef, SoPrefix, IsDeleted, DeletedAt, CreatedAt, UpdatedAt, UpdatedBy, UpdatedActorUserId)'));
   assert.equal(mergeCall.inputs.wfRef, 'I69-05000');
   assert.equal(mergeCall.inputs.soPrefix, 'I');
+  assert.equal(mergeCall.inputs.updatedBy, 12);
 
   const tripDelCall = calls.find((c) => /UPDATE wf\.SalesTrip SET Status = 'DELETED'/i.test(c.text));
   assert.ok(tripDelCall, 'SalesTrip marked DELETED when 0 orders remain');
-  assert.ok(!tripDelCall.text.includes('UpdatedAt'), 'wf.SalesTrip has no UpdatedAt column');
+  assert.match(tripDelCall.text, /UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE\(\)/);
 });
 
 test('DELETE /api/so/:id on native bill also marks SalesOrderExt.IsDeleted via MERGE', async () => {
@@ -134,7 +135,7 @@ test('DELETE /api/so/:id on native bill also marks SalesOrderExt.IsDeleted via M
   assert.ok(mergeCall.text.includes('WfRef') && mergeCall.text.includes('SoPrefix'));
 });
 
-test('DELETE /api/trips/:id enforces scope, rejects active bills (409), and deletes empty trip without UpdatedAt', async () => {
+test('DELETE /api/trips/:id enforces scope, rejects active bills (409), and deletes empty trip with Migration 314 audit trace', async () => {
   // 1. Out-of-scope SALES gets 404 (not 500 unknown capability)
   const outScope = await app.call('DELETE', '/api/trips/53', { user: { sub: 34, role: 'SALES' } });
   assert.equal(outScope.status, 404);
@@ -144,7 +145,7 @@ test('DELETE /api/trips/:id enforces scope, rejects active bills (409), and dele
   const hasBills = await app.call('DELETE', '/api/trips/88', { user: { sub: 34, role: 'SALES' } });
   assert.equal(hasBills.status, 409, JSON.stringify(hasBills.body));
 
-  // 3. Empty scoped trip deletes cleanly without referencing UpdatedAt
+  // 3. Empty scoped trip deletes cleanly and stamps UpdatedBy/UpdatedActorUserId/UpdatedAt
   tripActiveCount = 0;
   const before = db.calls.length;
   const ok = await app.call('DELETE', '/api/trips/88', { user: { sub: 34, role: 'SALES' } });
@@ -152,7 +153,8 @@ test('DELETE /api/trips/:id enforces scope, rejects active bills (409), and dele
   const after = db.calls.slice(before);
   const updCall = after.find((c) => /UPDATE wf\.SalesTrip SET Status = 'DELETED'/i.test(c.text));
   assert.ok(updCall, 'SalesTrip updated to DELETED');
-  assert.ok(!updCall.text.includes('UpdatedAt'), 'must not reference non-existent UpdatedAt column');
+  assert.match(updCall.text, /UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE\(\)/);
+  assert.equal(updCall.inputs.updatedBy, 34);
   // The delete runs under the trip membership lock, counts committed rows and is audited.
   const lockAt = after.findIndex((c) => /FROM wf\.SalesTrip WITH \(UPDLOCK, HOLDLOCK\)/.test(c.text));
   const countAt = after.findIndex((c) => /SELECT COUNT\(\*\) AS Cnt FROM \(/.test(c.text));

@@ -23,10 +23,12 @@ async function createDraftTrip(tx,user,orders,setup){
  if(date){const {resolvePickupPolicy,evaluateTripLeadTime}=require('./so-pickup-policy'),policy=await resolvePickupPolicy();const check=evaluateTripLeadTime(date,policy.leadTimeDays,policy.strictMode);if(!check.valid&&check.blocked)throw invalid(check.error);}
  const code=await require('./trip-code').generateNextTripCode(tx);
  const preSling=orders.some(o=>Boolean(o.pSling));
- const result=await q(`INSERT INTO wf.SalesTrip(TripCode,TransRegistration,TruckCapacityTon,TruckTypeId,CreatedBy,PickupDueDate,DocumentRevision,PreSlingRequired)
-  OUTPUT inserted.TripId VALUES(@code,@plate,@capacity,@type,@owner,@date,1,@sling)`,{
+ const {resolveActorIfDifferent}=require('./record-trace');
+ const createdActor=resolveActorIfDifferent(ids.effective,ids.actor);
+ const result=await q(`INSERT INTO wf.SalesTrip(TripCode,TransRegistration,TruckCapacityTon,TruckTypeId,CreatedBy,CreatedActorUserId,PickupDueDate,DocumentRevision,PreSlingRequired)
+  OUTPUT inserted.TripId VALUES(@code,@plate,@capacity,@type,@owner,@actor,@date,1,@sling)`,{
   code:{type:sql.VarChar(50),value:code},plate:{type:sql.VarChar(50),value:plate},capacity:{type:sql.Decimal(18,2),value:capacity},
-  type:{type:sql.NVarChar(50),value:typeId},owner:{type:sql.Int,value:ids.effective},date:{type:sql.Date,value:date||null},sling:{type:sql.Bit,value:preSling}
+  type:{type:sql.NVarChar(50),value:typeId},owner:{type:sql.Int,value:ids.effective},actor:{type:sql.Int,value:createdActor},date:{type:sql.Date,value:date||null},sling:{type:sql.Bit,value:preSling}
  });
  const tripId=Number(result.recordset?.[0]?.TripId);if(!Number.isSafeInteger(tripId)||tripId<=0)throw invalid('สร้างเที่ยวไม่สำเร็จ',503);
  for(const order of orders)order.tripId=tripId;

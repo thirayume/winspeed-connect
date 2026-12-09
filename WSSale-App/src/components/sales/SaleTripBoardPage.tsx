@@ -25,6 +25,8 @@ import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { formatMoney } from '../../utils/number';
 import { DocumentDate } from '../common/DocumentDate';
+import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
+import { deriveSaleOwners, isCreatedOnBehalf } from '../../utils/recordTrace';
 import { SOStatusBadge } from './SOStatusBadge';
 import { displayStatus } from '../../constants/soStatus';
 import { VisualTruckLoader } from '../store/VisualTruckLoader';
@@ -112,77 +114,105 @@ function BookingCard({
     b.totalAmt ?? b.lines.reduce((s, l) => s + (l.isGiveaway ? 0 : (Number(l.lineAmount) || Number(l.qtyTon || 0) * Number(l.pricePerTon || 0))), 0),
   );
 
+  const bookingOnBehalf = isCreatedOnBehalf(
+    b.salesUserId,
+    b.createdByUserId ?? b.enteredByUserId ?? b.createdBy,
+    b.salesName,
+    b.createdByName,
+  );
+
   return (
     <div className="rounded-xl border border-gray-200 bg-white transition-colors hover:border-blue-200">
-      <button
-        type="button"
-        onClick={() => setOpen(o => !o)}
-        className="w-full p-2.5 text-left"
-      >
-        <div className="flex items-start justify-between gap-2 mb-1">
-          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-            {open ? <ChevronDown size={13} className="text-gray-400 shrink-0" />
-                  : <ChevronRight size={13} className="text-gray-400 shrink-0" />}
-            <span className="font-mono text-xs font-black text-gray-800 truncate">
-              {b.docuNo || '(ยังไม่มีเลขที่)'}
-            </span>
-            <span className={`rounded border px-1.5 py-px text-[10px] font-semibold ${prefixClass(b.soPrefix)}`}>
-              เล่ม {b.soPrefix || '?'}
-            </span>
-            {b.memberKind === 'DRAFT' && (
-              <span className="rounded border border-gray-300 bg-gray-50 px-1.5 py-px text-[10px] text-gray-600">
-                ฉบับร่าง
+      <div className="flex items-start gap-1 p-2.5">
+        <button
+          type="button"
+          onClick={() => setOpen(o => !o)}
+          className="flex-1 min-w-0 text-left"
+        >
+          <div className="flex items-start justify-between gap-2 mb-1">
+            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+              {open ? <ChevronDown size={13} className="text-gray-400 shrink-0" />
+                    : <ChevronRight size={13} className="text-gray-400 shrink-0" />}
+              <span className="font-mono text-xs font-black text-gray-800 truncate">
+                {b.docuNo || '(ยังไม่มีเลขที่)'}
               </span>
-            )}
-            {(b.pendingRequests?.length ?? 0) > 0 && (
-              <span className="inline-flex items-center gap-0.5 rounded border border-amber-300 bg-amber-50 px-1.5 py-px text-[10px] text-amber-900">
-                <PauseOctagon size={9} /> รอแก้ไข {b.pendingRequests.length}
+              <span className={`rounded border px-1.5 py-px text-[10px] font-semibold ${prefixClass(b.soPrefix)}`}>
+                เล่ม {b.soPrefix || '?'}
               </span>
-            )}
+              {b.memberKind === 'DRAFT' && (
+                <span className="rounded border border-gray-300 bg-gray-50 px-1.5 py-px text-[10px] text-gray-600">
+                  ฉบับร่าง
+                </span>
+              )}
+              {(b.pendingRequests?.length ?? 0) > 0 && (
+                <span className="inline-flex items-center gap-0.5 rounded border border-amber-300 bg-amber-50 px-1.5 py-px text-[10px] text-amber-900">
+                  <PauseOctagon size={9} /> รอแก้ไข {b.pendingRequests.length}
+                </span>
+              )}
+            </div>
+            <span className="text-xs font-bold text-[#0C447C] shrink-0 tabular-nums">
+              {!hideAmount && bookingAmt > 0
+                ? `฿${formatMoney(bookingAmt)}`
+                : `${ton(b.totalTon)} ตัน`}
+            </span>
           </div>
-          <span className="text-xs font-bold text-[#0C447C] shrink-0 tabular-nums">
-            {!hideAmount && bookingAmt > 0
-              ? `฿${formatMoney(bookingAmt)}`
-              : `${ton(b.totalTon)} ตัน`}
-          </span>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 pl-4 mb-1">
-          {b.status === 'PENDING_APPROVAL' && (
-            <span className="inline-flex items-center rounded border border-amber-200 bg-amber-50 px-1.5 py-px text-[10px] font-semibold text-amber-800">
-              ใบสั่งจอง (103) · รออนุมัติ AI
-            </span>
-          )}
-          {b.status === 'CONFIRMED' && (
-            <span className="inline-flex items-center rounded border border-blue-200 bg-blue-50 px-1.5 py-px text-[10px] font-semibold text-blue-700">
-              ใบสั่งจอง (103) · รอจัดส่ง
-            </span>
-          )}
-          {showCustName && custName && (
-            <span className="text-[11px] font-medium text-gray-600 truncate max-w-[180px]" title={custName}>
-              {custName}
-            </span>
-          )}
-        </div>
-
-        <div className="pl-4 flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-500">
-          <div className="flex items-center gap-2 flex-wrap">
-            <DocumentDate date={b.docuDate} draftDate={b.createdAt} isDraft={b.memberKind === 'DRAFT'} />
-            <span className="flex items-center gap-1 font-medium">
-              <Package size={11} className="text-gray-400" /> {nonGiveawayLines || b.lines.length} รายการ
-            </span>
-            {!hideAmount && <span className="tabular-nums font-medium text-gray-600">{ton(b.totalTon)} ตัน</span>}
-            {hasGiveaway && (
-              <span className="inline-flex items-center gap-0.5 text-emerald-600 bg-emerald-50 border border-emerald-100 px-1.5 py-px rounded text-[10px] font-bold">
-                <Gift size={10} /> ของแถม
+          <div className="flex flex-wrap items-center gap-1.5 pl-4 mb-1">
+            {b.status === 'PENDING_APPROVAL' && (
+              <span className="inline-flex items-center rounded border border-amber-200 bg-amber-50 px-1.5 py-px text-[10px] font-semibold text-amber-800">
+                ใบสั่งจอง (103) · รออนุมัติ AI
               </span>
             )}
+            {b.status === 'CONFIRMED' && (
+              <span className="inline-flex items-center rounded border border-blue-200 bg-blue-50 px-1.5 py-px text-[10px] font-semibold text-blue-700">
+                ใบสั่งจอง (103) · รอจัดส่ง
+              </span>
+            )}
+            {showCustName && custName && (
+              <span className="text-[11px] font-medium text-gray-600 truncate max-w-[180px]" title={custName}>
+                {custName}
+              </span>
+            )}
+            <SaleOwnerBadge
+              salesName={b.salesName}
+              variant="inline"
+              createdOnBehalf={bookingOnBehalf}
+            />
           </div>
-          <span className={`font-medium ${weighStatus === 3 ? 'text-emerald-700' : weighStatus ? 'text-amber-700' : 'text-gray-400'}`}>
-            {weighLabel}
-          </span>
-        </div>
-      </button>
+
+          <div className="pl-4 flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-500">
+            <div className="flex items-center gap-2 flex-wrap">
+              <DocumentDate date={b.docuDate} draftDate={b.createdAt} isDraft={b.memberKind === 'DRAFT'} />
+              <span className="flex items-center gap-1 font-medium">
+                <Package size={11} className="text-gray-400" /> {nonGiveawayLines || b.lines.length} รายการ
+              </span>
+              {!hideAmount && <span className="tabular-nums font-medium text-gray-600">{ton(b.totalTon)} ตัน</span>}
+              {hasGiveaway && (
+                <span className="inline-flex items-center gap-0.5 text-emerald-600 bg-emerald-50 border border-emerald-100 px-1.5 py-px rounded text-[10px] font-bold">
+                  <Gift size={10} /> ของแถม
+                </span>
+              )}
+            </div>
+            <span className={`font-medium ${weighStatus === 3 ? 'text-emerald-700' : weighStatus ? 'text-amber-700' : 'text-gray-400'}`}>
+              {weighLabel}
+            </span>
+          </div>
+        </button>
+        <RecordTracePopover
+          mode="bill"
+          align="right"
+          salesUserId={b.salesUserId ?? null}
+          salesName={b.salesName ?? null}
+          createdByUserId={b.createdByUserId ?? b.enteredByUserId ?? b.createdBy ?? null}
+          createdByName={b.createdByName ?? null}
+          createdByActorName={b.createdByActorName ?? null}
+          createdAt={b.createdAt ?? null}
+          updatedByUserId={b.updatedByUserId ?? b.updatedBy ?? null}
+          updatedByName={b.updatedByName ?? null}
+          updatedByActorName={b.updatedByActorName ?? null}
+          updatedAt={b.updatedAt ?? null}
+        />
+      </div>
 
       {open && (
         <div className="border-t border-gray-100 px-2.5 pb-2 pt-1.5 bg-gray-50/40 rounded-b-xl">
@@ -307,6 +337,13 @@ function TripCard({
   const totalAmt = Number(
     t.totalAmt ?? allBookings.reduce((s, b) => s + Number(b.totalAmt || 0), 0),
   );
+  const tripOwners = deriveSaleOwners(
+    t.saleOwners && t.saleOwners.length > 0 ? t.saleOwners : allBookings,
+    t.createdByName ? { userId: t.createdBy ?? t.createdByUserId ?? null, displayName: t.createdByName } : null,
+  );
+  const tripOnBehalf =
+    tripOwners.length === 1 &&
+    isCreatedOnBehalf(tripOwners[0].userId, t.createdBy ?? t.createdByUserId, tripOwners[0].displayName, t.createdByName);
 
   return (
     <div className="rounded-2xl border border-gray-200/80 shadow-sm bg-white flex flex-col overflow-hidden hover:shadow-md transition-shadow">
@@ -340,10 +377,25 @@ function TripCard({
               </span>
             )}
           </div>
-          <div className="text-sm font-black text-[#0C447C] shrink-0 tabular-nums">
-            {!hideAmount && totalAmt > 0
-              ? `฿${formatMoney(totalAmt)}`
-              : `${ton(plannedTon)} ตัน`}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="text-sm font-black text-[#0C447C] tabular-nums">
+              {!hideAmount && totalAmt > 0
+                ? `฿${formatMoney(totalAmt)}`
+                : `${ton(plannedTon)} ตัน`}
+            </div>
+            <RecordTracePopover
+              mode="trip"
+              align="right"
+              saleOwners={tripOwners}
+              createdByUserId={t.createdBy ?? t.createdByUserId ?? null}
+              createdByName={t.createdByName ?? null}
+              createdByActorName={t.createdByActorName ?? null}
+              createdAt={t.createdAt ?? null}
+              updatedByUserId={t.updatedBy ?? t.updatedByUserId ?? null}
+              updatedByName={t.updatedByName ?? null}
+              updatedByActorName={t.updatedByActorName ?? null}
+              updatedAt={t.updatedAt ?? null}
+            />
           </div>
         </div>
 
@@ -362,10 +414,13 @@ function TripCard({
               )}
               {t.driverName && <span className="text-xs font-normal text-gray-500">· {t.driverName}</span>}
             </div>
-            <div className="text-xs text-gray-500 truncate mt-0.5" title={custTooltip}>
-              {t.customers.length > 1
-                ? <span className="font-semibold text-blue-700">{custSubtitle}</span>
-                : custSubtitle}
+            <div className="text-xs text-gray-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1" title={custTooltip}>
+              <span className="truncate">
+                {t.customers.length > 1
+                  ? <span className="font-semibold text-blue-700">{custSubtitle}</span>
+                  : custSubtitle}
+              </span>
+              <SaleOwnerBadge owners={tripOwners} variant="pill" createdOnBehalf={tripOnBehalf} />
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">

@@ -52,7 +52,7 @@ const db = h.installDbStub(({ text, inputs }) => {
     if (inputs.id === 7) return [{ Id: 7, SalesUserId: 20, QuoteNo: 'QU6910-00007' }];
     return [];
   }
-  if (/FROM wf\.SalesTrip st WHERE st\.TripId = @id/.test(text)) {
+  if (/FROM wf\.SalesTrip st\b[\s\S]*WHERE st\.TripId = @id/.test(text)) {
     // the route applies the scope in SQL: emulate "trip 53 is created by user 20 only"
     const allowed = Object.entries(inputs).some(([k, v]) => /^t[ea][cm]/.test(k) && Number(v) === 20);
     const all = !Object.keys(inputs).some(k => /^t[ea][cm]/.test(k));

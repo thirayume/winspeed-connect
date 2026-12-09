@@ -15,6 +15,8 @@ import { Search, Check } from 'lucide-react';
 import { appAlert, appConfirm } from '../ui/AppAlert';
 import { SearchableSelect } from '../ui/SearchableSelect';
 import { formatThaiDate } from '../../utils/date';
+import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
+import { isCreatedOnBehalf } from '../../utils/recordTrace';
 import { CreateSODialog } from '../sales/CreateSODialog';
 import { CustomerCreditAlertBanner } from '../sales/CustomerCreditAlertBanner';
 import { QuotationPrintModal } from './QuotationPrintModal';
@@ -363,12 +365,28 @@ export function QuotationPage() {
                     return (
                       <div key={q.Id} className={`relative flex flex-col p-3 rounded-xl border transition-all hover:shadow-md bg-white ${q.Status === 'ACCEPTED' ? 'border-emerald-300' : 'border-gray-200'} ${focusedQuoteId === q.Id ? 'ring-2 ring-blue-200' : ''}`}>
                         {/* Header: Date + Amount */}
-                        <div className="flex items-center justify-between mb-2">
+                        <div className="flex items-center justify-between gap-2 mb-2">
                           <div className="text-[10px] text-gray-500 flex items-center gap-1 font-bold">
                             <Clock size={12} /> {q.CreatedAt ? formatThaiDate(q.CreatedAt) : ''}
                           </div>
-                          <div className={`font-bold text-sm tabular-nums ${q.Status === 'ACCEPTED' ? 'text-emerald-700' : 'text-[#0C447C]'}`}>
-                            ฿{formatMoney(total)}
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <div className={`font-bold text-sm tabular-nums ${q.Status === 'ACCEPTED' ? 'text-emerald-700' : 'text-[#0C447C]'}`}>
+                              ฿{formatMoney(total)}
+                            </div>
+                            <RecordTracePopover
+                              mode="bill"
+                              align="right"
+                              salesUserId={q.SalesUserId ?? null}
+                              salesName={q.SalesName ?? null}
+                              createdByUserId={q.EnteredByUserId ?? q.SalesUserId ?? null}
+                              createdByName={q.CreatedByName ?? q.SalesName ?? null}
+                              createdByActorName={q.CreatedByActorName ?? null}
+                              createdAt={q.CreatedAt ?? null}
+                              updatedByUserId={q.UpdatedBy ?? null}
+                              updatedByName={q.UpdatedByName ?? null}
+                              updatedByActorName={q.UpdatedByActorName ?? null}
+                              updatedAt={q.UpdatedAt ?? null}
+                            />
                           </div>
                         </div>
                         
@@ -379,7 +397,20 @@ export function QuotationPage() {
                           </div>
                           <div className="min-w-0 flex-1">
                             <div className="font-bold text-sm text-gray-900 truncate" title={q.CustName}>{q.CustName || 'ไม่ระบุลูกค้า'}</div>
-                            <div className="text-xs text-gray-500 font-mono mt-0.5">{q.QuoteNo}</div>
+                            <div className="text-xs text-gray-500 font-mono mt-0.5 flex items-center gap-2 flex-wrap">
+                              <span>{q.QuoteNo}</span>
+                              <SaleOwnerBadge
+                                salesName={q.SalesName}
+                                variant="inline"
+                                className="font-sans"
+                                createdOnBehalf={isCreatedOnBehalf(
+                                  q.SalesUserId,
+                                  q.EnteredByUserId,
+                                  q.SalesName,
+                                  q.CreatedByName,
+                                )}
+                              />
+                            </div>
                           </div>
                         </div>
 

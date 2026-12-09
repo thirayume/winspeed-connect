@@ -33,6 +33,7 @@ const {initialDelivery,deliveryHttpError}=require('../services/initial-delivery'
 const { supersedeStaleTripApprovalsOnMembershipChange } = require('../services/trip-multi-cust-approval');
 const {initialManualRedemption,manualRedemptionHttpError}=require('../services/initial-manual-redemption');
 const { isControlTicketPlate, isPlaceholderPlate, stripCutTicketSuffix, isCutTicketLine, isMixedCutTicketLines, formatPlateForBillLines, isControlTicketPlateSql, notControlTicketPlateSql } = require('../services/plate-utils');
+const { resolveTraceStamp, resolveActorIfDifferent, extractTraceFields } = require('../services/record-trace');
 const {initialInvoice,invoiceHttpError}=require('../services/initial-invoice');
 
 const _has141Cache = new Set();
@@ -1037,7 +1038,12 @@ router.get('/', async (req, res) => {
           CASE WHEN pq.Id IS NULL THEN NULL WHEN pq.CreatedAt >= @globalStartUtc THEN N'รอใบเสนอราคายืนยัน' ELSE N'มีใบเสนอราคาค้างก่อนวันเริ่มข้อมูล กรุณาติดต่อผู้ดูแล' END AS QuotationLockReason,
           CAST(NULL AS VARCHAR(20)) AS OwnerEmpId,
           CAST(0 AS BIT) AS AwaitingAi,CAST(NULL AS datetime2) AS DocuDate,CAST(0 AS int) AS DocuType,
-          ISNULL(so.SplitSpecified, 0) AS SplitSpecified
+          ISNULL(so.SplitSpecified, 0) AS SplitSpecified,
+          so.EnteredByUserId,
+          so.EnteredActorUserId,
+          so.UpdatedBy,
+          so.UpdatedActorUserId,
+          so.CreatedAt AS RecordCreatedAt
         FROM wf.SalesOrder so WITH (NOLOCK)
         OUTER APPLY (
           SELECT TOP 1 q.Id, q.QuoteNo, q.Status, q.Remark, q.ValidUntil, q.CreatedAt
@@ -1090,7 +1096,12 @@ router.get('/', async (req, res) => {
           CASE WHEN pq.Id IS NULL THEN NULL WHEN pq.CreatedAt >= @globalStartUtc THEN N'รอใบเสนอราคายืนยัน' ELSE N'มีใบเสนอราคาค้างก่อนวันเริ่มข้อมูล กรุณาติดต่อผู้ดูแล' END AS QuotationLockReason,
           CAST(hd.EmpID AS VARCHAR(20)) AS OwnerEmpId,
           CAST(CASE WHEN hd.DocuType = 103 AND hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 1 ELSE 0 END AS BIT) AS AwaitingAi,CAST(hd.DocuDate AS datetime2) AS DocuDate,hd.DocuType,
-          ISNULL(ext.SplitSpecified, 0) AS SplitSpecified
+          ISNULL(ext.SplitSpecified, 0) AS SplitSpecified,
+          ext.EnteredByUserId,
+          ext.EnteredActorUserId,
+          ext.UpdatedBy,
+          ext.UpdatedActorUserId,
+          COALESCE(ext.CreatedAt, CAST(hd.DocuDate AS DATETIME2)) AS RecordCreatedAt
         FROM dbo.SOHD hd WITH (NOLOCK)
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
           ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)${nativeHandoffJoinSql}
@@ -1129,7 +1140,14 @@ router.get('/', async (req, res) => {
         LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = q.SalesUserId
         ${wantPlateCounts ? (plateCondition ? `WHERE ${plateCondition}` : '') : where}
       )
-      SELECT fo.*, RTRIM(emc.CustCode) AS CustCode
+      SELECT fo.*,
+             RTRIM(emc.CustCode) AS CustCode,
+             COALESCE(fo.SalesName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS ResolvedSalesName,
+             RTRIM(eSale.EmpCode) AS SalesEmpCode,
+             uEnt.DisplayName AS CreatedByName,
+             uEntAct.DisplayName AS CreatedByActorName,
+             uUpd.DisplayName AS UpdatedByName,
+             uUpdAct.DisplayName AS UpdatedByActorName
       FROM FilteredOrders fo
       LEFT JOIN dbo.EMCust emc WITH (NOLOCK)
         ON emc.CustID = CASE
@@ -1140,6 +1158,17 @@ router.get('/', async (req, res) => {
           THEN CAST(LTRIM(RTRIM(CONVERT(VARCHAR(50), fo.CustId))) AS INT)
           ELSE NULL
         END
+      LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = fo.SalesUserId
+      LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = COALESCE(
+        CASE WHEN uSale.EmpId IS NOT NULL AND LTRIM(RTRIM(uSale.EmpId)) <> '' AND LTRIM(RTRIM(uSale.EmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(uSale.EmpId))) <= 9
+             THEN CAST(LTRIM(RTRIM(uSale.EmpId)) AS INT) ELSE NULL END,
+        CASE WHEN fo.OwnerEmpId IS NOT NULL AND LTRIM(RTRIM(fo.OwnerEmpId)) <> '' AND LTRIM(RTRIM(fo.OwnerEmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(fo.OwnerEmpId))) <= 9
+             THEN CAST(LTRIM(RTRIM(fo.OwnerEmpId)) AS INT) ELSE NULL END
+      )
+      LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = fo.EnteredByUserId
+      LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = fo.EnteredActorUserId
+      LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = fo.UpdatedBy
+      LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = fo.UpdatedActorUserId
       WHERE fo.RowNum > ${offset} AND fo.RowNum <= (${offset} + ${pageSize})
       ORDER BY fo.RowNum ASC
       -- 18 Nov 2026: plan for the actual dates and scope; a cached plan timed out at 30 s, this one runs in 0.3 s
@@ -1165,7 +1194,15 @@ router.get('/', async (req, res) => {
       : pagedRows;
 
     // attach lines for each order on this page
-    const orders = camelizeRows(rows);
+    const orders = camelizeRows(rows).map(o => {
+      const trace = extractTraceFields({
+        ...o,
+        salesName: o.resolvedSalesName || o.salesName,
+        createdAt: o.recordCreatedAt || o.createdAt,
+      });
+      const { resolvedSalesName, recordCreatedAt, ...rest } = o;
+      return { ...rest, ...trace };
+    });
     if (orders.length) {
       const ids = rows.map(x => x.Id).filter(id => id != null && id !== 'undefined');
       if (ids.length === 0) {
@@ -1618,8 +1655,13 @@ router.patch('/unlock-requests/:reqId/resolve', requireRole('APPROVER', 'ADMIN',
             reasonCode: null, reasonText: note || reqRow.Reason || 'อนุมัติคำขอยกเลิก', user: req.user, ip: req.ip,
           });
         } else {
+          const resolveStamp = resolveTraceStamp(req.user);
           await tx.request().input('id',sql.VarChar(50),String(reqRow.SoId)).query(`UPDATE dbo.SOHD SET PkgStatus='N' WHERE SOID=@id`);
-          await tx.request().input('id',sql.VarChar(50),String(reqRow.SoId)).query(`UPDATE wf.SalesOrderExt SET IsUnlocked=1 WHERE SOID=@id`);
+          await tx.request()
+            .input('id',sql.VarChar(50),String(reqRow.SoId))
+            .input('updatedBy',sql.Int,resolveStamp.userId)
+            .input('updatedActor',sql.Int,resolveStamp.actorUserId)
+            .query(`UPDATE wf.SalesOrderExt SET IsUnlocked=1, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE SOID=@id`);
           await audit(tx, reqRow.SoId, req.user.sub, 'EDIT_UNLOCKED', null, 'DRAFT', note, req.ip);
         }
         await tx.request().input('st',sql.NVarChar(20),'APPROVED').input('uid',sql.Int,req.user.sub)
@@ -1708,18 +1750,44 @@ router.get('/:id', async (req, res) => {
     let hdrMeta = null;
     if (!so.ImportedDocuNo) {
       hdrMeta = (await wfQuery(
-        `SELECT TOP 1 TripId, SplitSpecified FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
+        `SELECT TOP 1 so.TripId, so.SplitSpecified,
+                so.EnteredByUserId, so.EnteredActorUserId,
+                so.UpdatedBy, so.UpdatedActorUserId,
+                so.CreatedAt AS RecordCreatedAt, so.UpdatedAt AS RecordUpdatedAt,
+                uEnt.DisplayName AS CreatedByName,
+                uEntAct.DisplayName AS CreatedByActorName,
+                uUpd.DisplayName AS UpdatedByName,
+                uUpdAct.DisplayName AS UpdatedByActorName
+         FROM wf.SalesOrder so WITH (NOLOCK)
+         LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = so.EnteredByUserId
+         LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = so.EnteredActorUserId
+         LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = so.UpdatedBy
+         LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = so.UpdatedActorUserId
+         WHERE so.Id = @id`,
         { id: { type: sql.Int, value: Number(so.Id) } },
       ).catch(() => wfQuery(
-        `SELECT TOP 1 TripId FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
+        `SELECT TOP 1 TripId, SplitSpecified, EnteredByUserId, CreatedAt AS RecordCreatedAt, UpdatedAt AS RecordUpdatedAt FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
         { id: { type: sql.Int, value: Number(so.Id) } },
       )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
     } else {
       hdrMeta = (await wfQuery(
-        `SELECT TOP 1 TripId, SplitSpecified FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @id`,
+        `SELECT TOP 1 ext.TripId, ext.SplitSpecified,
+                ext.EnteredByUserId, ext.EnteredActorUserId,
+                ext.UpdatedBy, ext.UpdatedActorUserId,
+                ext.CreatedAt AS RecordCreatedAt, ext.UpdatedAt AS RecordUpdatedAt,
+                uEnt.DisplayName AS CreatedByName,
+                uEntAct.DisplayName AS CreatedByActorName,
+                uUpd.DisplayName AS UpdatedByName,
+                uUpdAct.DisplayName AS UpdatedByActorName
+         FROM wf.SalesOrderExt ext WITH (NOLOCK)
+         LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = ext.EnteredByUserId
+         LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = ext.EnteredActorUserId
+         LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = ext.UpdatedBy
+         LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = ext.UpdatedActorUserId
+         WHERE ext.SOID = @id`,
         { id: { type: sql.VarChar(50), value: String(so.Id) } },
       ).catch(() => wfQuery(
-        `SELECT TOP 1 TripId FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @id`,
+        `SELECT TOP 1 TripId, SplitSpecified, EnteredByUserId, CreatedAt AS RecordCreatedAt, UpdatedAt AS RecordUpdatedAt FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @id`,
         { id: { type: sql.VarChar(50), value: String(so.Id) } },
       )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
     }
@@ -1744,7 +1812,12 @@ router.get('/:id', async (req, res) => {
       }
     }
     const auditR = await wfQuery(
-      `SELECT a.*, u.DisplayName FROM wf.SalesOrderAudit a JOIN wf.AppUser u ON u.Id = a.UserId WHERE a.SoId = @id AND a.CreatedAt >= @globalStartUtc ORDER BY a.CreatedAt DESC`,
+      `SELECT a.*, u.DisplayName, uAct.DisplayName AS ActorDisplayName
+       FROM wf.SalesOrderAudit a
+       JOIN wf.AppUser u ON u.Id = a.UserId
+       LEFT JOIN wf.AppUser uAct ON uAct.Id = a.ActorUserId
+       WHERE a.SoId = @id AND a.CreatedAt >= @globalStartUtc
+       ORDER BY a.CreatedAt DESC`,
       { id: { type: sql.VarChar(50), value: String(so.Id) }, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } }
     );
     const weighR = await wfQuery(
@@ -1758,7 +1831,14 @@ router.get('/:id', async (req, res) => {
     // printed documents name the bill's salesperson and the customer's own address: the A4 booking showed the
     // person printing as salesperson, the tax id as address and phone, or the company's own address (UAT RPT-06)
     const party = (await wfQuery(`
-      SELECT (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @uid) AS SalesName,
+      SELECT COALESCE(
+               (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @uid),
+               (SELECT TOP 1 NULLIF(LTRIM(RTRIM(es.EmpName)), N'') FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp es WITH (NOLOCK) ON es.EmpID = h.EmpID WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104))
+             ) AS SalesName,
+             COALESCE(
+               (SELECT TOP 1 RTRIM(es.EmpCode) FROM wf.AppUser u WITH (NOLOCK) JOIN dbo.EMEmp es WITH (NOLOCK) ON LTRIM(RTRIM(ISNULL(u.EmpId, N''))) = CONVERT(nvarchar(20), es.EmpID) WHERE u.Id = @uid),
+               (SELECT TOP 1 RTRIM(es.EmpCode) FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp es WITH (NOLOCK) ON es.EmpID = h.EmpID WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104))
+             ) AS SalesEmpCode,
              (SELECT CONVERT(varchar(10),DocuDate,23) FROM dbo.SOHD WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS NativeDocuDate,
              (SELECT DocuType FROM dbo.SOHD WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS NativeDocuType,
              (SELECT TOP 1 Appvid FROM dbo.SOHD WITH (NOLOCK) WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS AppvEmpId,
@@ -1878,8 +1958,28 @@ router.get('/:id', async (req, res) => {
       (plateProfile?.warehouseVerifiedAt && (!tripMeta?.TruckTypeId || tripMeta.TruckTypeId === plateProfile.truckTypeId))
     );
 
+    const fallbackAudit = !hdrMeta?.UpdatedBy && auditRows.length > 0
+      ? (auditRows.find(a => String(a.Action || '').toUpperCase() !== 'CREATED') || null)
+      : null;
+    const detailTrace = extractTraceFields({
+      SalesUserId: so.SalesUserId,
+      SalesName: party.SalesName || null,
+      SalesEmpCode: party.SalesEmpCode || null,
+      EnteredByUserId: hdrMeta?.EnteredByUserId ?? so.EnteredByUserId ?? null,
+      CreatedByName: hdrMeta?.CreatedByName || null,
+      EnteredActorUserId: hdrMeta?.EnteredActorUserId ?? null,
+      CreatedByActorName: hdrMeta?.CreatedByActorName || null,
+      CreatedAt: hdrMeta?.RecordCreatedAt || so.CreatedAt || null,
+      UpdatedBy: hdrMeta?.UpdatedBy ?? fallbackAudit?.UserId ?? null,
+      UpdatedByName: hdrMeta?.UpdatedByName || fallbackAudit?.DisplayName || null,
+      UpdatedActorUserId: hdrMeta?.UpdatedActorUserId ?? fallbackAudit?.ActorUserId ?? null,
+      UpdatedByActorName: hdrMeta?.UpdatedByActorName || fallbackAudit?.ActorDisplayName || null,
+      UpdatedAt: hdrMeta?.RecordUpdatedAt || so.UpdatedAt || fallbackAudit?.CreatedAt || null,
+    });
+
     res.json(redactSoForRole(req, {
       ...camelizeRow(so),
+      ...detailTrace,
       tripId: resolvedTripId,
       splitSpecified,
       truckTypeId: resolvedTruckTypeId,
@@ -2162,6 +2262,7 @@ async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeI
     }
   }
 
+  const syncStamp = resolveTraceStamp(user);
   const tripChanged = String(nextPlate || '') !== String(tripRow.TransRegistration || '')
     || String(nextTypeId || '') !== String(tripRow.TruckTypeId || '');
   if (tripChanged) {
@@ -2170,6 +2271,8 @@ async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeI
       .input('plate', sql.NVarChar(50), nextPlate)
       .input('typeId', sql.NVarChar(50), nextTypeId)
       .input('cap', sql.Decimal(18, 2), nextCap)
+      .input('updatedBy', sql.Int, syncStamp.userId)
+      .input('updatedActor', sql.Int, syncStamp.actorUserId)
       .query(`
         UPDATE wf.SalesTrip
         SET TransRegistration = @plate,
@@ -2177,7 +2280,10 @@ async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeI
             TruckCapacityTon = @cap,
             WarehouseAckAt = NULL,
             WarehouseAckBy = NULL,
-            DocumentRevision = DocumentRevision + 1
+            DocumentRevision = DocumentRevision + 1,
+            UpdatedBy = @updatedBy,
+            UpdatedActorUserId = @updatedActor,
+            UpdatedAt = GETUTCDATE()
         WHERE TripId = @tid
       `);
   }
@@ -2206,7 +2312,9 @@ async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeI
     await tx.request()
       .input('id', sql.Int, sib.Id)
       .input('plate', sql.NVarChar(30), sibPlate)
-      .query(`UPDATE wf.SalesOrder SET TruckPlate = @plate, UpdatedAt = GETUTCDATE() WHERE Id = @id`);
+      .input('updatedBy', sql.Int, syncStamp.userId)
+      .input('updatedActor', sql.Int, syncStamp.actorUserId)
+      .query(`UPDATE wf.SalesOrder SET TruckPlate = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @id`);
     if (has292 && sib.ReservedSOID) {
       await syncDraftNative103(tx, {
         soId: sib.Id,
@@ -2371,8 +2479,11 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         soReq.input('remark',           sql.NVarChar(500), remark || null);
         soReq.input('rebateDiscountAmt', sql.Decimal(12,2), normalizeRebateDiscount(req, rebateDiscountAmt));
         const { salesUserId: actualSalesUserId, enteredByUserId } = resolveSalesOwner(req, impersonatedId);
-        soReq.input('salesUserId',      sql.Int,           actualSalesUserId);
-        soReq.input('enteredByUserId',  sql.Int,           enteredByUserId);
+        const createStamp = resolveTraceStamp(req.user);
+        const enteredActorUserId = resolveActorIfDifferent(enteredByUserId, createStamp.actorUserId ?? createStamp.userId);
+        soReq.input('salesUserId',        sql.Int,           actualSalesUserId);
+        soReq.input('enteredByUserId',    sql.Int,           enteredByUserId);
+        soReq.input('enteredActorUserId', sql.Int,           enteredActorUserId);
         salesOwnerIds.add(actualSalesUserId);
 
         // R11 U-7/U-8: ของแถมต้องไม่เกินโควต้าของภาคผู้ขาย (นับรวมบิลร่างอื่นที่ยังไม่ยืนยัน)
@@ -2400,9 +2511,9 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
 
         const soR = await soReq.query(`
           INSERT INTO wf.SalesOrder
-            (WfRef, SoPrefix, CustId, CustName, TruckPlate, ControlTicketNo, DeliveryDate, RequestedAt, IsOwnTruck, NoTruckRequired, PSling, Remark, SalesUserId, EnteredByUserId, RebateDiscountAmt, Status, CreditDays, TruckRemark, BillRemark, TranspId, TripId, RequiresPriceApproval, PriceApprovalStatus, DocumentRevision, PricingFingerprint, SplitSpecified)
+            (WfRef, SoPrefix, CustId, CustName, TruckPlate, ControlTicketNo, DeliveryDate, RequestedAt, IsOwnTruck, NoTruckRequired, PSling, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, RebateDiscountAmt, Status, CreditDays, TruckRemark, BillRemark, TranspId, TripId, RequiresPriceApproval, PriceApprovalStatus, DocumentRevision, PricingFingerprint, SplitSpecified)
             OUTPUT inserted.Id
-          VALUES (@wfRef, @soPrefix, @custId, @custName, @truckPlate, @controlTicketNo, @deliveryDate, @requestedAt, @isOwnTruck, @noTruckRequired, @pSling, @remark, @salesUserId, @enteredByUserId, @rebateDiscountAmt, 'DRAFT', @creditDays, @truckRemark, @billRemark, @transpId, @tripId, @requiresPriceApproval, @priceApprovalStatus, @documentRevision, @pricingFingerprint, @splitSpecified)
+          VALUES (@wfRef, @soPrefix, @custId, @custName, @truckPlate, @controlTicketNo, @deliveryDate, @requestedAt, @isOwnTruck, @noTruckRequired, @pSling, @remark, @salesUserId, @enteredByUserId, @enteredActorUserId, @rebateDiscountAmt, 'DRAFT', @creditDays, @truckRemark, @billRemark, @transpId, @tripId, @requiresPriceApproval, @priceApprovalStatus, @documentRevision, @pricingFingerprint, @splitSpecified)
         `);
         const soId = soR.recordset[0].Id;
         createdIds.push(soId);
@@ -2440,7 +2551,9 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
             await tx.request()
               .input('quoteId', sql.Int, quoteId)
               .input('soId', sql.Int, soId)
-              .query(`UPDATE wf.Quotation SET Status='CONVERTED', ConvertedSoId=@soId, UpdatedAt=GETUTCDATE() WHERE Id=@quoteId AND Status='ACCEPTED'`);
+              .input('updatedBy', sql.Int, createStamp.userId)
+              .input('updatedActor', sql.Int, createStamp.actorUserId)
+              .query(`UPDATE wf.Quotation SET Status='CONVERTED', ConvertedSoId=@soId, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE Id=@quoteId AND Status='ACCEPTED'`);
           } else if (Number.isInteger(quoteId) && quoteId < 0) {
             const nativeQuoteSoid = Math.abs(quoteId);
             const nativeQuote = (await tx.request()
@@ -2481,6 +2594,8 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
                   .input('quoteNo', sql.NVarChar(30), nativeQuote.QuoteNo)
                   .input('confirmSoid', sql.Int, nativeQuote.ConfirmSOID || null)
                   .input('confirmNo', sql.NVarChar(30), nativeQuote.ConfirmNo || null)
+                  .input('updatedBy', sql.Int, createStamp.userId)
+                  .input('updatedActor', sql.Int, createStamp.actorUserId)
                   .query(`
                     UPDATE wf.Quotation
                     SET Status='CONVERTED',
@@ -2491,6 +2606,8 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
                         WinspeedConfirmSOID=COALESCE(WinspeedConfirmSOID, @confirmSoid),
                         WinspeedConfirmNo=COALESCE(WinspeedConfirmNo, @confirmNo),
                         WinspeedConfirmSyncedAt=COALESCE(WinspeedConfirmSyncedAt, SYSUTCDATETIME()),
+                        UpdatedBy=@updatedBy,
+                        UpdatedActorUserId=@updatedActor,
                         UpdatedAt=GETUTCDATE()
                     WHERE Id=@quoteId
                   `);
@@ -2502,18 +2619,20 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
                   .input('validUntil', sql.Date, nativeQuote.ValidUntil || null)
                   .input('remarkQ', sql.NVarChar(500), nativeQuote.Remark || remark || null)
                   .input('salesUserIdQ', sql.Int, actualSalesUserId)
+                  .input('enteredByQ', sql.Int, enteredByUserId)
+                  .input('enteredActorQ', sql.Int, enteredActorUserId)
                   .input('soId', sql.Int, soId)
                   .input('quoteSoid', sql.Int, nativeQuote.QuoteSOID)
                   .input('confirmSoid', sql.Int, nativeQuote.ConfirmSOID || null)
                   .input('confirmNo', sql.NVarChar(30), nativeQuote.ConfirmNo || null)
                   .query(`
                     INSERT INTO wf.Quotation (
-                      QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, Status, ConvertedSoId,
+                      QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, Status, ConvertedSoId,
                       WinspeedQuoteSOID, WinspeedQuoteNo, WinspeedQuoteSyncedAt,
                       WinspeedConfirmSOID, WinspeedConfirmNo, WinspeedConfirmSyncedAt
                     )
                     VALUES (
-                      @quoteNo, @custIdQ, @custNameQ, @validUntil, @remarkQ, @salesUserIdQ, 'CONVERTED', @soId,
+                      @quoteNo, @custIdQ, @custNameQ, @validUntil, @remarkQ, @salesUserIdQ, @enteredByQ, @enteredActorQ, 'CONVERTED', @soId,
                       @quoteSoid, @quoteNo, SYSUTCDATETIME(),
                       @confirmSoid, @confirmNo, CASE WHEN @confirmSoid IS NULL THEN NULL ELSE SYSUTCDATETIME() END
                     )
@@ -2904,7 +3023,10 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         soReq.input('truckRemark', sql.NVarChar(500), truckRemark || null);
         soReq.input('billRemark', sql.NVarChar(500), billRemark || null);
         soReq.input('transpId', sql.Int, transpId || null);
+        const editExtStamp = resolveTraceStamp(req.user);
         soReq.input('splitSpecified', sql.Bit, splitSpecified ? 1 : 0);
+        soReq.input('updatedBy', sql.Int, editExtStamp.userId);
+        soReq.input('updatedActor', sql.Int, editExtStamp.actorUserId);
 
         await ensureSalesOrderExt(so.Id, txQueryFn(tx));
         await soReq.query(`
@@ -2933,6 +3055,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               BillRemark=@billRemark,
               TranspId=@transpId,
               SplitSpecified=@splitSpecified,
+              UpdatedBy=@updatedBy,
+              UpdatedActorUserId=@updatedActor,
               UpdatedAt=GETUTCDATE()
           WHERE SOID=@id;
         `);
@@ -2947,7 +3071,9 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               await tx.request()
                 .input('tid', sql.Int, targetTripId)
                 .input('plate', sql.NVarChar(50), tripBasePlate)
-                .query(`UPDATE wf.SalesTrip SET TransRegistration = @plate, WarehouseAckAt = NULL, WarehouseAckBy = NULL, DocumentRevision = DocumentRevision + 1 WHERE TripId = @tid`);
+                .input('updatedBy', sql.Int, editExtStamp.userId)
+                .input('updatedActor', sql.Int, editExtStamp.actorUserId)
+                .query(`UPDATE wf.SalesTrip SET TransRegistration = @plate, WarehouseAckAt = NULL, WarehouseAckBy = NULL, DocumentRevision = DocumentRevision + 1, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE TripId = @tid`);
             }
             const sibExts = (await tx.request()
               .input('tid', sql.Int, targetTripId)
@@ -2976,9 +3102,11 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               await tx.request()
                 .input('sibId', sql.VarChar(50), String(sib.SOID))
                 .input('plate', sql.NVarChar(30), sibPlate)
+                .input('updatedBy', sql.Int, editExtStamp.userId)
+                .input('updatedActor', sql.Int, editExtStamp.actorUserId)
                 .query(`
                   UPDATE dbo.SOHD SET TransRegistration = @plate WHERE SOID = @sibId AND DocuType = 103;
-                  UPDATE wf.SalesOrderExt SET UpdatedAt = GETUTCDATE() WHERE SOID = @sibId;
+                  UPDATE wf.SalesOrderExt SET UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE SOID = @sibId;
                 `);
               await refreshBookingDescription(tx, sib.SOID, null);
             }
@@ -3283,7 +3411,10 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       soReq.input('priceApprovalStatus', sql.VarChar(20), pricingChanged ? (orderNeedsApproval ? 'PENDING' : 'NONE') : existingRow.PriceApprovalStatus);
       soReq.input('documentRevision',    sql.Int,           newRev);
       soReq.input('pricingFingerprint',  sql.VarChar(64),   pricingFingerprint);
+      const editDraftStamp = resolveTraceStamp(req.user);
       soReq.input('splitSpecified',      sql.Bit,           splitSpecified ? 1 : 0);
+      soReq.input('updatedBy',           sql.Int,           editDraftStamp.userId);
+      soReq.input('updatedActor',        sql.Int,           editDraftStamp.actorUserId);
 
       await soReq.query(`
         UPDATE wf.SalesOrder SET
@@ -3310,6 +3441,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           DocumentRevision = @documentRevision,
           PricingFingerprint = @pricingFingerprint,
           SplitSpecified = @splitSpecified,
+          UpdatedBy = @updatedBy,
+          UpdatedActorUserId = @updatedActor,
           UpdatedAt = GETUTCDATE()
         WHERE Id = @id
       `);
@@ -3520,11 +3653,12 @@ router.patch('/:id/verify', requireCapability('so.verify'), requireSoInScope, as
     const so = await getSoOrThrow(req.params.id, 'DRAFT');
     // an unlocked WinSpeed bill reads DRAFT too but has no wf.SalesOrder row: its check is kept on the extension
     // (migration 149; the update used to touch nothing and still answer verified)
-    const native = await wfQuery(`UPDATE wf.SalesOrderExt SET VerifiedBy=@uid, VerifiedAt=GETUTCDATE() WHERE SOID=@id AND IsUnlocked=1`,
-      { uid: { type: sql.Int, value: req.user.sub }, id: { type: sql.VarChar(50), value: String(so.Id) } });
+    const verifyStamp = resolveTraceStamp(req.user);
+    const native = await wfQuery(`UPDATE wf.SalesOrderExt SET VerifiedBy=@uid, VerifiedAt=GETUTCDATE(), UpdatedBy=@uid, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE SOID=@id AND IsUnlocked=1`,
+      { uid: { type: sql.Int, value: verifyStamp.userId || req.user.sub }, updatedActor: { type: sql.Int, value: verifyStamp.actorUserId }, id: { type: sql.VarChar(50), value: String(so.Id) } });
     if (!(native.rowsAffected?.[0] > 0)) {
-      const draft = await wfQuery(`UPDATE wf.SalesOrder SET VerifiedBy=@uid, VerifiedAt=GETUTCDATE() WHERE Id=@id`,
-        { uid: { type: sql.Int, value: req.user.sub }, id: { type: sql.Int, value: Number(so.Id) } });
+      const draft = await wfQuery(`UPDATE wf.SalesOrder SET VerifiedBy=@uid, VerifiedAt=GETUTCDATE(), UpdatedBy=@uid, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE Id=@id`,
+        { uid: { type: sql.Int, value: verifyStamp.userId || req.user.sub }, updatedActor: { type: sql.Int, value: verifyStamp.actorUserId }, id: { type: sql.Int, value: Number(so.Id) } });
       if (!(draft.rowsAffected?.[0] > 0)) return res.status(409).json({ message: 'บิลนี้ไม่อยู่ในสถานะที่ตรวจได้ กรุณาโหลดใหม่' });
     }
     await audit(null, so.Id, req.user.sub, 'VERIFIED', 'DRAFT', 'DRAFT', null, req.ip);
@@ -3611,6 +3745,7 @@ router.patch('/:id/confirm', requireCapability('so.confirm'), requireSoInScope, 
       const finalDueType = isSohdOrder.PickupDueType || pickupResult.pickupDueType;
       const finalSnapId = isSohdOrder.PickupPolicySnapshotId || pickupResult.pickupPolicySnapshotId;
 
+      const confirmExtStamp = resolveTraceStamp(req.user);
       await wfQuery(`
         UPDATE wf.SalesOrderExt
         SET IsUnlocked = 0,
@@ -3619,6 +3754,8 @@ router.patch('/:id/confirm', requireCapability('so.confirm'), requireSoInScope, 
             PickupDueType = COALESCE(PickupDueType, @pDueType),
             ConfirmedAt = COALESCE(ConfirmedAt, @confirmedAt),
             PickupPolicySnapshotId = COALESCE(PickupPolicySnapshotId, @pSnapId),
+            UpdatedBy = @updatedBy,
+            UpdatedActorUserId = @updatedActor,
             UpdatedAt = GETUTCDATE()
         WHERE SOID = @id
       `, {
@@ -3627,6 +3764,8 @@ router.patch('/:id/confirm', requireCapability('so.confirm'), requireSoInScope, 
         pDueType: { type: sql.VarChar(20), value: pickupResult.pickupDueType },
         confirmedAt: { type: sql.DateTime2, value: confirmedAtTime },
         pSnapId: { type: sql.Int, value: finalSnapId },
+        updatedBy: { type: sql.Int, value: confirmExtStamp.userId },
+        updatedActor: { type: sql.Int, value: confirmExtStamp.actorUserId },
       });
       await audit(null, req.params.id, req.user.sub, 'CONFIRMED', 'DRAFT', 'CONFIRMED', null, req.ip);
       
@@ -3776,8 +3915,13 @@ router.patch('/:id/unlock', requireRole('APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNT
     await require('../services/so-rebate-transaction').withSoRebateTransaction(async tx=>{
       await require('../services/so-rebate-transaction').assertNoRedeemedTicketForBooking(tx,so);
       await reverseLegacyRebateForUnlockInTx(tx,so.Id,note || 'Unlocked');
+      const unlockStamp = resolveTraceStamp(req.user);
       await tx.request().input('id',sql.VarChar(50),String(so.Id)).query(`UPDATE dbo.SOHD SET PkgStatus='N' WHERE SOID=@id`);
-      await tx.request().input('id',sql.VarChar(50),String(so.Id)).query(`UPDATE wf.SalesOrderExt SET UpdatedAt=GETUTCDATE() WHERE SOID=@id`);
+      await tx.request()
+        .input('id',sql.VarChar(50),String(so.Id))
+        .input('updatedBy',sql.Int,unlockStamp.userId)
+        .input('updatedActor',sql.Int,unlockStamp.actorUserId)
+        .query(`UPDATE wf.SalesOrderExt SET UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE SOID=@id`);
       // Resolve the waiting warehouse request in the same transaction.
       await tx.request().input('uid',sql.Int,req.user.sub).input('note',sql.NVarChar(300),note || 'ปลดล็อกจากหน้าคลัง')
         .input('soId',sql.NVarChar(50),String(so.Id)).query(`UPDATE wf.UnlockRequest SET Status='APPROVED', ApproverId=@uid, ResponseNote=@note, RespondedAt=GETUTCDATE()
@@ -3943,9 +4087,14 @@ router.patch('/:id/load', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async (r
       );
     }
 
+    const loadStamp = resolveTraceStamp(req.user);
     await wfQuery(
-      `UPDATE wf.SalesOrderExt SET IsLoaded=1, UpdatedAt=GETUTCDATE() WHERE SOID=@id`,
-      { id: { type: sql.VarChar(50), value: so.Id } }
+      `UPDATE wf.SalesOrderExt SET IsLoaded=1, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE SOID=@id`,
+      {
+        id: { type: sql.VarChar(50), value: so.Id },
+        updatedBy: { type: sql.Int, value: loadStamp.userId },
+        updatedActor: { type: sql.Int, value: loadStamp.actorUserId },
+      }
     );
 
     if (tripId && (resolvedTruckType || (tripRow?.LoadPlanStatus === 'HOLD' && resumeFromHold))) {
@@ -3962,13 +4111,17 @@ router.patch('/:id/load', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async (r
             TruckTypeId = COALESCE(@truckTypeId, TruckTypeId),
             TruckCapacityTon = COALESCE(@cap, TruckCapacityTon),
             WarehouseAckAt = GETUTCDATE(),
-            WarehouseAckBy = @uid
+            WarehouseAckBy = @uid,
+            UpdatedBy = @uid,
+            UpdatedActorUserId = @updatedActor,
+            UpdatedAt = GETUTCDATE()
         WHERE TripId = @tripId`,
         {
           tripId: { type: sql.Int, value: tripId },
           truckTypeId: { type: sql.NVarChar(50), value: resolvedTruckType ? resolvedTruckType.Id : null },
           cap: { type: sql.Decimal(18, 2), value: resolvedCap },
-          uid: { type: sql.Int, value: req.user.sub },
+          uid: { type: sql.Int, value: loadStamp.userId || req.user.sub },
+          updatedActor: { type: sql.Int, value: loadStamp.actorUserId },
         }).catch(() => {});
     }
 
@@ -4067,12 +4220,13 @@ router.post('/:id/confirm-wghd-plate', requireRole('SALES', 'COUNTER_SALES', 'WA
         );
       }
 
+      const wghdPlateStamp = resolveTraceStamp(req.user);
       if (await checkMigration292()) {
         await wfQuery(
-          `UPDATE wf.SalesOrder SET TruckPlate = @plate
+          `UPDATE wf.SalesOrder SET TruckPlate = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE()
            WHERE ReservedSOID = @soid
              AND (NULLIF(LTRIM(RTRIM(ISNULL(TruckPlate, ''))), '') IS NULL OR LTRIM(RTRIM(TruckPlate)) IN (N'ยังไม่ระบุรถ', N'ไม่ระบุทะเบียนรถ', N'ไม่ต้องระบุรถ'))`,
-          { plate: { type: sql.NVarChar(50), value: plate }, soid: { type: sql.Int, value: soidNum } }
+          { plate: { type: sql.NVarChar(50), value: plate }, soid: { type: sql.Int, value: soidNum }, updatedBy: { type: sql.Int, value: wghdPlateStamp.userId }, updatedActor: { type: sql.Int, value: wghdPlateStamp.actorUserId } }
         );
       }
 
@@ -4082,21 +4236,22 @@ router.post('/:id/confirm-wghd-plate', requireRole('SALES', 'COUNTER_SALES', 'WA
       )).recordset?.[0];
       if (extRow?.TripId) {
         await wfQuery(
-          `UPDATE wf.SalesTrip SET TransRegistration = @plate WHERE TripId = @tripId AND ${BLANK_OR_PLACEHOLDER_PLATE_SQL}`,
-          { plate: { type: sql.NVarChar(50), value: plate }, tripId: { type: sql.Int, value: Number(extRow.TripId) } }
+          `UPDATE wf.SalesTrip SET TransRegistration = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE TripId = @tripId AND ${BLANK_OR_PLACEHOLDER_PLATE_SQL}`,
+          { plate: { type: sql.NVarChar(50), value: plate }, tripId: { type: sql.Int, value: Number(extRow.TripId) }, updatedBy: { type: sql.Int, value: wghdPlateStamp.userId }, updatedActor: { type: sql.Int, value: wghdPlateStamp.actorUserId } }
         );
       }
     } else if (Number.isSafeInteger(soidNum) && soidNum > 0) {
+      const wghdPlateStamp = resolveTraceStamp(req.user);
       await wfQuery(
-        `UPDATE wf.SalesOrder SET TruckPlate = @plate
+        `UPDATE wf.SalesOrder SET TruckPlate = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE()
          WHERE Id = @soid
            AND (NULLIF(LTRIM(RTRIM(ISNULL(TruckPlate, ''))), '') IS NULL OR LTRIM(RTRIM(TruckPlate)) IN (N'ยังไม่ระบุรถ', N'ไม่ระบุทะเบียนรถ', N'ไม่ต้องระบุรถ'))`,
-        { plate: { type: sql.NVarChar(50), value: plate }, soid: { type: sql.Int, value: soidNum } }
+        { plate: { type: sql.NVarChar(50), value: plate }, soid: { type: sql.Int, value: soidNum }, updatedBy: { type: sql.Int, value: wghdPlateStamp.userId }, updatedActor: { type: sql.Int, value: wghdPlateStamp.actorUserId } }
       );
       if (so.TripId) {
         await wfQuery(
-          `UPDATE wf.SalesTrip SET TransRegistration = @plate WHERE TripId = @tripId AND ${BLANK_OR_PLACEHOLDER_PLATE_SQL}`,
-          { plate: { type: sql.NVarChar(50), value: plate }, tripId: { type: sql.Int, value: Number(so.TripId) } }
+          `UPDATE wf.SalesTrip SET TransRegistration = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE TripId = @tripId AND ${BLANK_OR_PLACEHOLDER_PLATE_SQL}`,
+          { plate: { type: sql.NVarChar(50), value: plate }, tripId: { type: sql.Int, value: Number(so.TripId) }, updatedBy: { type: sql.Int, value: wghdPlateStamp.userId }, updatedActor: { type: sql.Int, value: wghdPlateStamp.actorUserId } }
         );
       }
     }
@@ -4177,7 +4332,7 @@ async function recoverPendingShipmentTasks(so, user, clientIp, details = {}) {
 
 // Writes the shipment once under locks: weigh-out on the bill, the weigh ticket and the outbox row. Used by the warehouse's
 // button and by the scale sync; a truck the scale has already weighed out is not stopped by the load plan check.
-async function commitShipment({ so, tripId, gross, tare, net, scaleNo, movebill, userId, evalRes, overrideReason, overrideBy, overrideByName,
+async function commitShipment({ so, tripId, gross, tare, net, scaleNo, movebill, userId, user = null, evalRes, overrideReason, overrideBy, overrideByName,
   evidencePhotoUrl, enforceLoadPlan = true, faultHeader = null, shipSource = null, scaleEventId = null }) {
   return wfTransaction(async (tx) => {
       // 5.1 Lock SO record with UPDLOCK, ROWLOCK เพื่อป้องกัน concurrent shipping requests ชนกัน
@@ -4231,14 +4386,19 @@ async function commitShipment({ so, tripId, gross, tare, net, scaleNo, movebill,
       }
 
       // 5.3 อัปเดตข้อมูลน้ำหนักและสถานะอย่างมีเงื่อนไข (Conditional State Transition)
+      const shipStamp = resolveTraceStamp(user || (userId != null ? { sub: userId } : null));
       await tx.request()
         .input('id', sql.VarChar(50), String(so.Id))
         .input('weight', sql.Decimal(10, 2), gross)
-        .query(`UPDATE wf.SalesOrderExt SET WeighOutWeight = @weight, UpdatedAt = GETUTCDATE() WHERE SOID = @id`);
+        .input('updatedBy', sql.Int, shipStamp.userId)
+        .input('updatedActor', sql.Int, shipStamp.actorUserId)
+        .query(`UPDATE wf.SalesOrderExt SET WeighOutWeight = @weight, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE SOID = @id`);
 
       const updateSoRes = await tx.request()
         .input('id', sql.Int, Number(so.Id) || 0)
-        .query(`UPDATE wf.SalesOrder SET Status = 'SHIPPED', UpdatedAt = GETUTCDATE() WHERE Id = @id AND Status != 'SHIPPED'`);
+        .input('updatedBy', sql.Int, shipStamp.userId)
+        .input('updatedActor', sql.Int, shipStamp.actorUserId)
+        .query(`UPDATE wf.SalesOrder SET Status = 'SHIPPED', UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @id AND Status != 'SHIPPED'`);
 
       if (updateSoRes.rowsAffected?.[0] === 0 && soLock?.Status === 'SHIPPED') {
         const existingTicket = (await tx.request()
@@ -4325,7 +4485,7 @@ async function autoShipFromScale(soId, event) {
   const txResult = await commitShipment({
     so, tripId, gross: Number(event.GrossKg), tare: Number(event.TareKg), net: Number(event.NetKg),
     scaleNo: event.ScaleNo != null ? Number(event.ScaleNo) : 1, movebill: event.MoveBill || null,
-    userId: so.SalesUserId, evalRes, overrideReason: null, overrideBy: null, overrideByName: null, evidencePhotoUrl: null,
+    userId: so.SalesUserId, user: actor, evalRes, overrideReason: null, overrideBy: null, overrideByName: null, evidencePhotoUrl: null,
     enforceLoadPlan: false, shipSource: 'SCALE_AUTO', scaleEventId: event.EventId,
   });
   if (txResult?.isAlreadyShipped) return { shipped: false, status: 'SHIPPED' };
@@ -4555,7 +4715,7 @@ router.patch('/:id/ship', requireRole('WAREHOUSE', 'WEIGHBRIDGE', 'MANAGER', 'AD
     // 5. Transaction Boundary: ล็อกและบันทึกการส่งสินค้าพร้อมกัน ป้องกันการแก้ไขแผนระหว่างชั่ง และป้องกัน Concurrent Duplicate Writes
     const txResult = await commitShipment({
       so, tripId, gross: finalGross, tare: finalTare, net: finalNet, scaleNo: finalScaleNo, movebill: finalMovebill,
-      userId: req.user.sub, evalRes, overrideReason, overrideBy: finalOverrideApprovedBy, overrideByName: finalOverrideApprovedByName,
+      userId: req.user.sub, user: req.user, evalRes, overrideReason, overrideBy: finalOverrideApprovedBy, overrideByName: finalOverrideApprovedByName,
       evidencePhotoUrl, enforceLoadPlan: !verifiedEvent, faultHeader: req.headers['x-test-fault-injection'],
       shipSource: verifiedEvent ? 'WAREHOUSE' : 'MANAGER', scaleEventId: verifiedEvent?.EventSource === 'WGHD' ? verifiedEvent.EventId : null,
     });
@@ -4687,25 +4847,28 @@ router.patch('/:id/sync-imported', requireRole('ADMIN', 'ACCOUNTING', 'C_LEVEL')
 async function markNativeOrderDeletedExt(tx, so) {
   const rawWfRef = String(so.WfRef || so.ImportedDocuNo || `DEL-${so.Id}`).trim().slice(0, 30) || `DEL-${so.Id}`.slice(0, 30);
   const rawSoPrefix = String(so.SoPrefix || 'W').trim().slice(0, 5) || 'W';
+  const delStamp = resolveTraceStamp();
   const reqExt = tx.request();
   reqExt.input('id', sql.VarChar(50), String(so.Id));
   reqExt.input('wfRef', sql.NVarChar(30), rawWfRef);
   reqExt.input('soPrefix', sql.NVarChar(5), rawSoPrefix);
+  reqExt.input('updatedBy', sql.Int, delStamp.userId);
+  reqExt.input('updatedActor', sql.Int, delStamp.actorUserId);
   await reqExt.query(`
     MERGE wf.SalesOrderExt AS target
     USING (SELECT @id AS SOID) AS source
     ON target.SOID = source.SOID
     WHEN MATCHED THEN
-      UPDATE SET IsDeleted = 1, DeletedAt = GETUTCDATE(), UpdatedAt = GETUTCDATE()
+      UPDATE SET IsDeleted = 1, DeletedAt = GETUTCDATE(), UpdatedBy = COALESCE(@updatedBy, UpdatedBy), UpdatedActorUserId = CASE WHEN @updatedBy IS NOT NULL THEN @updatedActor ELSE UpdatedActorUserId END, UpdatedAt = GETUTCDATE()
     WHEN NOT MATCHED THEN
-      INSERT (SOID, WfRef, SoPrefix, IsDeleted, DeletedAt, CreatedAt, UpdatedAt)
+      INSERT (SOID, WfRef, SoPrefix, IsDeleted, DeletedAt, CreatedAt, UpdatedAt, UpdatedBy, UpdatedActorUserId)
       VALUES (
         @id,
         CASE WHEN EXISTS (SELECT 1 FROM wf.SalesOrderExt WHERE WfRef = @wfRef)
              THEN LEFT(N'DEL-' + @id, 30)
              ELSE @wfRef END,
         @soPrefix,
-        1, GETUTCDATE(), GETUTCDATE(), GETUTCDATE()
+        1, GETUTCDATE(), GETUTCDATE(), GETUTCDATE(), @updatedBy, @updatedActor
       );
   `);
 }
@@ -4813,9 +4976,12 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
             // that no longer exists (UAT batch 4, SO-14)
             await tx.request().input('id', sql.Int, so.Id)
               .query(`UPDATE wf.PriceApproval SET Status = 'SUPERSEDED', UpdatedAt = SYSUTCDATETIME() WHERE SoId = @id AND Status = 'PENDING'`);
+            const bulkDelStamp = resolveTraceStamp(req.user);
             const reqSo = tx.request();
             reqSo.input('id', sql.Int, so.Id);
-            await reqSo.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
+            reqSo.input('updatedBy', sql.Int, bulkDelStamp.userId);
+            reqSo.input('updatedActor', sql.Int, bulkDelStamp.actorUserId);
+            await reqSo.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE Id=@id`);
           } else {
             const reqSohd = tx.request();
             reqSohd.input('id', sql.VarChar(50), String(so.Id));
@@ -4873,9 +5039,12 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
             }
             await tx.request().input('id', sql.Int, so.Id)
               .query(`UPDATE wf.PriceApproval SET Status = 'SUPERSEDED', UpdatedAt = SYSUTCDATETIME() WHERE SoId = @id AND Status = 'PENDING'`);
+            const bulkCancelStamp = resolveTraceStamp(req.user);
             const reqDraft = tx.request();
             reqDraft.input('id', sql.Int, so.Id);
-            await reqDraft.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
+            reqDraft.input('updatedBy', sql.Int, bulkCancelStamp.userId);
+            reqDraft.input('updatedActor', sql.Int, bulkCancelStamp.actorUserId);
+            await reqDraft.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE Id=@id`);
           } else {
             const reqReb = tx.request();
             reqReb.input('soId', sql.VarChar(50), String(so.Id));
@@ -5029,9 +5198,12 @@ async function cancelBillInTx(tx, so, { reasonCode, reasonText, user, ip }) {
     }
     await tx.request().input('id', sql.Int, so.Id)
       .query(`UPDATE wf.PriceApproval SET Status = 'SUPERSEDED', UpdatedAt = SYSUTCDATETIME() WHERE SoId = @id AND Status = 'PENDING'`);
+    const cancelDraftStamp = resolveTraceStamp(user);
     const reqDraft = tx.request();
     reqDraft.input('id', sql.Int, so.Id);
-    await reqDraft.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
+    reqDraft.input('updatedBy', sql.Int, cancelDraftStamp.userId);
+    reqDraft.input('updatedActor', sql.Int, cancelDraftStamp.actorUserId);
+    await reqDraft.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE Id=@id`);
   } else {
     const reqReb = tx.request();
     reqReb.input('soId', sql.VarChar(50), String(so.Id));
@@ -5187,9 +5359,12 @@ router.delete('/:id', requireCapability('so.cancel'), requireSoInScope, async (r
         // a deleted draft closes its open price approvals (UAT batch 4, SO-14)
         await tx.request().input('id', sql.Int, so.Id)
           .query(`UPDATE wf.PriceApproval SET Status = 'SUPERSEDED', UpdatedAt = SYSUTCDATETIME() WHERE SoId = @id AND Status = 'PENDING'`);
+        const singleDelStamp = resolveTraceStamp(req.user);
         const reqSo = tx.request();
         reqSo.input('id', sql.Int, so.Id);
-        await reqSo.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedAt=GETUTCDATE() WHERE Id=@id`);
+        reqSo.input('updatedBy', sql.Int, singleDelStamp.userId);
+        reqSo.input('updatedActor', sql.Int, singleDelStamp.actorUserId);
+        await reqSo.query(`UPDATE wf.SalesOrder SET Status='DELETED', UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE Id=@id`);
       } else {
         if (!deletedTripId) {
           const tRow = (await tx.request().input('soid', sql.VarChar(50), String(so.Id)).query(`SELECT TripId FROM wf.SalesOrderExt WHERE SOID = @soid`)).recordset?.[0];

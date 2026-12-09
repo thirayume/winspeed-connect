@@ -20,6 +20,8 @@ import { appAlert, appPrompt } from '../ui/AppAlert';
 import { AlertDialog } from '../ui/AlertDialog';
 import { isControlTicketPlate } from '../../utils/plate';
 import { DocumentDate } from '../common/DocumentDate';
+import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
+import { deriveSaleOwners, isCreatedOnBehalf } from '../../utils/recordTrace';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { formatMoney } from '../../utils/number';
 import type { SalesOrder, SOPrefix } from '../../types';
@@ -650,6 +652,14 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                     return reqs.some(q => Boolean(q.holdTruck));
                   });
 
+                  const tripOwners = deriveSaleOwners(
+                    t.saleOwners && t.saleOwners.length > 0 ? t.saleOwners : flatBookings.map(({ b }) => b),
+                    t.createdByName ? { userId: t.createdBy ?? t.createdByUserId ?? null, displayName: t.createdByName } : null,
+                  );
+                  const tripOnBehalf =
+                    tripOwners.length === 1 &&
+                    isCreatedOnBehalf(tripOwners[0].userId, t.createdBy ?? t.createdByUserId, tripOwners[0].displayName, t.createdByName);
+
                   return (
                     <div
                       key={String(t.tripId)}
@@ -678,13 +688,28 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                               </span>
                             )}
                           </div>
-                          <div className="text-right shrink-0">
-                            <div className="text-base font-black text-[#0C447C] tabular-nums">{ton(plannedTon)} ตัน</div>
-                            {!hideAmount && Number(t.totalAmt || 0) > 0 && (
-                              <div className="text-[11px] font-semibold text-gray-500 tabular-nums">
-                                ฿{formatMoney(t.totalAmt)}
-                              </div>
-                            )}
+                          <div className="flex items-start gap-1.5 shrink-0">
+                            <div className="text-right">
+                              <div className="text-base font-black text-[#0C447C] tabular-nums">{ton(plannedTon)} ตัน</div>
+                              {!hideAmount && Number(t.totalAmt || 0) > 0 && (
+                                <div className="text-[11px] font-semibold text-gray-500 tabular-nums">
+                                  ฿{formatMoney(t.totalAmt)}
+                                </div>
+                              )}
+                            </div>
+                            <RecordTracePopover
+                              mode="trip"
+                              align="right"
+                              saleOwners={tripOwners}
+                              createdByUserId={t.createdBy ?? t.createdByUserId ?? null}
+                              createdByName={t.createdByName ?? null}
+                              createdByActorName={t.createdByActorName ?? null}
+                              createdAt={t.createdAt ?? null}
+                              updatedByUserId={t.updatedBy ?? t.updatedByUserId ?? null}
+                              updatedByName={t.updatedByName ?? null}
+                              updatedByActorName={t.updatedByActorName ?? null}
+                              updatedAt={t.updatedAt ?? null}
+                            />
                           </div>
                         </div>
 
@@ -708,8 +733,9 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                                 </span>
                               )}
                             </div>
-                            <div className="text-xs text-gray-500 truncate mt-0.5" title={custSubtitle}>
-                              {custSubtitle}
+                            <div className="text-xs text-gray-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1" title={custSubtitle}>
+                              <span className="truncate">{custSubtitle}</span>
+                              <SaleOwnerBadge owners={tripOwners} variant="pill" createdOnBehalf={tripOnBehalf} />
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -787,54 +813,80 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                                 hasHoldReq ? 'border-red-300 bg-red-50/30' : 'border-gray-200'
                               }`}
                             >
-                              <button
-                                type="button"
-                                onClick={() => setExpandedBookings(prev => ({ ...prev, [bkKey]: !isOpen }))}
-                                className="w-full text-left"
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                                    {isOpen ? <ChevronDown size={13} className="text-gray-400 shrink-0" /> : <ChevronRight size={13} className="text-gray-400 shrink-0" />}
-                                    <span className="font-mono text-xs font-black text-gray-900">{b.docuNo || '—'}</span>
-                                    <span className={`rounded border px-1.5 py-px text-[10px] font-semibold ${prefixClass(b.soPrefix)}`}>
-                                      เล่ม {b.soPrefix || '?'}
-                                    </span>
-                                    <span className={`rounded-full border px-2 py-px text-[10px] font-bold ${wfMeta.cls}`}>
-                                      {wfMeta.label}
-                                    </span>
-                                    {b.deliveryNo && (
-                                      <span className="rounded-full border border-emerald-300 bg-emerald-50 px-1.5 py-px text-[10px] font-mono font-bold text-emerald-800">
-                                        104: {b.deliveryNo}
+                              <div className="flex items-start gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedBookings(prev => ({ ...prev, [bkKey]: !isOpen }))}
+                                  className="flex-1 min-w-0 text-left"
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                                      {isOpen ? <ChevronDown size={13} className="text-gray-400 shrink-0" /> : <ChevronRight size={13} className="text-gray-400 shrink-0" />}
+                                      <span className="font-mono text-xs font-black text-gray-900">{b.docuNo || '—'}</span>
+                                      <span className={`rounded border px-1.5 py-px text-[10px] font-semibold ${prefixClass(b.soPrefix)}`}>
+                                        เล่ม {b.soPrefix || '?'}
                                       </span>
-                                    )}
-                                    {b.aiNo && (
-                                      <span className="rounded-full border border-blue-200 bg-blue-50 px-1.5 py-px text-[10px] font-mono font-bold text-[#0C447C]">
-                                        {b.aiNo}
+                                      <span className={`rounded-full border px-2 py-px text-[10px] font-bold ${wfMeta.cls}`}>
+                                        {wfMeta.label}
                                       </span>
-                                    )}
+                                      {b.deliveryNo && (
+                                        <span className="rounded-full border border-emerald-300 bg-emerald-50 px-1.5 py-px text-[10px] font-mono font-bold text-emerald-800">
+                                          104: {b.deliveryNo}
+                                        </span>
+                                      )}
+                                      {b.aiNo && (
+                                        <span className="rounded-full border border-blue-200 bg-blue-50 px-1.5 py-px text-[10px] font-mono font-bold text-[#0C447C]">
+                                          {b.aiNo}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="text-xs font-bold text-[#0C447C] tabular-nums shrink-0">{ton(b.totalTon)} ตัน</span>
                                   </div>
-                                  <span className="text-xs font-bold text-[#0C447C] tabular-nums shrink-0">{ton(b.totalTon)} ตัน</span>
-                                </div>
 
-                                <div className="pl-4 mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-gray-500">
-                                  {(() => {
-                                    const billCustCode = b.custCode || cust.custCode;
-                                    const billCustName = b.custName || cust.custName || '(ไม่ระบุชื่อลูกค้า)';
-                                    return (
-                                      <span className="font-semibold text-gray-800 truncate max-w-[260px]" title={billCustName}>
-                                        {billCustCode ? `[${billCustCode}] ` : ''}{billCustName}
+                                  <div className="pl-4 mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-gray-500">
+                                    {(() => {
+                                      const billCustCode = b.custCode || cust.custCode;
+                                      const billCustName = b.custName || cust.custName || '(ไม่ระบุชื่อลูกค้า)';
+                                      return (
+                                        <span className="font-semibold text-gray-800 truncate max-w-[260px]" title={billCustName}>
+                                          {billCustCode ? `[${billCustCode}] ` : ''}{billCustName}
+                                        </span>
+                                      );
+                                    })()}
+                                    <DocumentDate date={b.docuDate} draftDate={b.createdAt} isDraft={b.memberKind === 'DRAFT'} />
+                                    <span>{productLines.length || b.lines.length} รายการ</span>
+                                    {giveawayLines.length > 0 && (
+                                      <span className="inline-flex items-center gap-0.5 text-emerald-700 font-semibold">
+                                        <Gift size={10} /> ของแถม {giveawayLines.length}
                                       </span>
-                                    );
-                                  })()}
-                                  <DocumentDate date={b.docuDate} draftDate={b.createdAt} isDraft={b.memberKind === 'DRAFT'} />
-                                  <span>{productLines.length || b.lines.length} รายการ</span>
-                                  {giveawayLines.length > 0 && (
-                                    <span className="inline-flex items-center gap-0.5 text-emerald-700 font-semibold">
-                                      <Gift size={10} /> ของแถม {giveawayLines.length}
-                                    </span>
-                                  )}
-                                </div>
-                              </button>
+                                    )}
+                                    <SaleOwnerBadge
+                                      salesName={b.salesName}
+                                      variant="inline"
+                                      createdOnBehalf={isCreatedOnBehalf(
+                                        b.salesUserId,
+                                        b.createdByUserId ?? b.enteredByUserId ?? b.createdBy,
+                                        b.salesName,
+                                        b.createdByName,
+                                      )}
+                                    />
+                                  </div>
+                                </button>
+                                <RecordTracePopover
+                                  mode="bill"
+                                  align="right"
+                                  salesUserId={b.salesUserId ?? null}
+                                  salesName={b.salesName ?? null}
+                                  createdByUserId={b.createdByUserId ?? b.enteredByUserId ?? b.createdBy ?? null}
+                                  createdByName={b.createdByName ?? null}
+                                  createdByActorName={b.createdByActorName ?? null}
+                                  createdAt={b.createdAt ?? null}
+                                  updatedByUserId={b.updatedByUserId ?? b.updatedBy ?? null}
+                                  updatedByName={b.updatedByName ?? null}
+                                  updatedByActorName={b.updatedByActorName ?? null}
+                                  updatedAt={b.updatedAt ?? null}
+                                />
+                              </div>
 
                               {/* Booking-level Hold / Edit Request Alerts */}
                               {matchedReqs.length > 0 && (

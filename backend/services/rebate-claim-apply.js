@@ -11,6 +11,7 @@
  */
 
 const { sql } = require('../db');
+const { resolveTraceStamp } = require('./record-trace');
 
 /**
  * Normalizes tx or queryFn into a standard query executor:
@@ -157,19 +158,24 @@ async function applyClaimToDraft(queryFnOrTx, { claimId, soId, targetSoId, user 
   const remarkAnnotation = `[หักลด Rebate Claim #${claim.Id} ฿${discountAmt.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}]`;
 
   // Update wf.SalesOrder (SalesOrder has UpdatedAt)
+  const stamp = resolveTraceStamp(user && (user.sub || user.id) ? user : null);
   await query(`
     UPDATE wf.SalesOrder
     SET RebateDiscountAmt = ISNULL(RebateDiscountAmt, 0) + @discount,
         ClaimDiscountAmt = ISNULL(ClaimDiscountAmt, 0) + @discount,
         AppliedRebateClaimId = @claimId,
         BillRemark = RTRIM(ISNULL(BillRemark + ' ', '') + @annotation),
+        UpdatedBy = COALESCE(@updatedBy, UpdatedBy),
+        UpdatedActorUserId = CASE WHEN @updatedBy IS NOT NULL THEN @updatedActor ELSE UpdatedActorUserId END,
         UpdatedAt = GETUTCDATE()
     WHERE Id = @id
   `, {
     id: { type: sql.Int, value: targetDraft.Id },
     discount: { type: sql.Decimal(12, 2), value: discountAmt },
     claimId: { type: sql.Int, value: cleanClaimId },
-    annotation: { type: sql.NVarChar(500), value: remarkAnnotation }
+    annotation: { type: sql.NVarChar(500), value: remarkAnnotation },
+    updatedBy: { type: sql.Int, value: stamp.userId },
+    updatedActor: { type: sql.Int, value: stamp.actorUserId }
   });
 
   // Update wf.RebateClaim (NOTE: wf.RebateClaim has NO UpdatedAt column!)

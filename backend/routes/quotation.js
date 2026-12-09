@@ -17,6 +17,7 @@ const { toBangkokDateString } = require('../services/coupon-settlement-matcher')
 const { getSettingValue, logChangeEvent } = require('../services/policy-contract');
 const { businessIds } = require('../services/business-identity');
 const { currentActorId, hasColumn } = require('../services/request-context');
+const { resolveTraceStamp, resolveActorIfDifferent } = require('../services/record-trace');
 const { resolveAuthoritativePrice } = require('../services/price-authority');
 const { assertPricesAboveCost, assertPriceBookLinesSellable, evaluateSellingPriceFloor } = require('../services/cost-authority');
 
@@ -783,15 +784,20 @@ async function syncNativeQuotation(tx, quoteId, sourceRefs = [], opts = {}) {
       .catch(err => { throw nativeWriteError(err); });
   }
 
+  const syncStamp = resolveTraceStamp();
   await tx.request()
     .input('qid', sql.Int, Number(quoteId))
     .input('soid', sql.Int, quoteSoid)
     .input('docNo', sql.NVarChar(30), quoteNo)
+    .input('updatedBy', sql.Int, syncStamp.userId)
+    .input('updatedActor', sql.Int, syncStamp.actorUserId)
     .query(`
       UPDATE wf.Quotation
       SET WinspeedQuoteSOID=@soid,
           WinspeedQuoteNo=@docNo,
           WinspeedQuoteSyncedAt=SYSUTCDATETIME(),
+          UpdatedBy=COALESCE(@updatedBy, UpdatedBy),
+          UpdatedActorUserId=CASE WHEN @updatedBy IS NOT NULL THEN @updatedActor ELSE UpdatedActorUserId END,
           UpdatedAt=GETUTCDATE()
       WHERE Id=@qid
     `);
@@ -828,16 +834,21 @@ async function confirmNativeQuotation(tx, quoteId, approvedByUserId) {
       ORDER BY SOID DESC
     `)).recordset?.[0];
   if (existing) {
+    const stamp = resolveTraceStamp();
     await tx.request()
       .input('qid', sql.Int, Number(quoteId))
       .input('soid', sql.Int, Number(existing.SOID))
       .input('docNo', sql.NVarChar(30), existing.DocuNo)
+      .input('updatedBy', sql.Int, stamp.userId || (approvedByUserId ? Number(approvedByUserId) : null))
+      .input('updatedActor', sql.Int, stamp.actorUserId)
       .query(`
         UPDATE wf.Quotation
         SET Status='ACCEPTED',
             WinspeedConfirmSOID=@soid,
             WinspeedConfirmNo=@docNo,
             WinspeedConfirmSyncedAt=SYSUTCDATETIME(),
+            UpdatedBy=COALESCE(@updatedBy, UpdatedBy),
+            UpdatedActorUserId=CASE WHEN @updatedBy IS NOT NULL THEN @updatedActor ELSE UpdatedActorUserId END,
             UpdatedAt=GETUTCDATE()
         WHERE Id=@qid
       `);
@@ -996,16 +1007,21 @@ async function confirmNativeQuotation(tx, quoteId, approvedByUserId) {
 }
 
 async function markQuotationConfirmed(tx, quoteId, confirmSoid, confirmNo) {
+  const stamp = resolveTraceStamp();
   await tx.request()
     .input('qid', sql.Int, Number(quoteId))
     .input('soid', sql.Int, confirmSoid)
     .input('docNo', sql.NVarChar(30), confirmNo)
+    .input('updatedBy', sql.Int, stamp.userId)
+    .input('updatedActor', sql.Int, stamp.actorUserId)
     .query(`
       UPDATE wf.Quotation
       SET Status='ACCEPTED',
           WinspeedConfirmSOID=@soid,
           WinspeedConfirmNo=@docNo,
           WinspeedConfirmSyncedAt=SYSUTCDATETIME(),
+          UpdatedBy=COALESCE(@updatedBy, UpdatedBy),
+          UpdatedActorUserId=CASE WHEN @updatedBy IS NOT NULL THEN @updatedActor ELSE UpdatedActorUserId END,
           UpdatedAt=GETUTCDATE()
       WHERE Id=@qid
     `);
@@ -1074,11 +1090,16 @@ async function restoreSourceSalesOrdersToDraft(tx, quoteId) {
     throw Object.assign(new Error('ไม่สามารถยืนยันเอกสารต้นทางได้ กรุณาให้ผู้ดูแลตรวจสอบก่อนยกเลิก'), { statusCode: 409 });
   }
 
+  const restoreStamp = resolveTraceStamp();
   await tx.request()
     .input('id', sql.Int, Number(quoteId))
+    .input('updatedBy', sql.Int, restoreStamp.userId)
+    .input('updatedActor', sql.Int, restoreStamp.actorUserId)
     .query(`
       UPDATE so
       SET Status='DRAFT',
+          UpdatedBy=COALESCE(@updatedBy, so.UpdatedBy),
+          UpdatedActorUserId=CASE WHEN @updatedBy IS NOT NULL THEN @updatedActor ELSE so.UpdatedActorUserId END,
           UpdatedAt=GETUTCDATE()
       FROM wf.SalesOrder so
       INNER JOIN wf.QuotationSourceSO src ON src.SoId = so.Id
@@ -1100,6 +1121,8 @@ async function restoreSourceSalesOrdersToDraft(tx, quoteId) {
 
       UPDATE ext
       SET IsUnlocked=1,
+          UpdatedBy=COALESCE(@updatedBy, ext.UpdatedBy),
+          UpdatedActorUserId=CASE WHEN @updatedBy IS NOT NULL THEN @updatedActor ELSE ext.UpdatedActorUserId END,
           UpdatedAt=GETUTCDATE()
       FROM wf.SalesOrderExt ext
       INNER JOIN wf.QuotationSourceSO src
@@ -1239,18 +1262,28 @@ function nativeQuoteStatusSql(alias = 'qu', qcAlias = 'qc') {
  * QT-09 (owner 2026-10-09): the printed quotation names the customer with address, phone and code, and the salesperson.
  * Same sources as the printed booking: the customer master, and the app user (or the WINSpeed employee of a native QU).
  */
-async function quotationParty(custId, salesUserId, nativeSoid) {
+async function quotationParty(custId, salesUserId, nativeSoid, traceIds = {}) {
+  const enteredActorId = resolveActorIfDifferent(traceIds.enteredByUserId, traceIds.enteredActorUserId);
+  const updatedActorId = resolveActorIfDifferent(traceIds.updatedBy, traceIds.updatedActorUserId);
   const p = (await wfQuery(`
     SELECT c.CustCode, c.CustAddr1, c.CustAddr2, c.Amphur, c.Province, c.PostCode, c.ContTel, c.ContTel1,
            LTRIM(RTRIM(CASE ISNULL(c.CustBillName,'') WHEN '' THEN ISNULL(NULLIF(RTRIM(c.CustTitle),'')+' ','')+ISNULL(c.CustName,'') ELSE c.CustBillName END)) AS CustDocName,
            COALESCE((SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @uid),
                     (SELECT TOP 1 e.EmpName FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp e WITH (NOLOCK) ON e.EmpID = h.EmpID
-                     WHERE h.SOID = @nsoid)) AS SalesName
+                     WHERE h.SOID = @nsoid)) AS SalesName,
+           (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @ebUid) AS CreatedByName,
+           (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @eaUid) AS CreatedByActorName,
+           (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @ubUid) AS UpdatedByName,
+           (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @uaUid) AS UpdatedByActorName
     FROM (SELECT 1 AS x) one
     LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustID = @cid`, {
     uid: { type: sql.Int, value: salesUserId ? Number(salesUserId) : null },
     nsoid: { type: sql.Int, value: nativeSoid ? Number(nativeSoid) : null },
     cid: { type: sql.Int, value: /^\d+$/.test(String(custId || '').trim()) ? Number(custId) : null },
+    ebUid: { type: sql.Int, value: traceIds.enteredByUserId ? Number(traceIds.enteredByUserId) : null },
+    eaUid: { type: sql.Int, value: enteredActorId },
+    ubUid: { type: sql.Int, value: traceIds.updatedBy ? Number(traceIds.updatedBy) : null },
+    uaUid: { type: sql.Int, value: updatedActorId },
   })).recordset?.[0] || {};
   return {
     CustCode: p.CustCode || null,
@@ -1259,6 +1292,10 @@ async function quotationParty(custId, salesUserId, nativeSoid) {
       .map(v => String(v || '').trim()).filter(Boolean).join(' ') || null,
     CustTel: [p.ContTel1, p.ContTel].map(v => String(v || '').trim()).find(v => v && !/^tax/i.test(v)) || null,
     SalesName: p.SalesName || null,
+    CreatedByName: p.CreatedByName || null,
+    CreatedByActorName: enteredActorId ? (p.CreatedByActorName || null) : null,
+    UpdatedByName: p.UpdatedByName || null,
+    UpdatedByActorName: updatedActorId ? (p.UpdatedByActorName || null) : null,
   };
 }
 
@@ -1384,7 +1421,15 @@ router.get('/', async (req, res) => {
           q.WinspeedQuoteSOID AS WinspeedEstimateID,
           q.WinspeedQuoteNo AS WinspeedEstimateNo,
           q.WinspeedQuoteSyncedAt AS WinspeedEstimateSyncedAt,
-          u.DisplayName AS SalesName,
+          COALESCE(u.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
+          q.EnteredByUserId,
+          q.EnteredActorUserId,
+          uEnt.DisplayName AS CreatedByName,
+          uEntAct.DisplayName AS CreatedByActorName,
+          q.UpdatedBy,
+          q.UpdatedActorUserId,
+          uUpd.DisplayName AS UpdatedByName,
+          uUpdAct.DisplayName AS UpdatedByActorName,
           CASE WHEN ISNULL(appAgg.LineCount, 0) > 0 THEN appAgg.LineCount ELSE ISNULL(nativeAgg.LineCount, 0) END AS LineCount,
           CASE WHEN ISNULL(appAgg.LineCount, 0) > 0 THEN ISNULL(appAgg.TotalTon, 0) ELSE ISNULL(nativeAgg.TotalTon, 0) END AS TotalTon,
           CASE WHEN ISNULL(appAgg.LineCount, 0) > 0 THEN ISNULL(appAgg.TotalAmount, 0) ELSE ISNULL(nativeAgg.TotalAmount, 0) END AS TotalAmount,
@@ -1418,6 +1463,16 @@ router.get('/', async (req, res) => {
           ) THEN 1 ELSE 0 END AS BIT) AS HasMaePui
         FROM wf.Quotation q WITH (NOLOCK)
         LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = q.SalesUserId
+        LEFT JOIN dbo.SOHD qh WITH (NOLOCK) ON qh.SOID = q.WinspeedQuoteSOID
+        LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = COALESCE(
+          CASE WHEN u.EmpId IS NOT NULL AND LTRIM(RTRIM(u.EmpId)) <> '' AND LTRIM(RTRIM(u.EmpId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(u.EmpId))) <= 9
+               THEN CAST(LTRIM(RTRIM(u.EmpId)) AS INT) ELSE NULL END,
+          qh.EmpID
+        )
+        LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = q.EnteredByUserId
+        LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = q.EnteredActorUserId
+        LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = q.UpdatedBy
+        LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = q.UpdatedActorUserId
         OUTER APPLY (
           SELECT COUNT(1) AS LineCount,
                  SUM(CAST(ISNULL(l.QtyTon, 0) AS DECIMAL(18,3))) AS TotalTon,
@@ -1460,7 +1515,15 @@ router.get('/', async (req, res) => {
           CAST(qu.SOID AS INT) AS WinspeedEstimateID,
           qu.DocuNo AS WinspeedEstimateNo,
           CAST(NULL AS DATETIME2) AS WinspeedEstimateSyncedAt,
-          CAST(NULL AS NVARCHAR(200)) AS SalesName,
+          NULLIF(LTRIM(RTRIM(eSale.EmpName)), '') AS SalesName,
+          CAST(NULL AS INT) AS EnteredByUserId,
+          CAST(NULL AS INT) AS EnteredActorUserId,
+          CAST(NULL AS NVARCHAR(100)) AS CreatedByName,
+          CAST(NULL AS NVARCHAR(100)) AS CreatedByActorName,
+          CAST(NULL AS INT) AS UpdatedBy,
+          CAST(NULL AS INT) AS UpdatedActorUserId,
+          CAST(NULL AS NVARCHAR(100)) AS UpdatedByName,
+          CAST(NULL AS NVARCHAR(100)) AS UpdatedByActorName,
           ISNULL(agg.LineCount, 0) AS LineCount,
           ISNULL(agg.TotalTon, 0) AS TotalTon,
           ISNULL(agg.TotalAmount, 0) AS TotalAmount,
@@ -1476,6 +1539,7 @@ router.get('/', async (req, res) => {
               AND (g.GoodGroupID = 1004 OR gg.GoodGroupName LIKE N'%แม่ปุ๋ย%')
           ) THEN 1 ELSE 0 END AS BIT) AS HasMaePui
         FROM dbo.SOHD qu WITH (NOLOCK)
+        LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = qu.EmpID
         OUTER APPLY (
           SELECT TOP 1 qc2.SOID, qc2.DocuNo
           FROM dbo.SOHD qc2 WITH (NOLOCK)
@@ -1505,11 +1569,19 @@ router.get('/', async (req, res) => {
       ${where}
       ORDER BY q.CreatedAt DESC, q.Id DESC
     `, inputs);
-    res.json((r.recordset || []).map(row => ({
-      ...row,
-      HasMaePui: !!row.HasMaePui,
-      MaePuiMaxValidDays: maePuiMaxValidDays,
-    })));
+    res.json((r.recordset || []).map(row => {
+      const enteredActorId = resolveActorIfDifferent(row.EnteredByUserId, row.EnteredActorUserId);
+      const updatedActorId = resolveActorIfDifferent(row.UpdatedBy, row.UpdatedActorUserId);
+      return {
+        ...row,
+        EnteredActorUserId: enteredActorId,
+        CreatedByActorName: enteredActorId ? (row.CreatedByActorName || null) : null,
+        UpdatedActorUserId: updatedActorId,
+        UpdatedByActorName: updatedActorId ? (row.UpdatedByActorName || null) : null,
+        HasMaePui: !!row.HasMaePui,
+        MaePuiMaxValidDays: maePuiMaxValidDays,
+      };
+    }));
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
@@ -1641,6 +1713,14 @@ router.get('/:id', async (req, res) => {
         ...native,
         ...(await quotationParty(native.CustId, null, Math.abs(id))),
         ...custBillType,
+        EnteredByUserId: null,
+        EnteredActorUserId: null,
+        CreatedByName: null,
+        CreatedByActorName: null,
+        UpdatedBy: null,
+        UpdatedActorUserId: null,
+        UpdatedByName: null,
+        UpdatedByActorName: null,
         SoPrefix: resolvedPrefix,
         lines: nativeLines,
         HasMaePui: nativeMaePui.hasMaePui,
@@ -1710,12 +1790,21 @@ router.get('/:id', async (req, res) => {
     const enrichedLines = enrichLinesWithGroupInfo(lines, maePuiInfo.groupByGoodKey);
     const totalTon = enrichedLines.reduce((sum, line) => sum + Number(line.QtyTon || 0), 0);
     const totalAmount = enrichedLines.reduce((sum, line) => sum + Number(line.LineAmount || (Number(line.QtyTon || 0) * Number(line.PricePerTon || 0))), 0);
-    const party = await quotationParty(q.CustId, q.SalesUserId, q.WinspeedQuoteSOID);
+    const party = await quotationParty(q.CustId, q.SalesUserId, q.WinspeedQuoteSOID, {
+      enteredByUserId: q.EnteredByUserId,
+      enteredActorUserId: q.EnteredActorUserId,
+      updatedBy: q.UpdatedBy,
+      updatedActorUserId: q.UpdatedActorUserId,
+    });
     const resolvedPrefix = custBillType.DefaultBillPrefix || q.SoPrefix || sourceSos[0]?.SoPrefix || 'I';
+    const enteredActorId = resolveActorIfDifferent(q.EnteredByUserId, q.EnteredActorUserId);
+    const updatedActorId = resolveActorIfDifferent(q.UpdatedBy, q.UpdatedActorUserId);
     res.json({
       ...q,
       ...party,
       ...custBillType,
+      EnteredActorUserId: enteredActorId,
+      UpdatedActorUserId: updatedActorId,
       SoPrefix: resolvedPrefix,
       lines: enrichedLines,
       sourceSos,
@@ -1779,6 +1868,7 @@ router.post('/', requireCapability('quotation.create'), async (req, res) => {
     await assertPriceBookLinesSellable({ lines, asOfDate: todayStr });
     const coverage = await assertPricesAboveCost({ lines, asOfDate: todayStr });
 
+    const createStamp = resolveTraceStamp(req.user);
     const result = await wfTransaction(async tx => {
       const quoteNo = await nextNativeDocNo(tx, 'QU');
       const qr = tx.request();
@@ -1788,10 +1878,12 @@ router.post('/', requireCapability('quotation.create'), async (req, res) => {
       qr.input('vu', sql.Date, normalizedValidUntil);
       qr.input('rm', sql.NVarChar(500), remark || null);
       qr.input('su', sql.Int, actualSalesUserId);
+      qr.input('eb', sql.Int, createStamp.userId);
+      qr.input('ea', sql.Int, createStamp.actorUserId);
       if (hasSoPrefixCol) qr.input('sp', sql.NVarChar(5), effectiveSoPrefix);
       const qres = await qr.query(`
-        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, Status${hasSoPrefixCol ? ', SoPrefix' : ''})
-        OUTPUT inserted.Id VALUES (@no, @cid, @cnm, @vu, @rm, @su, 'DRAFT'${hasSoPrefixCol ? ', @sp' : ''})`);
+        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, Status${hasSoPrefixCol ? ', SoPrefix' : ''})
+        OUTPUT inserted.Id VALUES (@no, @cid, @cnm, @vu, @rm, @su, @eb, @ea, 'DRAFT'${hasSoPrefixCol ? ', @sp' : ''})`);
       const qid = qres.recordset[0].Id;
       for (let i = 0; i < lines.length; i++) {
         const l = lines[i]; const lr = tx.request();
@@ -2033,6 +2125,7 @@ router.post('/from-so-trip', requireCapability('quotation.create'), async (req, 
         throw Object.assign(new Error('รายการสินค้าใน SO ต้นทางเปลี่ยนแปลง กรุณาตรวจสอบและลองใหม่'), { statusCode: 409 });
       }
       const quoteNo = await nextNativeDocNo(tx, 'QU');
+      const fromTripStamp = resolveTraceStamp(req.user);
       const qr = tx.request();
       qr.input('no', sql.NVarChar(30), quoteNo);
       qr.input('cid', sql.NVarChar(20), custId);
@@ -2040,10 +2133,12 @@ router.post('/from-so-trip', requireCapability('quotation.create'), async (req, 
       qr.input('vu', sql.Date, validUntil);
       qr.input('rm', sql.NVarChar(500), remark);
       qr.input('su', sql.Int, salesUserId);
+      qr.input('eb', sql.Int, fromTripStamp.userId);
+      qr.input('ea', sql.Int, fromTripStamp.actorUserId);
       const qres = await qr.query(`
-        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, Status)
+        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, Status)
         OUTPUT inserted.Id
-        VALUES (@no, @cid, @cnm, @vu, @rm, @su, 'DRAFT')
+        VALUES (@no, @cid, @cnm, @vu, @rm, @su, @eb, @ea, 'DRAFT')
       `);
       const qid = qres.recordset[0].Id;
 
@@ -2073,9 +2168,12 @@ router.post('/from-so-trip', requireCapability('quotation.create'), async (req, 
       // Lock original draft SOs to QUOTATION status
       // Native SOID values are not wf.SalesOrder IDs, even if the numbers match.
       if (appIds.length > 0) {
-        const changed = await tx.request().query(`
+        const changed = await tx.request()
+          .input('updatedBy', sql.Int, fromTripStamp.userId)
+          .input('updatedActor', sql.Int, fromTripStamp.actorUserId)
+          .query(`
           UPDATE wf.SalesOrder
-          SET Status='QUOTATION', UpdatedAt=GETUTCDATE()
+          SET Status='QUOTATION', UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE()
           WHERE Status='DRAFT' AND Id IN (${appIds.join(',')})
         `);
         if (changed.rowsAffected?.[0] !== appIds.length) {
@@ -2146,10 +2244,13 @@ router.patch('/:id/status', requireCapability('quotation.manage'), requireQuotat
         const before = (await tx.request().input('id', sql.Int, Number(req.params.id))
           .query(`SELECT Status FROM wf.Quotation WITH (UPDLOCK,HOLDLOCK) WHERE Id=@id`)).recordset?.[0];
         if (!before) throw Object.assign(new Error('ไม่พบใบเสนอราคา'), { statusCode: 404 });
+        const statusStamp = resolveTraceStamp(req.user);
         await tx.request()
           .input('s', sql.NVarChar(20), status)
           .input('id', sql.Int, Number(req.params.id))
-          .query(`UPDATE wf.Quotation SET Status=@s, UpdatedAt=GETUTCDATE() WHERE Id=@id`);
+          .input('updatedBy', sql.Int, statusStamp.userId)
+          .input('updatedActor', sql.Int, statusStamp.actorUserId)
+          .query(`UPDATE wf.Quotation SET Status=@s, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE Id=@id`);
         if (ready.hasNativeTables && ready.hasLinkColumns) {
           await updateNativeQuotationStatus(tx, Number(req.params.id), status);
         }
@@ -2282,14 +2383,19 @@ router.patch('/:id/valid-until', requireCapability('quotation.manage'), requireQ
     const coverage = await assertPricesAboveCost({ lines: effectiveLinesToCheck, asOfDate: today });
 
     const ready = await getNativeQuotationReadiness();
+    const validStamp = resolveTraceStamp(req.user);
     await wfTransaction(async tx => {
       const r = await tx.request()
         .input('vu', sql.Date, validUntil)
         .input('id', sql.Int, id)
+        .input('updatedBy', sql.Int, validStamp.userId)
+        .input('updatedActor', sql.Int, validStamp.actorUserId)
         .query(`
           UPDATE wf.Quotation
           SET ValidUntil=@vu,
               Status=CASE WHEN Status='EXPIRED' THEN 'SENT' ELSE Status END,
+              UpdatedBy=@updatedBy,
+              UpdatedActorUserId=@updatedActor,
               UpdatedAt=GETUTCDATE()
           WHERE Id=@id
         `);

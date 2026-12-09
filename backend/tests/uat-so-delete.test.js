@@ -29,7 +29,7 @@ test('SO-14: delete draft → its PENDING price approvals are superseded before 
   assert.equal(r.status, 200, JSON.stringify(r.body));
   const calls = db.calls.slice(before);
   const close = calls.findIndex(c => /UPDATE wf\.PriceApproval SET Status = 'SUPERSEDED'.*WHERE SoId = @id AND Status = 'PENDING'/s.test(c.text));
-  const drop = calls.findIndex(c => /UPDATE wf\.SalesOrder SET Status='DELETED', UpdatedAt=GETUTCDATE\(\) WHERE Id=@id/.test(c.text));
+  const drop = calls.findIndex(c => /UPDATE wf\.SalesOrder SET Status='DELETED', UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE\(\) WHERE Id=@id/.test(c.text));
   assert.ok(close >= 0, 'approvals closed');
   assert.ok(drop > close, 'closed before the draft is deleted');
   assert.equal(calls[close].kind, 'tx', 'inside the delete transaction');

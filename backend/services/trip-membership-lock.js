@@ -65,8 +65,13 @@ async function deleteTripIfEmpty(tx, tripId,user=null) {
   const activeBills = await countActiveTripBills(tx, tripId);
   const previousStatus = String(row.Status || '').trim();
   if (activeBills > 0) return { deleted: false, found: true, activeBills, previousStatus };
-  const update = await tx.request().input('tripDeleteId', sql.Int, tripIdOf(tripId))
-    .query("UPDATE wf.SalesTrip SET Status = 'DELETED' WHERE TripId = @tripDeleteId AND Status <> 'DELETED'");
+  const { resolveTraceStamp } = require('./record-trace');
+  const stamp = resolveTraceStamp(user);
+  const update = await tx.request()
+    .input('tripDeleteId', sql.Int, tripIdOf(tripId))
+    .input('updatedBy', sql.Int, stamp.userId)
+    .input('updatedActor', sql.Int, stamp.actorUserId)
+    .query("UPDATE wf.SalesTrip SET Status = 'DELETED', UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE TripId = @tripDeleteId AND Status <> 'DELETED'");
   return { deleted: Number(update.rowsAffected?.[0]) === 1, found: true, activeBills: 0, previousStatus };
 }
 

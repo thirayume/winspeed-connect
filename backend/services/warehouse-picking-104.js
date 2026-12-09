@@ -105,6 +105,8 @@ async function startPickingAndIssue104({ soid, wfRef, createdAt, user, ip }, dep
   const checkVat = deps.readApprovedSalesVat || readApprovedSalesVat;
   const doWriteAudit = deps.writeAudit || writeAudit;
   const ids = businessIds(user);
+  const { resolveActorIfDifferent } = require('./record-trace');
+  const actorIfDiff = resolveActorIfDifferent(ids.effective, ids.actor);
 
   const txResult = await runTx(async tx => {
     const q = queryFor(tx);
@@ -146,8 +148,12 @@ async function startPickingAndIssue104({ soid, wfRef, createdAt, user, ip }, dep
     if (existing) {
       await q(`UPDATE dbo.SOHD SET PkgStatus='Y' WHERE SOID=@soid AND ISNULL(PkgStatus, 'N') <> 'Y'`,
         { soid: input(sql.Int, idNum) });
-      await q(`UPDATE wf.SalesOrderExt SET UpdatedAt=GETUTCDATE() WHERE SOID=@soidStr`,
-        { soidStr: input(sql.VarChar(50), String(idNum)) });
+      await q(`UPDATE wf.SalesOrderExt SET UpdatedBy=@uid, UpdatedActorUserId=@actorDiff, UpdatedAt=GETUTCDATE() WHERE SOID=@soidStr`,
+        {
+          soidStr: input(sql.VarChar(50), String(idNum)),
+          uid: input(sql.Int, ids.effective),
+          actorDiff: input(sql.Int, actorIfDiff),
+        });
       return {
         bookingSoid: idNum,
         aiNo: existing.aiNo || row.aiNo || null,
@@ -242,8 +248,12 @@ async function startPickingAndIssue104({ soid, wfRef, createdAt, user, ip }, dep
         { soid: input(sql.Int, idNum), deliverySoid: input(sql.Int, Number(issued.DeliverySOID)) });
     }
 
-    await q(`UPDATE wf.SalesOrderExt SET UpdatedAt=GETUTCDATE() WHERE SOID=@soidStr`,
-      { soidStr: input(sql.VarChar(50), String(idNum)) });
+    await q(`UPDATE wf.SalesOrderExt SET UpdatedBy=@uid, UpdatedActorUserId=@actorDiff, UpdatedAt=GETUTCDATE() WHERE SOID=@soidStr`,
+      {
+        soidStr: input(sql.VarChar(50), String(idNum)),
+        uid: input(sql.Int, ids.effective),
+        actorDiff: input(sql.Int, actorIfDiff),
+      });
 
     await q(`
       INSERT INTO wf.SalesOrderAudit (SoId, UserId, Action, FromStatus, ToStatus, Note, IpAddress, ActorUserId)

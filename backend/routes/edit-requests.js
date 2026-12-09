@@ -26,6 +26,7 @@ const { getVisibleScope, scopeFilter, inScope } = require('../services/visible-s
 const { broadcast } = require('../services/socket');
 const truckHold = require('../services/truck-hold');
 const nativeStatus = require('../services/native-status');
+const { resolveTraceStamp, resolveActorIfDifferent } = require('../services/record-trace');
 
 async function resolveIssuedDelivery(soid) {
   if (!soid) return null;
@@ -464,7 +465,9 @@ router.post('/', requireCapability('edit-request.create'), async (req, res) => {
         if (target.tripId) {
           await tx.request()
             .input('tripId', sql.Int, Number(target.tripId))
-            .query(`UPDATE wf.SalesTrip SET LoadPlanStatus = 'HOLD' WHERE TripId = @tripId AND Status NOT IN ('DELETED', 'CANCELLED')`);
+            .input('updatedBy', sql.Int, ids.effective)
+            .input('updatedActor', sql.Int, resolveActorIfDifferent(ids.effective, ids.actor))
+            .query(`UPDATE wf.SalesTrip SET LoadPlanStatus = 'HOLD', UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE TripId = @tripId AND Status NOT IN ('DELETED', 'CANCELLED')`);
         }
       }
       return created;
@@ -561,8 +564,11 @@ router.patch('/:id/approve', requireRole(...APPROVER_ROLES), requireCurrentEditR
       let unlocked = false;
       // Policy A2: once a 104 delivery has been issued in WinSpeed, do NOT set IsUnlocked=1 or mutate WinSpeed 104/coupon/202 automatically.
       if (current.SOID && !issuedNo) {
-        const up = await tx.request().input('soid', sql.VarChar(50), String(current.SOID))
-          .query('UPDATE wf.SalesOrderExt SET IsUnlocked=1,UpdatedAt=GETUTCDATE() WHERE SOID=@soid');
+        const up = await tx.request()
+          .input('soid', sql.VarChar(50), String(current.SOID))
+          .input('updatedBy', sql.Int, ids.effective)
+          .input('updatedActor', sql.Int, resolveActorIfDifferent(ids.effective, ids.actor))
+          .query('UPDATE wf.SalesOrderExt SET IsUnlocked=1,UpdatedBy=@updatedBy,UpdatedActorUserId=@updatedActor,UpdatedAt=GETUTCDATE() WHERE SOID=@soid');
         unlocked = (up.rowsAffected?.[0] || 0) > 0;
       }
       await require('../services/policy-contract').logChangeEvent(tx, {
@@ -932,10 +938,13 @@ router.patch('/price-approvals/:id/approve', requireRole(...APPROVER_ROLES), req
           .query(`SELECT COUNT(*) AS Cnt FROM wf.PriceApproval WHERE SoId = @soId AND DocumentRevision = @rev AND Status = 'REJECTED'`)).recordset[0].Cnt;
 
         const finalStatus = remainingRejected > 0 ? 'REJECTED' : 'APPROVED';
+        const priceAppStamp = resolveTraceStamp(req.user);
         await tx.request()
           .input('soId', sql.Int, target.SoId)
           .input('status', sql.VarChar(20), finalStatus)
-          .query(`UPDATE wf.SalesOrder SET PriceApprovalStatus = @status WHERE Id = @soId`);
+          .input('updatedBy', sql.Int, priceAppStamp.userId)
+          .input('updatedActor', sql.Int, priceAppStamp.actorUserId)
+          .query(`UPDATE wf.SalesOrder SET PriceApprovalStatus = @status, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @soId`);
       }
       await auditApprovalDecision(tx, req, 'PRICE_APPROVAL', approvalId, 'APPROVED', note);
     });
@@ -1001,9 +1010,12 @@ router.patch('/price-approvals/:id/reject', requireRole(...APPROVER_ROLES), requ
         throw new Error('ไม่สามารถปฏิเสธได้เนื่องจากสถานะคำขอเปลี่ยนแปลงไปแล้ว');
       }
 
+      const priceRejStamp = resolveTraceStamp(req.user);
       await tx.request()
         .input('soId', sql.Int, target.SoId)
-        .query(`UPDATE wf.SalesOrder SET PriceApprovalStatus = 'REJECTED' WHERE Id = @soId`);
+        .input('updatedBy', sql.Int, priceRejStamp.userId)
+        .input('updatedActor', sql.Int, priceRejStamp.actorUserId)
+        .query(`UPDATE wf.SalesOrder SET PriceApprovalStatus = 'REJECTED', UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @soId`);
       await auditApprovalDecision(tx, req, 'PRICE_APPROVAL', approvalId, 'REJECTED', note);
     });
 

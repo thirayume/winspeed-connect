@@ -10,6 +10,8 @@ import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { appAlert, appPrompt } from '../ui/AppAlert';
 import { giveawayPieces } from '../../utils/giveaway';
 import { formatThaiDate } from '../../utils/date';
+import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
+import { isCreatedOnBehalf } from '../../utils/recordTrace';
 import { formatQty } from '../../utils/number';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
@@ -192,10 +194,26 @@ export const PickingQueue = ({
                   </div>
                 </div>
               </div>
-              <div className="text-right shrink-0">
-                <div className="text-xs text-gray-500">รวมสินค้า</div>
-                <div className="text-xl font-black text-[#0C447C]">{formatTon(totalTon)}</div>
-                <div className="text-[11px] text-gray-400">ตัน</div>
+              <div className="flex items-start gap-1.5 shrink-0">
+                <div className="text-right">
+                  <div className="text-xs text-gray-500">รวมสินค้า</div>
+                  <div className="text-xl font-black text-[#0C447C]">{formatTon(totalTon)}</div>
+                  <div className="text-[11px] text-gray-400">ตัน</div>
+                </div>
+                <RecordTracePopover
+                  mode="bill"
+                  align="right"
+                  salesUserId={order.salesUserId ?? null}
+                  salesName={order.salesName ?? null}
+                  createdByUserId={order.createdByUserId ?? order.enteredByUserId ?? order.createdBy ?? null}
+                  createdByName={order.createdByName ?? null}
+                  createdByActorName={order.createdByActorName ?? null}
+                  createdAt={order.createdAt ?? null}
+                  updatedByUserId={order.updatedByUserId ?? order.updatedBy ?? null}
+                  updatedByName={order.updatedByName ?? null}
+                  updatedByActorName={order.updatedByActorName ?? null}
+                  updatedAt={order.updatedAt ?? null}
+                />
               </div>
             </div>
 
@@ -209,10 +227,22 @@ export const PickingQueue = ({
               </div>
               <div className="flex items-start gap-2 min-w-0">
                 <FileText size={14} className="mt-0.5 text-gray-400 shrink-0" />
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <div className="text-[11px] text-gray-400">เอกสาร</div>
-                  <div className="font-mono text-sm font-bold text-[#0C447C] truncate">
-                    {order.wfRef || order.importedDocuNo || `#${order.id}`}
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="font-mono text-sm font-bold text-[#0C447C] truncate">
+                      {order.wfRef || order.importedDocuNo || `#${order.id}`}
+                    </div>
+                    <SaleOwnerBadge
+                      salesName={order.salesName}
+                      variant="inline"
+                      createdOnBehalf={isCreatedOnBehalf(
+                        order.salesUserId,
+                        order.createdByUserId ?? order.enteredByUserId ?? order.createdBy,
+                        order.salesName,
+                        order.createdByName,
+                      )}
+                    />
                   </div>
                 </div>
               </div>
