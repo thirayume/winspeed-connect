@@ -690,7 +690,7 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
     const isGw = g.GoodGroupName === 'ของแถม';
     setLines(prev => prev.some(l => l.goodId === g.GoodID && !l.isGiveaway)
       ? prev.map(l => l.goodId === g.GoodID && !l.isGiveaway ? { ...l, qtyTon: Number(l.qtyTon) + 1 } : l)
-      : [{
+      : [...prev, {
           tempId: `${g.GoodID}-${Date.now()}`,
           goodId: g.GoodID,
           goodCode: g.GoodCode,
@@ -701,7 +701,7 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
           pricePerTon: isGw ? 0 : net,
           netPricePerTon: isGw ? 0 : net,
           isGiveaway: isGw,
-        }, ...prev]);
+        }]);
   }
   function upd(id: string, patch: Partial<DraftLine>) { setLines(prev => prev.map(l => l.tempId === id ? { ...l, ...patch } : l)); }
   function rm(id: string) { setLines(prev => prev.filter(l => l.tempId !== id)); }

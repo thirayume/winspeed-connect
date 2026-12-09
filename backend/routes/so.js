@@ -144,6 +144,7 @@ function toBit(value) {
 // collisions with both existing native documents and concurrent app drafts.
 const {allocateWorkflowRef,confirmDraft,lockConfirmationResource}=require('../services/draft-confirmation');
 const {syncDraftNative103,cancelDraftNative103}=require('../services/draft-native-103');
+const {refreshBookingDescription}=require('../services/booking-description');
 
 const _has292Cache = new Set();
 async function checkMigration292(queryFn = wfQuery) {
@@ -2360,7 +2361,8 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         }
 
         const hasGiveawayApproval = await hasGiveawayApprovalColumns();
-        let tripLoadInOrder = Boolean(loadInOrder);
+        const tripLoadInOrder = Boolean(loadInOrder);
+        let saleSeq = 0;
 
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
@@ -2393,13 +2395,11 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
             } catch { /* non-fatal */ }
           }
 
-          let lineSeq = l.loadSequence || null;
-          if (tripLoadInOrder && !lineSeq) {
-            lineSeq = i + 1; // FR-3: Auto-number lines in display order
-          }
-
           // U-5: Giveaways are stored in pieces (QtyTon=0, MasterQty=0, QtyBag=piece count)
           const isGw = Boolean(l.isGiveaway);
+          const lineSeq = (isGw || !tripLoadInOrder)
+            ? null
+            : (Number(l.loadSequence) > 0 ? Number(l.loadSequence) : ++saleSeq);
           const pieceQty = isGw ? Math.max(0, Math.round(linePieces(l))) : 0;
           const lineQtyTon = isGw ? 0 : Number(l.qtyTon);
           const lineQtyBag = isGw ? pieceQty : (Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));
@@ -2807,6 +2807,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
                   UPDATE dbo.SOHD SET TransRegistration = @plate WHERE SOID = @sibId AND DocuType = 103;
                   UPDATE wf.SalesOrderExt SET UpdatedAt = GETUTCDATE() WHERE SOID = @sibId;
                 `);
+              await refreshBookingDescription(tx, sib.SOID, null);
             }
           }
         }
@@ -2817,6 +2818,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         // sale lines keep 1..n in dbo.SODT; a giveaway stays out of the WinSpeed document, numbered after them (migration 165)
         let nextSaleNo = 0;
         let nextGiveawayNo = lines.filter(l => !l.isGiveaway).length;
+        let saleSeq = 0;
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
           const lr = tx.request();
@@ -2844,7 +2846,14 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             lr.input('giveawayApprovedAt', sql.DateTime2, g?.at ? new Date(g.at) : null);
             lr.input('giveawayApprovalNote', sql.NVarChar(300), g?.note ?? null);
           }
-          lr.input('loadSequence', sql.Int, l.loadSequence || null);
+          const lineLoadSeq = l.isGiveaway
+            ? null
+            : (order.loadInOrder === false
+              ? null
+              : (order.loadInOrder === true
+                ? (Number(l.loadSequence) > 0 ? Number(l.loadSequence) : ++saleSeq)
+                : (l.loadSequence || null)));
+          lr.input('loadSequence', sql.Int, lineLoadSeq);
 
           if (l.isGiveaway) {
             lr.input('pieces', sql.Int, Math.max(0, Math.round(linePieces(l))));
@@ -3113,7 +3122,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
 
       // Insert new lines
       const hasGiveawayApproval = await hasGiveawayApprovalColumns();
-      let editTripLoadInOrder = Boolean(req.body.loadInOrder);
+      const editTripLoadInOrder = Boolean(req.body.loadInOrder);
+      let saleSeq = 0;
 
       for (let i = 0; i < lines.length; i++) {
         const l = lines[i];
@@ -3146,13 +3156,11 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           } catch { /* non-fatal */ }
         }
 
-        let lineSeq = l.loadSequence || null;
-        if (editTripLoadInOrder && !lineSeq) {
-          lineSeq = i + 1; // FR-3: Auto-number lines in display order
-        }
-
         // U-5: Giveaways are stored in pieces (QtyTon=0, MasterQty=0, QtyBag=piece count)
         const isGw = Boolean(l.isGiveaway);
+        const lineSeq = (isGw || !editTripLoadInOrder)
+          ? null
+          : (Number(l.loadSequence) > 0 ? Number(l.loadSequence) : ++saleSeq);
         const pieceQty = isGw ? Math.max(0, Math.round(linePieces(l))) : 0;
         const lineQtyTon = isGw ? 0 : Number(l.qtyTon);
         const lineQtyBag = isGw ? pieceQty : (Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));

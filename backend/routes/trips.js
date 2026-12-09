@@ -38,6 +38,10 @@ const {
   findTruckPlateProfilesByPlates,
   upsertTruckPlateProfile,
 } = require('../services/truck-plate-profile');
+const {
+  refreshBookingDescription,
+  refreshUnlockedTripDescriptions,
+} = require('../services/booking-description');
 
 function resolveBoardTruckMeta(tripTruckTypeId, plate, warehouseAckAt, plateProfileMap, truckTypeMap) {
   const plateKey = normalizePlateKey(plate);
@@ -1872,6 +1876,8 @@ router.put('/:id/load-plan', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'A
         }
       }
 
+      await refreshUnlockedTripDescriptions(tx, tripId);
+
       // 6. Update wf.SalesTrip state
       const nextRevision = currentRevision + 1;
       const snapshot = JSON.stringify(lines);
@@ -2238,6 +2244,10 @@ router.post('/:id/load-plan/warehouse-confirm', requireRole('WAREHOUSE', 'MANAGE
         updatedLines++;
       }
 
+      if (updatedLines > 0) {
+        await refreshUnlockedTripDescriptions(tx, tripId);
+      }
+
       const loadedSoids = [];
       if (markLoaded) {
         for (const m of members) {
@@ -2438,6 +2448,7 @@ router.post('/', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LE
       newTripId = tripRes.recordset[0].TripId;
 
       if (orderIds && orderIds.length > 0) {
+        const syncedDraftIds = new Set();
         for (const orderId of orderIds) {
           // IDs from native SO and draft tables occupy different namespaces.
           // Never guess which record the caller meant when both exist.
@@ -2484,6 +2495,7 @@ router.post('/', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LE
                   user: req.user,
                   isCreate: false,
                 });
+                syncedDraftIds.add(Number(drRow.Id));
               }
             }
             continue;
@@ -2504,6 +2516,7 @@ router.post('/', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LE
           if (Number(linked.rowsAffected?.[0]) !== 1)
             throw Object.assign(new Error('บิลอยู่นอกช่วงข้อมูล ไม่มีสิทธิ์ หรืออยู่ในเที่ยวอื่น'), { status: 409 });
         }
+        await refreshUnlockedTripDescriptions(tx, newTripId, { skipDraftIds: syncedDraftIds });
       }
     });
 
@@ -2633,7 +2646,7 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
             UpdatedAt=GETUTCDATE() WHERE Id=@id`);
         if (body.loadInOrder !== undefined) await tx.request().input('id',sql.Int,member.Id)
           .input('ordered',sql.Bit,!!body.loadInOrder).query(`UPDATE wf.SalesOrderLine
-            SET LoadSequence=CASE WHEN @ordered=0 THEN NULL ELSE COALESCE(LoadSequence,LineNum) END WHERE SoId=@id`);
+            SET LoadSequence=CASE WHEN @ordered=0 OR ISNULL(IsGiveaway, 0)=1 THEN NULL ELSE COALESCE(LoadSequence,LineNum) END WHERE SoId=@id`);
         if (member.ReservedSOID) {
           await syncDraftNative103(tx, {
             soId: member.Id,
@@ -2661,8 +2674,9 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
           await tx.request()
             .input('soid', sql.VarChar(50), String(cm.SOID))
             .input('ordered', sql.Bit, !!body.loadInOrder)
-            .query(`UPDATE wf.SalesOrderLineExt SET LoadSequence=CASE WHEN @ordered=0 THEN NULL ELSE COALESCE(LoadSequence,ListNo) END WHERE SOID=@soid`);
+            .query(`UPDATE wf.SalesOrderLineExt SET LoadSequence=CASE WHEN @ordered=0 OR ISNULL(IsGiveaway, 0)=1 THEN NULL ELSE COALESCE(LoadSequence,ListNo) END WHERE SOID=@soid`);
         }
+        await refreshBookingDescription(tx, cm.SOID, null);
       }
       return {
         tripId,

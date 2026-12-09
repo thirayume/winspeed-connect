@@ -1,8 +1,15 @@
 import { bookingNoteError } from '../../utils/bookingNotes';
+import {
+  buildBookingDescriptionPreview,
+  moveBillLine,
+  moveSaleLineToLoadSequence,
+  normalizeHydratedBillLines,
+  syncBillLineOrder,
+} from '../../utils/bookingDescription';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock, Info, Users, Lock } from 'lucide-react';
+import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock, Info, Users, Lock, GripVertical, ArrowUp, ArrowDown } from 'lucide-react';
 import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, type CustomerTopGood, type PriceBook } from '../../services/api';
 import type { EffectivePriceRow, AtpStockRow, PriceLevel } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
@@ -93,6 +100,64 @@ function getPriceBand(level?: PriceLevel, priceStep: number = DEFAULT_PRICE_STEP
   }
 }
 
+function LoadSeqInput({
+  value,
+  max,
+  onCommit,
+}: {
+  value?: number;
+  max: number;
+  onCommit: (targetSeq: number) => void;
+}) {
+  const [draft, setDraft] = useState(value ? String(value) : '');
+  useEffect(() => {
+    setDraft(value ? String(value) : '');
+  }, [value]);
+
+  const commit = () => {
+    const parsed = parseInt(draft, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      setDraft(value ? String(value) : '');
+      return;
+    }
+    const clamped = Math.min(Math.max(1, max), parsed);
+    setDraft(String(clamped));
+    if (clamped !== value) onCommit(clamped);
+  };
+
+  return (
+    <input
+      type="number"
+      min={1}
+      max={Math.max(1, max)}
+      value={draft}
+      onChange={e => {
+        const next = e.target.value;
+        setDraft(next);
+        if (max <= 9 && /^[1-9]$/.test(next)) {
+          const parsed = parseInt(next, 10);
+          if (parsed <= max && parsed !== value) {
+            onCommit(parsed);
+          }
+        }
+      }}
+      onBlur={commit}
+      onKeyDown={e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commit();
+          (e.target as HTMLInputElement).blur();
+        } else if (e.key === 'Escape') {
+          setDraft(value ? String(value) : '');
+          (e.target as HTMLInputElement).blur();
+        }
+      }}
+      className="w-9 text-center text-xs font-mono focus:outline-none bg-transparent text-amber-900 font-extrabold"
+      aria-label="ลำดับการขึ้นของ"
+    />
+  );
+}
+
 export function CreateSODialog({
   isOpen,
   onClose,
@@ -133,6 +198,7 @@ export function CreateSODialog({
   const [noTruckRequired, setNoTruckRequired] = useState(false);
   const [pSling, setPSling] = useState(false);
   const [loadInOrder, setLoadInOrder] = useState(false);
+  const [tripRemark, setTripRemark] = useState('');
   const [salesUserId, setSalesUserId] = useState<string | number>('');
   const [minCustThreshold, setMinCustThreshold] = useState(2);
   const [tripExistingOrders, setTripExistingOrders] = useState<{ id?: string | number; custId?: string; custCode?: string; custName?: string }[]>([]);
@@ -210,6 +276,16 @@ export function CreateSODialog({
   const [isTruckInfoCollapsed, setIsTruckInfoCollapsed] = useState(false);
   const [expandedLineAlertId, setExpandedLineAlertId] = useState<string | null>(null);
   const [showFooterAlertDetail, setShowFooterAlertDetail] = useState(false);
+  const [showDescPreview, setShowDescPreview] = useState(false);
+  const [draggedLineIndex, setDraggedLineIndex] = useState<number | null>(null);
+  const [dragOverLineIndex, setDragOverLineIndex] = useState<number | null>(null);
+  const [dragBlockedTempId, setDragBlockedTempId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!dragBlockedTempId) return;
+    const clearBlock = () => setDragBlockedTempId(null);
+    window.addEventListener('mouseup', clearBlock);
+    return () => window.removeEventListener('mouseup', clearBlock);
+  }, [dragBlockedTempId]);
   const draftSnapshot = JSON.stringify({ bills, truckPlate, truckTypeId, controlTicketNo, transpId, deliveryDate,
     isOwnTruck, noTruckRequired, pSling, loadInOrder, salesUserId });
   useEffect(() => {
@@ -282,7 +358,8 @@ export function CreateSODialog({
           setDeliveryDate(q.DeliveryDate ? q.DeliveryDate.split('T')[0] : local.toISOString().slice(0, 10));
           
           const hasLoadSequence = (q.lines || []).some(l => l.LoadSequence && Number(l.LoadSequence) > 0);
-          if (hasLoadSequence) setLoadInOrder(true);
+          setLoadInOrder(hasLoadSequence);
+          setTripRemark('');
           const qSplitSpecified = Boolean((q as any).SplitSpecified ?? (q as any).splitSpecified ?? (q.lines || []).some(l => Number(l.ChildQty || 0) > 0));
           
           const qBillType = resolveCustomerBillType(q as any);
@@ -304,22 +381,25 @@ export function CreateSODialog({
             isControlTicket: false,
             pSling: !!q.PSling,
             splitSpecified: qSplitSpecified,
-            lines: (q.lines || []).map((l, i) => ({
-              tempId: `${l.GoodId}-${i}`,
-              lineNo: i + 1,
-              goodId: l.GoodId,
-              goodCode: l.GoodCode,
-              goodName: l.GoodName,
-              qtyTon: l.QtyTon,
-              qtyBag: Math.round(l.QtyTon * 20),
-              pricePerTon: l.PricePerTon,
-              netPricePerTon: l.NetPricePerTon,
-              isGiveaway: !!l.IsGiveaway,
-              isControlTicketDrawn: false,
-              masterQty: l.IsGiveaway ? 0 : (l.MasterQty ?? l.QtyTon),
-              childQty: l.IsGiveaway ? 0 : (l.ChildQty ?? 0),
-              loadSequence: l.LoadSequence
-            }))
+            lines: normalizeHydratedBillLines(
+              (q.lines || []).map((l, i) => ({
+                tempId: `${l.GoodId}-${i}`,
+                lineNo: i + 1,
+                goodId: l.GoodId,
+                goodCode: l.GoodCode,
+                goodName: l.GoodName,
+                qtyTon: l.QtyTon,
+                qtyBag: Math.round(l.QtyTon * 20),
+                pricePerTon: l.PricePerTon,
+                netPricePerTon: l.NetPricePerTon,
+                isGiveaway: !!l.IsGiveaway,
+                isControlTicketDrawn: false,
+                masterQty: l.IsGiveaway ? 0 : (l.MasterQty ?? l.QtyTon),
+                childQty: l.IsGiveaway ? 0 : (l.ChildQty ?? 0),
+                loadSequence: l.LoadSequence
+              })),
+              hasLoadSequence
+            )
           }]);
           setActiveBillId('bill-1');
           setIsTruckInfoCollapsed(true);
@@ -343,7 +423,9 @@ export function CreateSODialog({
         setIsOwnTruck(!!(so as any).isOwnTruck);
         setNoTruckRequired(!!(so as any).noTruckRequired);
         setPSling(!!(so as any).pSling);
-        setLoadInOrder((so.lines || []).some((l: any) => (l.loadSequence ?? l.LoadSequence) && Number(l.loadSequence ?? l.LoadSequence) > 0));
+        const soLoadInOrder = (so.lines || []).some((l: any) => (l.loadSequence ?? l.LoadSequence) && Number(l.loadSequence ?? l.LoadSequence) > 0);
+        setLoadInOrder(soLoadInOrder);
+        setTripRemark((so as any).tripRemark || (so as any).TripRemark || activeTrip?.remark || '');
         const soSplitSpecified = Boolean((so as any).splitSpecified ?? (so as any).SplitSpecified);
         const persistedIds = new Set<string | number>();
         (so.lines || []).forEach((l: any) => {
@@ -368,41 +450,44 @@ export function CreateSODialog({
           custId: soCustId,
           custCode: soCustCode,
           custName: soCustName,
-          lines: (so.lines || []).map((l: any, i: number) => {
-            const isGiveaway = !!(l.isGiveaway || l.IsGiveaway);
-            const resolvedQty = isGiveaway
-              ? (Number(l.qtyTon || l.QtyTon) || Number(l.qtyBag || l.QtyBag) || 0)
-              : (Number(l.qtyTon || l.QtyTon) || 0);
-            const rawMaster = l.masterQty ?? l.MasterQty;
-            const rawChild = l.childQty ?? l.ChildQty;
-            return {
-              ...l,
-              tempId: `${l.goodId || l.GoodId}-${i}`,
-              goodId: String(l.goodId || l.GoodId),
-              goodName: l.goodName || l.GoodName,
-              goodCode: l.goodCode || l.GoodCode || '',
-              // ของแถมเก็บจำนวนชิ้นไว้ใน QtyBag ตั้งแต่ U-5 (QtyTon = 0)
-              qtyTon: resolvedQty,
-              qtyBag: Number(l.qtyBag || l.QtyBag) || 0,
-              pricePerTon: Number(l.pricePerTon || l.PricePerTon) || 0,
-              netPricePerTon: Number(l.netPricePerTon || l.NetPricePerTon) || 0,
-              masterQty: isGiveaway ? 0 : (rawMaster != null ? Number(rawMaster) : resolvedQty),
-              childQty: isGiveaway ? 0 : (rawChild != null ? Number(rawChild) : 0),
-              loadSequence: l.loadSequence ?? l.LoadSequence,
-              rebatePricingMode: ['POOL', 'CASH'].includes(l.rebatePricingMode || l.RebatePricingMode)
-                ? (l.rebatePricingMode || l.RebatePricingMode)
-                : (rebatePoolOn && !isGiveaway && !(l.isRebateTicket || l.IsRebateTicket) && !(l.isCouponDrawn || l.IsCouponDrawn) && !(l.isControlTicketDrawn || l.IsControlTicketDrawn)
-                    ? defaultRebatePricingMode
-                    : null),
-              lineNo: i + 1,
-              isGiveaway,
-              isControlTicketDrawn: !!(l.isControlTicketDrawn || l.IsControlTicketDrawn),
-              isCouponDrawn: !!(l.isCouponDrawn || l.IsCouponDrawn),
-              isRebateTicket: !!(l.isRebateTicket || l.IsRebateTicket),
-              refCouponDocuNo: l.refCouponDocuNo || l.RefCouponDocuNo,
-              couponReservationId: l.couponReservationId || l.CouponReservationId
-            };
-          })
+          lines: normalizeHydratedBillLines(
+            (so.lines || []).map((l: any, i: number) => {
+              const isGiveaway = !!(l.isGiveaway || l.IsGiveaway);
+              const resolvedQty = isGiveaway
+                ? (Number(l.qtyTon || l.QtyTon) || Number(l.qtyBag || l.QtyBag) || 0)
+                : (Number(l.qtyTon || l.QtyTon) || 0);
+              const rawMaster = l.masterQty ?? l.MasterQty;
+              const rawChild = l.childQty ?? l.ChildQty;
+              return {
+                ...l,
+                tempId: `${l.goodId || l.GoodId}-${i}`,
+                goodId: String(l.goodId || l.GoodId),
+                goodName: l.goodName || l.GoodName,
+                goodCode: l.goodCode || l.GoodCode || '',
+                // ของแถมเก็บจำนวนชิ้นไว้ใน QtyBag ตั้งแต่ U-5 (QtyTon = 0)
+                qtyTon: resolvedQty,
+                qtyBag: Number(l.qtyBag || l.QtyBag) || 0,
+                pricePerTon: Number(l.pricePerTon || l.PricePerTon) || 0,
+                netPricePerTon: Number(l.netPricePerTon || l.NetPricePerTon) || 0,
+                masterQty: isGiveaway ? 0 : (rawMaster != null ? Number(rawMaster) : resolvedQty),
+                childQty: isGiveaway ? 0 : (rawChild != null ? Number(rawChild) : 0),
+                loadSequence: l.loadSequence ?? l.LoadSequence,
+                rebatePricingMode: ['POOL', 'CASH'].includes(l.rebatePricingMode || l.RebatePricingMode)
+                  ? (l.rebatePricingMode || l.RebatePricingMode)
+                  : (rebatePoolOn && !isGiveaway && !(l.isRebateTicket || l.IsRebateTicket) && !(l.isCouponDrawn || l.IsCouponDrawn) && !(l.isControlTicketDrawn || l.IsControlTicketDrawn)
+                      ? defaultRebatePricingMode
+                      : null),
+                lineNo: i + 1,
+                isGiveaway,
+                isControlTicketDrawn: !!(l.isControlTicketDrawn || l.IsControlTicketDrawn),
+                isCouponDrawn: !!(l.isCouponDrawn || l.IsCouponDrawn),
+                isRebateTicket: !!(l.isRebateTicket || l.IsRebateTicket),
+                refCouponDocuNo: l.refCouponDocuNo || l.RefCouponDocuNo,
+                couponReservationId: l.couponReservationId || l.CouponReservationId
+              };
+            }),
+            soLoadInOrder
+          )
         }]);
       }).catch(failed).finally(complete);
     } else {
@@ -414,6 +499,7 @@ export function CreateSODialog({
       setNoTruckRequired(activeTrip?.isControlTicket ? true : false); 
       setPSling(false);
       setLoadInOrder(activeTrip?.loadInOrder ? true : false);
+      setTripRemark(activeTrip?.remark || '');
       setUseControlTicket(!!activeTrip?.isControlTicket); setSelectedTicketForDraw('');
       setActiveTab(ALL_GOODS_TAB); setGoodSearch(''); setCurrentPage(1);
       
@@ -514,6 +600,10 @@ export function CreateSODialog({
           }
           if ((res as any).truckTypeId && !editSoId) {
             setTruckTypeId(prev => prev || String((res as any).truckTypeId));
+          }
+          const loadedTripRemark = (res as any).tripRemark || (res as any).remark || '';
+          if (loadedTripRemark) {
+            setTripRemark(loadedTripRemark);
           }
         })
         .catch(() => setTripExistingOrders([]));
@@ -863,7 +953,35 @@ export function CreateSODialog({
         childQty: 0,
         rebatePricingMode: rebatePoolOn && !isGiveaway ? defaultRebatePricingMode : null
       };
-      return { ...b, lines: [newLine, ...b.lines] };
+      return { ...b, lines: syncBillLineOrder([...b.lines, newLine], loadInOrder) };
+    }));
+  }
+
+  function handleToggleLoadInOrder(checked: boolean) {
+    setLoadInOrder(checked);
+    setBills(prev => prev.map(b => ({
+      ...b,
+      lines: syncBillLineOrder(b.lines, checked),
+    })));
+  }
+
+  function handleMoveBillLine(fromIndex: number, toIndex: number) {
+    setBills(prev => prev.map(b => {
+      if (b.id !== activeBillId) return b;
+      return {
+        ...b,
+        lines: moveBillLine(b.lines, fromIndex, toIndex, loadInOrder),
+      };
+    }));
+  }
+
+  function handleMoveSaleLineToSequence(tempId: string, targetSeq: number) {
+    setBills(prev => prev.map(b => {
+      if (b.id !== activeBillId) return b;
+      return {
+        ...b,
+        lines: moveSaleLineToLoadSequence(b.lines, tempId, targetSeq, loadInOrder),
+      };
     }));
   }
 
@@ -938,7 +1056,7 @@ export function CreateSODialog({
         masterQty: 1,
         childQty: 0
       };
-      return { ...b, lines: [newLine, ...b.lines] };
+      return { ...b, lines: syncBillLineOrder([...b.lines, newLine], loadInOrder) };
     }));
   }
 
@@ -967,9 +1085,7 @@ export function CreateSODialog({
   function applyActiveLineUpdate(tempId: string, patch: Partial<DraftLine>) {
     setBills(prevBills => prevBills.map(b => {
       if (b.id !== activeBillId) return b;
-      return {
-        ...b,
-        lines: b.lines.map(l => {
+      const nextLines = b.lines.map(l => {
           if (l.tempId !== tempId) return l;
           const updated = { ...l, ...patch };
           if (patch.qtyTon !== undefined) {
@@ -1018,7 +1134,10 @@ export function CreateSODialog({
             }
           }
           return updated;
-        })
+        });
+      return {
+        ...b,
+        lines: patch.isGiveaway !== undefined ? syncBillLineOrder(nextLines, loadInOrder) : nextLines,
       };
     }));
   }
@@ -1034,49 +1153,49 @@ export function CreateSODialog({
         l => l.tempId !== tempId && String(l.goodId) === String(matched.GoodID) && l.isGiveaway && !l.isControlTicketDrawn
       );
       if (existing) {
-        const mergedQty = Math.max(1, Math.round(Number(existing.qtyTon) || 0)) + qtyToAdd;
+        const mergedLines = b.lines
+          .filter(l => l.tempId !== tempId)
+          .map(l => l.tempId === existing.tempId
+            ? {
+                ...l,
+                qtyTon: Math.max(1, Math.round(Number(existing.qtyTon) || 0)) + qtyToAdd,
+                qtyBag: Math.max(1, Math.round(Number(existing.qtyTon) || 0)) + qtyToAdd,
+                matchedGiveawayFromName: swappedFromDiffSku
+                  ? (l.matchedGiveawayFromName || line.goodName)
+                  : l.matchedGiveawayFromName,
+              }
+            : l
+          );
         return {
           ...b,
-          lines: b.lines
-            .filter(l => l.tempId !== tempId)
-            .map(l => l.tempId === existing.tempId
-              ? {
-                  ...l,
-                  qtyTon: mergedQty,
-                  qtyBag: mergedQty,
-                  matchedGiveawayFromName: swappedFromDiffSku
-                    ? (l.matchedGiveawayFromName || line.goodName)
-                    : l.matchedGiveawayFromName,
-                }
-              : l
-            )
-            .map((l, idx) => ({ ...l, lineNo: idx + 1 })),
+          lines: syncBillLineOrder(mergedLines, loadInOrder),
         };
       }
+      const swappedLines = b.lines.map(l => l.tempId === tempId
+        ? {
+            ...l,
+            goodId: matched.GoodID,
+            goodCode: matched.GoodCode,
+            goodName: matched.GoodName,
+            isGiveaway: true,
+            qtyTon: qtyToAdd,
+            qtyBag: qtyToAdd,
+            pricePerTon: 0,
+            netPricePerTon: 0,
+            masterQty: 0,
+            childQty: 0,
+            giveawayApprovalStatus: 'PENDING' as const,
+            rebatePricingMode: null,
+            originalGoodBeforeGiveaway: swappedFromDiffSku
+              ? { goodId: line.goodId, goodCode: line.goodCode, goodName: line.goodName }
+              : l.originalGoodBeforeGiveaway,
+            matchedGiveawayFromName: swappedFromDiffSku ? line.goodName : l.matchedGiveawayFromName,
+          }
+        : l
+      );
       return {
         ...b,
-        lines: b.lines.map(l => l.tempId === tempId
-          ? {
-              ...l,
-              goodId: matched.GoodID,
-              goodCode: matched.GoodCode,
-              goodName: matched.GoodName,
-              isGiveaway: true,
-              qtyTon: qtyToAdd,
-              qtyBag: qtyToAdd,
-              pricePerTon: 0,
-              netPricePerTon: 0,
-              masterQty: 0,
-              childQty: 0,
-              giveawayApprovalStatus: 'PENDING',
-              rebatePricingMode: null,
-              originalGoodBeforeGiveaway: swappedFromDiffSku
-                ? { goodId: line.goodId, goodCode: line.goodCode, goodName: line.goodName }
-                : l.originalGoodBeforeGiveaway,
-              matchedGiveawayFromName: swappedFromDiffSku ? line.goodName : l.matchedGiveawayFromName,
-            }
-          : l
-        ),
+        lines: syncBillLineOrder(swappedLines, loadInOrder),
       };
     }));
   }
@@ -1120,22 +1239,25 @@ export function CreateSODialog({
       const restoredPrice = best.price || getNetPrice(orig.goodId, line.qtyTon);
       setBills(prevBills => prevBills.map(b => {
         if (b.id !== activeBillId) return b;
+        const restoredLines = b.lines.map(l => l.tempId !== tempId ? l : {
+          ...l,
+          goodId: orig.goodId,
+          goodCode: orig.goodCode ?? origGood?.GoodCode ?? l.goodCode,
+          goodName: orig.goodName,
+          isGiveaway: false,
+          qtyBag: Math.round(l.qtyTon * (origGood?.BagPerTon ?? 20)),
+          pricePerTon: restoredPrice,
+          netPricePerTon: restoredPrice,
+          masterQty: round3(Number(l.qtyTon || 0)),
+          childQty: 0,
+          giveawayApprovalStatus: null,
+          rebatePricingMode: rebatePoolOn ? defaultRebatePricingMode : null,
+          originalGoodBeforeGiveaway: undefined,
+          matchedGiveawayFromName: undefined,
+        });
         return {
           ...b,
-          lines: b.lines.map(l => l.tempId !== tempId ? l : {
-            ...l,
-            goodId: orig.goodId,
-            goodCode: orig.goodCode ?? origGood?.GoodCode ?? l.goodCode,
-            goodName: orig.goodName,
-            isGiveaway: false,
-            qtyBag: Math.round(l.qtyTon * (origGood?.BagPerTon ?? 20)),
-            pricePerTon: restoredPrice,
-            netPricePerTon: restoredPrice,
-            giveawayApprovalStatus: null,
-            rebatePricingMode: rebatePoolOn ? defaultRebatePricingMode : null,
-            originalGoodBeforeGiveaway: undefined,
-            matchedGiveawayFromName: undefined,
-          }),
+          lines: syncBillLineOrder(restoredLines, loadInOrder),
         };
       }));
       return;
@@ -1183,7 +1305,7 @@ export function CreateSODialog({
       masterQty: qty,
       childQty: 0
     };
-    setBills(prev => prev.map(b => b.id === activeBillId ? { ...b, lines: [...b.lines, newLine] } : b));
+    setBills(prev => prev.map(b => b.id === activeBillId ? { ...b, lines: syncBillLineOrder([...b.lines, newLine], loadInOrder) } : b));
     setIsCouponPickerOpen(false);
   }
 
@@ -1210,7 +1332,7 @@ export function CreateSODialog({
       masterQty: qty,
       childQty: 0,
     };
-    setBills(prev => prev.map(b => b.id === activeBillId ? { ...b, lines: [...b.lines, newLine] } : b));
+    setBills(prev => prev.map(b => b.id === activeBillId ? { ...b, lines: syncBillLineOrder([...b.lines, newLine], loadInOrder) } : b));
   }
   const rebateTicketBagsInTrip = useMemo(() => {
     const out: Record<string, number> = {};
@@ -1245,7 +1367,7 @@ export function CreateSODialog({
       if (!isTarget) return b;
       return {
         ...b,
-        lines: b.lines.filter(l => l.tempId !== tempId).map((l, i) => ({ ...l, lineNo: i + 1 }))
+        lines: syncBillLineOrder(b.lines.filter(l => l.tempId !== tempId), loadInOrder),
       };
     }));
   }
@@ -1361,6 +1483,40 @@ export function CreateSODialog({
   }, [tripExistingOrders, bills, customers, minCustThreshold]);
 
   const totalTons = bills.reduce((s, b) => s + b.lines.reduce((ls, l) => ls + (l.isGiveaway ? 0 : (Number(l.qtyTon) || 0)), 0), 0);
+  const activeBillPreviewLines = useMemo(() => {
+    if (!activeBill) return [];
+    const rebateAmt = canSeeRebate ? (Number(activeBill.rebateDiscountAmt) || 0) : 0;
+    const netAmount = activeBill.lines.reduce(
+      (sum, l) => sum + (l.isGiveaway || l.isControlTicketDrawn ? 0 : (Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0)),
+      0
+    );
+    return buildBookingDescriptionPreview({
+      truckPlate,
+      isControlTicket: Boolean(activeBill.isControlTicket),
+      pSling: Boolean(activeBill.pSling ?? pSling),
+      isOwnTruck,
+      noTruckRequired,
+      loadInOrder,
+      lines: activeBill.lines,
+      billRemark: activeBill.remark,
+      tripRemark,
+      truckRemark: activeBill.truckRemark,
+      billLegacyRemark: activeBill.billRemark,
+      controlTicketNo,
+      rebateDiscountAmt: rebateAmt,
+      netAmount,
+    });
+  }, [
+    activeBill,
+    canSeeRebate,
+    truckPlate,
+    pSling,
+    isOwnTruck,
+    noTruckRequired,
+    loadInOrder,
+    tripRemark,
+    controlTicketNo,
+  ]);
   const totalRebateDiscount = 0;
   // เลขตั๋วที่ถูกเบิกจริงในบิลทั้งหมด — ใช้เป็น placeholder ให้ผู้ใช้เห็นว่าถ้าเว้นว่างจะได้อะไร
   const totalPayable = bills.reduce((s, b) => s + b.lines.reduce((ls, l) => ls + (l.isControlTicketDrawn ? 0 : (Number(l.qtyTon) || 0) * (Number(l.pricePerTon) || 0)), 0), 0);
@@ -1542,20 +1698,26 @@ export function CreateSODialog({
           billRemark: b.billRemark,
           transpId: transpId || undefined,
           convertFromQuoteId,
-          lines: b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, ...l }, lineIdx) => ({
-            ...l,
-            qtyTon: Number(l.qtyTon) || 0,
-            pricePerTon: Number(l.pricePerTon) || 0,
-            isControlTicketDrawn: l.isControlTicketDrawn,
-            refControlTicketNo: l.refControlTicketNo,
-            isCouponDrawn: l.isCouponDrawn,
-            refCouponDocuNo: l.refCouponDocuNo,
-            couponReservationId: l.couponReservationId,
-            masterQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.masterQty ?? l.qtyTon ?? 0)) : round3(Number(l.qtyTon) || 0)),
-            childQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0),
-            pieceQty: l.isGiveaway ? (Number(l.qtyTon) || 0) : undefined,
-            loadSequence: loadInOrder ? (l.loadSequence || (lineIdx + 1)) : l.loadSequence
-          }))
+          lines: (() => {
+            let saleIdx = 0;
+            return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, ...l }) => {
+              const currentSaleIdx = l.isGiveaway ? 0 : ++saleIdx;
+              return {
+                ...l,
+                qtyTon: Number(l.qtyTon) || 0,
+                pricePerTon: Number(l.pricePerTon) || 0,
+                isControlTicketDrawn: l.isControlTicketDrawn,
+                refControlTicketNo: l.refControlTicketNo,
+                isCouponDrawn: l.isCouponDrawn,
+                refCouponDocuNo: l.refCouponDocuNo,
+                couponReservationId: l.couponReservationId,
+                masterQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.masterQty ?? l.qtyTon ?? 0)) : round3(Number(l.qtyTon) || 0)),
+                childQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0),
+                pieceQty: l.isGiveaway ? (Number(l.qtyTon) || 0) : undefined,
+                loadSequence: (!l.isGiveaway && loadInOrder) ? (l.loadSequence ?? currentSaleIdx) : undefined
+              };
+            });
+          })()
         };
         const res = await updateSO(editSoId, payload);
         setIsSaveCommitted(true);
@@ -1598,20 +1760,26 @@ export function CreateSODialog({
             billRemark: b.billRemark,
             transpId: transpId || undefined,
             convertFromQuoteId,
-            lines: b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, ...l }, lineIdx) => ({
-              ...l,
-              qtyTon: Number(l.qtyTon) || 0,
-              pricePerTon: Number(l.pricePerTon) || 0,
-              isControlTicketDrawn: l.isControlTicketDrawn,
-              refControlTicketNo: l.refControlTicketNo,
-              isCouponDrawn: l.isCouponDrawn,
-              refCouponDocuNo: l.refCouponDocuNo,
-              couponReservationId: l.couponReservationId,
-              masterQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.masterQty ?? l.qtyTon ?? 0)) : round3(Number(l.qtyTon) || 0)),
-              childQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0),
-              pieceQty: l.isGiveaway ? (Number(l.qtyTon) || 0) : undefined,
-              loadSequence: loadInOrder ? (l.loadSequence || (lineIdx + 1)) : l.loadSequence
-            }))
+            lines: (() => {
+              let saleIdx = 0;
+              return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, ...l }) => {
+                const currentSaleIdx = l.isGiveaway ? 0 : ++saleIdx;
+                return {
+                  ...l,
+                  qtyTon: Number(l.qtyTon) || 0,
+                  pricePerTon: Number(l.pricePerTon) || 0,
+                  isControlTicketDrawn: l.isControlTicketDrawn,
+                  refControlTicketNo: l.refControlTicketNo,
+                  isCouponDrawn: l.isCouponDrawn,
+                  refCouponDocuNo: l.refCouponDocuNo,
+                  couponReservationId: l.couponReservationId,
+                  masterQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.masterQty ?? l.qtyTon ?? 0)) : round3(Number(l.qtyTon) || 0)),
+                  childQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0),
+                  pieceQty: l.isGiveaway ? (Number(l.qtyTon) || 0) : undefined,
+                  loadSequence: (!l.isGiveaway && loadInOrder) ? (l.loadSequence ?? currentSaleIdx) : undefined
+                };
+              });
+            })()
           };
         });
 
@@ -1802,7 +1970,7 @@ export function CreateSODialog({
                   <input
                     type="checkbox"
                     checked={loadInOrder}
-                    onChange={e => setLoadInOrder(e.target.checked)}
+                    onChange={e => handleToggleLoadInOrder(e.target.checked)}
                     className="h-3.5 w-3.5 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
                   />
                   <span>ขึ้นของตามลำดับ</span>
@@ -2481,7 +2649,12 @@ export function CreateSODialog({
                   </div>
                 ) : (
                   <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1">
-                    {activeBill?.lines.map(l => {
+                    {(() => {
+                      const billLines = activeBill?.lines || [];
+                      const saleLineCount = billLines.filter(x => !x.isGiveaway).length;
+                      let saleRunningSeq = 0;
+                      return billLines.map((l, lineIdx) => {
+                      const saleOrdinal = l.isGiveaway ? 0 : ++saleRunningSeq;
                       const good = goods.find(g => g.GoodID === l.goodId);
                       const level = priceLevels[l.tempId];
                       const priceBand = getPriceBand(level, priceStep);
@@ -2539,10 +2712,101 @@ export function CreateSODialog({
                         : 'ตัน';
 
                       return (
-                      <div key={l.tempId} data-testid={l.isCouponDrawn ? 'cart-coupon-line' : l.isRebateTicket ? 'cart-rebate-ticket-line' : `cart-line-${l.goodId}`} className={`p-2 rounded-xl border transition-colors ${l.isControlTicketDrawn ? 'border-amber-200 bg-amber-50' : l.isCouponDrawn ? 'border-blue-200 bg-blue-50/70' : l.isRebateTicket ? 'border-emerald-200 bg-emerald-50/70' : 'border-gray-200 bg-white hover:border-blue-200'}`}>
-                        {/* ROW 1: Thumbnail + Full Readable Name + Total + Remove */}
+                      <div
+                        key={l.tempId}
+                        draggable={dragBlockedTempId !== l.tempId}
+                        onMouseDown={e => {
+                          if ((e.target as HTMLElement).closest('input, select, textarea, button')) {
+                            setDragBlockedTempId(l.tempId);
+                          } else if (dragBlockedTempId !== null) {
+                            setDragBlockedTempId(null);
+                          }
+                        }}
+                        onDragStart={e => {
+                          setDraggedLineIndex(lineIdx);
+                          e.dataTransfer.effectAllowed = 'move';
+                        }}
+                        onDragOver={e => {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverLineIndex !== lineIdx) setDragOverLineIndex(lineIdx);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverLineIndex === lineIdx) setDragOverLineIndex(null);
+                        }}
+                        onDrop={e => {
+                          e.preventDefault();
+                          if (draggedLineIndex !== null && draggedLineIndex !== lineIdx) {
+                            handleMoveBillLine(draggedLineIndex, lineIdx);
+                          }
+                          setDraggedLineIndex(null);
+                          setDragOverLineIndex(null);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedLineIndex(null);
+                          setDragOverLineIndex(null);
+                        }}
+                        data-testid={l.isCouponDrawn ? 'cart-coupon-line' : l.isRebateTicket ? 'cart-rebate-ticket-line' : `cart-line-${l.goodId}`}
+                        className={`p-2 rounded-xl border transition-colors ${
+                          draggedLineIndex === lineIdx
+                            ? 'opacity-50 border-[#0C447C] bg-blue-50/70'
+                            : dragOverLineIndex === lineIdx && draggedLineIndex !== lineIdx
+                              ? 'ring-2 ring-[#0C447C] border-[#0C447C] bg-blue-50/40'
+                              : l.isControlTicketDrawn
+                                ? 'border-amber-200 bg-amber-50'
+                                : l.isCouponDrawn
+                                  ? 'border-blue-200 bg-blue-50/70'
+                                  : l.isRebateTicket
+                                    ? 'border-emerald-200 bg-emerald-50/70'
+                                    : 'border-gray-200 bg-white hover:border-blue-200'
+                        }`}
+                      >
+                        {/* ROW 1: Drag/Up-Down/Badge + Thumbnail + Full Readable Name + Total + Remove */}
                         <div className="flex items-start justify-between gap-1.5">
                           <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                            <span
+                              className="cursor-grab active:cursor-grabbing text-gray-400 hover:text-[#0C447C] p-0.5 shrink-0 mt-0.5"
+                              title="ลากเพื่อจัดลำดับ"
+                            >
+                              <GripVertical size={14} />
+                            </span>
+                            <div className="inline-flex items-center rounded border border-gray-200 bg-gray-50 shrink-0 mt-0.5 overflow-hidden">
+                              <button
+                                type="button"
+                                onClick={() => handleMoveBillLine(lineIdx, lineIdx - 1)}
+                                disabled={lineIdx === 0}
+                                data-testid={`btn-move-up-${l.tempId}`}
+                                title="เลื่อนขึ้น"
+                                aria-label="เลื่อนรายการขึ้น"
+                                className="p-0.5 text-gray-500 hover:text-[#0C447C] hover:bg-blue-50 disabled:opacity-30 cursor-pointer disabled:cursor-default"
+                              >
+                                <ArrowUp size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleMoveBillLine(lineIdx, lineIdx + 1)}
+                                disabled={lineIdx === billLines.length - 1}
+                                data-testid={`btn-move-down-${l.tempId}`}
+                                title="เลื่อนลง"
+                                aria-label="เลื่อนรายการลง"
+                                className="p-0.5 text-gray-500 hover:text-[#0C447C] hover:bg-blue-50 border-l border-gray-200 disabled:opacity-30 cursor-pointer disabled:cursor-default"
+                              >
+                                <ArrowDown size={12} />
+                              </button>
+                            </div>
+                            {l.isGiveaway ? (
+                              <span className="px-1.5 py-0.5 rounded-full bg-green-100 text-green-800 border border-green-200 text-[10px] font-black shrink-0 mt-0.5">
+                                แถม
+                              </span>
+                            ) : (
+                              <span
+                                data-testid={`cart-line-seq-badge-${saleOrdinal}`}
+                                className="w-5 h-5 rounded-full bg-[#0C447C]/10 text-[#0C447C] text-[10px] font-black flex items-center justify-center shrink-0 mt-0.5 tabular-nums"
+                                title={`ลำดับรายการที่ ${saleOrdinal}`}
+                              >
+                                {saleOrdinal}
+                              </span>
+                            )}
                             {good?.ImageUrl && (
                               <img src={good.ImageUrl} alt="" className="w-5 h-6 rounded-xs object-contain bg-gray-50 border border-gray-100 shrink-0 mt-0.5" />
                             )}
@@ -2769,11 +3033,20 @@ export function CreateSODialog({
                                     </>
                                   );
                                 })()}
-                                {loadInOrder && (
-                                  <div className="flex items-center h-7 border border-amber-200 rounded-md px-1.5 bg-amber-50" title="ลำดับการขึ้นของ">
-                                    <span className="text-[10px] text-amber-700 font-bold mr-0.5">#</span>
-                                    <input type="number" min="1" value={l.loadSequence || ''} onChange={e => updateActiveLine(l.tempId, { loadSequence: e.target.value ? Number(e.target.value) : undefined })} className="w-6 text-center text-xs font-mono focus:outline-none bg-transparent text-amber-900 font-extrabold" placeholder="-" />
+                                {loadInOrder && !l.isGiveaway && (
+                                  <div className="flex items-center h-7 border border-amber-300 rounded-md px-1.5 bg-amber-50" title="ลำดับการขึ้นของ (พิมพ์เลขแล้วกด Enter หรือคลิกออกเพื่อย้ายลำดับ)">
+                                    <span className="text-[10px] text-amber-800 font-bold mr-1">ลำดับ</span>
+                                    <LoadSeqInput
+                                      value={l.loadSequence}
+                                      max={saleLineCount}
+                                      onCommit={targetSeq => handleMoveSaleLineToSequence(l.tempId, targetSeq)}
+                                    />
                                   </div>
+                                )}
+                                {loadInOrder && l.isGiveaway && (
+                                  <span className="inline-flex items-center h-7 px-2 rounded-md border border-green-200 bg-green-50 text-[10px] font-bold text-green-700">
+                                    ของแถม · แสดงใน Description
+                                  </span>
                                 )}
                               </div>
                             )}
@@ -2859,7 +3132,8 @@ export function CreateSODialog({
                         )}
                       </div>
                       );
-                    })}
+                    });
+                    })()}
                   </div>
                 )}
                 
@@ -2886,6 +3160,65 @@ export function CreateSODialog({
                         </div>
                       );
                     })()}
+                  </div>
+
+                  <div className="mt-1.5">
+                    <button
+                      type="button"
+                      data-testid="btn-toggle-description-preview"
+                      onClick={() => setShowDescPreview(prev => !prev)}
+                      className="w-full flex items-center justify-between px-2 py-1 rounded-md bg-gray-50 hover:bg-blue-50/60 border border-gray-200 text-[11px] font-bold text-gray-700 transition-colors cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <FileText size={12} className="text-[#0C447C]" />
+                        <span>พรีวิว Description WinSpeed</span>
+                        <span className="text-[10px] font-semibold text-[#0C447C] bg-blue-50 border border-blue-200 rounded-full px-1.5 tabular-nums">
+                          ({activeBillPreviewLines.length} บรรทัด)
+                        </span>
+                      </span>
+                      {showDescPreview ? <ChevronUp size={13} className="text-gray-500" /> : <ChevronDown size={13} className="text-gray-500" />}
+                    </button>
+
+                    {showDescPreview && (
+                      <div
+                        data-testid="description-preview-panel"
+                        className="mt-1 rounded-lg border border-gray-200 bg-gray-50/80 p-2 space-y-1 max-h-40 overflow-y-auto"
+                      >
+                        {activeBillPreviewLines.length === 0 ? (
+                          <div className="text-[11px] text-gray-400 text-center py-1">
+                            ยังไม่มีข้อความ Description (ระบุทะเบียนรถ / ลำดับขึ้นของ / หมายเหตุ / ของแถม)
+                          </div>
+                        ) : (
+                          activeBillPreviewLines.map((lineText, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-start justify-between gap-2 text-[11px] bg-white border border-gray-100 rounded px-2 py-1"
+                            >
+                              <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                                <span className="text-[10px] font-bold text-gray-500 whitespace-nowrap mt-0.5">
+                                  บรรทัด {idx + 1}
+                                </span>
+                                <span
+                                  className={`text-[9px] font-bold px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${
+                                    idx < 3
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : 'bg-gray-100 text-gray-600 border-gray-200'
+                                  }`}
+                                >
+                                  {idx < 3 ? 'พิมพ์ใบ 104' : 'แท็บ Description'}
+                                </span>
+                                <span className="font-mono text-gray-800 break-all leading-snug">
+                                  {lineText}
+                                </span>
+                              </div>
+                              <span className="text-[10px] font-mono text-gray-400 whitespace-nowrap shrink-0 tabular-nums mt-0.5">
+                                {lineText.length}/100
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -3240,7 +3573,7 @@ export function CreateSODialog({
                   <input
                     type="checkbox"
                     checked={loadInOrder}
-                    onChange={e => setLoadInOrder(e.target.checked)}
+                    onChange={e => handleToggleLoadInOrder(e.target.checked)}
                     className="h-4 w-4 rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
                   />
                   <span>ขึ้นของตามลำดับ (สำหรับรถคันนี้)</span>
