@@ -18,9 +18,10 @@ async function tripScopeSql(user, alias = 't',queryFn=wfQuery) {
     const foreignMember = scopeFilter(scope, { userCol: 'outsideMember.SalesUserId', prefix: `${prefix}outside` });
     const fullTripScope = ` AND NOT EXISTS (
       SELECT 1 FROM wf.v_TripMember outsideMember WHERE outsideMember.TripId = ${alias}.TripId
+        AND ISNULL(outsideMember.Status, '') NOT IN ('CANCELLED', 'DELETED')
         AND CASE WHEN ${foreignMember.sql} THEN 0 ELSE 1 END = 1)`;
     return {
-      sql: `((${created.sql} OR EXISTS (SELECT 1 FROM wf.v_TripMember m WHERE m.TripId = ${alias}.TripId AND ${member.sql}))${fullTripScope})`,
+      sql: `((${created.sql} OR EXISTS (SELECT 1 FROM wf.v_TripMember m WHERE m.TripId = ${alias}.TripId AND ISNULL(m.Status, '') NOT IN ('CANCELLED', 'DELETED') AND ${member.sql}))${fullTripScope})`,
       inputs: { ...created.inputs, ...member.inputs, ...foreignMember.inputs },
     };
   };
@@ -33,7 +34,7 @@ async function tripScopeSql(user, alias = 't',queryFn=wfQuery) {
     SELECT 1 FROM wf.v_TripMember tw
     LEFT JOIN wf.SalesOrder draft ON tw.MemberKind='DRAFT' AND CAST(draft.Id AS VARCHAR(50))=tw.MemberId
     LEFT JOIN dbo.SOHD native ON tw.MemberKind='CONFIRMED' AND native.SOID=tw.SOID AND native.DocuType=103
-    WHERE tw.TripId=${alias}.TripId AND (
+    WHERE tw.TripId=${alias}.TripId AND ISNULL(tw.Status, '') NOT IN ('CANCELLED', 'DELETED') AND (
       (tw.MemberKind='DRAFT' AND (draft.Id IS NULL OR draft.CreatedAt IS NULL OR draft.CreatedAt < @tripStartUtc)) OR
       (tw.MemberKind='CONFIRMED' AND (native.SOID IS NULL OR native.DocuDate IS NULL OR native.DocuDate < @tripStartDate)) OR
       tw.MemberKind IS NULL OR tw.MemberKind NOT IN ('DRAFT','CONFIRMED')

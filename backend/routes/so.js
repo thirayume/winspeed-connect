@@ -5138,6 +5138,8 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
                 AND Status = 'RESERVED'
             `);
 
+          await releaseRebateOnCancel(tx, so, isWebDraft);
+
           await audit(tx, so.Id, req.user.sub, 'DELETED', so.Status, 'DELETED', validatedReasonText, req.ip);
 
           await logChangeEvent(tx, {
@@ -5395,7 +5397,7 @@ async function cancelBillInTx(tx, so, { reasonCode, reasonText, user, ip }) {
 router.patch('/:id/cancel', requireCapability('so.cancel'), requireSoInScope, async (req, res) => {
   try {
     const so = await getSoOrThrow(req.params.id);
-    if (['SHIPPED', 'IMPORTED', 'CANCELLED'].includes(so.Status))
+    if (['SHIPPED', 'IMPORTED', 'CANCELLED', 'DELETED'].includes(so.Status))
       return res.status(400).json({ message: 'ยกเลิกไม่ได้ในสถานะนี้' });
     await assertNoIssuedDelivery(so);
     if (so.ImportedDocuNo && /^\d+$/.test(String(so.Id))) {

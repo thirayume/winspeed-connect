@@ -2075,7 +2075,7 @@ router.get('/trucks-stats', async (req, res) => {
       FROM (
         SELECT so.TruckPlate, so.CustName, so.CreatedAt
         FROM wf.SalesOrder so
-        WHERE so.TruckPlate IS NOT NULL AND so.TruckPlate <> '' AND so.Status NOT IN ('DRAFT', 'CANCELLED')
+        WHERE so.TruckPlate IS NOT NULL AND so.TruckPlate <> '' AND so.Status NOT IN ('DRAFT', 'CANCELLED', 'DELETED')
           AND so.CreatedAt >= DATEADD(month, -12, GETDATE())
           AND so.CreatedAt >= @globalStartUtc
         UNION ALL
@@ -2127,7 +2127,7 @@ router.get('/trucks/:plate/history', async (req, res) => {
       FROM (
         SELECT CAST(so.Id AS VARCHAR(50)) AS Id, so.WfRef, so.CreatedAt
         FROM wf.SalesOrder so
-        WHERE so.TruckPlate = @plate AND so.Status NOT IN ('DRAFT', 'CANCELLED') AND so.CreatedAt >= @globalStartUtc
+        WHERE so.TruckPlate = @plate AND so.Status NOT IN ('DRAFT', 'CANCELLED', 'DELETED') AND so.CreatedAt >= @globalStartUtc
         UNION ALL
         SELECT CAST(hd.SOID AS VARCHAR(50)) AS Id, ISNULL(ext.WfRef, hd.DocuNo) AS WfRef, ISNULL(ext.CreatedAt, hd.DocuDate) AS CreatedAt
         FROM dbo.SOHD hd WITH (NOLOCK)

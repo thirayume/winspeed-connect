@@ -1104,7 +1104,7 @@ async function restoreSourceSalesOrdersToDraft(tx, quoteId) {
       FROM wf.SalesOrder so
       INNER JOIN wf.QuotationSourceSO src ON src.SoId = so.Id
       WHERE src.QuoteId=@id
-        AND so.Status <> 'CANCELLED';
+        AND so.Status NOT IN ('CANCELLED', 'DELETED');
 
       UPDATE hd
       SET PkgStatus='N',

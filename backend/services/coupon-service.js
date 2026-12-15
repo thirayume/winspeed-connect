@@ -107,7 +107,7 @@ async function assertNoUnreservedLegacyReferences(tx, couponNo) {
     SELECT TOP 1 1 AS LegacyConflict FROM (
       SELECT l.Id FROM wf.SalesOrderLine l WITH (UPDLOCK,HOLDLOCK)
       JOIN wf.SalesOrder s WITH (UPDLOCK,HOLDLOCK) ON s.Id=l.SoId
-      WHERE s.Status<>'CANCELLED'
+      WHERE s.Status NOT IN ('CANCELLED', 'DELETED')
         AND (LTRIM(RTRIM(l.RefControlTicketNo))=@couponNo OR
           (ISNULL(l.IsControlTicketDrawn,0)=1 AND NULLIF(LTRIM(RTRIM(l.RefControlTicketNo)),'') IS NULL))
         AND NOT EXISTS (SELECT 1 FROM wf.CouponReservation cr WITH (UPDLOCK,HOLDLOCK)

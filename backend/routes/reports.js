@@ -76,7 +76,7 @@ const REPORTS = {
       WITH WfDraft AS (
         SELECT Status, COUNT_BIG(*) AS Cnt
         FROM wf.SalesOrder WITH (NOLOCK)
-        WHERE CreatedAt >= @globalStartUtc AND /*ORG_SCOPE:SalesUserId:-*/
+        WHERE Status <> 'DELETED' AND CreatedAt >= @globalStartUtc AND /*ORG_SCOPE:SalesUserId:-*/
         GROUP BY Status
       ),
       WinspeedBase AS (
