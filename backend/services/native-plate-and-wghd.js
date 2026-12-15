@@ -1,5 +1,7 @@
 'use strict';
 
+const { isControlTicketPlate } = require('./plate-utils');
+
 const PLACEHOLDER_PLATES = new Set([
   'ยังไม่ระบุรถ',
   'ไม่ระบุทะเบียนรถ',
@@ -36,13 +38,13 @@ function wghdStatusBySoSql(dateParam = '@globalStartDate') {
 
 function isRealPlate(value) {
   const s = String(value == null ? '' : value).trim();
-  return Boolean(s && !PLACEHOLDER_PLATES.has(s));
+  return Boolean(s && !PLACEHOLDER_PLATES.has(s) && !isControlTicketPlate(s));
 }
 
 function isControlTicket(order) {
   const prefix = String(order?.soPrefix || '').trim().toUpperCase();
   const plate = String(order?.truckPlate || '').trim();
-  return Boolean(prefix === 'AI' || plate === 'ตั๋วคุม' || order?.isControlTicket);
+  return Boolean(prefix === 'AI' || isControlTicketPlate(plate) || order?.isControlTicket || order?.isPromoZeroControlTicket);
 }
 
 /**

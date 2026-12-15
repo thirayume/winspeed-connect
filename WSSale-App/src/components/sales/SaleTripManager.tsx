@@ -11,7 +11,7 @@ import type { SaleOwnerSummary, SalesOrder, TruckType } from '../../types';
 import { deriveSaleOwners, isCreatedOnBehalf } from '../../utils/recordTrace';
 import { displayStatus, soStatusLabel } from '../../constants/soStatus';
 import { formatMoney } from '../../utils/number';
-import { isControlTicketPlate, isRealTruckPlate, stripCutTicketSuffix } from '../../utils/plate';
+import { isControlTicketPlate, isPromoControlTicketPlate, isRealTruckPlate, stripCutTicketSuffix } from '../../utils/plate';
 
 const PLATE_TRUCK_TYPE_STORAGE_KEY = 'wf_plate_truck_type_v1';
 
@@ -424,7 +424,14 @@ export function SaleTripManager({
                   .filter(l => !l.isGiveaway)
                   .reduce((s, l) => s + Number(l.qtyTon || 0), 0) || Number((order as any).totalQtyTon || 0);
                 const hasGiveaway = (order.lines || []).some(l => l.isGiveaway);
-                const isControlTicket = Boolean((order as any).isControlTicket || isControlTicketPlate(order.truckPlate) || order.soPrefix === 'AI');
+                const isPromoZero = Boolean(
+                  (order as any).isPromoZeroControlTicket ||
+                  (String(order.soPrefix || '').trim().toUpperCase() === 'K' &&
+                    isPromoControlTicketPlate(order.truckPlate) &&
+                    (order.lines || []).length > 0 &&
+                    (order.lines || []).every(l => l.isGiveaway || Number(l.pricePerTon ?? 0) === 0))
+                );
+                const isControlTicket = Boolean((order as any).isControlTicket || isPromoZero || isControlTicketPlate(order.truckPlate) || order.soPrefix === 'AI');
 
                 return (
                   <div
@@ -438,7 +445,13 @@ export function SaleTripManager({
                         </span>
                         <span className="text-slate-300 text-[11px]">·</span>
                         <DocumentDate date={order.docuDate} draftDate={order.createdAt} isDraft={order.docuType === 0} inline />
-                        {isControlTicket && <span className="text-[9px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">ตั๋วคุม</span>}
+                        {isPromoZero ? (
+                          <span className="text-[9px] bg-purple-100 text-purple-800 border border-purple-200 px-1.5 py-0.5 rounded font-bold">
+                            ตั๋วคุมส่งเสริมการขาย (0 บาท)
+                          </span>
+                        ) : isControlTicket && (
+                          <span className="text-[9px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">ตั๋วคุม</span>
+                        )}
                       </div>
                       <span className={`text-xs font-bold shrink-0 tabular-nums ${isControlTicket ? 'text-purple-700' : 'text-[#0C447C]'}`}>
                         ฿{formatMoney(totalAmt)}

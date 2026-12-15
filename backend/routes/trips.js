@@ -291,9 +291,11 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
     const { status, search, dateFrom, dateTo, docDateFrom } = req.query;
     const warehouseQueue = req.query.warehouseQueue === '1' || req.query.warehouseQueue === 'true';
     const includeStandalone103 = warehouseQueue || req.query.includeStandalone103 === '1' || req.query.includeStandalone103 === 'true';
-    const [hasReservedSoid, hasRequestType] = await Promise.all([
+    const [hasReservedSoid, hasRequestType, hasPromoZeroDraft, hasPromoZeroExt] = await Promise.all([
       hasColumn(readQuery, 'wf.SalesOrder', 'ReservedSOID'),
       hasColumn(readQuery, 'wf.EditRequest', 'RequestType'),
+      hasColumn(readQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket'),
+      hasColumn(readQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
     ]);
     const reqTypeExpr = hasRequestType ? "ISNULL(r.RequestType, 'EDIT')" : "'EDIT'";
     const rawDateFrom = dateFrom ? String(dateFrom).trim() : '';
@@ -505,7 +507,9 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
             COALESCE(draft.UpdatedActorUserId, ext.UpdatedActorUserId) AS UpdatedActorUserId,
             uUpdAct.DisplayName AS UpdatedByActorName,
             ISNULL(draft.SplitSpecified, 0) AS DraftSplitSpecified,
-            ISNULL(ext.SplitSpecified, 0) AS ExtSplitSpecified${memberExtraCols}
+            ISNULL(ext.SplitSpecified, 0) AS ExtSplitSpecified,
+            ${hasPromoZeroDraft ? 'ISNULL(draft.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS DraftPromoZero,
+            ${hasPromoZeroExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS ExtPromoZero${memberExtraCols}
           FROM wf.v_TripMember m
           LEFT JOIN dbo.SOHD document ON document.SOID = m.SOID
             AND m.MemberKind = 'CONFIRMED' AND document.DocuType = 103
@@ -799,6 +803,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           soid: m.soid,
           deliveryDate: m.deliveryDate,
           splitSpecified: bookingSplitSpecified,
+          isPromoZeroControlTicket: Boolean(m.draftPromoZero || m.extPromoZero),
           ...bookingTrace,
           ...wfMeta,
           totalTon: Number(bookingTon.toFixed(3)),
@@ -944,6 +949,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                'DRAFT' AS Status, so.DeliveryDate, so.PickupDueDate, RTRIM(so.TruckPlate) AS TruckPlate,
                ISNULL(so.PSling, 0) AS PreSlingRequired, ISNULL(so.NoTruckRequired, 0) AS NoTruckRequired,
                ISNULL(so.SplitSpecified, 0) AS SplitSpecified,
+               ${hasPromoZeroDraft ? 'ISNULL(so.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
                so.SalesUserId,
                COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
                RTRIM(eSale.EmpCode) AS SalesEmpCode,
@@ -990,6 +996,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                'CONFIRMED' AS Status, ext.DeliveryDate, ext.PickupDueDate, RTRIM(hd.TransRegistration) AS TruckPlate,
                ISNULL(ext.PSling, 0) AS PreSlingRequired, ISNULL(ext.NoTruckRequired, 0) AS NoTruckRequired,
                ISNULL(ext.SplitSpecified, 0) AS SplitSpecified,
+               ${hasPromoZeroExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
                ext.SalesUserId,
                COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
                RTRIM(eSale.EmpCode) AS SalesEmpCode,
@@ -1246,6 +1253,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           soid: m.soid,
           deliveryDate: m.deliveryDate,
           splitSpecified: bookingSplitSpecified,
+          isPromoZeroControlTicket: Boolean(m.isPromoZeroControlTicket),
           ...stTrace,
           ...wfMeta,
           totalTon: Number(bookingTon.toFixed(3)),
@@ -1371,10 +1379,16 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
     });
     if (!trip.recordset[0]) return res.status(404).json({ message: 'ไม่พบ Trip นี้' });
 
+    const [hasPromoZeroDraftDetail, hasPromoZeroExtDetail] = await Promise.all([
+      hasColumn(wfQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket'),
+      hasColumn(wfQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
+    ]);
     const orders = await wfQuery(`
       SELECT o.Id, o.WfRef, o.SoPrefix, o.CustId, RTRIM(co.CustCode) AS CustCode, o.CustName, o.TruckPlate, o.Status,
              o.CreatedAt, o.UpdatedAt, o.NoTruckRequired, o.PSling, o.DeliveryDate, o.RequestedAt, o.PickupDueDate, o.TripId,
-             ISNULL(o.SplitSpecified, 0) AS SplitSpecified, CAST(NULL AS DATETIME) AS DocuDate, CAST(NULL AS SMALLINT) AS DocuType,
+             ISNULL(o.SplitSpecified, 0) AS SplitSpecified,
+             ${hasPromoZeroDraftDetail ? 'ISNULL(o.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+             CAST(NULL AS DATETIME) AS DocuDate, CAST(NULL AS SMALLINT) AS DocuType,
              CAST(NULL AS NVARCHAR(50)) AS ImportedDocuNo,
              o.SalesUserId,
              COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
@@ -1410,7 +1424,9 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
       UNION ALL
       SELECT soe.SOID AS Id, ISNULL(soe.WfRef, soh.DocuNo) AS WfRef, soe.SoPrefix, soh.CustID AS CustId, RTRIM(c.CustCode) AS CustCode, soh.CustName, soh.TransRegistration AS TruckPlate, 'CONFIRMED' AS Status,
              COALESCE(soe.CreatedAt, CAST(soh.DocuDate AS DATETIME2)) AS CreatedAt, soe.UpdatedAt, soe.NoTruckRequired, soe.PSling, soe.DeliveryDate, soe.RequestedAt, soe.PickupDueDate, soe.TripId,
-             ISNULL(soe.SplitSpecified, 0) AS SplitSpecified, soh.DocuDate, soh.DocuType, soh.DocuNo AS ImportedDocuNo,
+             ISNULL(soe.SplitSpecified, 0) AS SplitSpecified,
+             ${hasPromoZeroExtDetail ? 'ISNULL(soe.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+             soh.DocuDate, soh.DocuType, soh.DocuNo AS ImportedDocuNo,
              soe.SalesUserId,
              COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
              RTRIM(eSale.EmpCode) AS SalesEmpCode,
@@ -2856,7 +2872,7 @@ router.post('/', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LE
       }
       const tripReq = tx.request();
       tripReq.input('tripCode', sql.VarChar(50), effectiveTripCode);
-      tripReq.input('transRegistration', sql.VarChar(50), cleanPlate);
+      tripReq.input('transRegistration', sql.NVarChar(100), cleanPlate);
       tripReq.input('driverName', sql.VarChar(100), driverName || null);
       // Resolve capacity authoritatively from master
       const capacityInfo = await resolveVehicleCapacity(cleanPlate, req.body?.truckTypeId, truckCapacityTon);
@@ -2902,11 +2918,11 @@ router.post('/', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LE
           soReq.input('startUtc', sql.DateTime2, dataWindow.utcInstant);
           addInputs(soReq, { ...draftEffective.inputs, ...draftActor.inputs });
           if (Number(exists.DraftCount) === 1) {
-            soReq.input('plate', sql.NVarChar(30), cleanPlate);
+            soReq.input('plate', sql.NVarChar(100), cleanPlate);
             soReq.input('updatedBy', sql.Int, who.effective);
             soReq.input('updatedActor', sql.Int, createActorDiff);
             const linked = await soReq.query(`UPDATE o SET TripId=@tripId,
-                TruckPlate=CASE WHEN @plate IS NOT NULL AND ISNULL(o.NoTruckRequired,0)=0 AND o.SoPrefix<>'AI' AND ISNULL(o.TruckPlate,N'')<>N'ตั๋วคุม' THEN @plate ELSE o.TruckPlate END,
+                TruckPlate=CASE WHEN @plate IS NOT NULL AND ISNULL(o.NoTruckRequired,0)=0 AND o.SoPrefix<>'AI' AND ${notControlTicketPlateSql('o.TruckPlate')} THEN @plate ELSE o.TruckPlate END,
                 UpdatedBy=@updatedBy,
                 UpdatedActorUserId=@updatedActor,
                 UpdatedAt=GETUTCDATE()
@@ -3064,7 +3080,7 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
       const resolvedTypeId = body.truckTypeId === '' ? null : (cap.truckTypeId || requestedTypeId || null);
       const resolvedCap = body.truckTypeId === '' ? null : (cap.ratedCapacityTon || trip.TruckCapacityTon || null);
       const editStamp = resolveTraceStamp(req.user);
-      await tx.request().input('id',sql.Int,tripId).input('plate',sql.NVarChar(50),cleanPlate)
+      await tx.request().input('id',sql.Int,tripId).input('plate',sql.NVarChar(100),cleanPlate)
         .input('driver',sql.NVarChar(100),body.driverName === undefined ? trip.DriverName : body.driverName)
         .input('cap',sql.Decimal(18,2),resolvedCap)
         .input('type',sql.NVarChar(50),resolvedTypeId)
@@ -3080,7 +3096,7 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
       for (const member of members) {
         const isTicket = Boolean(member.NoTruckRequired || member.SoPrefix === 'AI' || isControlTicketPlate(member.TruckPlate));
         await tx.request().input('id',sql.Int,member.Id)
-          .input('plate',sql.NVarChar(30),isTicket ? member.TruckPlate : cleanPlate)
+          .input('plate',sql.NVarChar(100),isTicket ? member.TruckPlate : cleanPlate)
           .input('ps',sql.Bit,body.pSling === undefined ? null : !!body.pSling)
           .input('updatedBy',sql.Int,editStamp.userId)
           .input('updatedActor',sql.Int,editStamp.actorUserId)
@@ -3107,7 +3123,7 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
         if (!isTicket) {
           await tx.request()
             .input('soid', sql.VarChar(50), String(cm.SOID))
-            .input('plate', sql.NVarChar(30), cleanPlate)
+            .input('plate', sql.NVarChar(100), cleanPlate)
             .query(`UPDATE dbo.SOHD SET TransRegistration=@plate WHERE CONVERT(VARCHAR(50), SOID)=@soid AND DocuType=103`);
         }
         await tx.request()
@@ -3163,13 +3179,20 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
   const cleanOrderIds = confirmedOrderIds.map(id => String(id).replace(/^(DRAFT|NATIVE):/, '').trim()).filter(Boolean);
   const numericIds = cleanOrderIds.map(Number).filter(n => Number.isInteger(n) && n > 0);
 
+  const [hasPromoZeroConfirmDraft, hasPromoZeroConfirmExt] = await Promise.all([
+    hasColumn(wfQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket'),
+    hasColumn(wfQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
+  ]);
   let memberOrders = [];
   if (numericIds.length > 0) {
     const idList = numericIds.join(',');
     memberOrders = (await wfQuery(`
-      SELECT Id, NoTruckRequired, TruckPlate, SoPrefix FROM wf.SalesOrder WHERE Id IN (${idList})
+      SELECT Id, NoTruckRequired, TruckPlate, SoPrefix,
+             ${hasPromoZeroConfirmDraft ? 'ISNULL(IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket
+      FROM wf.SalesOrder WHERE Id IN (${idList})
       UNION ALL
-      SELECT soe.SOID AS Id, soe.NoTruckRequired, soh.TransRegistration AS TruckPlate, soe.SoPrefix
+      SELECT soe.SOID AS Id, soe.NoTruckRequired, soh.TransRegistration AS TruckPlate, soe.SoPrefix,
+             ${hasPromoZeroConfirmExt ? 'ISNULL(soe.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket
       FROM wf.SalesOrderExt soe
       LEFT JOIN dbo.SOHD soh ON soh.SOID = soe.SOID
       WHERE soe.SOID IN (${idList})
@@ -3178,7 +3201,8 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
 
   const isTicketBill = (b) => Boolean(
     isControlTicketPlate(b.TruckPlate) ||
-    b.SoPrefix === 'AI'
+    b.SoPrefix === 'AI' ||
+    b.IsPromoZeroControlTicket
   );
   const isNoTruckBill = (b) => Boolean(b.NoTruckRequired === 1 || b.NoTruckRequired === true) && !isTicketBill(b);
   const isNormalTruckBill = (b) => !isTicketBill(b) && !isNoTruckBill(b);
@@ -3398,7 +3422,10 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
       const memReq = tx.request();
       memReq.input('tripId', sql.Int, tripId);
       const allMembers = (await memReq.query(`
-        SELECT m.TripId, m.MemberKind, m.MemberId, m.DocuNo, m.SoPrefix, m.CustId, m.CustCode, m.CustName, m.Status, m.DeliveryDate, m.SalesUserId, m.SOID
+        SELECT m.TripId, m.MemberKind, m.MemberId, m.DocuNo, m.SoPrefix, m.CustId, m.CustCode, m.CustName, m.Status, m.DeliveryDate, m.SalesUserId, m.SOID,
+               COALESCE(draft.TruckPlate, doc.TransRegistration) AS TruckPlate,
+               ${hasPromoZeroConfirmDraft ? 'ISNULL(draft.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS DraftPromoZero,
+               ${hasPromoZeroConfirmExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS ExtPromoZero
         FROM wf.v_TripMember m
         LEFT JOIN wf.SalesOrder draft WITH (NOLOCK) ON CONVERT(VARCHAR(50), draft.Id) = m.MemberId AND m.MemberKind = 'DRAFT'
         LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = m.MemberId AND m.MemberKind = 'CONFIRMED'
@@ -3546,7 +3573,7 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
           // a WinSpeed member unlocked for an edit is locked again with the trip; SALES and above confirm directly (owner, 25 Nov 2026)
           const ext = (await tx.request().input('soid', sql.VarChar(50), String(m.MemberId))
             .query(`SELECT IsUnlocked, VerifiedAt FROM wf.SalesOrderExt WITH (UPDLOCK) WHERE SOID = @soid`)).recordset?.[0];
-          if(ext&&Number(ext.IsUnlocked)&&(m.SoPrefix==='AI'||isControlTicketPlate(m.TruckPlate)||m.IsControlTicket)){
+          if(ext&&Number(ext.IsUnlocked)&&(m.SoPrefix==='AI'||isControlTicketPlate(m.TruckPlate)||m.IsControlTicket||m.DraftPromoZero||m.ExtPromoZero)){
             const permissions=require('../services/role-capabilities');
             if(!permissions.hasPermission(req.user,'so.control-ticket')||!permissions.hasPermission(actorPerspective(req.user),'so.control-ticket'))throw Object.assign(Error('เฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้นที่จำหน่ายตั๋วปุ๋ยได้'),{status:403,code:'CONTROL_TICKET_PERMISSION_REQUIRED'});
           }
@@ -3584,7 +3611,7 @@ router.post('/:id/confirm', requireCapability('so.confirm'), requireTripInScope,
       const confirmTripStamp = resolveTraceStamp(req.user);
       const confirmTripReq = tx.request();
       confirmTripReq.input('tripId', sql.Int, tripId);
-      confirmTripReq.input('plate', sql.VarChar(50), cleanTruckPlate);
+      confirmTripReq.input('plate', sql.NVarChar(100), cleanTruckPlate);
       confirmTripReq.input('driver', sql.VarChar(100), driverName || null);
       confirmTripReq.input('pDate', sql.Date, targetPickupDate ? new Date(targetPickupDate) : null);
       confirmTripReq.input('idemKey', sql.VarChar(100), idempotencyKey || null);

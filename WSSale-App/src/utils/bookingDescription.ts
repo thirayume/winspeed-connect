@@ -1,3 +1,5 @@
+import { isControlTicketPlate } from './plate.ts';
+
 export type OrderableBillLine = {
   tempId: string;
   lineNo: number;
@@ -202,28 +204,29 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
 
   // Group 1 (Line 1): Truck plate + per-bill flags on one line
   const rawPlate = String(input.truckPlate ?? '').trim();
+  const isCtrlTicket = Boolean(input.isControlTicket || isControlTicketPlate(rawPlate));
   const strippedPlate = rawPlate.replace(/\s*\(\s*ตัดตั๋ว\s*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
   const isUnassigned =
-    input.isControlTicket ||
-    UNASSIGNED_PLATES.has(rawPlate) ||
-    UNASSIGNED_PLATES.has(strippedPlate);
-  const isControlPlate = rawPlate.startsWith('ตั๋วคุม') || strippedPlate.startsWith('ตั๋วคุม');
-  const cleanPlate = isUnassigned
-    ? ''
-    : isMixedCutTicket
-      ? strippedPlate
-      : isPureCutTicket
-        ? isControlPlate || rawPlate.includes('ตัดตั๋ว')
-          ? rawPlate
-          : strippedPlate
-            ? `${strippedPlate} (ตัดตั๋ว)`
-            : ''
-        : strippedPlate;
+    !isCtrlTicket &&
+    (UNASSIGNED_PLATES.has(rawPlate) || UNASSIGNED_PLATES.has(strippedPlate));
+  const cleanPlate = isCtrlTicket
+    ? (rawPlate || 'ตั๋วคุม')
+    : isUnassigned
+      ? ''
+      : isMixedCutTicket
+        ? strippedPlate
+        : isPureCutTicket
+          ? rawPlate.includes('ตัดตั๋ว')
+            ? rawPlate
+            : strippedPlate
+              ? `${strippedPlate} (ตัดตั๋ว)`
+              : ''
+          : strippedPlate;
   const group1 = [
     cleanPlate,
     input.pSling ? 'ขึ้นพีสลิง' : '',
     input.isOwnTruck ? 'ลูกค้าติดรถมาเอง' : '',
-    input.noTruckRequired ? 'ไม่ใช้รถบรรทุก' : '',
+    input.noTruckRequired && !isCtrlTicket ? 'ไม่ใช้รถบรรทุก' : '',
   ]
     .filter(Boolean)
     .join(' ');

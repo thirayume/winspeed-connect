@@ -424,6 +424,7 @@ export type SalesOrder = {
   isOwnTruck?: boolean;
   noTruckRequired?: boolean | number;
   isControlTicket?: boolean;
+  isPromoZeroControlTicket?: boolean;
   pSling?: boolean;
   splitSpecified?: boolean;
   truckTypeId?: string | null;

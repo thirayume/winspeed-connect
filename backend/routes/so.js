@@ -32,7 +32,8 @@ const {initialBookingAi,aiHttpError,assertInitialAiShipmentReady}=require('../se
 const {initialDelivery,deliveryHttpError}=require('../services/initial-delivery');
 const { supersedeStaleTripApprovalsOnMembershipChange } = require('../services/trip-multi-cust-approval');
 const {initialManualRedemption,manualRedemptionHttpError}=require('../services/initial-manual-redemption');
-const { isControlTicketPlate, isPlaceholderPlate, stripCutTicketSuffix, isCutTicketLine, isMixedCutTicketLines, formatPlateForBillLines, isControlTicketPlateSql, notControlTicketPlateSql } = require('../services/plate-utils');
+const { isControlTicketPlate, isPromoControlTicketPlate, resolvePromoZeroControlTicket, isPlaceholderPlate, stripCutTicketSuffix, isCutTicketLine, isMixedCutTicketLines, formatPlateForBillLines, isControlTicketPlateSql, notControlTicketPlateSql } = require('../services/plate-utils');
+const { hasColumn } = require('../services/request-context');
 const { resolveTraceStamp, resolveActorIfDifferent, extractTraceFields } = require('../services/record-trace');
 const {initialInvoice,invoiceHttpError}=require('../services/initial-invoice');
 
@@ -121,7 +122,10 @@ const camelizeRow = (row) => {
   const out = {};
   for (const [k, v] of Object.entries(row)) out[camel(k)] = v;
   if ('truckPlate' in out) {
-    out.isControlTicket = Boolean(isControlTicketPlate(out.truckPlate));
+    out.isControlTicket = Boolean(isControlTicketPlate(out.truckPlate) || out.isPromoZeroControlTicket);
+  }
+  if ('isPromoZeroControlTicket' in out) {
+    out.isPromoZeroControlTicket = Boolean(out.isPromoZeroControlTicket);
   }
   return out;
 };
@@ -939,6 +943,10 @@ router.get('/', async (req, res) => {
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(String(limit), 10) || 50));
     const offset = (pageNumber - 1) * pageSize;
     const has292 = await checkMigration292();
+    const [hasPromoZeroDraft, hasPromoZeroExt] = await Promise.all([
+      hasColumn(wfQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket'),
+      hasColumn(wfQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
+    ]);
     const reservedFilterSql = has292 ? ' AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)' : '';
 
     const lightOrdersCteSql = `
@@ -1062,6 +1070,7 @@ router.get('/', async (req, res) => {
           CAST(NULL AS VARCHAR(20)) AS OwnerEmpId,
           CAST(0 AS BIT) AS AwaitingAi,CAST(NULL AS datetime2) AS DocuDate,CAST(0 AS int) AS DocuType,
           ISNULL(so.SplitSpecified, 0) AS SplitSpecified,
+          ${hasPromoZeroDraft ? 'ISNULL(so.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
           so.EnteredByUserId,
           so.EnteredActorUserId,
           so.UpdatedBy,
@@ -1120,6 +1129,7 @@ router.get('/', async (req, res) => {
           CAST(hd.EmpID AS VARCHAR(20)) AS OwnerEmpId,
           CAST(CASE WHEN hd.DocuType = 103 AND hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 1 ELSE 0 END AS BIT) AS AwaitingAi,CAST(hd.DocuDate AS datetime2) AS DocuDate,hd.DocuType,
           ISNULL(ext.SplitSpecified, 0) AS SplitSpecified,
+          ${hasPromoZeroExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
           ext.EnteredByUserId,
           ext.EnteredActorUserId,
           ext.UpdatedBy,
@@ -1564,7 +1574,7 @@ router.redactSoForRoleForTest = redactSoForRole;
 
 router.post('/price-indicator', requireCapability('so.create'), async (req, res) => {
   try {
-    const { custId, deliveryDate, lines } = req.body || {};
+    const { custId, deliveryDate, lines, isPromoZeroControlTicket, soPrefix, truckPlate } = req.body || {};
     if (!Array.isArray(lines) || lines.length > 50) return res.status(400).json({ message: 'lines ต้องเป็นรายการไม่เกิน 50 บรรทัด' });
     if (!await require('../services/secondary-customer-scope').customerVisible(req.user, custId))
       return res.status(404).json({ message: 'ไม่พบลูกค้า' });
@@ -1575,12 +1585,24 @@ router.post('/price-indicator', requireCapability('so.create'), async (req, res)
           return res.status(400).json({ message: 'วันที่ราคาต้องไม่ก่อนวันเริ่มข้อมูล' });
       }
     }
+    const indicatorNonGiveaway = lines.filter(l => l && !l.isGiveaway && !l.isCouponDrawn && !l.isControlTicketDrawn && !l.isRebateTicket);
+    const isPromoZeroForIndicator = Boolean(
+      String(soPrefix || '').trim().toUpperCase() === 'K' &&
+      (!String(truckPlate || '').trim() || isControlTicketPlate(truckPlate)) &&
+      (Boolean(isPromoZeroControlTicket) || isPromoControlTicketPlate(truckPlate)) &&
+      indicatorNonGiveaway.length > 0 &&
+      indicatorNonGiveaway.every(l => Number(l.pricePerTon || 0) === 0)
+    );
     const discountLimits = await readDiscountLimits();
     const asOfDate = /^\d{4}-\d{2}-\d{2}/.test(String(deliveryDate || '')) ? String(deliveryDate).slice(0, 10) : null;
     const cache = new Map();
     const out = [];
     for (const l of lines) {
       if (!l || l.isGiveaway || l.isCouponDrawn || l.isControlTicketDrawn || l.isRebateTicket || !l.goodId) { out.push({ key: l?.key ?? null, level: 'SKIP', belowThreshold: false }); continue; }
+      if (isPromoZeroForIndicator && Number(l.pricePerTon || 0) === 0) {
+        out.push({ key: l.key ?? null, level: 'GREEN', belowThreshold: false, missingCost: false });
+        continue;
+      }
       const k = `${l.goodId}|${l.goodCode || ''}`;
       if (!cache.has(k)) {
         cache.set(k, await resolveAuthoritativePrice({ custId, goodId: l.goodId, goodCode: l.goodCode, asOfDate }).catch(e => {
@@ -1596,6 +1618,7 @@ router.post('/price-indicator', requireCapability('so.create'), async (req, res)
       lines,
       asOfDate,
       rebateDiscountAmt: Number(req.body?.rebateDiscountAmt || 0),
+      isPromoZeroControlTicketValidated: isPromoZeroForIndicator,
     }).catch(e => { if (req.user.identityMapping) throw e; return { blocked: false, violations: [] }; });
     const violatedIdx = new Set((floorEval.violations || []).map(v => v.lineIndex));
     violatedIdx.forEach(idx => {
@@ -1772,8 +1795,10 @@ router.get('/:id', async (req, res) => {
     const lines = await getLines(so.Id, { isDraft: !so.ImportedDocuNo });
     let hdrMeta = null;
     if (!so.ImportedDocuNo) {
+      const hasPromoZeroDraft = await hasColumn(wfQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket');
       hdrMeta = (await wfQuery(
         `SELECT TOP 1 so.TripId, so.SplitSpecified,
+                ${hasPromoZeroDraft ? 'ISNULL(so.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
                 so.EnteredByUserId, so.EnteredActorUserId,
                 so.UpdatedBy, so.UpdatedActorUserId,
                 so.CreatedAt AS RecordCreatedAt, so.UpdatedAt AS RecordUpdatedAt,
@@ -1793,8 +1818,10 @@ router.get('/:id', async (req, res) => {
         { id: { type: sql.Int, value: Number(so.Id) } },
       )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
     } else {
+      const hasPromoZeroExt = await hasColumn(wfQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket');
       hdrMeta = (await wfQuery(
         `SELECT TOP 1 ext.TripId, ext.SplitSpecified,
+                ${hasPromoZeroExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
                 ext.EnteredByUserId, ext.EnteredActorUserId,
                 ext.UpdatedBy, ext.UpdatedActorUserId,
                 ext.CreatedAt AS RecordCreatedAt, ext.UpdatedAt AS RecordUpdatedAt,
@@ -1815,6 +1842,7 @@ router.get('/:id', async (req, res) => {
       )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
     }
     const splitSpecified = Boolean(so.SplitSpecified ?? hdrMeta?.SplitSpecified ?? false);
+    const isPromoZeroControlTicket = Boolean(so.IsPromoZeroControlTicket ?? hdrMeta?.IsPromoZeroControlTicket ?? false);
     const resolvedTripId = so.TripId ?? hdrMeta?.TripId ?? null;
 
     if (!so.ImportedDocuNo) {
@@ -2005,6 +2033,8 @@ router.get('/:id', async (req, res) => {
       ...detailTrace,
       tripId: resolvedTripId,
       splitSpecified,
+      isPromoZeroControlTicket,
+      isControlTicket: Boolean(isControlTicketPlate(effectivePlate) || isPromoZeroControlTicket || so.SoPrefix === 'AI'),
       truckTypeId: resolvedTruckTypeId,
       truckTypeName: resolvedTypeRow?.Name || null,
       truckMaxWeightMain,
@@ -2316,7 +2346,7 @@ async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeI
   const siblings = (await tx.request()
     .input('tid', sql.Int, tid)
     .input('excl', sql.Int, Number(excludeSoId) || 0)
-    .input('plate', sql.NVarChar(30), nextPlate)
+    .input('plate', sql.NVarChar(100), nextPlate)
     .query(`
       SELECT Id, WfRef, DeliveryDate, CustId, TruckPlate${has292 ? ', ReservedSOID' : ''}
       FROM wf.SalesOrder WITH (UPDLOCK, HOLDLOCK)
@@ -2334,7 +2364,7 @@ async function syncTripTruckToSiblingDrafts(tx, { tripId, truckPlate, truckTypeI
     if (String(sib.TruckPlate || '') === String(sibPlate || '')) continue;
     await tx.request()
       .input('id', sql.Int, sib.Id)
-      .input('plate', sql.NVarChar(30), sibPlate)
+      .input('plate', sql.NVarChar(100), sibPlate)
       .input('updatedBy', sql.Int, syncStamp.userId)
       .input('updatedActor', sql.Int, syncStamp.actorUserId)
       .query(`UPDATE wf.SalesOrder SET TruckPlate = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @id`);
@@ -2426,6 +2456,20 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         stripPrivateLineFields(lines);
         if (convertFromQuoteId) await assertQuoteConvertible(tx, req, convertFromQuoteId, custId);
 
+        const promoResolved = resolvePromoZeroControlTicket({
+          isPromoZeroControlTicket: order.isPromoZeroControlTicket,
+          soPrefix,
+          truckPlate,
+          lines,
+        });
+        const isPromoZeroValidated = promoResolved.isPromoZeroControlTicket;
+        const rawTruckInput = String(truckPlate || '').trim();
+        const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI' || isPromoZeroValidated);
+        if (isControlTicket && !isPromoZeroValidated && !hasPermission(req.user, 'so.control-ticket')) {
+          await tx.rollback();
+          return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
+        }
+
         // Validate and lock all coupon reservations for this order before pricing and line generation
         // the person saving made the reservations in the coupon picker; when the counter keys a bill for a
         // salesperson, that salesperson's own reservations count too (UAT batch 5, SO-11)
@@ -2444,7 +2488,12 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         for (let lIdx = 0; lIdx < lines.length; lIdx++) {
           const l = lines[lIdx];
           const isCouponValidated = validatedLineIndexes instanceof Set && validatedLineIndexes.has(lIdx);
-          const evalResult = await evaluateLinePrice(l, custId, deliveryDate || null, { isCouponValidated, discountLimits, isRebateTicketValidated: Boolean(l.isRebateTicket) });
+          const evalResult = await evaluateLinePrice(l, custId, deliveryDate || null, {
+            isCouponValidated,
+            discountLimits,
+            isRebateTicketValidated: Boolean(l.isRebateTicket),
+            isPromoZeroControlTicketValidated: isPromoZeroValidated,
+          });
           lineEvaluations.push(evalResult);
           if (evalResult.requiresApproval) {
             orderNeedsApproval = true;
@@ -2461,7 +2510,13 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         const effectiveCreateRebate = normalizeRebateDiscount(req, rebateDiscountAmt);
         const queryTx = txQueryFn(tx);
         await assertPriceBookLinesSellable({ lines, asOfDate: deliveryDate || null, queryFn: queryTx });
-        await assertPricesAboveCost({ lines, asOfDate: deliveryDate || null, rebateDiscountAmt: effectiveCreateRebate, queryFn: queryTx });
+        await assertPricesAboveCost({
+          lines,
+          asOfDate: deliveryDate || null,
+          rebateDiscountAmt: effectiveCreateRebate,
+          queryFn: queryTx,
+          isPromoZeroControlTicketValidated: isPromoZeroValidated,
+        });
 
         const wfRef = await allocateWorkflowRef(tx, soPrefix);
 
@@ -2470,15 +2525,11 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         soReq.input('soPrefix',         sql.NVarChar(5),   String(soPrefix));
         soReq.input('custId',           sql.NVarChar(20),  String(custId));
         soReq.input('custName',         sql.NVarChar(200), custName ? String(custName) : '');
-        const rawTruckInput = String(truckPlate || '').trim();
-        const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI');
-        if (isControlTicket && !hasPermission(req.user, 'so.control-ticket')) {
-          await tx.rollback();
-          return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
-        }
-        let effectiveTruckPlate = isControlTicket
-          ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput : 'ตั๋วคุม')
-          : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
+        let effectiveTruckPlate = isPromoZeroValidated
+          ? promoResolved.truckPlate
+          : isControlTicket
+            ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput.slice(0, 100) : 'ตั๋วคุม')
+            : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
         const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
         if (!isControlTicket && !effectiveNoTruckRequired && !effectiveTruckPlate && order.tripId) {
           const tripPlateRow = (await tx.request().input('tid', sql.Int, Number(order.tripId)).query(`
@@ -2492,7 +2543,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
           effectiveTruckPlate = formatPlateForBillLines(effectiveTruckPlate, lines, 30);
         }
 
-        soReq.input('truckPlate',       sql.NVarChar(30),  effectiveTruckPlate);
+        soReq.input('truckPlate',       sql.NVarChar(100), effectiveTruckPlate);
         soReq.input('controlTicketNo',  sql.NVarChar(20),  controlTicketNo ? String(controlTicketNo) : null);
         soReq.input('deliveryDate',     sql.Date,          deliveryDate ? new Date(deliveryDate) : null);
         soReq.input('requestedAt',      sql.DateTime2,     toSqlDateTime(requestedAt));
@@ -2530,13 +2581,17 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         soReq.input('priceApprovalStatus', sql.VarChar(20), orderNeedsApproval ? 'PENDING' : 'NONE');
         soReq.input('documentRevision', sql.Int,           1);
         soReq.input('pricingFingerprint', sql.VarChar(64), pricingFingerprint);
+        const hasPromoZeroDraftCol = await hasColumn(queryTx, 'wf.SalesOrder', 'IsPromoZeroControlTicket');
         soReq.input('splitSpecified',   sql.Bit,           order.splitSpecified ? 1 : 0);
+        if (hasPromoZeroDraftCol) {
+          soReq.input('isPromoZeroControlTicket', sql.Bit, isPromoZeroValidated ? 1 : 0);
+        }
 
         const soR = await soReq.query(`
           INSERT INTO wf.SalesOrder
-            (WfRef, SoPrefix, CustId, CustName, TruckPlate, ControlTicketNo, DeliveryDate, RequestedAt, IsOwnTruck, NoTruckRequired, PSling, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, RebateDiscountAmt, Status, CreditDays, TruckRemark, BillRemark, TranspId, TripId, RequiresPriceApproval, PriceApprovalStatus, DocumentRevision, PricingFingerprint, SplitSpecified)
+            (WfRef, SoPrefix, CustId, CustName, TruckPlate, ControlTicketNo, DeliveryDate, RequestedAt, IsOwnTruck, NoTruckRequired, PSling, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, RebateDiscountAmt, Status, CreditDays, TruckRemark, BillRemark, TranspId, TripId, RequiresPriceApproval, PriceApprovalStatus, DocumentRevision, PricingFingerprint, SplitSpecified${hasPromoZeroDraftCol ? ', IsPromoZeroControlTicket' : ''})
             OUTPUT inserted.Id
-          VALUES (@wfRef, @soPrefix, @custId, @custName, @truckPlate, @controlTicketNo, @deliveryDate, @requestedAt, @isOwnTruck, @noTruckRequired, @pSling, @remark, @salesUserId, @enteredByUserId, @enteredActorUserId, @rebateDiscountAmt, 'DRAFT', @creditDays, @truckRemark, @billRemark, @transpId, @tripId, @requiresPriceApproval, @priceApprovalStatus, @documentRevision, @pricingFingerprint, @splitSpecified)
+          VALUES (@wfRef, @soPrefix, @custId, @custName, @truckPlate, @controlTicketNo, @deliveryDate, @requestedAt, @isOwnTruck, @noTruckRequired, @pSling, @remark, @salesUserId, @enteredByUserId, @enteredActorUserId, @rebateDiscountAmt, 'DRAFT', @creditDays, @truckRemark, @billRemark, @transpId, @tripId, @requiresPriceApproval, @priceApprovalStatus, @documentRevision, @pricingFingerprint, @splitSpecified${hasPromoZeroDraftCol ? ', @isPromoZeroControlTicket' : ''})
         `);
         const soId = soR.recordset[0].Id;
         createdIds.push(soId);
@@ -2725,7 +2780,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
           lr.input('pricePerTon',          sql.Decimal(12,2), isGw ? 0 : Number(l.pricePerTon));
           lr.input('netPricePerTon',       sql.Decimal(12,2), isGw ? 0 : boundNetPrice);
           lr.input('isGiveaway',           sql.Bit,           isGw ? 1 : 0);
-          lr.input('rebatePricingMode',    sql.VarChar(8),    normalizeRebatePricingMode(l));
+          lr.input('rebatePricingMode',    sql.VarChar(8),    isPromoZeroValidated ? null : normalizeRebatePricingMode(l));
           lr.input('refControlTicketNo',   sql.NVarChar(30),  l.refControlTicketNo || null);
           lr.input('isControlTicketDrawn', sql.Bit,           l.isControlTicketDrawn ? 1 : 0);
           lr.input('couponReservationId',   sql.Int,           l.couponReservationId ? Number(l.couponReservationId) : null);
@@ -2863,7 +2918,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
  * (not lower and, under an announced price, not more tons); a lower price or a new item goes on a new bill, which
  * asks for approval. Returns per line the server NET floor and the giveaway approval to store.
  */
-async function checkUnlockedNativeEdit(tx, req, so, order, beforeLines) {
+async function checkUnlockedNativeEdit(tx, req, so, order, beforeLines, options = {}) {
   const lines = order.lines;
   // A Rebate ticket deducts its tickets when a 103 is issued (migration 258); an already-issued bill cannot take one.
   if (lines.some(l => l?.isRebateTicket))
@@ -2899,7 +2954,9 @@ async function checkUnlockedNativeEdit(tx, req, so, order, beforeLines) {
       const h = held.find(x => String(x.GoodId) === String(l.goodId) && Number(x.LeftQty) >= Number(l.qtyTon));
       if (h) { h.LeftQty = Number(h.LeftQty) - Number(l.qtyTon); out.push({ net: 0 }); continue; }
     }
-    const ev = await evaluateLinePrice(l, order.custId, order.deliveryDate || null, {});
+    const ev = await evaluateLinePrice(l, order.custId, order.deliveryDate || null, {
+      isPromoZeroControlTicketValidated: Boolean(options.isPromoZeroControlTicketValidated),
+    });
     if (ev.requiresApproval || ev.overMaxDiscount || ev.offPriceStep) {
       const keepsPrice = prior.some(p => !p.IsGiveaway && String(p.GoodId) === String(l.goodId) && Number(p.PricePerTon) > 0
         && Number(l.pricePerTon) >= Number(p.PricePerTon)
@@ -2994,7 +3051,16 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         const truckPlate = order.truckPlate || null;
         stripPrivateLineFields(lines);
         if (lines.length && lines.every(l => l.isGiveaway)) throw Object.assign(new Error('บิลต้องมีสินค้าขายอย่างน้อย 1 รายการ ของแถมอย่างเดียวออกใบสั่งจองไม่ได้'), { status: 400 });
-        let checked = await checkUnlockedNativeEdit(tx, req, so, order, beforeLines);
+        const promoResolved = resolvePromoZeroControlTicket({
+          isPromoZeroControlTicket: order.isPromoZeroControlTicket,
+          soPrefix,
+          truckPlate,
+          lines,
+        });
+        const isPromoZeroValidated = promoResolved.isPromoZeroControlTicket;
+        let checked = await checkUnlockedNativeEdit(tx, req, so, order, beforeLines, {
+          isPromoZeroControlTicketValidated: isPromoZeroValidated,
+        });
         ({ lines, paired: checked } = sortOrderLinesWithBuckets(lines, checked));
         // a user who cannot see rebate amounts keeps the rebate already applied to the bill (it was reset to 0)
         const safeRebateDiscountAmt = canViewRebateAmounts(req.user)
@@ -3010,14 +3076,16 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         soReq.input('custId', sql.NVarChar(20), String(custId));
         soReq.input('custName', sql.NVarChar(200), custName ? String(custName) : '');
         const rawTruckInput = String(truckPlate || '').trim();
-        const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI');
+        const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI' || isPromoZeroValidated);
         if (isControlTicket && !hasPermission(req.user, 'so.control-ticket')) {
           await tx.rollback();
           return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
         }
-        let effectiveTruckPlate = isControlTicket
-          ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput : 'ตั๋วคุม')
-          : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
+        let effectiveTruckPlate = isPromoZeroValidated
+          ? promoResolved.truckPlate
+          : isControlTicket
+            ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput.slice(0, 100) : 'ตั๋วคุม')
+            : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
         const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
         const targetTripId = order.tripId ? Number(order.tripId) : (so.TripId ? Number(so.TripId) : null);
         if (!isControlTicket && !effectiveNoTruckRequired && !effectiveTruckPlate && targetTripId) {
@@ -3032,7 +3100,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           effectiveTruckPlate = formatPlateForBillLines(effectiveTruckPlate, lines, 30);
         }
 
-        soReq.input('truckPlate', sql.NVarChar(30), effectiveTruckPlate);
+        soReq.input('truckPlate', sql.NVarChar(100), effectiveTruckPlate);
         soReq.input('controlTicketNo', sql.NVarChar(20), controlTicketNo ? String(controlTicketNo) : null);
         soReq.input('deliveryDate', sql.Date, deliveryDate ? new Date(deliveryDate) : null);
         soReq.input('requestedAt', sql.DateTime2, toSqlDateTime(requestedAt));
@@ -3047,7 +3115,11 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         soReq.input('billRemark', sql.NVarChar(500), billRemark || null);
         soReq.input('transpId', sql.Int, transpId || null);
         const editExtStamp = resolveTraceStamp(req.user);
+        const hasPromoZeroExtCol = await hasColumn(txQueryFn(tx), 'wf.SalesOrderExt', 'IsPromoZeroControlTicket');
         soReq.input('splitSpecified', sql.Bit, splitSpecified ? 1 : 0);
+        if (hasPromoZeroExtCol) {
+          soReq.input('isPromoZeroControlTicket', sql.Bit, isPromoZeroValidated ? 1 : 0);
+        }
         soReq.input('updatedBy', sql.Int, editExtStamp.userId);
         soReq.input('updatedActor', sql.Int, editExtStamp.actorUserId);
 
@@ -3078,6 +3150,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               BillRemark=@billRemark,
               TranspId=@transpId,
               SplitSpecified=@splitSpecified,
+              ${hasPromoZeroExtCol ? 'IsPromoZeroControlTicket=@isPromoZeroControlTicket,' : ''}
               UpdatedBy=@updatedBy,
               UpdatedActorUserId=@updatedActor,
               UpdatedAt=GETUTCDATE()
@@ -3124,7 +3197,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               const sibPlate = formatPlateForBillLines(tripBasePlate, sibLines, 30);
               await tx.request()
                 .input('sibId', sql.VarChar(50), String(sib.SOID))
-                .input('plate', sql.NVarChar(30), sibPlate)
+                .input('plate', sql.NVarChar(100), sibPlate)
                 .input('updatedBy', sql.Int, editExtStamp.userId)
                 .input('updatedActor', sql.Int, editExtStamp.actorUserId)
                 .query(`
@@ -3303,6 +3376,20 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       // R6-1: Sanitize client-supplied lines by stripping private internal markers
       stripPrivateLineFields(lines);
 
+      const promoResolved = resolvePromoZeroControlTicket({
+        isPromoZeroControlTicket: order.isPromoZeroControlTicket,
+        soPrefix,
+        truckPlate,
+        lines,
+      });
+      const isPromoZeroValidated = promoResolved.isPromoZeroControlTicket;
+      const rawTruckInput = String(truckPlate || '').trim();
+      const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI' || isPromoZeroValidated);
+      if (isControlTicket && !isPromoZeroValidated && !hasPermission(req.user, 'so.control-ticket')) {
+        await tx.rollback();
+        return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
+      }
+
       // R5-2: Validate and lock coupon reservations BEFORE evaluating line prices
       const editActor = {
         userId: req.user?.sub || req.user?.id,
@@ -3319,7 +3406,12 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       for (let lIdx = 0; lIdx < lines.length; lIdx++) {
         const l = lines[lIdx];
         const isCouponValidated = validatedLineIndexes instanceof Set && validatedLineIndexes.has(lIdx);
-        const evalResult = await evaluateLinePrice(l, custId, deliveryDate || null, { isCouponValidated, discountLimits, isRebateTicketValidated: Boolean(l.isRebateTicket) });
+        const evalResult = await evaluateLinePrice(l, custId, deliveryDate || null, {
+          isCouponValidated,
+          discountLimits,
+          isRebateTicketValidated: Boolean(l.isRebateTicket),
+          isPromoZeroControlTicketValidated: isPromoZeroValidated,
+        });
         lineEvaluations.push(evalResult);
         if (evalResult.requiresApproval) {
           orderNeedsApproval = true;
@@ -3359,11 +3451,11 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       soReq.input('wfRef',             sql.NVarChar(30),  String(newWfRef));
       soReq.input('custId',            sql.NVarChar(20),  String(custId));
       soReq.input('custName',          sql.NVarChar(200), custName ? String(custName) : '');
-      const rawTruckInput = String(truckPlate || '').trim();
-      const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI');
-      let effectiveTruckPlate = isControlTicket
-        ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput : 'ตั๋วคุม')
-        : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
+      let effectiveTruckPlate = isPromoZeroValidated
+        ? promoResolved.truckPlate
+        : isControlTicket
+          ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput.slice(0, 100) : 'ตั๋วคุม')
+          : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
       if (!isControlTicket && effectiveTruckPlate) {
         effectiveTruckPlate = formatPlateForBillLines(effectiveTruckPlate, lines, 30);
       }
@@ -3404,9 +3496,15 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
 
       const queryTx = txQueryFn(tx);
       await assertPriceBookLinesSellable({ lines, asOfDate: deliveryDate || null, queryFn: queryTx });
-      await assertPricesAboveCost({ lines, asOfDate: deliveryDate || null, rebateDiscountAmt: effectiveRebateDiscount, queryFn: queryTx });
+      await assertPricesAboveCost({
+        lines,
+        asOfDate: deliveryDate || null,
+        rebateDiscountAmt: effectiveRebateDiscount,
+        queryFn: queryTx,
+        isPromoZeroControlTicketValidated: isPromoZeroValidated,
+      });
 
-      soReq.input('truckPlate',        sql.NVarChar(30),  effectiveTruckPlate);
+      soReq.input('truckPlate',        sql.NVarChar(100), effectiveTruckPlate);
       soReq.input('controlTicketNo',   sql.NVarChar(20),  controlTicketNo ? String(controlTicketNo) : null);
       soReq.input('deliveryDate',      sql.Date,          deliveryDate ? new Date(deliveryDate) : null);
       soReq.input('requestedAt',       sql.DateTime2,     toSqlDateTime(requestedAt));
@@ -3435,7 +3533,11 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       soReq.input('documentRevision',    sql.Int,           newRev);
       soReq.input('pricingFingerprint',  sql.VarChar(64),   pricingFingerprint);
       const editDraftStamp = resolveTraceStamp(req.user);
+      const hasPromoZeroDraftCol = await hasColumn(queryTx, 'wf.SalesOrder', 'IsPromoZeroControlTicket');
       soReq.input('splitSpecified',      sql.Bit,           splitSpecified ? 1 : 0);
+      if (hasPromoZeroDraftCol) {
+        soReq.input('isPromoZeroControlTicket', sql.Bit, isPromoZeroValidated ? 1 : 0);
+      }
       soReq.input('updatedBy',           sql.Int,           editDraftStamp.userId);
       soReq.input('updatedActor',        sql.Int,           editDraftStamp.actorUserId);
 
@@ -3464,6 +3566,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           DocumentRevision = @documentRevision,
           PricingFingerprint = @pricingFingerprint,
           SplitSpecified = @splitSpecified,
+          ${hasPromoZeroDraftCol ? 'IsPromoZeroControlTicket = @isPromoZeroControlTicket,' : ''}
           UpdatedBy = @updatedBy,
           UpdatedActorUserId = @updatedActor,
           UpdatedAt = GETUTCDATE()
@@ -3559,7 +3662,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         lr.input('pricePerTon',          sql.Decimal(12,2), isGw ? 0 : Number(l.pricePerTon));
         lr.input('netPricePerTon',       sql.Decimal(12,2), isGw ? 0 : boundNetPrice);
         lr.input('isGiveaway',           sql.Bit,           isGw ? 1 : 0);
-        lr.input('rebatePricingMode',    sql.VarChar(8),    normalizeRebatePricingMode(l));
+        lr.input('rebatePricingMode',    sql.VarChar(8),    isPromoZeroValidated ? null : normalizeRebatePricingMode(l));
         lr.input('refControlTicketNo',   sql.NVarChar(30),  l.refControlTicketNo || null);
         lr.input('isControlTicketDrawn', sql.Bit,           l.isControlTicketDrawn ? 1 : 0);
         lr.input('couponReservationId',   sql.Int,           l.couponReservationId ? Number(l.couponReservationId) : null);
@@ -3698,7 +3801,7 @@ router.patch('/:id/confirm', requireCapability('so.confirm'), requireSoInScope, 
     // All-scope roles skip the scope lookup middleware. Validate the actual
     // order's data window here before any native replay or mutation path.
     const currentForConfirmation=await getSoOrThrow(req.params.id);
-    if(currentForConfirmation.IsControlTicket||currentForConfirmation.SoPrefix==='AI'||isControlTicketPlate(currentForConfirmation.TruckPlate)){
+    if(currentForConfirmation.IsControlTicket||currentForConfirmation.IsPromoZeroControlTicket||currentForConfirmation.SoPrefix==='AI'||isControlTicketPlate(currentForConfirmation.TruckPlate)){
       if(!hasPermission(req.user,'so.control-ticket')||!hasPermission(actorPerspective(req.user),'so.control-ticket'))return res.status(403).json({code:'CONTROL_TICKET_PERMISSION_REQUIRED',message:'เฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้นที่จำหน่ายตั๋วปุ๋ยได้'});
     }
     const pendingQuote = await getPendingQuoteForSo(req.params.id);

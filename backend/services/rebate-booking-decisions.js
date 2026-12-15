@@ -4,14 +4,20 @@
 // provide the transaction-bound query. It neither approves nor issues 103.
 const { evaluateRebatePriceDecision, readDecisionLimits, resolveRebateCustomer } = require('./rebate-price-authority');
 const { isValidStartDate } = require('./data-window');
+const { isControlTicketPlate } = require('./plate-utils');
 
 function fail(code) { throw Object.assign(new Error(code), { code, status: 409 }); }
 const positive = n => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
 
-async function prepareRebateBookingDecisions(query, { draft, lines, saleDate, limits } = {}) {
+async function prepareRebateBookingDecisions(query, { draft, lines, saleDate, limits, isPromoZeroControlTicketValidated } = {}) {
   if (typeof query !== 'function' || !positive(Number(draft?.Id)) ||
       !positive(Number(draft?.DocumentRevision)) || !isValidStartDate(saleDate) ||
       !Array.isArray(lines) || !lines.length) fail('REBATE_DRAFT_INVALID');
+  const isPromoZero =
+    isPromoZeroControlTicketValidated === true ||
+    (Boolean(draft?.IsPromoZeroControlTicket ?? draft?.isPromoZeroControlTicket) &&
+      String(draft?.SoPrefix ?? draft?.soPrefix ?? '').trim().toUpperCase() === 'K' &&
+      isControlTicketPlate(draft?.TruckPlate ?? draft?.truckPlate));
   const seen = new Set();
   const decisions = [];
   // One reading of the App Settings limits for the whole booking, so every line is judged alike.
@@ -50,6 +56,11 @@ async function prepareRebateBookingDecisions(query, { draft, lines, saleDate, li
         fail('REBATE_NONCOMMERCIAL_PROOF_UNAVAILABLE');
       continue;
     }
+    if (isPromoZero) {
+      if (line.IsGiveaway || line.IsRebateTicket || line.IsCouponDrawn || line.IsControlTicketDrawn || line.RebatePricingMode || Number(line.PricePerTon) !== 0)
+        fail('REBATE_NONCOMMERCIAL_PROOF_UNAVAILABLE');
+      continue;
+    }
     if (!['POOL', 'CASH'].includes(line.RebatePricingMode)) fail('REBATE_PRICING_MODE_REQUIRED');
     if (!used) used = await readDecisionLimits();
     if (custId === undefined) custId = await resolveRebateCustomer(query, draft.CustId);
@@ -59,8 +70,8 @@ async function prepareRebateBookingDecisions(query, { draft, lines, saleDate, li
       isCashDiscount: line.RebatePricingMode === 'CASH', limits: used, custId,
     }));
   }
-  // A bill of non-commercial ticket lines only (Rebate tickets / coupon draws / control tickets) has no price decision; any other empty bill is invalid.
-  const isNonCommercialTicket = l => Boolean(l.IsRebateTicket || l.IsCouponDrawn || l.IsControlTicketDrawn);
+  // A bill of non-commercial ticket lines only (Rebate tickets / coupon draws / control tickets / promo zero control tickets) has no price decision; any other empty bill is invalid.
+  const isNonCommercialTicket = l => Boolean(l.IsRebateTicket || l.IsCouponDrawn || l.IsControlTicketDrawn || (isPromoZero && Number(l.PricePerTon) === 0));
   if (!decisions.length && !(lines.some(isNonCommercialTicket) && lines.every(l => isNonCommercialTicket(l) || l.IsGiveaway)))
     fail('REBATE_DRAFT_INVALID');
   return decisions;

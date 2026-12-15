@@ -8,6 +8,8 @@ const { creditSummary, input } = require('./native-document-source');
 const { readApprovedSalesVat } = require('./native-sales-vat-approval');
 const { writeAudit, auditUser, SCREEN } = require('./winspeed-audit');
 const { findIssuedDeliveryInfo } = require('./native-status');
+const { isControlTicketPlate } = require('./plate-utils');
+const { hasColumn } = require('./request-context');
 
 function fail(code, message, status = 409, extra = {}) {
   return Object.assign(new Error(message), { code, status, ...extra });
@@ -131,6 +133,7 @@ async function startPickingAndIssue104({ soid, wfRef, createdAt, user, ip }, dep
              ${amount('h.NetAmnt')} AS net,
              ${amount('ISNULL(h.VatRate, 0)')} AS vatRate,
              h.VatType AS vatType,
+             RTRIM(ISNULL(h.TransRegistration, '')) AS transRegistration,
              e.SourceDraftId AS sourceDraftId
       FROM dbo.SOHD h WITH (UPDLOCK, HOLDLOCK)
       LEFT JOIN wf.SalesOrderExt e WITH (UPDLOCK, HOLDLOCK) ON e.SOID = CONVERT(varchar(50), h.SOID)
@@ -209,8 +212,33 @@ async function startPickingAndIssue104({ soid, wfRef, createdAt, user, ip }, dep
       WHERE d.SOID = @soid
       ORDER BY d.ListNo`, { soid: input(sql.Int, idNum) })).recordset || [];
 
-    if (row.lines.length > 0 && row.lines.every(l => Number(l.price) === 0 && !l.rebateTicketVerified)) {
-      const bookingPlate = String(
+    let isVerifiedPromoZero = false;
+    if (row.lines.some(l => Number(l.price) === 0 && !l.rebateTicketVerified)) {
+      let hasPromoZeroFlag = Boolean(row.isPromoZeroControlTicket);
+      if (!hasPromoZeroFlag && await hasColumn(q, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket')) {
+        const promoRes = await q(
+          `SELECT ISNULL(IsPromoZeroControlTicket, 0) AS IsPromoZeroControlTicket FROM wf.SalesOrderExt WITH (UPDLOCK, HOLDLOCK) WHERE SOID = @soidStr`,
+          { soidStr: input(sql.VarChar(50), String(idNum)) }
+        );
+        hasPromoZeroFlag = Boolean(promoRes.recordset?.[0]?.IsPromoZeroControlTicket);
+      }
+      const plateToCheck = String(row.transRegistration || '').trim() || String(
+        (await q(`SELECT TOP 1 TransRegistration FROM dbo.SOHD WITH (NOLOCK) WHERE SOID = @soid`, { soid: input(sql.Int, idNum) })).recordset?.[0]?.TransRegistration || ''
+      ).trim();
+      isVerifiedPromoZero = Boolean(
+        hasPromoZeroFlag &&
+        String(row.docNo || '').trim().toUpperCase().startsWith('K') &&
+        isControlTicketPlate(plateToCheck)
+      );
+      if (isVerifiedPromoZero) {
+        for (const l of row.lines) {
+          if (Number(l.price) === 0) l.promoZeroControlTicketVerified = true;
+        }
+      }
+    }
+
+    if (row.lines.length > 0 && row.lines.every(l => Number(l.price) === 0 && !l.rebateTicketVerified && !l.promoZeroControlTicketVerified)) {
+      const bookingPlate = String(row.transRegistration || '').trim() || String(
         (await q(`SELECT TOP 1 TransRegistration FROM dbo.SOHD WITH (NOLOCK) WHERE SOID = @soid`, { soid: input(sql.Int, idNum) })).recordset?.[0]?.TransRegistration || ''
       ).trim();
       if (bookingPlate.includes('ตัดตั๋ว')) {

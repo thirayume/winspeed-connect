@@ -47,7 +47,7 @@ function planDelivery(source){
  const rows=lines(source.lines).map(r=>{
   const quantity=fixed(r.quantity),price=fixed(r.price),gross=fixed(r.amount),packKg=fixed(r.packKg);
   if(!quantity||!packKg||quantity!==fixed(r.remaining)||gross!==rounded(quantity*price,SCALE))fail('ND_SOURCE_QUANTITY_MISMATCH');
-  if(price===0n&&r.rebateTicketVerified!==true)fail('ND_ZERO_LINE_UNVERIFIED');
+  if(price===0n&&r.rebateTicketVerified!==true&&r.promoZeroControlTicketVerified!==true)fail('ND_ZERO_LINE_UNVERIFIED');
   const sackNumerator=quantity*1000n;
   if(sackNumerator%packKg)fail('ND_PACKAGING_INVALID');
   const sacks=sackNumerator/packKg;

@@ -25,7 +25,7 @@ import { TripSetupModal, type TripSetupData } from './TripSetupModal';
 import { PaperDocModal } from '../papertrail/PaperDocModal';
 import { SOBookingDocModal } from './SOBookingDocModal';
 import { displayStatus, SO_STATUS_META, soStatusLabel } from '../../constants/soStatus';
-import { isControlTicketPlate, isRealTruckPlate } from '../../utils/plate';
+import { isControlTicketPlate, isPromoControlTicketPlate, isRealTruckPlate } from '../../utils/plate';
 import { DocStageChip } from './DocStageChip';
 import { QuickShipModal } from './QuickShipModal';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
@@ -300,8 +300,16 @@ export function TripSummaryModal({
   const [savingTruckType, setSavingTruckType] = useState(false);
   const [savingPickupDate, setSavingPickupDate] = useState(false);
 
+  const isPromoZeroOrder = (o: SalesOrder) =>
+    Boolean(
+      (o as any).isPromoZeroControlTicket ||
+      (String(o.soPrefix || '').trim().toUpperCase() === 'K' &&
+        isPromoControlTicketPlate(o.truckPlate) &&
+        (o.lines || []).length > 0 &&
+        (o.lines || []).every(l => l.isGiveaway || Number(l.pricePerTon ?? 0) === 0))
+    );
   const isControlTicketOrder = (o: SalesOrder) =>
-    Boolean((o as any).isControlTicket || isControlTicketPlate(o.truckPlate) || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
+    Boolean((o as any).isControlTicket || (o as any).isPromoZeroControlTicket || isControlTicketPlate(o.truckPlate) || String(o.soPrefix || '').trim().toUpperCase() === 'AI');
 
   // Guard Hooks Rule (#310): keep all derived hook inputs and useEffect strictly above early return
   const hasMaePuiInTrip = Boolean(trip?.orders?.some(o =>
@@ -1342,16 +1350,31 @@ export function TripSummaryModal({
                           </div>
                         );
                       })()}
-                      {(allDraft || hasRelockableBill) && !isQuoteLocked && (
-                        <button
-                          disabled={busy || selectedSoIds.size === 0 || !can('so.confirm') || !isMultiCustApprovedForSelection}
-                          onClick={handleConfirmTripOrders}
-                          title={!isMultiCustApprovedForSelection ? `ต้องได้รับการอนุมัติทริปหลายลูกค้า (>= ${effectiveMinCust} ราย) ก่อนยืนยัน` : undefined}
-                          className="w-full bg-green-600 text-white py-2.5 sm:py-3 rounded-xl font-bold text-sm sm:text-base flex items-center justify-center gap-2 hover:bg-green-700 shadow-sm disabled:opacity-50 transition-colors"
-                        >
-                          <CheckCircle2 size={18} /> ยืนยัน {selectedSoIds.size} บิลที่เลือก {selectedSoIds.size < trip.orders.filter(o => o.status === 'DRAFT').length ? '(แยกบิลตกค้าง -R)' : 'ทั้งเที่ยว'}
-                        </button>
-                      )}
+                      {(allDraft || hasRelockableBill) && !isQuoteLocked && (() => {
+                        const selectedOrdersForConfirm = trip.orders.filter(o => selectedSoIds.has(o.id!));
+                        const hasControlTicketToConfirm = selectedOrdersForConfirm.some(isControlTicketOrder) || isControlTicketOnlyTrip;
+                        const blockedByControlTicketPerm = hasControlTicketToConfirm && !can('so.control-ticket');
+                        return (
+                          <button
+                            data-testid="btn-confirm-trip-orders"
+                            disabled={busy || selectedSoIds.size === 0 || !can('so.confirm') || !isMultiCustApprovedForSelection || blockedByControlTicketPerm}
+                            onClick={handleConfirmTripOrders}
+                            title={
+                              blockedByControlTicketPerm
+                                ? 'ตั๋วคุมต้องให้ผู้มีสิทธิ์ (Counter Sale / ผู้จัดการ) เป็นผู้กดยืนยัน'
+                                : !isMultiCustApprovedForSelection
+                                  ? `ต้องได้รับการอนุมัติทริปหลายลูกค้า (>= ${effectiveMinCust} ราย) ก่อนยืนยัน`
+                                  : undefined
+                            }
+                            className="w-full bg-green-600 text-white py-2.5 sm:py-3 rounded-xl font-bold text-sm sm:text-base flex items-center justify-center gap-2 hover:bg-green-700 shadow-sm disabled:opacity-50 transition-colors"
+                          >
+                            <CheckCircle2 size={18} />{' '}
+                            {blockedByControlTicketPerm
+                              ? 'รอผู้มีสิทธิ์ตั๋วคุมยืนยัน'
+                              : `ยืนยัน ${selectedSoIds.size} บิลที่เลือก ${selectedSoIds.size < trip.orders.filter(o => o.status === 'DRAFT').length ? '(แยกบิลตกค้าง -R)' : 'ทั้งเที่ยว'}`}
+                          </button>
+                        );
+                      })()}
                       {allDraft && !isQuoteLocked && can('quotation.create') && (
                         <div className="rounded-xl border border-blue-100 bg-blue-50 p-2.5 space-y-2">
                           <div className="flex items-center gap-2">
@@ -1946,7 +1969,17 @@ export function TripSummaryModal({
                             )}
                             <FileText size={16} />
                             <span>{order.wfRef || (order as any).docuNo || (order as any).importedDocuNo || `#${order.id}`}<DocumentDate date={order.docuDate} draftDate={order.createdAt} isDraft={order.docuType === 0}/></span>
-                            {isControlTicketPlate(order.truckPlate) && <span className="text-[10px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">{order.truckPlate || 'ตั๋วคุม'}</span>}
+                            {isPromoZeroOrder(order) ? (
+                              <span
+                                data-testid={`promo-zero-badge-${order.id}`}
+                                className="text-[10px] bg-purple-100 text-purple-800 border border-purple-200 px-1.5 py-0.5 rounded font-bold"
+                                title={order.truckPlate || undefined}
+                              >
+                                ตั๋วคุมส่งเสริมการขาย (0 บาท)
+                              </span>
+                            ) : isControlTicketOrder(order) && (
+                              <span className="text-[10px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold">{order.truckPlate || 'ตั๋วคุม'}</span>
+                            )}
                             {pendingReq && <ShieldAlert size={14} className="text-red-500" />}
                           </div>
                           <div className="flex flex-col items-end gap-1">

@@ -4,6 +4,15 @@ const NON_CONTROL_PLACEHOLDERS = new Set([
   'ไม่ต้องระบุรถ',
 ]);
 
+export const PROMO_CONTROL_TICKET_PRESETS = [
+  'ตั๋วคุม (ส่งเสริมการขาย คืนเป็นตั๋วปุ๋ย)',
+  'ตั๋วคุม (ปุ๋ยสนับสนุนเป็นรางวัล)',
+  'ตั๋วคุม (ส่งเสริมการขาย)',
+  'ตั๋วคุม (ปุ๋ยสนับสนุน)',
+] as const;
+
+const PROMO_CONTROL_TICKET_PATTERN = /ส่งเสริมการขาย|สนับสนุน|รางวัล|คืนเป็นตั๋วปุ๋ย|แปลงทดลอง|ค่าเดินทาง/;
+
 /**
  * Returns true for any control-ticket plate, including WinSpeed suffixes such as
  * "ตั๋วคุม (ปุ๋ยสนับสนุนเป็นรางวัล)" or "ตั๋วคุม (ส่งเสริมการขาย คืนเป็นตั๋วปุ๋ย)".
@@ -11,6 +20,13 @@ const NON_CONTROL_PLACEHOLDERS = new Set([
 export function isControlTicketPlate(plate?: string | null): boolean {
   const s = String(plate || '').trim();
   return s.startsWith('ตั๋วคุม');
+}
+
+/**
+ * Returns true for promotional zero-price control-ticket plates.
+ */
+export function isPromoControlTicketPlate(plate?: string | null): boolean {
+  return isControlTicketPlate(plate) && PROMO_CONTROL_TICKET_PATTERN.test(String(plate || ''));
 }
 
 /**

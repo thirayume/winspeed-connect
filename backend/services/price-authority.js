@@ -183,6 +183,19 @@ async function evaluateLinePrice(line, custId, asOfDate = null, options = {}) {
       reason: 'ยกเว้นการอนุมัติราคาเนื่องจากเป็นการตัดตั๋วคูปองที่มีการจองสิทธิ์ถูกต้องในระบบ',
     };
   }
+  if (options.isPromoZeroControlTicketValidated === true && Number(line.pricePerTon || 0) === 0) {
+    return {
+      isGiveaway: false,
+      isPromoZeroControlTicket: true,
+      requiresApproval: false,
+      overMaxDiscount: false,
+      offPriceStep: false,
+      announcedPrice: 0,
+      requestedPrice: 0,
+      deviationPerTon: 0,
+      totalDeviation: 0,
+    };
+  }
 
   const auth = await resolveAuthoritativePrice({
     custId,

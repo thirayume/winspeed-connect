@@ -11,7 +11,8 @@ const {linePieces}=require('./giveaway-quota');
 const {captureBookingOrigin}=require('./initial-booking-ai');
 const {assertPricesAboveCost,assertPriceBookLinesSellable}=require('./cost-authority');
 const {hasRole,canConfirmWithoutCounterVerify}=require('./role-capabilities');
-const {isControlTicketPlate,isPlaceholderPlate,isCutTicketLine,isMixedCutTicketLines,formatPlateForBillLines}=require('./plate-utils');
+const {isControlTicketPlate,isPlaceholderPlate,isCutTicketLine,isMixedCutTicketLines,formatPlateForBillLines,resolvePromoZeroControlTicket}=require('./plate-utils');
+const {hasColumn}=require('./request-context');
 const {resolveTraceStamp}=require('./record-trace');
 const AI_APPROVER_ERROR_MESSAGES={
   ND_AI_APPROVER_UNCONFIGURED:'ยังไม่ได้ตั้งค่าตำแหน่งผู้ลงนามอนุมัติ AI ในหน้าตั้งค่าระบบ (NATIVE_AI_APPROVER_POSITION)',
@@ -61,7 +62,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  if(expectedRevision!==undefined && Number(so.DocumentRevision)!==Number(expectedRevision)) fail('SO revision changed; reload',409);
  if(!hasRole(user,'COUNTER_SALES','APPROVER','ACCOUNTING','MANAGER','C_LEVEL','ADMIN') && hasRole(user,'SALES') && Number(so.SalesUserId)!==Number(user.sub)) fail('Cannot confirm another salesperson document',403);
  if(!canConfirmWithoutCounterVerify(user) && !so.VerifiedAt) fail('ต้องตรวจซ้ำ (Counter-Sales) ก่อนยืนยัน (FR-022)');
- const isControlTicket = Boolean(so.IsControlTicket) || isControlTicketPlate(so.TruckPlate) || so.SoPrefix === 'AI';
+ const isControlTicket = Boolean(so.IsControlTicket || so.IsPromoZeroControlTicket) || isControlTicketPlate(so.TruckPlate) || so.SoPrefix === 'AI';
  if(isControlTicket){
   const roles=require('./role-capabilities'),actor=require('./business-identity').actorPerspective(user);
   if(!roles.hasPermission(user,'so.control-ticket')||!roles.hasPermission(actor,'so.control-ticket'))fail('เฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้นที่จำหน่ายตั๋วปุ๋ยได้',403);
@@ -69,10 +70,10 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  const isNoTruck = Boolean(so.NoTruckRequired) || isControlTicket;
  if (isControlTicket) {
    const currentPlate = String(so.TruckPlate || '').trim();
-   so.TruckPlate = isControlTicketPlate(currentPlate) ? currentPlate : 'ตั๋วคุม';
+   so.TruckPlate = isControlTicketPlate(currentPlate) ? currentPlate.slice(0, 100) : 'ตั๋วคุม';
    so.NoTruckRequired = 1;
    await confirmationQuery('UPDATE wf.SalesOrder SET NoTruckRequired = 1, TruckPlate = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @id', {
-     plate: { type: sql.NVarChar(30), value: so.TruckPlate },
+     plate: { type: sql.NVarChar(100), value: so.TruckPlate },
      updatedBy: { type: sql.Int, value: confirmStamp.userId },
      updatedActor: { type: sql.Int, value: confirmStamp.actorUserId },
      id: { type: sql.Int, value: so.Id }
@@ -91,12 +92,19 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  if(quote)fail('ต้องยืนยันใบเสนอราคาก่อน');
  const lines=(await confirmationQuery('SELECT * FROM wf.SalesOrderLine WITH (UPDLOCK,HOLDLOCK) WHERE SoId=@id ORDER BY LineNum',{id:{type:sql.Int,value:so.Id}})).recordset;
  if(!lines.length)fail('ไม่พบรายการสินค้า');
+ const promoResolved = resolvePromoZeroControlTicket({
+   isPromoZeroControlTicket: Boolean(so.IsPromoZeroControlTicket),
+   soPrefix: so.SoPrefix,
+   truckPlate: so.TruckPlate,
+   lines,
+ });
+ const isPromoZeroValidated = promoResolved.isPromoZeroControlTicket;
  if (!isControlTicket) {
    if (so.TruckPlate) {
      so.TruckPlate = formatPlateForBillLines(so.TruckPlate, lines, 30);
    }
    await confirmationQuery('UPDATE wf.SalesOrder SET TruckPlate = @plate, UpdatedBy = @updatedBy, UpdatedActorUserId = @updatedActor, UpdatedAt = GETUTCDATE() WHERE Id = @id', {
-     plate: { type: sql.NVarChar(30), value: so.TruckPlate },
+     plate: { type: sql.NVarChar(100), value: so.TruckPlate },
      updatedBy: { type: sql.Int, value: confirmStamp.userId },
      updatedActor: { type: sql.Int, value: confirmStamp.actorUserId },
      id: { type: sql.Int, value: so.Id },
@@ -140,7 +148,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
    fail(`ยอดส่วนลด Rebate (฿${rebateDiscountAmt.toLocaleString()}) เกินมูลค่าสินค้าในบิล (฿${billSubtotal.toLocaleString()})`, 400);
  }
  await assertPriceBookLinesSellable({ lines, asOfDate: so.DeliveryDate || null, queryFn: confirmationQuery });
- await assertPricesAboveCost({ lines, asOfDate: so.DeliveryDate || null, rebateDiscountAmt, queryFn: confirmationQuery });
+ await assertPricesAboveCost({ lines, asOfDate: so.DeliveryDate || null, rebateDiscountAmt, queryFn: confirmationQuery, isPromoZeroControlTicketValidated: isPromoZeroValidated });
  const isMixedOrder = isMixedCutTicketLines(lines);
  const sodtDraftLines = lines
    .filter(l => !l.IsGiveaway && (!isMixedOrder || !isCutTicketLine(l)))
@@ -148,7 +156,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  const sodtLineNoMap = new Map(sodtDraftLines.map((l, idx) => [l, idx + 1]));
  let rebatePriceDecisions=null, rebateQuery=null;
  if(process.env.REBATE_POOL_103_ENABLED==='true') {
-   const missingModeLines = lines.filter(l =>
+   const missingModeLines = isPromoZeroValidated ? [] : lines.filter(l =>
      !l.IsGiveaway &&
      !l.IsRebateTicket &&
      !l.IsCouponDrawn &&
@@ -266,6 +274,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
 
       // 3. Ensure native SO preserves PickupDueDate, PickupDueType, ConfirmedAt, PickupPolicySnapshotId, NoTruckRequired (SO-03, C1)
       // R9-8: Remove redundant UPDATE dbo.SOHD SET TransRegistration (sp_ConfirmSalesOrder already wrote the plate)
+      const hasPromoZeroExtCol = await hasColumn(confirmationQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket');
       await confirmationQuery(`
         UPDATE wf.SalesOrderExt
         SET SourceDraftId = @sourceDraftId,
@@ -277,6 +286,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
             AppliedRebateClaimId = @appliedRebateClaimId,
             ClaimDiscountAmt = @claimDiscountAmt,
             SplitSpecified = @splitSpecified,
+            ${hasPromoZeroExtCol ? 'IsPromoZeroControlTicket = @isPromoZeroControlTicket,' : ''}
             EnteredActorUserId = COALESCE(EnteredActorUserId, @enteredActorUserId),
             UpdatedBy = @updatedBy,
             UpdatedActorUserId = @updatedActor,
@@ -293,6 +303,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         appliedRebateClaimId: { type: sql.Int, value: so.AppliedRebateClaimId ? Number(so.AppliedRebateClaimId) : null },
         claimDiscountAmt: { type: sql.Decimal(12, 2), value: Number(so.ClaimDiscountAmt || 0) },
         splitSpecified: { type: sql.Bit, value: so.SplitSpecified ? 1 : 0 },
+        ...(hasPromoZeroExtCol ? { isPromoZeroControlTicket: { type: sql.Bit, value: isPromoZeroValidated ? 1 : 0 } } : {}),
         enteredActorUserId: { type: sql.Int, value: so.EnteredActorUserId ? Number(so.EnteredActorUserId) : null },
         updatedBy: { type: sql.Int, value: confirmStamp.userId },
         updatedActor: { type: sql.Int, value: confirmStamp.actorUserId }
@@ -532,6 +543,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
       id: newSoid,
       wfRef: so.WfRef,
       isControlTicket: Boolean(isControlTicket),
+      isPromoZeroControlTicket: Boolean(isPromoZeroValidated),
       status: 'CONFIRMED',
       aiNo: issuedAiNo,
       pickupDueDate: pickupResult.pickupDueDate,

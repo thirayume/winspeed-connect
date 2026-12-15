@@ -146,11 +146,15 @@ async function evaluateSellingPriceFloor({
   asOfDate = null,
   rebateDiscountAmt = 0,
   queryFn = wfQuery,
+  isPromoZeroControlTicketValidated = false,
 } = {}) {
   const checkLines = Array.isArray(lines) ? lines : [];
+  const isExemptPromoZero = (line) =>
+    isPromoZeroControlTicketValidated === true &&
+    Number(line?.pricePerTon ?? line?.PricePerTon ?? line?.price ?? line?.Price ?? 0) === 0;
   const commercialLines = checkLines
     .map((line, idx) => ({ line, idx }))
-    .filter(({ line }) => !isNonCommercialLine(line));
+    .filter(({ line }) => !isNonCommercialLine(line) && !isExemptPromoZero(line));
 
   if (commercialLines.length === 0) {
     return { blocked: false, violations: [], missingCost: [], message: null };

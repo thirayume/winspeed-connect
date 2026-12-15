@@ -5,7 +5,9 @@ const {roleRank}=require('./role-capabilities');
 const {adminApprovesOwn,approvalIdentity}=require('./approval-identity');
 const target=require('./native-document-target');
 const source=require('./native-document-source');
-const {fail,id}=require('./native-document-plan');
+const {fail,id,planDelivery,planInvoice}=require('./native-document-plan');
+const {isControlTicketPlate}=require('./plate-utils');
+const {hasColumn}=require('./request-context');
 const {verifyOperationalMetadata}=require('./initial-invoice-metadata');
 const {readApprovedSalesVat}=require('./native-sales-vat-approval');
 const {input,hash,snapshot}=source;
@@ -49,11 +51,112 @@ async function audit(q,who,key,action,before,after,reason){
   after:input(sql.NVarChar(sql.MAX),JSON.stringify({...after,primaryUserId:who.primaryEffective,primaryActorId:who.primaryActor})),
   reason:input(sql.NVarChar(500),reason),u:input(sql.VarChar(50),String(who.effective)),a:input(sql.VarChar(50),String(who.actor))});
 }
+async function isVerifiedPromoZeroOrder(q, bookingSoid) {
+  if (!Number.isSafeInteger(Number(bookingSoid)) || Number(bookingSoid) <= 0) return false;
+  if (!(await hasColumn(q, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'))) return false;
+  const r = (await q(`
+    SELECT TOP 1 RTRIM(h.DocuNo) AS docNo, RTRIM(ISNULL(h.TransRegistration, '')) AS transRegistration,
+           ISNULL(e.IsPromoZeroControlTicket, 0) AS isPromoZeroControlTicket
+    FROM dbo.SOHD h WITH (UPDLOCK, HOLDLOCK)
+    JOIN wf.SalesOrderExt e WITH (UPDLOCK, HOLDLOCK) ON e.SOID = CONVERT(varchar(50), h.SOID)
+    WHERE h.SOID = @soid AND h.DocuType = 103
+  `, { soid: input(sql.Int, Number(bookingSoid)) })).recordset?.[0];
+  return Boolean(
+    r &&
+    r.isPromoZeroControlTicket &&
+    String(r.docNo || '').trim().toUpperCase().startsWith('K') &&
+    isControlTicketPlate(r.transRegistration)
+  );
+}
+
+async function readVerifiedPromoZeroDelivery(q, sourceId, user) {
+  const { row, p, parts } = await source.order(q, sourceId, user);
+  if (row.docType !== 103 || row.AppvFlag !== 'Y' || !row.AppvDocuNo) fail('ND_BOOKING_APPROVAL_REQUIRED');
+  if (!(await isVerifiedPromoZeroOrder(q, row.soid))) fail('ND_ZERO_LINE_UNVERIFIED');
+  for (const l of row.lines || []) {
+    if (Number(l.price) === 0) l.promoZeroControlTicketVerified = true;
+  }
+  const origin = (await q('SELECT Fingerprint FROM wf.NativeBookingOrigin WITH(UPDLOCK,HOLDLOCK) WHERE SOID=@source', p)).recordset?.[0];
+  const { confirmedFingerprint } = require('./initial-delivery');
+  if (!origin || await confirmedFingerprint(q, sourceId) !== origin.Fingerprint) fail('ND_ORIGIN_CHANGED');
+  for (const select of [
+    'SELECT * FROM dbo.EMCust WITH(UPDLOCK,HOLDLOCK) WHERE CustID=@cust',
+    'SELECT * FROM wf.CustomerExt WITH(UPDLOCK,HOLDLOCK) WHERE CustId=@cust',
+    'SELECT * FROM wf.CreditMaster WITH(UPDLOCK,HOLDLOCK) WHERE CustId=@cust',
+    'SELECT g.* FROM dbo.EMCustGroup g WITH(UPDLOCK,HOLDLOCK) JOIN dbo.EMCust c WITH(HOLDLOCK) ON c.CustGroupID=g.CustGroupID WHERE c.CustID=@cust',
+    "SELECT * FROM wf.SystemSetting WITH(UPDLOCK,HOLDLOCK) WHERE SettingKey LIKE 'CREDIT[_]%' ORDER BY SettingKey",
+    `SELECT SOInvID,ARID,DocuType,DocuDate,DueDate,DocuStatus,ReplaceFlag,CouponFlag,Sign,NetAmnt,RemaAmnt
+     FROM dbo.SOInvHD WITH(UPDLOCK,HOLDLOCK) WHERE ARID=@cust AND DocuStatus<>'C' AND RemaAmnt<>0 ORDER BY SOInvID`,
+    `SELECT d.*,h.CreditStartDate,h.CreditEndDate FROM dbo.EMCustTempCreditDT d WITH(UPDLOCK,HOLDLOCK)
+     JOIN dbo.EMCustTempCreditHD h WITH(UPDLOCK,HOLDLOCK) ON h.CreditID=d.CreditID WHERE d.CustID=@cust ORDER BY d.CreditID`,
+    'SELECT * FROM dbo.SOCreditApprov WITH(UPDLOCK,HOLDLOCK) WHERE CustID=@cust ORDER BY CreditID',
+  ]) parts.push(await snapshot(q, select, { cust: input(sql.Int, row.custId) }));
+  const credit = await source.creditSummary(q, row.custId, row.net);
+  if (credit.creditHold) fail('ND_CUSTOMER_CREDIT_HOLD');
+  return { plan: planDelivery(row), sourceHash: hash([row.today, ...parts]), row };
+}
+
+async function readVerifiedPromoZeroInvoice(q, sourceId, user, selection, inputData) {
+  const { row, p, parts } = await source.order(q, sourceId, user, { allowOpening: true });
+  if (row.docType !== 104) fail('ND_DELIVERY_REQUIRED');
+  if (!Array.isArray(selection) || !selection.length || selection.length > 100) fail('ND_LINES_INVALID', 400);
+  const amount = column => `CONVERT(varchar(40),CONVERT(decimal(18,4),${column}))`;
+  const cuts = [];
+  for (const wanted of selection) {
+    const cut = id(wanted.redemptionId), line = id(wanted.lineNo);
+    const r = (await q(`SELECT d.RedemtionID AS redemptionId,d.Listno AS [lineNo],c.RefListno AS sourceLineNo,c.DocuID AS deliveryId,
+     CONVERT(varchar(10),h.DocuDate,120) AS docDate,${amount('d.GoodQty')} AS quantity,
+     CONVERT(bit,CASE WHEN d.PostInv='N' AND d.SOInvID IS NULL AND d.RemaQty=d.GoodQty AND d.IsCheck='Y' AND h.IsCheckAll='Y' AND h.DocuStatus='N' THEN 1 ELSE 0 END) AS uninvoiced
+     FROM dbo.WFRedemtionDT d WITH(UPDLOCK,HOLDLOCK) JOIN dbo.WFRedemtionHD h WITH(UPDLOCK,HOLDLOCK) ON h.RedemtionID=d.RedemtionID AND h.DocuType=116
+     JOIN dbo.WFCoupon c WITH(UPDLOCK,HOLDLOCK) ON c.CouponID=d.CouponID WHERE d.RedemtionID=@cut AND d.Listno=@line AND c.DocuID=@source`,
+    { ...p, cut: input(sql.Int, cut), line: input(sql.Int, line) })).recordset?.[0];
+    if (!r) fail('ND_CUT_SOURCE_MISMATCH');
+    cuts.push(r);
+    parts.push(await snapshot(q, 'SELECT * FROM dbo.WFRedemtionHD WITH(UPDLOCK,HOLDLOCK) WHERE RedemtionID=@cut', { cut: input(sql.Int, cut) }));
+    parts.push(await snapshot(q, 'SELECT * FROM dbo.WFRedemtionDT WITH(UPDLOCK,HOLDLOCK) WHERE RedemtionID=@cut ORDER BY Listno', { cut: input(sql.Int, cut) }));
+  }
+  const refBookingRows = (await q(
+    `SELECT DISTINCT d.RefSOID AS bookingSoid FROM dbo.SODT d WITH (UPDLOCK, HOLDLOCK) WHERE d.SOID = @source AND d.RefSOID IS NOT NULL`,
+    p
+  )).recordset || [];
+  let anyPromoVerified = false;
+  for (const rb of refBookingRows) {
+    if (await isVerifiedPromoZeroOrder(q, rb.bookingSoid)) { anyPromoVerified = true; break; }
+  }
+  if (!anyPromoVerified) fail('ND_ZERO_LINE_UNVERIFIED');
+  row.deliveryId = id(sourceId);
+  row.deliveryNo = row.docNo;
+  row.docDate = require('./native-document-plan').date(inputData.docDate);
+  if (row.docDate < (await source.dataWindow(q)).businessDate) fail('ND_SOURCE_BEFORE_CUTOFF', 404);
+  for (const r of row.lines) {
+    if (Number(r.price) === 0) r.promoZeroControlTicketVerified = true;
+    const prior = (await q(`SELECT ${amount('ISNULL(SUM(d.GoodQty2),0)')} AS qty,${amount('ISNULL(SUM(d.GoodAmnt),0)')} AS gross
+     FROM dbo.SOInvDT d WITH(UPDLOCK,HOLDLOCK) WHERE d.RefID=@source AND d.RefListNo=@line AND d.Docutype=107`, { ...p, line: input(sql.Int, r.lineNo) })).recordset[0];
+    const priorDiscount = (await q(`SELECT ${amount('ISNULL(SUM(l.DiscountAmount),0)')} AS discount FROM wf.NativeDocumentReceiptLine l WITH(UPDLOCK,HOLDLOCK)
+     JOIN wf.NativeDocumentReceipt h WITH(UPDLOCK,HOLDLOCK) ON h.RequestId=l.RequestId
+     JOIN dbo.SOInvDT d WITH(UPDLOCK,HOLDLOCK) ON d.SOInvID=h.NativeId AND d.ListNo=l.NativeLineNo
+     WHERE h.DocuType=107 AND d.RefID=@source AND d.RefListNo=@line`, { ...p, line: input(sql.Int, r.lineNo) })).recordset[0];
+    Object.assign(r, { invoicedQuantity: prior.qty, invoicedGross: prior.gross, invoicedDiscount: priorDiscount.discount });
+  }
+  row.priorTax = (await q(`SELECT ${amount('ISNULL(SUM(h.VATAmnt),0)')} AS tax FROM dbo.SOInvHD h WITH(UPDLOCK,HOLDLOCK) WHERE h.Docutype=107
+    AND h.SOInvID IN(SELECT SOInvID FROM dbo.SOInvDT WITH(UPDLOCK,HOLDLOCK) WHERE RefID=@source AND Docutype=107)`, p)).recordset[0].tax;
+  for (const select of [
+    'SELECT h.* FROM dbo.SOInvHD h WITH(UPDLOCK,HOLDLOCK) WHERE h.SOInvID IN(SELECT SOInvID FROM dbo.SOInvDT WITH(UPDLOCK,HOLDLOCK) WHERE RefID=@source AND Docutype IN(202,107)) ORDER BY h.SOInvID',
+    'SELECT * FROM dbo.SOInvDT WITH(UPDLOCK,HOLDLOCK) WHERE RefID=@source AND Docutype IN(202,107) ORDER BY SOInvID,ListNo',
+    'SELECT * FROM wf.NativeDocumentReceipt WITH(UPDLOCK,HOLDLOCK) WHERE SourceId=@source OR NativeId=@source ORDER BY RequestId',
+  ]) parts.push(await snapshot(q, select, p));
+  return { plan: planInvoice(row, cuts), sourceHash: hash(parts), row };
+}
+
 async function readSource(q,tx,type,sourceId,user,lines,data){
  if(type===119)return source.booking(q,sourceId,user);
- if(type===104)return source.delivery(q,sourceId,user);
+ if(type===104){
+   try{return await source.delivery(q,sourceId,user);}
+   catch(e){if(e&&e.code==='ND_ZERO_LINE_UNVERIFIED')return readVerifiedPromoZeroDelivery(q,sourceId,user);throw e;}
+ }
  if(type===116)return source.redemption(q,tx,sourceId,user,lines,data);
- return source.invoice(q,sourceId,user,lines,data);
+ try{return await source.invoice(q,sourceId,user,lines,data);}
+ catch(e){if(e&&e.code==='ND_ZERO_LINE_UNVERIFIED')return readVerifiedPromoZeroInvoice(q,sourceId,user,lines,data);throw e;}
 }
 async function resolveConfiguredAiApprover(q) {
   const settingRows = (await q(

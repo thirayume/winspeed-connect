@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  PROMO_CONTROL_TICKET_PRESETS,
+  isControlTicketPlate,
+  isPromoControlTicketPlate,
+} from '../src/utils/plate.ts';
+import {
   BOOKING_DESC_MAX_LINE_LEN,
   BOOKING_DESC_PRINT_LINE_LIMIT,
   extractFormulaName,
@@ -477,4 +482,45 @@ test('buildBookingDescriptionPreview wraps standalone ตั๋วคุม at 1
   for (const row of preview) {
     assert.ok(row.length <= 100, `Control ticket row exceeds 100 chars (${row.length}): ${row}`);
   }
+});
+
+test('isPromoControlTicketPlate identifies promotional zero-price control-ticket plates and preserves presets', () => {
+  assert.equal(PROMO_CONTROL_TICKET_PRESETS.length, 4);
+  for (const preset of PROMO_CONTROL_TICKET_PRESETS) {
+    assert.equal(isControlTicketPlate(preset), true);
+    assert.equal(isPromoControlTicketPlate(preset), true);
+  }
+  assert.equal(isPromoControlTicketPlate('ตั๋วคุม (สนับสนุนทำแปลงทดลอง)'), true);
+  assert.equal(isPromoControlTicketPlate('ตั๋วคุม ค่าเดินทางร่วมงาน'), true);
+  assert.equal(isPromoControlTicketPlate('ตั๋วคุม'), false);
+  assert.equal(isPromoControlTicketPlate('ตั๋วคุม (ชุดที่1)'), false);
+  assert.equal(isPromoControlTicketPlate('ส่งเสริมการขาย'), false);
+});
+
+test('buildBookingDescriptionPreview renders control-ticket Line 1 without ไม่ใช้รถบรรทุก (Migration 316 parity)', () => {
+  const preview = buildBookingDescriptionPreview({
+    truckPlate: 'ตั๋วคุม (ส่งเสริมการขาย คืนเป็นตั๋วปุ๋ย)',
+    isControlTicket: true,
+    noTruckRequired: true,
+    lines: [
+      { goodName: 'ปุ๋ยเคมี 18-4-5 เชิงผสม ตรารถเกษตร', isGiveaway: false, qtyTon: 0.35, pricePerTon: 0 },
+    ],
+  });
+
+  assert.deepEqual(preview, ['ตั๋วคุม (ส่งเสริมการขาย คืนเป็นตั๋วปุ๋ย)']);
+
+  const withRemark = buildBookingDescriptionPreview({
+    truckPlate: 'ตั๋วคุม (ปุ๋ยสนับสนุนเป็นรางวัล)',
+    isControlTicket: true,
+    noTruckRequired: true,
+    billRemark: 'สนับสนุนเป็นรางวัล',
+    lines: [
+      { goodName: '14-3-3', isGiveaway: false, qtyTon: 0.05, pricePerTon: 0 },
+    ],
+  });
+
+  assert.deepEqual(withRemark, [
+    'ตั๋วคุม (ปุ๋ยสนับสนุนเป็นรางวัล)',
+    'สนับสนุนเป็นรางวัล',
+  ]);
 });

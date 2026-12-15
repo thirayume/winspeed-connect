@@ -33,6 +33,7 @@ import { isActiveUserOption } from '../../utils/activeRecords';
 import { findGiveawayCatalogMatch, isGiveawayCatalogGood } from '../../utils/giveawayCatalog';
 import { resolveCustomerBillType } from '../../utils/customer-bill-type';
 import { filterTruckPlates } from '../../utils/truck-picker';
+import { isControlTicketPlate, isPromoControlTicketPlate, PROMO_CONTROL_TICKET_PRESETS } from '../../utils/plate';
 import type { EMCust, EMGood, CurrentPrice, SalesOrderLine, SOPrefix, AdminUser, GiveawayQuota, CustomerCreditStatus, TruckType } from '../../types';
 
 import { Pagination } from '../ui/Pagination';
@@ -51,7 +52,7 @@ type DraftLine = SalesOrderLine & {
   matchedGiveawayFromName?: string;
   originalGoodBeforeGiveaway?: { goodId: string; goodCode?: string; goodName: string };
 };
-type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; pSling?: boolean; splitSpecified?: boolean; wfRef?: string; custId?: string; custCode?: string; custName?: string; custTypeId?: number | string | null; custTypeCode?: string | null; custTypeName?: string | null; defaultBillPrefix?: 'I' | 'K' | null; };
+type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; isPromoZeroControlTicket?: boolean; pSling?: boolean; splitSpecified?: boolean; wfRef?: string; custId?: string; custCode?: string; custName?: string; custTypeId?: number | string | null; custTypeCode?: string | null; custTypeName?: string | null; defaultBillPrefix?: 'I' | 'K' | null; };
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 const HISTORY_TAB = 'รายการที่เคยสั่งซื้อ';
@@ -220,6 +221,7 @@ export function CreateSODialog({
   const [ticketLoading, setTicketLoading] = useState(false);
   const [isCouponPickerOpen, setIsCouponPickerOpen] = useState(false);
   const [isRebateTicketPickerOpen, setIsRebateTicketPickerOpen] = useState(false);
+  const [promoCustomPlateOpen, setPromoCustomPlateOpen] = useState(false);
   const [persistedReservationIds, setPersistedReservationIds] = useState<Set<string | number>>(new Set());
   const [isSaveCommitted, setIsSaveCommitted] = useState(false);
   const [editingNative, setEditingNative] = useState(false);
@@ -440,14 +442,30 @@ export function CreateSODialog({
         });
         setPersistedReservationIds(persistedIds);
         setActiveBillId('bill-1');
+        const hydratedPlate = (so as any).truckPlate || (so as any).TruckPlate || '';
+        const hydratedIsControlTicket = Boolean(so.isControlTicket || isControlTicketPlate(hydratedPlate) || so.soPrefix === 'AI');
+        const hydratedIsPromoZero = Boolean(
+          (so as any).isPromoZeroControlTicket ||
+          (so as any).IsPromoZeroControlTicket ||
+          (so.soPrefix === 'K' &&
+            isPromoControlTicketPlate(hydratedPlate) &&
+            (so.lines || []).length > 0 &&
+            (so.lines || []).every((l: any) => l.isGiveaway || l.IsGiveaway || Number(l.pricePerTon ?? l.PricePerTon ?? 0) === 0))
+        );
+        setPromoCustomPlateOpen(
+          hydratedIsPromoZero &&
+          Boolean(hydratedPlate) &&
+          !PROMO_CONTROL_TICKET_PRESETS.includes(hydratedPlate as (typeof PROMO_CONTROL_TICKET_PRESETS)[number])
+        );
         setBills([{
           id: 'bill-1',
-          soPrefix: so.soPrefix as SOPrefix,
-          isControlTicket: Boolean(so.isControlTicket || so.truckPlate === 'ตั๋วคุม' || so.soPrefix === 'AI'),
+          soPrefix: hydratedIsPromoZero ? 'K' : (so.soPrefix as SOPrefix),
+          isControlTicket: hydratedIsControlTicket || hydratedIsPromoZero,
+          isPromoZeroControlTicket: hydratedIsPromoZero,
           pSling: !!(so as any).pSling,
           splitSpecified: soSplitSpecified,
           remark: so.remark || '',
-          rebateDiscountAmt: canSeeRebate ? so.rebateDiscountAmt || 0 : 0,
+          rebateDiscountAmt: hydratedIsPromoZero ? 0 : (canSeeRebate ? so.rebateDiscountAmt || 0 : 0),
           wfRef: (so as any).wfRef || (so as any).WfRef || '',
           creditDays: soCreditDays,
           custId: soCustId,
@@ -470,16 +488,18 @@ export function CreateSODialog({
                 // ของแถมเก็บจำนวนชิ้นไว้ใน QtyBag ตั้งแต่ U-5 (QtyTon = 0)
                 qtyTon: resolvedQty,
                 qtyBag: Number(l.qtyBag || l.QtyBag) || 0,
-                pricePerTon: Number(l.pricePerTon || l.PricePerTon) || 0,
-                netPricePerTon: Number(l.netPricePerTon || l.NetPricePerTon) || 0,
+                pricePerTon: hydratedIsPromoZero && !isGiveaway ? 0 : (Number(l.pricePerTon || l.PricePerTon) || 0),
+                netPricePerTon: hydratedIsPromoZero && !isGiveaway ? 0 : (Number(l.netPricePerTon || l.NetPricePerTon) || 0),
                 masterQty: isGiveaway ? 0 : (rawMaster != null ? Number(rawMaster) : resolvedQty),
                 childQty: isGiveaway ? 0 : (rawChild != null ? Number(rawChild) : 0),
                 loadSequence: l.loadSequence ?? l.LoadSequence,
-                rebatePricingMode: ['POOL', 'CASH'].includes(l.rebatePricingMode || l.RebatePricingMode)
-                  ? (l.rebatePricingMode || l.RebatePricingMode)
-                  : (rebatePoolOn && !isGiveaway && !(l.isRebateTicket || l.IsRebateTicket) && !(l.isCouponDrawn || l.IsCouponDrawn) && !(l.isControlTicketDrawn || l.IsControlTicketDrawn)
-                      ? defaultRebatePricingMode
-                      : null),
+                rebatePricingMode: hydratedIsPromoZero
+                  ? null
+                  : ['POOL', 'CASH'].includes(l.rebatePricingMode || l.RebatePricingMode)
+                    ? (l.rebatePricingMode || l.RebatePricingMode)
+                    : (rebatePoolOn && !isGiveaway && !(l.isRebateTicket || l.IsRebateTicket) && !(l.isCouponDrawn || l.IsCouponDrawn) && !(l.isControlTicketDrawn || l.IsControlTicketDrawn)
+                        ? defaultRebatePricingMode
+                        : null),
                 lineNo: i + 1,
                 isGiveaway,
                 isControlTicketDrawn: !!(l.isControlTicketDrawn || l.IsControlTicketDrawn),
@@ -575,11 +595,13 @@ export function CreateSODialog({
         if (rebatePoolOn) {
           setBills(prev => prev.map(b => ({
             ...b,
-            lines: b.lines.map(l =>
-              !l.rebatePricingMode && !l.isGiveaway && !l.isRebateTicket && !l.isCouponDrawn && !l.isControlTicketDrawn
-                ? { ...l, rebatePricingMode: resolvedMode }
-                : l
-            ),
+            lines: b.isPromoZeroControlTicket
+              ? b.lines
+              : b.lines.map(l =>
+                  !l.rebatePricingMode && !l.isGiveaway && !l.isRebateTicket && !l.isCouponDrawn && !l.isControlTicketDrawn
+                    ? { ...l, rebatePricingMode: resolvedMode }
+                    : l
+                ),
           })));
         }
       })
@@ -624,7 +646,7 @@ export function CreateSODialog({
     const resolved = resolveCustomerBillType(matched);
     setBills(prev => prev.map(b => {
       if (String(b.custId || '') !== String(currentBillCustId)) return b;
-      const shouldAutoPrefix = Boolean(!editSoId && !editingNative && !b.isControlTicket && resolved.locked && resolved.defaultBillPrefix);
+      const shouldAutoPrefix = Boolean(!editSoId && !editingNative && !b.isControlTicket && !b.isPromoZeroControlTicket && resolved.locked && resolved.defaultBillPrefix);
       const nextPrefix: SOPrefix = shouldAutoPrefix ? (resolved.defaultBillPrefix as SOPrefix) : b.soPrefix;
       const metadataSame =
         b.custTypeId === (matched.CustTypeID ?? null) &&
@@ -677,6 +699,9 @@ export function CreateSODialog({
   const activeRebateAmt = canSeeRebate ? (Number(activeBill?.rebateDiscountAmt) || 0) : 0;
   const levelKey = JSON.stringify([
     activeRebateAmt,
+    Boolean(activeBill?.isPromoZeroControlTicket),
+    activeBill?.soPrefix || '',
+    truckPlate || '',
     (activeBill?.lines || []).map(l => [l.tempId, l.goodId, l.pricePerTon, l.qtyTon, !!l.isGiveaway, !!l.isCouponDrawn, !!l.isControlTicketDrawn, !!l.isRebateTicket]),
   ]);
   useEffect(() => {
@@ -695,6 +720,9 @@ export function CreateSODialog({
         custId: currentBillCustId,
         deliveryDate: deliveryDate || undefined,
         rebateDiscountAmt: activeRebateAmt,
+        isPromoZeroControlTicket: Boolean(activeBill?.isPromoZeroControlTicket),
+        soPrefix: activeBill?.soPrefix,
+        truckPlate: truckPlate || undefined,
         lines: lines.map(l => ({
           key: l.tempId,
           goodId: String(l.goodId),
@@ -918,6 +946,8 @@ export function CreateSODialog({
 
     setBills(prevBills => prevBills.map(b => {
       if (b.id !== activeBillId) return b;
+      const isPromoZero = Boolean(b.isPromoZeroControlTicket);
+      const effectiveDefaultPrice = isPromoZero ? 0 : defaultPrice;
       const existing = b.lines.find(l => 
         l.goodId === good.GoodID && 
         l.isGiveaway === isGiveaway && 
@@ -925,7 +955,7 @@ export function CreateSODialog({
       );
       if (existing) {
         const newQty = existing.qtyTon + 1;
-        const newNet = getNetPrice(good.GoodID, newQty);
+        const newNet = isPromoZero ? 0 : getNetPrice(good.GoodID, newQty);
         return {
           ...b,
           lines: b.lines.map(l => {
@@ -936,7 +966,14 @@ export function CreateSODialog({
             const nextSplit = !b.splitSpecified || Number(l.childQty || 0) === 0
               ? { masterQty: round3(newQty), childQty: 0 }
               : {};
-            return { ...l, qtyTon: newQty, qtyBag: newQty * good.BagPerTon, netPricePerTon: newNet, ...nextSplit };
+            return {
+              ...l,
+              qtyTon: newQty,
+              qtyBag: newQty * good.BagPerTon,
+              pricePerTon: isPromoZero ? 0 : l.pricePerTon,
+              netPricePerTon: newNet,
+              ...nextSplit,
+            };
           })
         };
       }
@@ -948,14 +985,14 @@ export function CreateSODialog({
         goodName: good.GoodName,
         qtyTon: 1,
         qtyBag: isGiveaway ? 1 : (good.BagPerTon || 0),
-        pricePerTon: defaultPrice,
-        netPricePerTon: defaultPrice,
+        pricePerTon: effectiveDefaultPrice,
+        netPricePerTon: effectiveDefaultPrice,
         isGiveaway,
         isControlTicketDrawn: false,
         refControlTicketNo: undefined,
         masterQty: isGiveaway ? 0 : 1,
         childQty: 0,
-        rebatePricingMode: rebatePoolOn && !isGiveaway ? defaultRebatePricingMode : null
+        rebatePricingMode: rebatePoolOn && !isGiveaway && !isPromoZero ? defaultRebatePricingMode : null
       };
       return { ...b, lines: syncBillLineOrder([...b.lines, newLine], loadInOrder) };
     }));
@@ -1443,7 +1480,34 @@ export function CreateSODialog({
     setBills(prev => prev.map(b => {
       if (b.id !== id) return b;
       const next = { ...b, ...patch };
-      if (patch.isControlTicket === false) {
+      if (patch.isPromoZeroControlTicket === true) {
+        next.isControlTicket = true;
+        next.soPrefix = 'K';
+        next.rebateDiscountAmt = 0;
+        next.lines = next.lines.map(l =>
+          l.isGiveaway
+            ? l
+            : { ...l, pricePerTon: 0, netPricePerTon: 0, rebatePricingMode: null }
+        );
+      } else if (patch.isPromoZeroControlTicket === false) {
+        next.isControlTicket = false;
+        const matched = customers.find(c => String(c.CustID) === String(next.custId));
+        const resolved = resolveCustomerBillType(matched || next);
+        if (resolved.locked && resolved.defaultBillPrefix) {
+          next.soPrefix = resolved.defaultBillPrefix;
+        }
+        next.lines = next.lines.map(l => {
+          if (l.isGiveaway || l.isRebateTicket || l.isCouponDrawn || l.isControlTicketDrawn) return l;
+          const restoredPrice = Number(l.pricePerTon || 0) > 0 ? l.pricePerTon : (getBestPrice(l.goodId).price || getNetPrice(l.goodId, Number(l.qtyTon || 1)));
+          return {
+            ...l,
+            pricePerTon: restoredPrice,
+            netPricePerTon: restoredPrice,
+            rebatePricingMode: rebatePoolOn ? (l.rebatePricingMode || defaultRebatePricingMode) : l.rebatePricingMode,
+          };
+        });
+      } else if (patch.isControlTicket === false) {
+        next.isPromoZeroControlTicket = false;
         const matched = customers.find(c => String(c.CustID) === String(next.custId));
         const resolved = resolveCustomerBillType(matched || next);
         if (resolved.locked && resolved.defaultBillPrefix) {
@@ -1452,8 +1516,49 @@ export function CreateSODialog({
       }
       return next;
     }));
+    if (patch.isPromoZeroControlTicket === true) {
+      setNoTruckRequired(true);
+      if (!isControlTicketPlate(truckPlate)) {
+        setTruckPlate(PROMO_CONTROL_TICKET_PRESETS[0]);
+      }
+      setPromoCustomPlateOpen(false);
+    } else if (patch.isPromoZeroControlTicket === false) {
+      setNoTruckRequired(false);
+      if (isControlTicketPlate(truckPlate)) {
+        setTruckPlate('');
+      }
+      setPromoCustomPlateOpen(false);
+    }
     // A customer chosen now answers the earlier "choose a customer first" message; do not leave it on screen.
     if (patch.custId) setError(prevError => prevError.startsWith('กรุณาเลือกลูกค้า') ? '' : prevError);
+  }
+
+  function applyTruckPlateSelection(raw: string) {
+    const trimmed = raw.trim();
+    setTruckPlate(trimmed);
+    if (isControlTicketPlate(trimmed)) {
+      setNoTruckRequired(true);
+      const isPromo = isPromoControlTicketPlate(trimmed);
+      setPromoCustomPlateOpen(
+        isPromo && !PROMO_CONTROL_TICKET_PRESETS.includes(trimmed as (typeof PROMO_CONTROL_TICKET_PRESETS)[number])
+      );
+      setBills(prev => prev.map(b => {
+        if (b.id !== activeBillId) return b;
+        const nextIsPromo = isPromo || Boolean(b.isPromoZeroControlTicket);
+        return {
+          ...b,
+          isControlTicket: true,
+          ...(nextIsPromo ? {
+            isPromoZeroControlTicket: true,
+            soPrefix: 'K' as SOPrefix,
+            rebateDiscountAmt: 0,
+            lines: b.lines.map(l => (l.isGiveaway ? l : { ...l, pricePerTon: 0, netPricePerTon: 0, rebatePricingMode: null })),
+          } : {}),
+        };
+      }));
+    } else {
+      setNoTruckRequired(false);
+    }
   }
 
   // Totals calculation
@@ -1537,7 +1642,7 @@ export function CreateSODialog({
     const hasInvalidCust = bills.some(b => !b.custId);
     if (hasInvalidCust) { setError('กรุณาเลือกลูกค้าให้ครบถ้วนทุกบิล'); return; }
 
-    const allControlTicketBills = bills.every(b => b.isControlTicket || b.soPrefix === 'AI');
+    const allControlTicketBills = bills.every(b => b.isControlTicket || b.isPromoZeroControlTicket || b.soPrefix === 'AI' || isControlTicketPlate(truckPlate));
     const cleanedTruckPlate = truckPlate.trim();
     if (!allControlTicketBills && !cleanedTruckPlate) {
       setError('กรุณาเลือกรถขนส่งของลูกค้าก่อนบันทึก (กดปุ่ม "เลือกรถ" ที่ชื่อลูกค้า)');
@@ -1609,6 +1714,7 @@ export function CreateSODialog({
 
     if (rebatePoolOn && !editingNative) {
       const missingModeBill = bills.find(b =>
+        !b.isPromoZeroControlTicket &&
         b.lines.some(l =>
           !l.isGiveaway &&
           !l.isRebateTicket &&
@@ -1656,7 +1762,7 @@ export function CreateSODialog({
       }
     }
 
-    if (totalPayable === 0) {
+    if (totalPayable === 0 && !bills.every(b => b.isPromoZeroControlTicket)) {
       if (!(await appConfirm(`ยอดรวมเป็น 0 บาท\n\nต้องการบันทึกเอกสารนี้หรือไม่?`))) {
         return;
       }
@@ -1679,19 +1785,25 @@ export function CreateSODialog({
         const billCustId = b.custId!;
         const foundCust = customers.find(c => c.CustID === billCustId);
         const billCustName = b.custName || foundCust?.CustName || billCustId;
+        const resolvedBillPlate = (b.isControlTicket || b.isPromoZeroControlTicket)
+          ? (isControlTicketPlate(truckPlate)
+              ? truckPlate.trim()
+              : (b.isPromoZeroControlTicket ? PROMO_CONTROL_TICKET_PRESETS[0] : 'ตั๋วคุม'))
+          : (truckPlate || undefined);
         const payload = {
-          soPrefix: b.soPrefix,
+          soPrefix: b.isPromoZeroControlTicket ? 'K' : b.soPrefix,
           custId: billCustId,
           custName: billCustName,
           tripId: (activeTrip as any)?.tripId ? Number((activeTrip as any).tripId) : undefined,
-          truckPlate: b.isControlTicket ? 'ตั๋วคุม' : (truckPlate || undefined),
-          isControlTicket: Boolean(b.isControlTicket),
+          truckPlate: resolvedBillPlate,
+          isControlTicket: Boolean(b.isControlTicket || b.isPromoZeroControlTicket),
+          isPromoZeroControlTicket: Boolean(b.isPromoZeroControlTicket),
           // เว้นว่างได้ — ฝั่ง WINSpeed จะรวบเลขจากบรรทัดที่เบิกมาแทน
           controlTicketNo: controlTicketNo.trim() || undefined,
           deliveryDate: deliveryDate || undefined,
           truckTypeId: truckTypeId || undefined,
           isOwnTruck,
-          noTruckRequired: Boolean(noTruckRequired),
+          noTruckRequired: Boolean(noTruckRequired || b.isControlTicket || b.isPromoZeroControlTicket),
           pSling: Boolean(b.pSling ?? pSling),
           splitSpecified: Boolean(b.splitSpecified),
           loadInOrder,
@@ -1741,19 +1853,25 @@ export function CreateSODialog({
           const billCustId = b.custId!;
           const foundCust = customers.find(c => c.CustID === billCustId);
           const billCustName = b.custName || foundCust?.CustName || billCustId;
+          const resolvedBillPlate = (b.isControlTicket || b.isPromoZeroControlTicket)
+            ? (isControlTicketPlate(truckPlate)
+                ? truckPlate.trim()
+                : (b.isPromoZeroControlTicket ? PROMO_CONTROL_TICKET_PRESETS[0] : 'ตั๋วคุม'))
+            : (truckPlate || undefined);
           return {
-            soPrefix: b.soPrefix,
+            soPrefix: b.isPromoZeroControlTicket ? 'K' : b.soPrefix,
             custId: billCustId,
             custName: billCustName,
             tripId: (activeTrip as any)?.tripId ? Number((activeTrip as any).tripId) : undefined,
-            truckPlate: b.isControlTicket ? 'ตั๋วคุม' : (truckPlate || undefined),
+            truckPlate: resolvedBillPlate,
             truckTypeId: truckTypeId || undefined,
-            isControlTicket: Boolean(b.isControlTicket),
+            isControlTicket: Boolean(b.isControlTicket || b.isPromoZeroControlTicket),
+            isPromoZeroControlTicket: Boolean(b.isPromoZeroControlTicket),
             // เว้นว่างได้ — ฝั่ง WINSpeed จะรวบเลขจากบรรทัดที่เบิกมาแทน
             controlTicketNo: controlTicketNo.trim() || undefined,
             deliveryDate: deliveryDate || undefined,
             isOwnTruck,
-            noTruckRequired: Boolean(noTruckRequired),
+            noTruckRequired: Boolean(noTruckRequired || b.isControlTicket || b.isPromoZeroControlTicket),
             pSling: Boolean(b.pSling),
             splitSpecified: Boolean(b.splitSpecified),
             loadInOrder,
@@ -1788,7 +1906,7 @@ export function CreateSODialog({
           };
         });
 
-        const allControlTicket = bills.every(b => b.isControlTicket || b.soPrefix === 'AI');
+        const allControlTicket = bills.every(b => b.isControlTicket || b.isPromoZeroControlTicket || b.soPrefix === 'AI' || isControlTicketPlate(truckPlate));
         const cleanPlate = allControlTicket || noTruckRequired ? null :
           (truckPlate && !['ยังไม่ระบุรถ', 'ตั๋วคุม', 'ไม่ระบุทะเบียนรถ'].includes(truckPlate.trim()) ? truckPlate.trim() : null);
         const anyBillPSling = bills.some(b => Boolean(b.pSling));
@@ -1805,7 +1923,7 @@ export function CreateSODialog({
             useTripStore.getState().setTrip({
               tripId: res.trip.tripId,
               tripCode: res.trip.tripCode,
-              truckPlate: allControlTicket ? 'ตั๋วคุม' : (cleanPlate || undefined),
+              truckPlate: allControlTicket ? (isControlTicketPlate(truckPlate) ? truckPlate.trim() : 'ตั๋วคุม') : (cleanPlate || undefined),
               truckTypeId: res.trip.truckTypeId || undefined,
               deliveryDate: '',
               isControlTicket: allControlTicket,
@@ -2405,9 +2523,10 @@ export function CreateSODialog({
                           : undefined;
                         const activeCustBillType = resolveCustomerBillType(matchedCustForPrefix || activeBill);
                         const isBillPrefixLocked = Boolean(
-                          activeCustBillType.locked &&
-                          activeCustBillType.defaultBillPrefix &&
-                          !activeBill?.isControlTicket
+                          activeBill?.isPromoZeroControlTicket ||
+                          (activeCustBillType.locked &&
+                            activeCustBillType.defaultBillPrefix &&
+                            !activeBill?.isControlTicket)
                         );
                         return (
                           <div className="flex items-center gap-1 flex-wrap">
@@ -2415,9 +2534,11 @@ export function CreateSODialog({
                             <div
                               className="inline-flex items-center gap-1"
                               title={
-                                isBillPrefixLocked
-                                  ? `กำหนดอัตโนมัติตามประเภทลูกค้า (${activeCustBillType.custTypeName || `บัญชี-(${activeCustBillType.defaultBillPrefix})`})`
-                                  : 'เลือกประเภทบิล (I หรือ K)'
+                                activeBill?.isPromoZeroControlTicket
+                                  ? 'ตั๋วคุมส่งเสริมการขาย (0 บาท) กำหนดให้ใช้เล่ม K'
+                                  : isBillPrefixLocked
+                                    ? `กำหนดอัตโนมัติตามประเภทลูกค้า (${activeCustBillType.custTypeName || `บัญชี-(${activeCustBillType.defaultBillPrefix})`})`
+                                    : 'เลือกประเภทบิล (I หรือ K)'
                               }
                             >
                               <select
@@ -2440,7 +2561,7 @@ export function CreateSODialog({
                                   className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[#0C447C] bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5"
                                 >
                                   <Lock size={9} />
-                                  <span>{activeCustBillType.custTypeName || `บัญชี-(${activeCustBillType.defaultBillPrefix})`}</span>
+                                  <span>{activeBill?.isPromoZeroControlTicket ? 'บังคับเล่ม K' : (activeCustBillType.custTypeName || `บัญชี-(${activeCustBillType.defaultBillPrefix})`)}</span>
                                 </span>
                               )}
                               {!isBillPrefixLocked && activeCustBillType.custTypeName && (
@@ -2458,8 +2579,77 @@ export function CreateSODialog({
                           เป็นตั๋วคุม
                         </label>
                       )}
+                      {!editingNative && (
+                        <label
+                          className={`flex items-center gap-1 text-[10px] font-bold cursor-pointer px-1.5 py-0.5 rounded border transition-colors ${
+                            activeBill?.isPromoZeroControlTicket
+                              ? 'bg-purple-50 text-purple-800 border-purple-300'
+                              : 'text-gray-600 border-gray-200 hover:text-purple-700 hover:border-purple-200'
+                          }`}
+                          title="ติ๊กเพื่อเปิดใบสั่งจองตั๋วคุมส่งเสริมการขาย ราคา 0 บาท (เล่ม K)"
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid="toggle-promo-zero-control-ticket"
+                            checked={!!activeBill?.isPromoZeroControlTicket}
+                            onChange={e => updateBillInfo(activeBillId, { isPromoZeroControlTicket: e.target.checked })}
+                            className="w-3 h-3 accent-purple-600"
+                          />
+                          ตั๋วคุมส่งเสริมการขาย (0 บาท)
+                        </label>
+                      )}
                     </div>
                   </div>
+                  {activeBill?.isPromoZeroControlTicket && (
+                    <div className="rounded-lg border border-purple-200 bg-purple-50/70 px-2 py-1.5 space-y-1.5 text-[11px]">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-bold text-purple-900 whitespace-nowrap">ประเภทตั๋วคุม:</span>
+                        <select
+                          data-testid="select-promo-control-ticket-preset"
+                          value={
+                            !promoCustomPlateOpen && PROMO_CONTROL_TICKET_PRESETS.includes(truckPlate as (typeof PROMO_CONTROL_TICKET_PRESETS)[number])
+                              ? truckPlate
+                              : '__CUSTOM__'
+                          }
+                          onChange={e => {
+                            const val = e.target.value;
+                            if (val === '__CUSTOM__') {
+                              setPromoCustomPlateOpen(true);
+                              if (!isControlTicketPlate(truckPlate)) {
+                                setTruckPlate('ตั๋วคุม (');
+                              }
+                            } else {
+                              setPromoCustomPlateOpen(false);
+                              setTruckPlate(val);
+                            }
+                          }}
+                          className="flex-1 min-w-[180px] border border-purple-300 rounded px-2 py-0.5 text-[11px] font-bold bg-white text-purple-900"
+                        >
+                          {PROMO_CONTROL_TICKET_PRESETS.map(preset => (
+                            <option key={preset} value={preset}>{preset}</option>
+                          ))}
+                          <option value="__CUSTOM__">กำหนดเอง...</option>
+                        </select>
+                      </div>
+                      {(promoCustomPlateOpen || !PROMO_CONTROL_TICKET_PRESETS.includes(truckPlate as (typeof PROMO_CONTROL_TICKET_PRESETS)[number])) && (
+                        <input
+                          type="text"
+                          data-testid="input-promo-control-ticket-custom"
+                          maxLength={100}
+                          value={truckPlate}
+                          onChange={e => setTruckPlate(e.target.value)}
+                          placeholder="ระบุข้อความตั๋วคุม เช่น ตั๋วคุม (ส่งเสริมการขาย คืนเป็นตั๋วปุ๋ย)"
+                          className="w-full border border-purple-300 rounded px-2 py-1 text-[11px] font-semibold bg-white text-purple-950"
+                        />
+                      )}
+                      {!can('so.control-ticket') && (
+                        <div className="flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                          <Info size={12} className="shrink-0 text-amber-600" />
+                          <span>บันทึกร่างได้ — การยืนยันออกตั๋วคุมต้องให้ผู้มีสิทธิ์ (Counter Sale / ผู้จัดการ) เป็นผู้กดยืนยัน</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Customer and Credit for this Bill — Compact 1-Row */}
                   <div className="flex items-center gap-1.5 bg-blue-50/50 px-2 py-1 rounded-lg border border-blue-100">
@@ -2469,11 +2659,11 @@ export function CreateSODialog({
                         const displayCustCode = activeBill.custCode || matchedCust?.CustCode || activeBill.custId;
                         const displayCustName = activeBill.custName || matchedCust?.CustName || activeBill.custId;
                         return (
-                        <div className="flex items-center justify-between bg-white border border-blue-200 rounded-md px-2 py-0.5 text-xs text-[#0C447C] font-semibold gap-1.5">
+                        <div className="flex items-center justify-between bg-white border border-blue-200 rounded-md px-2 py-0.5 text-xs text-[#0C447C] font-semibold gap-1.5 min-w-0 overflow-hidden">
                           <span className="truncate" title={`[${displayCustCode}] ${displayCustName}`}>
                             [{displayCustCode}] {displayCustName}
                           </span>
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex items-center gap-1.5 shrink-0 min-w-0">
                             <button
                               type="button"
                               onClick={() => {
@@ -2489,7 +2679,7 @@ export function CreateSODialog({
                                 setBillCustSearch('');
                                 setIsBillCustOpen(true);
                               }}
-                              className="text-[10px] text-blue-600 hover:text-red-600 underline font-normal"
+                              className="text-[10px] text-blue-600 hover:text-red-600 underline font-normal shrink-0 whitespace-nowrap"
                             >
                               เปลี่ยนลูกค้า
                             </button>
@@ -2506,15 +2696,19 @@ export function CreateSODialog({
                                   .catch(() => setCustomerTrucks([]))
                                   .finally(() => setLoadingTrucks(false));
                               }}
-                              className={`flex items-center gap-1 px-1.5 py-0.5 rounded font-bold text-[10px] border transition-colors shrink-0 cursor-pointer ${
+                              className={`flex items-center gap-1 px-1.5 py-0.5 rounded font-bold text-[10px] border transition-colors min-w-0 max-w-[180px] sm:max-w-[220px] cursor-pointer ${
                                 truckPlate
                                   ? 'bg-blue-100 hover:bg-blue-200 text-[#0C447C] border-blue-300'
                                   : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border-amber-300'
                               }`}
-                              title="เลือกรถที่ลูกค้ารายนี้เคยใช้ขนส่ง (หรือระบุคันใหม่)"
+                              title={
+                                truckPlate
+                                  ? `เลือกรถ (${truckPlate}${selectedTruckType ? ` · ${selectedTruckType.Name}` : ''})`
+                                  : 'เลือกรถที่ลูกค้ารายนี้เคยใช้ขนส่ง (หรือระบุคันใหม่)'
+                              }
                             >
-                              <Truck size={11} className={truckPlate ? 'text-[#0C447C]' : 'text-amber-700'} />
-                              <span>
+                              <Truck size={11} className={`shrink-0 ${truckPlate ? 'text-[#0C447C]' : 'text-amber-700'}`} />
+                              <span className="truncate">
                                 {truckPlate
                                   ? `เลือกรถ (${truckPlate}${selectedTruckType ? ` · ${selectedTruckType.Name}` : ''})`
                                   : 'เลือกรถ'}
@@ -2559,7 +2753,7 @@ export function CreateSODialog({
                                           custTypeCode: c.CustTypeCode ?? null,
                                           custTypeName: c.CustTypeName ?? null,
                                           defaultBillPrefix: custBillType.defaultBillPrefix,
-                                          ...(custBillType.locked && custBillType.defaultBillPrefix && !activeBill?.isControlTicket
+                                          ...(custBillType.locked && custBillType.defaultBillPrefix && !activeBill?.isControlTicket && !activeBill?.isPromoZeroControlTicket
                                             ? { soPrefix: custBillType.defaultBillPrefix }
                                             : {}),
                                           creditDays: c.CreditDays !== undefined && c.CreditDays !== null ? c.CreditDays : activeBill?.creditDays
@@ -3070,6 +3264,10 @@ export function CreateSODialog({
                               </span>
                             ) : l.isGiveaway ? (
                               <span className="text-xs font-bold text-blue-600">ของแถม (฿0)</span>
+                            ) : activeBill?.isPromoZeroControlTicket ? (
+                              <span className="text-[11px] font-bold px-2 py-1 rounded-md bg-purple-50 text-purple-800 border border-purple-200">
+                                ฿0 (ตั๋วคุมส่งเสริมการขาย)
+                              </span>
                             ) : (
                               <div className="flex items-center gap-1">
                                 <span className="text-[10px] font-bold text-gray-500">฿/ตัน</span>
@@ -3114,7 +3312,7 @@ export function CreateSODialog({
                           </div>
                         </div>
 
-                        {rebatePoolOn && !editingNative && !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && (
+                        {rebatePoolOn && !editingNative && !activeBill?.isPromoZeroControlTicket && !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && (
                           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
                             <label className={`flex items-center gap-1.5 font-medium ${!l.rebatePricingMode ? 'text-red-700 font-bold' : 'text-gray-700'}`}>
                               {!l.rebatePricingMode ? 'รูปแบบรีเบท *' : 'รูปแบบรีเบท'}
@@ -3491,8 +3689,7 @@ export function CreateSODialog({
                       className="w-full border border-gray-300 rounded-lg pl-3 pr-7 py-1.5 text-xs font-bold focus:border-[#0C447C] outline-none"
                       onKeyDown={e => {
                         if (e.key === 'Enter' && trimmedTruckQuery) {
-                          setTruckPlate(trimmedTruckQuery);
-                          setNoTruckRequired(false);
+                          applyTruckPlateSelection(trimmedTruckQuery);
                           closeTruckPicker();
                         }
                       }}
@@ -3512,8 +3709,7 @@ export function CreateSODialog({
                     type="button"
                     disabled={!trimmedTruckQuery}
                     onClick={() => {
-                      setTruckPlate(trimmedTruckQuery);
-                      setNoTruckRequired(false);
+                      applyTruckPlateSelection(trimmedTruckQuery);
                       closeTruckPicker();
                     }}
                     className="px-3 py-1.5 bg-[#0C447C] text-white text-xs font-bold rounded-lg hover:bg-blue-900 disabled:opacity-40"
@@ -3546,8 +3742,7 @@ export function CreateSODialog({
                         key={plate}
                         type="button"
                         onClick={() => {
-                          setTruckPlate(plate);
-                          setNoTruckRequired(false);
+                          applyTruckPlateSelection(plate);
                           closeTruckPicker();
                         }}
                         className={`w-full text-left px-3 py-2 rounded-xl border flex items-center justify-between transition-colors group cursor-pointer ${

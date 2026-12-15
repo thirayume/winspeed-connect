@@ -61,7 +61,9 @@ const SCHEMA_FIXTURE = {
     'PriceApprovalStatus', 'DocumentRevision', 'PricingFingerprint',
     'AppliedRebateClaimId', 'ClaimDiscountAmt', 'SplitSpecified',
     // Added by migration 314 (record owner and audit trace)
-    'EnteredActorUserId', 'UpdatedBy', 'UpdatedActorUserId'
+    'EnteredActorUserId', 'UpdatedBy', 'UpdatedActorUserId',
+    // Added by migration 316 (promo zero control ticket)
+    'IsPromoZeroControlTicket'
   ],
   SalesOrderExt: [
     'SOID', 'WfRef', 'SoPrefix', 'SalesUserId', 'ControlTicketNo', 'DeliveryDate',
@@ -73,7 +75,9 @@ const SCHEMA_FIXTURE = {
     'SourceDraftId', 'AppliedRebateClaimId', 'ClaimDiscountAmt',
     'VerifiedBy', 'VerifiedAt', 'SplitSpecified',
     // Added by migration 314 (record owner and audit trace)
-    'EnteredActorUserId', 'UpdatedBy', 'UpdatedActorUserId'
+    'EnteredActorUserId', 'UpdatedBy', 'UpdatedActorUserId',
+    // Added by migration 316 (promo zero control ticket)
+    'IsPromoZeroControlTicket'
   ],
   SalesOrderLine: [
     'Id', 'SoId', 'LineNum', 'GoodId', 'GoodCode', 'GoodName', 'QtyTon', 'QtyBag',

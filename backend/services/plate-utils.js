@@ -6,6 +6,85 @@ const NON_CONTROL_PLACEHOLDERS = new Set([
   'ไม่ต้องระบุรถ',
 ]);
 
+const PROMO_CONTROL_TICKET_PRESETS = Object.freeze([
+  'ตั๋วคุม (ส่งเสริมการขาย คืนเป็นตั๋วปุ๋ย)',
+  'ตั๋วคุม (ปุ๋ยสนับสนุนเป็นรางวัล)',
+  'ตั๋วคุม (ส่งเสริมการขาย)',
+  'ตั๋วคุม (ปุ๋ยสนับสนุน)',
+]);
+
+const PROMO_CONTROL_TICKET_PATTERN = /ส่งเสริมการขาย|สนับสนุน|รางวัล|คืนเป็นตั๋วปุ๋ย|แปลงทดลอง|ค่าเดินทาง/;
+
+/**
+ * Returns true if the plate string represents a promotional zero-price control ticket.
+ */
+function isPromoControlTicketPlate(plate) {
+  return isControlTicketPlate(plate) && PROMO_CONTROL_TICKET_PATTERN.test(String(plate || ''));
+}
+
+/**
+ * Server-side validation and normalization for promotional zero-price control-ticket bookings.
+ * Never trusts client flags alone: validates book K, 0-baht non-giveaway lines, no cut-ticket mixing,
+ * and a valid `ตั๋วคุม...` plate up to 100 chars.
+ */
+function resolvePromoZeroControlTicket({ isPromoZeroControlTicket, soPrefix, truckPlate, lines } = {}) {
+  const lineList = Array.isArray(lines) ? lines : [];
+  const nonGiveaway = lineList.filter((l) => l && !(l.isGiveaway || l.IsGiveaway));
+  const hasDrawnOrTicket = nonGiveaway.some((l) =>
+    isCutTicketLine(l) || Boolean(l.isRebateTicket || l.IsRebateTicket)
+  );
+  const allNonGiveawayZero =
+    nonGiveaway.length > 0 &&
+    nonGiveaway.every((l) => Number(l.pricePerTon ?? l.PricePerTon ?? 0) === 0);
+
+  const activated =
+    Boolean(isPromoZeroControlTicket) ||
+    (isPromoControlTicketPlate(truckPlate) && allNonGiveawayZero && !hasDrawnOrTicket);
+
+  if (!activated) {
+    return {
+      isPromoZeroControlTicket: false,
+      truckPlate: String(truckPlate || '').trim() || null,
+    };
+  }
+
+  if (String(soPrefix || '').trim().toUpperCase() !== 'K') {
+    throw Object.assign(
+      new Error('ตั๋วคุมส่งเสริมการขาย (0 บาท) ต้องออกภายใต้เล่ม K เท่านั้น'),
+      { status: 400, code: 'PROMO_CONTROL_TICKET_BOOK_K_REQUIRED' }
+    );
+  }
+
+  if (!nonGiveaway.length || !allNonGiveawayZero || hasDrawnOrTicket) {
+    throw Object.assign(
+      new Error('ตั๋วคุมส่งเสริมการขาย (0 บาท) ต้องมีรายการสินค้าปกติราคา 0 บาท/ตัน และไม่ปนรายการตัดตั๋ว'),
+      { status: 400, code: 'PROMO_CONTROL_TICKET_ZERO_PRICE_REQUIRED' }
+    );
+  }
+
+  let normalizedPlate = String(truckPlate || '').trim();
+  if (!normalizedPlate) {
+    normalizedPlate = PROMO_CONTROL_TICKET_PRESETS[0];
+  }
+  if (!isControlTicketPlate(normalizedPlate)) {
+    throw Object.assign(
+      new Error('ตั๋วคุมส่งเสริมการขายต้องระบุชื่อขึ้นต้นด้วย "ตั๋วคุม"'),
+      { status: 400, code: 'PROMO_CONTROL_TICKET_PLATE_REQUIRED' }
+    );
+  }
+  if (normalizedPlate.length > 100) {
+    throw Object.assign(
+      new Error('ข้อความตั๋วคุมต้องไม่เกิน 100 ตัวอักษร'),
+      { status: 400, code: 'PROMO_CONTROL_TICKET_PLATE_TOO_LONG' }
+    );
+  }
+
+  return {
+    isPromoZeroControlTicket: true,
+    truckPlate: normalizedPlate,
+  };
+}
+
 /**
  * Returns true if the plate string represents a control ticket (ตั๋วคุม),
  * including legacy WinSpeed suffixes such as:
@@ -141,7 +220,10 @@ function notControlTicketPlateSql(expr) {
 
 module.exports = {
   NON_CONTROL_PLACEHOLDERS,
+  PROMO_CONTROL_TICKET_PRESETS,
   isControlTicketPlate,
+  isPromoControlTicketPlate,
+  resolvePromoZeroControlTicket,
   isPlaceholderPlate,
   stripCutTicketSuffix,
   formatCutTicketPlate,
