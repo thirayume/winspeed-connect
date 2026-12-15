@@ -120,7 +120,9 @@ test('migration 312 excludes cut-ticket lines from dbo.SODT only on mixed bills 
 test('frontend bookingDescription.ts preview matches WinSpeed mixed purchase + cut-ticket remark and plain plate', () => {
   const tsPath = path.join(__dirname, '../../WSSale-App/src/utils/bookingDescription.ts');
   const tsSource = fs.readFileSync(tsPath, 'utf8');
-  assert.match(tsSource, /รับพร้อม \$\{goodName\} \$\{formatCleanTon\(ct\.qtyTon\)\} ตัน ตัดตั๋ว/);
+  assert.match(tsSource, /formatShortCutTicketGoodName/);
+  assert.match(tsSource, /buildCutTicketReferenceText/);
+  assert.match(tsSource, /รับพร้อม \$\{mixedItems\.join\(', '\)\} ตัดตั๋ว/);
   assert.match(tsSource, /isMixedCutTicket/);
   assert.match(tsSource, /isPureCutTicket/);
 });

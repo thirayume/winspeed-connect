@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BOOKING_DESC_MAX_LINE_LEN,
+  BOOKING_DESC_PRINT_LINE_LIMIT,
   extractFormulaName,
+  formatShortCutTicketGoodName,
+  buildCutTicketReferenceText,
   wrapBookingText,
   buildBookingDescriptionPreview,
   syncBillLineOrder,
@@ -155,9 +159,207 @@ test('wrapBookingText mirrors SQL wf.fn_BookingNoteRows word-wrapping at 100 cha
   // Single unbroken token > 100 chars hard-splits at 100
   const unbroken = 'Z'.repeat(125);
   assert.deepEqual(wrapBookingText(unbroken, 100), ['Z'.repeat(100), 'Z'.repeat(25)]);
+  assert.deepEqual(wrapBookingText('Z'.repeat(125), 120), ['Z'.repeat(120), 'Z'.repeat(5)]);
 });
 
-test('buildBookingDescriptionPreview builds packed Lines 1..5 matching Migration 309', () => {
+test('exports Migration 315 constants BOOKING_DESC_MAX_LINE_LEN=120 and BOOKING_DESC_PRINT_LINE_LIMIT=3', () => {
+  assert.equal(BOOKING_DESC_MAX_LINE_LEN, 120);
+  assert.equal(BOOKING_DESC_PRINT_LINE_LIMIT, 3);
+});
+
+test('formatShortCutTicketGoodName mirrors SQL wf.fn_ShortCutTicketGoodName', () => {
+  assert.equal(formatShortCutTicketGoodName('   '), '');
+  assert.equal(formatShortCutTicketGoodName('ปุ๋ยเคมีเชิงผสม 15-3-3 ตรารถเกษตร'), '15-3-3 รถเกษตร');
+  assert.equal(formatShortCutTicketGoodName('  ปุ๋ยเคมี 16-8-8 เชิงผสม ตรารถเกษตร  '), '16-8-8 รถเกษตร');
+  assert.equal(formatShortCutTicketGoodName('ปุ๋ยเคมี เชิงประกอบ สูตร 18-4-5 ตราเทพ'), '18-4-5 เทพ');
+  assert.equal(formatShortCutTicketGoodName('สูตรพิเศษ 46-0-0'), 'สูตรพิเศษ 46-0-0');
+  // Fallback to original trimmed name if stripping removes everything
+  assert.equal(formatShortCutTicketGoodName('  ปุ๋ยเคมี  '), 'ปุ๋ยเคมี');
+});
+
+test('buildCutTicketReferenceText groups by I/K preserving first-seen order and handles fallbacks', () => {
+  assert.equal(buildCutTicketReferenceText([]), '');
+  assert.equal(buildCutTicketReferenceText([{ goodName: '15-15-15' }]), '');
+
+  // Single I/K with multiple deduplicated C tickets
+  assert.equal(
+    buildCutTicketReferenceText([
+      { refCouponSourceDocuNo: 'I69-04524', refCouponDocuNo: 'C6908595' },
+      { refCouponSourceDocuNo: 'I69-04524', refCouponDocuNo: 'C6908592' },
+      { refCouponSourceDocuNo: 'I69-04524', refCouponDocuNo: 'C6908595' },
+      { refCouponSourceDocuNo: 'I69-04524', refCouponDocuNo: 'C6908591' },
+    ]),
+    'อ้างอิง I69-04524 (C6908595, C6908592, C6908591)'
+  );
+
+  // Multi-I/K grouping preserving first-seen order of both I/K and C/D
+  assert.equal(
+    buildCutTicketReferenceText([
+      { refCouponSourceDocuNo: 'K69-02979', refCouponDocuNo: 'D6906135' },
+      { refCouponSourceDocuNo: 'I69-04524', refCouponDocuNo: 'C6908595' },
+      { refCouponSourceDocuNo: 'K69-02979', refCouponDocuNo: 'D6906136' },
+      { refCouponSourceDocuNo: 'I69-04524', refCouponDocuNo: 'C6908592' },
+    ]),
+    'อ้างอิง K69-02979 (D6906135, D6906136), I69-04524 (C6908595, C6908592)'
+  );
+
+  // Missing C/D under I/K and missing I/K fallback
+  assert.equal(
+    buildCutTicketReferenceText([
+      { refCouponSourceDocuNo: 'I69-04524', refCouponDocuNo: null },
+      { refCouponSourceDocuNo: null, refCouponDocuNo: 'C6909001' },
+      { refCouponSourceDocuNo: '', refCouponDocuNo: 'C6909001' },
+      { refCouponSourceDocuNo: '', refCouponDocuNo: 'C6909002' },
+    ]),
+    'อ้างอิง I69-04524, C6909001, C6909002'
+  );
+});
+
+test('buildBookingDescriptionPreview matches I69-05734 (mixed 3 cut-tickets -> exact 3 lines)', () => {
+  const preview = buildBookingDescriptionPreview({
+    truckPlate: 'กพ 70-1234 (ตัดตั๋ว)',
+    lines: [
+      { goodName: 'ปุ๋ยเคมี 16-8-8 ตรารถเกษตร', isGiveaway: false, qtyTon: 5, pricePerTon: 12000 },
+      {
+        goodName: 'ปุ๋ยเคมีเชิงผสม 15-3-3 ตรารถเกษตร',
+        isGiveaway: false,
+        isCouponDrawn: true,
+        qtyTon: 10,
+        refCouponDocuNo: 'C6908595',
+        refCouponSourceDocuNo: 'I69-04524',
+      },
+      {
+        goodName: 'ปุ๋ยเคมีเชิงผสม 15-15-15 ตรารถเกษตร',
+        isGiveaway: false,
+        isCouponDrawn: true,
+        qtyTon: 10,
+        refCouponDocuNo: 'C6908592',
+        refCouponSourceDocuNo: 'I69-04524',
+      },
+      {
+        goodName: 'ปุ๋ยเคมีเชิงผสม 15-7-18 ตรารถเกษตร',
+        isGiveaway: false,
+        isCouponDrawn: true,
+        qtyTon: 12,
+        refCouponDocuNo: 'C6908591',
+        refCouponSourceDocuNo: 'I69-04524',
+      },
+    ],
+  });
+
+  assert.deepEqual(preview, [
+    'กพ 70-1234',
+    'รับพร้อม 15-3-3 รถเกษตร 10 ตัน, 15-15-15 รถเกษตร 10 ตัน, 15-7-18 รถเกษตร 12 ตัน ตัดตั๋ว',
+    'อ้างอิง I69-04524 (C6908595, C6908592, C6908591)',
+  ]);
+  assert.equal(preview.length, 3);
+  for (const row of preview) {
+    assert.ok(row.length <= 120, `Row exceeds 120 chars: ${row}`);
+  }
+});
+
+test('buildBookingDescriptionPreview matches I69-05725 (mixed 1 cut-ticket -> 2 lines with inline ref)', () => {
+  const preview = buildBookingDescriptionPreview({
+    truckPlate: 'กพ 70-5555',
+    lines: [
+      { goodName: 'ปุ๋ยเคมี 15-15-15 ตรารถเกษตร', isGiveaway: false, qtyTon: 10, pricePerTon: 12000 },
+      {
+        goodName: 'ปุ๋ยเคมี 16-8-8 เชิงผสม ตรารถเกษตร',
+        isGiveaway: false,
+        isCouponDrawn: true,
+        qtyTon: 19.5,
+        refCouponDocuNo: 'C6908526',
+        refCouponSourceDocuNo: 'I69-04498',
+      },
+    ],
+  });
+
+  assert.deepEqual(preview, [
+    'กพ 70-5555',
+    'รับพร้อม 16-8-8 รถเกษตร 19.5 ตัน ตัดตั๋ว อ้างอิง I69-04498 (C6908526)',
+  ]);
+  assert.equal(preview.length, 2);
+});
+
+test('buildBookingDescriptionPreview matches I69-05689 (pure multi-cut -> 2 lines)', () => {
+  const preview = buildBookingDescriptionPreview({
+    truckPlate: 'กทม67-9626/3658',
+    lines: [
+      {
+        goodName: 'ปุ๋ยเคมี 16-16-8 เชิงผสม ตรารถเกษตร',
+        isGiveaway: false,
+        isCouponDrawn: true,
+        qtyTon: 10,
+        refCouponDocuNo: 'C6908594',
+        refCouponSourceDocuNo: 'I69-04524',
+      },
+      {
+        goodName: 'ปุ๋ยเคมี 16-8-8 เชิงผสม ตรารถเกษตร',
+        isGiveaway: false,
+        isCouponDrawn: true,
+        qtyTon: 23.5,
+        refCouponDocuNo: 'C6908590',
+        refCouponSourceDocuNo: 'I69-04524',
+      },
+    ],
+  });
+
+  assert.deepEqual(preview, [
+    'กทม67-9626/3658 (ตัดตั๋ว)',
+    'อ้างอิง I69-04524 (C6908594, C6908590)',
+  ]);
+  assert.equal(preview.length, 2);
+});
+
+test('buildBookingDescriptionPreview matches I69-05747 (pure + giveaway -> 3 lines)', () => {
+  const preview = buildBookingDescriptionPreview({
+    truckPlate: 'นม.71-6370\\6371',
+    lines: [
+      {
+        goodName: 'ปุ๋ยเคมี 18-4-5 เชิงผสม ตรารถเกษตร',
+        isGiveaway: false,
+        isCouponDrawn: true,
+        qtyTon: 35.5,
+        refCouponDocuNo: 'C6908653',
+        refCouponSourceDocuNo: 'I69-04559',
+      },
+      {
+        goodName: 'กระเป๋า สูตร 20-5-5 ตรารถเกษตร',
+        isGiveaway: true,
+        pieceQty: 100,
+      },
+    ],
+  });
+
+  assert.deepEqual(preview, [
+    'นม.71-6370\\6371 (ตัดตั๋ว)',
+    'อ้างอิง I69-04559 (C6908653)',
+    'ของแถม: กระเป๋า สูตร 20-5-5 ตรารถเกษตร 100 ชิ้น',
+  ]);
+  assert.equal(preview.length, 3);
+});
+
+test('buildBookingDescriptionPreview handles pure cut-ticket plate rules (existing tag, ตั๋วคุม, unassigned)', () => {
+  const withTag = buildBookingDescriptionPreview({
+    truckPlate: 'สฎ70-5588 (ตัดตั๋ว)',
+    lines: [{ goodName: '15-15-15', isCouponDrawn: true, refCouponDocuNo: 'C1', refCouponSourceDocuNo: 'I1' }],
+  });
+  assert.equal(withTag[0], 'สฎ70-5588 (ตัดตั๋ว)');
+
+  const controlPrefixPlate = buildBookingDescriptionPreview({
+    truckPlate: 'ตั๋วคุม CT-001',
+    lines: [{ goodName: '15-15-15', isCouponDrawn: true, refCouponDocuNo: 'C1', refCouponSourceDocuNo: 'I1' }],
+  });
+  assert.equal(controlPrefixPlate[0], 'ตั๋วคุม CT-001');
+
+  const unassignedPlate = buildBookingDescriptionPreview({
+    truckPlate: 'ยังไม่ระบุรถ',
+    lines: [{ goodName: '15-15-15', isCouponDrawn: true, refCouponDocuNo: 'C1', refCouponSourceDocuNo: 'I1' }],
+  });
+  assert.deepEqual(unassignedPlate, ['อ้างอิง I1 (C1)']);
+});
+
+test('buildBookingDescriptionPreview packs secondary parts greedily with " / " <= 120 chars and keeps ตั๋วคุม standalone', () => {
   const preview = buildBookingDescriptionPreview({
     truckPlate: 'กพ 70-2496/7',
     pSling: true,
@@ -197,23 +399,24 @@ test('buildBookingDescriptionPreview builds packed Lines 1..5 matching Migration
     rebateDiscountAmt: 1500,
   });
 
+  // Load order (36) + ' / ' (3) + Giveaway (46) + ' / ' (3) + Remark (15) = 103 <= 120!
+  // + ' / ' (3) + Rebate (52) = 158 > 120 -> Rebate flushes to next line!
+  // ตั๋วคุม is always standalone at the end, never merged into ' / ' pack.
   assert.deepEqual(preview, [
     'กพ 70-2496/7 ขึ้นพีสลิง ลูกค้าติดรถมาเอง',
-    'ขึ้นของตามลำดับ 1.0-0-60 2.15-15-15',
-    'ส่งด่วนช่วงเช้า',
-    'ตั๋วคุม CT-69001',
-    'ของแถม: เสื้อยืดแขนยาว 3 ชิ้น, หมวกแก๊ป 2 ชิ้น',
+    'ขึ้นของตามลำดับ 1.0-0-60 2.15-15-15 / ของแถม: เสื้อยืดแขนยาว 3 ชิ้น, หมวกแก๊ป 2 ชิ้น / ส่งด่วนช่วงเช้า',
     'หักรีเบท = 1,500.00 บาท  คงเหลือชำระ = 13,500.00 บาท',
+    'ตั๋วคุม CT-69001',
   ]);
   for (const row of preview) {
-    assert.ok(row.length <= 100, `Row exceeds 100 chars: ${row}`);
+    assert.ok(row.length <= 120, `Row exceeds 120 chars: ${row}`);
   }
 });
 
-test('buildBookingDescriptionPreview joins distinct remarks, sorts refControlTicketNos standalone, and packs giveaways greedily at <= 100 chars', () => {
-  const giftA = 'เสื้อยืดแขนยาวสีกรมท่า ตรารถเกษตรรุ่นพิเศษ'; // 44 chars + ' 5 ชิ้น' = 51
-  const giftB = 'หมวกแก๊ปกันแดด ตรารถเกษตรรุ่นใหม่ล่าสุด'; // 41 chars + ' 2 ชิ้น' = 48
-  const giftC = 'แก้วน้ำสแตนเลส'; // 14 chars + ' 1 ชิ้น' = 21
+test('buildBookingDescriptionPreview chunks giveaways at <= 120 chars, packs with remarks, and sorts refControlTicketNos standalone', () => {
+  const giftA = 'เสื้อยืดแขนยาวสีกรมท่า ตรารถเกษตรรุ่นพิเศษสำหรับเกษตรกรมืออาชีพ'; // 64 + ' 5 ชิ้น' = 71
+  const giftB = 'หมวกแก๊ปกันแดด ตรารถเกษตรรุ่นใหม่ล่าสุด'; // 41 + ' 2 ชิ้น' = 48
+  const giftC = 'แก้วน้ำสแตนเลส'; // 14 + ' 1 ชิ้น' = 21
 
   const preview = buildBookingDescriptionPreview({
     truckPlate: 'ยังไม่ระบุรถ', // stripped placeholder
@@ -231,20 +434,21 @@ test('buildBookingDescriptionPreview joins distinct remarks, sorts refControlTic
     ],
   });
 
-  // Check exact expected rows:
-  // 'ของแถม: ' (8) + 'เสื้อยืด... 5 ชิ้น' (51) = 59 chars.
-  // Adding ', ' (2) + 'หมวกแก๊ป... 2 ชิ้น' (48) = 109 > 100 -> flushes to next line!
-  // Next line: 'ของแถม: หมวกแก๊ป... 2 ชิ้น' (56) + ', ' (2) + 'แก้วน้ำสแตนเลส 1 ชิ้น' (21) = 79 <= 100.
-  // + ', ' (2) + 'ร่มคันใหญ่' (10) = 91 <= 100!
+  // Chunk 1: 'ของแถม: ' (8) + 71 = 79 chars. Adding ', ' + 48 = 129 > 120 -> new chunk!
+  // Chunk 2: 'ของแถม: ' (8) + 48 + ', ' + 21 + ', ร่มคันใหญ่' (10) = 91 <= 120.
+  // Secondary pack:
+  //   Chunk 1 (79) + ' / ' + Chunk 2 (91) > 120 -> flush Chunk 1!
+  //   Chunk 2 (91) + ' / ' (3) + 'หมายเหตุบิล' (11) = 105 <= 120!
+  //   105 + ' / ' (3) + 'หมายเหตุทริป' (12) = 120 <= 120!
+  // Standalone: 'ตั๋วคุม CT-001, CT-002, CT-003'
   assert.deepEqual(preview, [
     'ไม่ใช้รถบรรทุก',
-    'หมายเหตุบิล / หมายเหตุทริป',
-    'ตั๋วคุม CT-001, CT-002, CT-003',
     `ของแถม: ${giftA} 5 ชิ้น`,
-    `ของแถม: ${giftB} 2 ชิ้น, ${giftC} 1 ชิ้น, ร่มคันใหญ่`,
+    `ของแถม: ${giftB} 2 ชิ้น, ${giftC} 1 ชิ้น, ร่มคันใหญ่ / หมายเหตุบิล / หมายเหตุทริป`,
+    'ตั๋วคุม CT-001, CT-002, CT-003',
   ]);
   for (const row of preview) {
-    assert.ok(row.length <= 100, `Row exceeds 100 chars: ${row}`);
+    assert.ok(row.length <= 120, `Row exceeds 120 chars: ${row}`);
   }
 });
 
@@ -258,4 +462,19 @@ test('buildBookingDescriptionPreview collapses upward when plate, order, and rem
   });
 
   assert.deepEqual(preview, ['ของแถม: เสื้อแถม 1 ชิ้น']);
+});
+
+test('buildBookingDescriptionPreview wraps standalone ตั๋วคุม at 100 chars matching wf.usp_WriteControlTicketRemark', () => {
+  const tickets = Array.from({ length: 10 }, (_, i) => `I69-${String(i + 1).padStart(5, '0')}`);
+  const preview = buildBookingDescriptionPreview({
+    truckPlate: '',
+    refControlTicketNos: tickets,
+    lines: [{ goodName: '15-15-15', isGiveaway: false }],
+  });
+
+  // 'ตั๋วคุม ' + 10 tickets (>100 chars) must wrap at <= 100 chars per row
+  assert.ok(preview.length >= 2);
+  for (const row of preview) {
+    assert.ok(row.length <= 100, `Control ticket row exceeds 100 chars (${row.length}): ${row}`);
+  }
 });

@@ -645,13 +645,20 @@ async function getLines(soId, { isDraft = false } = {}) {
       const numId = Number(idValue);
       if (!isNaN(numId)) {
         const couponLines = (await wfQuery(`
-          SELECT 
-            cl.LineNum, cl.CouponReservationId, cl.RefCouponDocuNo, cl.IsCouponDrawn, cl.RebatePricingMode,
+          SELECT
+            cl.LineNum, cl.CouponReservationId,
+            COALESCE(NULLIF(LTRIM(RTRIM(c.CouponNo)), ''), NULLIF(LTRIM(RTRIM(cr.CouponNo)), ''), cl.RefCouponDocuNo) AS RefCouponDocuNo,
+            COALESCE(NULLIF(LTRIM(RTRIM(c.SONo)), ''), NULLIF(LTRIM(RTRIM(h104.DocuNo)), ''), NULLIF(LTRIM(RTRIM(h103.DocuNo)), '')) AS RefCouponSourceDocuNo,
+            cl.IsCouponDrawn, cl.RebatePricingMode,
             cr.BeneficiaryCustId, cr.OwnerCustId,
             ben.CustCode AS BeneficiaryCustCode, ben.CustName AS BeneficiaryCustName,
             own.CustCode AS OwnerCustCode, own.CustName AS OwnerCustName
           FROM wf.SalesOrderLine cl WITH (NOLOCK)
           LEFT JOIN wf.CouponReservation cr WITH (NOLOCK) ON cr.Id = cl.CouponReservationId
+          LEFT JOIN dbo.WFCoupon c WITH (NOLOCK) ON c.CouponID = cr.CouponId
+          LEFT JOIN dbo.SOHD h104 WITH (NOLOCK) ON h104.SOID = c.DocuID AND h104.DocuType = 104
+          LEFT JOIN dbo.SODT d104 WITH (NOLOCK) ON d104.SOID = c.DocuID AND d104.ListNo = c.RefListNo
+          LEFT JOIN dbo.SOHD h103 WITH (NOLOCK) ON h103.SOID = d104.RefSOID AND h103.DocuType = 103
           LEFT JOIN dbo.EMCust ben WITH (NOLOCK) ON ben.CustID = CASE WHEN ISNUMERIC(cr.BeneficiaryCustId) = 1 THEN CAST(cr.BeneficiaryCustId AS INT) END
           LEFT JOIN dbo.EMCust own WITH (NOLOCK) ON own.CustID = CASE WHEN ISNUMERIC(cr.OwnerCustId) = 1 THEN CAST(cr.OwnerCustId AS INT) END
           WHERE cl.SoId = @soId
@@ -665,6 +672,7 @@ async function getLines(soId, { isDraft = false } = {}) {
               line.RebatePricingMode = match.RebatePricingMode ?? null;
               line.CouponReservationId = match.CouponReservationId;
               line.RefCouponDocuNo = match.RefCouponDocuNo;
+              line.RefCouponSourceDocuNo = match.RefCouponSourceDocuNo ?? line.RefCouponSourceDocuNo ?? null;
               line.IsCouponDrawn = match.IsCouponDrawn;
               line.BeneficiaryCustId = match.BeneficiaryCustId;
               line.BeneficiaryCustCode = match.BeneficiaryCustCode;
@@ -679,16 +687,30 @@ async function getLines(soId, { isDraft = false } = {}) {
     } else if (await hasExcludedCutTicketColumns()) {
       const couponLines = (await wfQuery(`
         SELECT
-          ext.ListNo AS LineNum, ext.CouponReservationId, ext.RefCouponDocuNo, ext.IsCouponDrawn,
-          cr.BeneficiaryCustId, cr.OwnerCustId,
+          ext.ListNo AS LineNum,
+          COALESCE(ext.CouponReservationId, cr2.Id) AS CouponReservationId,
+          COALESCE(NULLIF(LTRIM(RTRIM(c.CouponNo)), ''), NULLIF(LTRIM(RTRIM(cr.CouponNo)), ''), NULLIF(LTRIM(RTRIM(cr2.CouponNo)), ''), ext.RefCouponDocuNo) AS RefCouponDocuNo,
+          COALESCE(NULLIF(LTRIM(RTRIM(c.SONo)), ''), NULLIF(LTRIM(RTRIM(h104.DocuNo)), ''), NULLIF(LTRIM(RTRIM(h103.DocuNo)), '')) AS RefCouponSourceDocuNo,
+          CASE WHEN ISNULL(ext.IsCouponDrawn, 0) = 1 OR cr2.Id IS NOT NULL THEN 1 ELSE 0 END AS IsCouponDrawn,
+          COALESCE(cr.BeneficiaryCustId, cr2.BeneficiaryCustId) AS BeneficiaryCustId,
+          COALESCE(cr.OwnerCustId, cr2.OwnerCustId) AS OwnerCustId,
           ben.CustCode AS BeneficiaryCustCode, ben.CustName AS BeneficiaryCustName,
           own.CustCode AS OwnerCustCode, own.CustName AS OwnerCustName
         FROM wf.SalesOrderLineExt ext WITH (NOLOCK)
         LEFT JOIN wf.CouponReservation cr WITH (NOLOCK) ON cr.Id = ext.CouponReservationId
-        LEFT JOIN dbo.EMCust ben WITH (NOLOCK) ON ben.CustID = CASE WHEN ISNUMERIC(cr.BeneficiaryCustId) = 1 THEN CAST(cr.BeneficiaryCustId AS INT) END
-        LEFT JOIN dbo.EMCust own WITH (NOLOCK) ON own.CustID = CASE WHEN ISNUMERIC(cr.OwnerCustId) = 1 THEN CAST(cr.OwnerCustId AS INT) END
+        LEFT JOIN wf.CouponReservation cr2 WITH (NOLOCK)
+          ON ext.CouponReservationId IS NULL
+         AND cr2.CarrierSoId = @soIdStr
+         AND cr2.LineNum = ext.ListNo
+         AND cr2.Status IN ('RESERVED', 'COMMITTED', 'REDEEMED')
+        LEFT JOIN dbo.WFCoupon c WITH (NOLOCK) ON c.CouponID = COALESCE(cr.CouponId, cr2.CouponId)
+        LEFT JOIN dbo.SOHD h104 WITH (NOLOCK) ON h104.SOID = c.DocuID AND h104.DocuType = 104
+        LEFT JOIN dbo.SODT d104 WITH (NOLOCK) ON d104.SOID = c.DocuID AND d104.ListNo = c.RefListNo
+        LEFT JOIN dbo.SOHD h103 WITH (NOLOCK) ON h103.SOID = d104.RefSOID AND h103.DocuType = 103
+        LEFT JOIN dbo.EMCust ben WITH (NOLOCK) ON ben.CustID = CASE WHEN ISNUMERIC(COALESCE(cr.BeneficiaryCustId, cr2.BeneficiaryCustId)) = 1 THEN CAST(COALESCE(cr.BeneficiaryCustId, cr2.BeneficiaryCustId) AS INT) END
+        LEFT JOIN dbo.EMCust own WITH (NOLOCK) ON own.CustID = CASE WHEN ISNUMERIC(COALESCE(cr.OwnerCustId, cr2.OwnerCustId)) = 1 THEN CAST(COALESCE(cr.OwnerCustId, cr2.OwnerCustId) AS INT) END
         WHERE ext.SOID = @soIdStr
-          AND (ISNULL(ext.IsCouponDrawn, 0) = 1 OR ext.CouponReservationId IS NOT NULL)
+          AND (ISNULL(ext.IsCouponDrawn, 0) = 1 OR ext.CouponReservationId IS NOT NULL OR cr2.Id IS NOT NULL)
       `, { soIdStr: { type: sql.VarChar(50), value: String(idValue) } }).catch(() => ({ recordset: [] }))).recordset || [];
 
       if (couponLines.length > 0) {
@@ -698,6 +720,7 @@ async function getLines(soId, { isDraft = false } = {}) {
           if (match) {
             line.CouponReservationId = match.CouponReservationId ?? line.CouponReservationId ?? null;
             line.RefCouponDocuNo = match.RefCouponDocuNo ?? line.RefCouponDocuNo ?? null;
+            line.RefCouponSourceDocuNo = match.RefCouponSourceDocuNo ?? line.RefCouponSourceDocuNo ?? null;
             line.IsCouponDrawn = Boolean(match.IsCouponDrawn ?? line.IsCouponDrawn);
             line.BeneficiaryCustId = match.BeneficiaryCustId;
             line.BeneficiaryCustCode = match.BeneficiaryCustCode;

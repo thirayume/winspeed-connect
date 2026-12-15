@@ -1,5 +1,7 @@
 import { bookingNoteError } from '../../utils/bookingNotes';
 import {
+  BOOKING_DESC_MAX_LINE_LEN,
+  BOOKING_DESC_PRINT_LINE_LIMIT,
   buildBookingDescriptionPreview,
   moveBillLine,
   moveSaleLineToLoadSequence,
@@ -42,6 +44,7 @@ type DraftLine = SalesOrderLine & {
   loadSequence?: number;
   couponReservationId?: number;
   refCouponDocuNo?: string;
+  refCouponSourceDocuNo?: string | null;
   isCouponDrawn?: boolean;
   // Owner, 22 Nov 2026: a Rebate ticket line - the ticket's goods at price 0 (migration 258)
   isRebateTicket?: boolean;
@@ -483,6 +486,7 @@ export function CreateSODialog({
                 isCouponDrawn: !!(l.isCouponDrawn || l.IsCouponDrawn),
                 isRebateTicket: !!(l.isRebateTicket || l.IsRebateTicket),
                 refCouponDocuNo: l.refCouponDocuNo || l.RefCouponDocuNo,
+                refCouponSourceDocuNo: l.refCouponSourceDocuNo ?? l.RefCouponSourceDocuNo ?? null,
                 couponReservationId: l.couponReservationId || l.CouponReservationId
               };
             }),
@@ -1301,6 +1305,7 @@ export function CreateSODialog({
       isControlTicketDrawn: false,
       isCouponDrawn: true,
       refCouponDocuNo: coupon.couponNo,
+      refCouponSourceDocuNo: coupon.sourceDocuNo ?? null,
       couponReservationId: result.id,
       masterQty: qty,
       childQty: 0
@@ -3169,12 +3174,27 @@ export function CreateSODialog({
                       onClick={() => setShowDescPreview(prev => !prev)}
                       className="w-full flex items-center justify-between px-2 py-1 rounded-md bg-gray-50 hover:bg-blue-50/60 border border-gray-200 text-[11px] font-bold text-gray-700 transition-colors cursor-pointer"
                     >
-                      <span className="flex items-center gap-1.5">
+                      <span className="flex items-center gap-1.5 flex-wrap">
                         <FileText size={12} className="text-[#0C447C]" />
                         <span>พรีวิว Description WinSpeed</span>
-                        <span className="text-[10px] font-semibold text-[#0C447C] bg-blue-50 border border-blue-200 rounded-full px-1.5 tabular-nums">
+                        <span
+                          className={`text-[10px] font-semibold rounded-full px-1.5 tabular-nums border ${
+                            activeBillPreviewLines.length > BOOKING_DESC_PRINT_LINE_LIMIT
+                              ? 'text-amber-800 bg-amber-50 border-amber-300'
+                              : 'text-[#0C447C] bg-blue-50 border-blue-200'
+                          }`}
+                        >
                           ({activeBillPreviewLines.length} บรรทัด)
                         </span>
+                        {activeBillPreviewLines.length > BOOKING_DESC_PRINT_LINE_LIMIT && (
+                          <span
+                            data-testid="description-overflow-badge"
+                            className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 rounded-full px-1.5 py-0.5"
+                          >
+                            <AlertTriangle size={10} className="shrink-0" />
+                            เกิน {BOOKING_DESC_PRINT_LINE_LIMIT} บรรทัด
+                          </span>
+                        )}
                       </span>
                       {showDescPreview ? <ChevronUp size={13} className="text-gray-500" /> : <ChevronDown size={13} className="text-gray-500" />}
                     </button>
@@ -3182,8 +3202,19 @@ export function CreateSODialog({
                     {showDescPreview && (
                       <div
                         data-testid="description-preview-panel"
-                        className="mt-1 rounded-lg border border-gray-200 bg-gray-50/80 p-2 space-y-1 max-h-40 overflow-y-auto"
+                        className="mt-1 rounded-lg border border-gray-200 bg-gray-50/80 p-2 space-y-1 max-h-48 overflow-y-auto"
                       >
+                        {activeBillPreviewLines.length > BOOKING_DESC_PRINT_LINE_LIMIT && (
+                          <div
+                            data-testid="description-overflow-warning"
+                            className="flex items-start gap-1.5 rounded border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-900"
+                          >
+                            <AlertTriangle size={13} className="text-amber-600 shrink-0 mt-0.5" />
+                            <span>
+                              WinSpeed ใบ 104 พิมพ์ได้เฉพาะบรรทัด 1–{BOOKING_DESC_PRINT_LINE_LIMIT} เท่านั้น — บรรทัดที่ {BOOKING_DESC_PRINT_LINE_LIMIT + 1} เป็นต้นไปจะไม่แสดงบนใบ 104
+                            </span>
+                          </div>
+                        )}
                         {activeBillPreviewLines.length === 0 ? (
                           <div className="text-[11px] text-gray-400 text-center py-1">
                             ยังไม่มีข้อความ Description (ระบุทะเบียนรถ / ลำดับขึ้นของ / หมายเหตุ / ของแถม)
@@ -3192,7 +3223,9 @@ export function CreateSODialog({
                           activeBillPreviewLines.map((lineText, idx) => (
                             <div
                               key={idx}
-                              className="flex items-start justify-between gap-2 text-[11px] bg-white border border-gray-100 rounded px-2 py-1"
+                              className={`flex items-start justify-between gap-2 text-[11px] bg-white rounded px-2 py-1 border ${
+                                lineText.length > BOOKING_DESC_MAX_LINE_LEN ? 'border-red-300 bg-red-50/40' : 'border-gray-100'
+                              }`}
                             >
                               <div className="flex items-start gap-1.5 min-w-0 flex-1">
                                 <span className="text-[10px] font-bold text-gray-500 whitespace-nowrap mt-0.5">
@@ -3200,19 +3233,23 @@ export function CreateSODialog({
                                 </span>
                                 <span
                                   className={`text-[9px] font-bold px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${
-                                    idx < 3
+                                    idx < BOOKING_DESC_PRINT_LINE_LIMIT
                                       ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                       : 'bg-gray-100 text-gray-600 border-gray-200'
                                   }`}
                                 >
-                                  {idx < 3 ? 'พิมพ์ใบ 104' : 'แท็บ Description'}
+                                  {idx < BOOKING_DESC_PRINT_LINE_LIMIT ? 'พิมพ์ใบ 104' : 'แท็บ Description'}
                                 </span>
                                 <span className="font-mono text-gray-800 break-all leading-snug">
                                   {lineText}
                                 </span>
                               </div>
-                              <span className="text-[10px] font-mono text-gray-400 whitespace-nowrap shrink-0 tabular-nums mt-0.5">
-                                {lineText.length}/100
+                              <span
+                                className={`text-[10px] font-mono whitespace-nowrap shrink-0 tabular-nums mt-0.5 ${
+                                  lineText.length > BOOKING_DESC_MAX_LINE_LEN ? 'text-red-600 font-bold' : 'text-gray-400'
+                                }`}
+                              >
+                                {lineText.length}/{BOOKING_DESC_MAX_LINE_LEN}
                               </span>
                             </div>
                           ))

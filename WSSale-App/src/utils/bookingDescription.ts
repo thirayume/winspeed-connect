@@ -19,6 +19,7 @@ export type BookingDescriptionPreviewLine = {
   isCouponDrawn?: boolean;
   couponReservationId?: number | null;
   refCouponDocuNo?: string | null;
+  refCouponSourceDocuNo?: string | null;
 };
 
 export type BookingDescriptionPreviewInput = {
@@ -39,7 +40,18 @@ export type BookingDescriptionPreviewInput = {
   netAmount?: number | null;
 };
 
-const MAX_LINE_LEN = 100;
+export const BOOKING_DESC_MAX_LINE_LEN = 120;
+export const BOOKING_DESC_PRINT_LINE_LIMIT = 3;
+const MAX_LINE_LEN = BOOKING_DESC_MAX_LINE_LEN;
+const FORMULA_MAX_LEN = 100;
+const SHORT_CUT_TICKET_STRIPS = [
+  'ปุ๋ยเคมีเชิงผสม',
+  'ปุ๋ยเคมี',
+  'เชิงผสม',
+  'เชิงประกอบ',
+  'สูตร ',
+  'ตรา',
+] as const;
 const UNASSIGNED_PLATES = new Set([
   'ยังไม่ระบุรถ',
   'ไม่ระบุทะเบียนรถ',
@@ -57,16 +69,71 @@ export function extractFormulaName(goodName: string): string {
   const tokens = name.split(/\s+/);
   for (const token of tokens) {
     if (/^[0-9]+-[0-9]+-[0-9]+[0-9-]*$/.test(token)) {
-      return token.slice(0, MAX_LINE_LEN);
+      return token.slice(0, FORMULA_MAX_LEN);
     }
   }
 
   const fallbackMatch = name.match(/[0-9]+-[0-9]+-[0-9]+\S*/);
   if (fallbackMatch && fallbackMatch[0]) {
-    return fallbackMatch[0].slice(0, MAX_LINE_LEN);
+    return fallbackMatch[0].slice(0, FORMULA_MAX_LEN);
   }
 
-  return name.slice(0, MAX_LINE_LEN);
+  return name.slice(0, FORMULA_MAX_LEN);
+}
+
+/**
+ * Exact mirror of SQL wf.fn_ShortCutTicketGoodName (Migration 315).
+ */
+export function formatShortCutTicketGoodName(goodName: string): string {
+  const original = String(goodName ?? '').trim();
+  if (!original) return '';
+  let result = original;
+  for (const token of SHORT_CUT_TICKET_STRIPS) {
+    result = result.split(token).join('');
+  }
+  result = result.replace(/\s+/g, ' ').trim();
+  return result || original;
+}
+
+/**
+ * Exact mirror of Migration 315 cut-ticket reference grouping (`อ้างอิง I/K (C/D, ...)`).
+ */
+export function buildCutTicketReferenceText(cutTicketLines: BookingDescriptionPreviewLine[]): string {
+  const grouped = new Map<string, { list: string[]; seen: Set<string> }>();
+  const orphanTickets: string[] = [];
+  const seenOrphans = new Set<string>();
+
+  for (const line of cutTicketLines) {
+    if (!line) continue;
+    const src = String(line.refCouponSourceDocuNo ?? '').trim();
+    const ticket = String(line.refCouponDocuNo ?? '').trim();
+    if (!src && !ticket) continue;
+
+    if (src) {
+      let entry = grouped.get(src);
+      if (!entry) {
+        entry = { list: [], seen: new Set<string>() };
+        grouped.set(src, entry);
+      }
+      if (ticket && !entry.seen.has(ticket)) {
+        entry.seen.add(ticket);
+        entry.list.push(ticket);
+      }
+    } else if (ticket && !seenOrphans.has(ticket)) {
+      seenOrphans.add(ticket);
+      orphanTickets.push(ticket);
+    }
+  }
+
+  const tokens: string[] = [];
+  for (const [src, entry] of grouped.entries()) {
+    tokens.push(entry.list.length > 0 ? `${src} (${entry.list.join(', ')})` : src);
+  }
+  for (const ticket of orphanTickets) {
+    tokens.push(ticket);
+  }
+
+  return tokens.length > 0 ? `อ้างอิง ${tokens.join(', ')}` : '';
 }
 
 /**
@@ -123,7 +190,7 @@ function formatCleanTon(qty: number | null | undefined): string {
 }
 
 /**
- * Exact mirror of SQL wf.usp_WriteBookingDescription (Migration 312).
+ * Exact mirror of SQL wf.usp_WriteBookingDescription (Migration 315).
  */
 export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewInput): string[] {
   const out: string[] = [];
@@ -133,16 +200,24 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
   const isMixedCutTicket = cutTicketLines.length > 0 && cutTicketLines.length < nonGiveaway.length;
   const isPureCutTicket = cutTicketLines.length > 0 && cutTicketLines.length === nonGiveaway.length;
 
-  // Group 1: Truck plate + per-bill flags on one line
+  // Group 1 (Line 1): Truck plate + per-bill flags on one line
   const rawPlate = String(input.truckPlate ?? '').trim();
   const strippedPlate = rawPlate.replace(/\s*\(\s*ตัดตั๋ว\s*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
-  const cleanPlate =
-    input.isControlTicket || UNASSIGNED_PLATES.has(rawPlate) || UNASSIGNED_PLATES.has(strippedPlate)
-      ? ''
+  const isUnassigned =
+    input.isControlTicket ||
+    UNASSIGNED_PLATES.has(rawPlate) ||
+    UNASSIGNED_PLATES.has(strippedPlate);
+  const isControlPlate = rawPlate.startsWith('ตั๋วคุม') || strippedPlate.startsWith('ตั๋วคุม');
+  const cleanPlate = isUnassigned
+    ? ''
+    : isMixedCutTicket
+      ? strippedPlate
       : isPureCutTicket
-        ? rawPlate.includes('ตัดตั๋ว')
+        ? isControlPlate || rawPlate.includes('ตัดตั๋ว')
           ? rawPlate
-          : `${strippedPlate} (ตัดตั๋ว)`.trim()
+          : strippedPlate
+            ? `${strippedPlate} (ตัดตั๋ว)`
+            : ''
         : strippedPlate;
   const group1 = [
     cleanPlate,
@@ -156,17 +231,41 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
     out.push(...wrapBookingText(group1, MAX_LINE_LEN));
   }
 
-  // Group 1b: Mixed purchase + cut-ticket lines (mirrors WinSpeed 'รับพร้อม <สินค้า> <จำนวน> ตัน ตัดตั๋ว')
+  // Line 2: Mixed cut-ticket items (+ refText if <= 120), or Pure cut-ticket refText
+  const refText = buildCutTicketReferenceText(cutTicketLines);
+  let refPlaced = false;
   if (isMixedCutTicket) {
-    for (const ct of cutTicketLines) {
-      const goodName = String(ct.goodName ?? ct.goodCode ?? '').trim();
-      if (!goodName) continue;
-      const lineText = `รับพร้อม ${goodName} ${formatCleanTon(ct.qtyTon)} ตัน ตัดตั๋ว`;
-      out.push(...wrapBookingText(lineText, MAX_LINE_LEN));
+    const mixedItems = cutTicketLines
+      .map((ct) => {
+        const rawGood = String(ct.goodName ?? ct.goodCode ?? '').trim();
+        const shortGood = formatShortCutTicketGoodName(rawGood);
+        if (!shortGood) return '';
+        return `${shortGood} ${formatCleanTon(ct.qtyTon)} ตัน`;
+      })
+      .filter(Boolean);
+    if (mixedItems.length > 0) {
+      const mixedText = `รับพร้อม ${mixedItems.join(', ')} ตัดตั๋ว`;
+      if (refText && mixedText.length + 1 + refText.length <= MAX_LINE_LEN) {
+        out.push(...wrapBookingText(`${mixedText} ${refText}`, MAX_LINE_LEN));
+        refPlaced = true;
+      } else {
+        out.push(...wrapBookingText(mixedText, MAX_LINE_LEN));
+      }
     }
+  } else if (isPureCutTicket && refText) {
+    out.push(...wrapBookingText(refText, MAX_LINE_LEN));
+    refPlaced = true;
   }
 
-  // Group 2: Loading order (sale lines only, sorted by loadSequence then original index)
+  // Secondary Greedy Pack (<= 120 chars joined by ' / ')
+  const secondaryParts: string[] = [];
+
+  // 1. Unplaced refText
+  if (refText && !refPlaced) {
+    secondaryParts.push(refText);
+  }
+
+  // 2. Loading order (sale lines only, sorted by loadSequence then original index)
   if (input.loadInOrder) {
     const orderedSaleLines = lines
       .map((line, originalIndex) => ({ line, originalIndex }))
@@ -182,50 +281,11 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
           return `${Number(line.loadSequence)}.${formula}`;
         })
         .join(' ');
-      out.push(...wrapBookingText(`ขึ้นของตามลำดับ ${seqBody}`, MAX_LINE_LEN));
+      secondaryParts.push(`ขึ้นของตามลำดับ ${seqBody}`);
     }
   }
 
-  // Group 3: Deduplicated non-empty remarks joined by ' / '
-  const seenRemarks = new Set<string>();
-  const uniqueRemarks: string[] = [];
-  for (const rawNote of [
-    input.billRemark,
-    input.tripRemark,
-    input.truckRemark,
-    input.billLegacyRemark,
-  ]) {
-    const trimmed = String(rawNote ?? '').trim();
-    if (trimmed && !seenRemarks.has(trimmed)) {
-      seenRemarks.add(trimmed);
-      uniqueRemarks.push(trimmed);
-    }
-  }
-  if (uniqueRemarks.length > 0) {
-    out.push(...wrapBookingText(uniqueRemarks.join(' / '), MAX_LINE_LEN));
-  }
-
-  // Control ticket (standalone line, never merged with remarks)
-  const headerTicket = String(input.controlTicketNo ?? '').trim();
-  if (headerTicket) {
-    out.push(...wrapBookingText(`ตั๋วคุม ${headerTicket}`, MAX_LINE_LEN));
-  } else {
-    const ticketSet = new Set<string>();
-    for (const ref of input.refControlTicketNos ?? []) {
-      const trimmed = String(ref ?? '').trim();
-      if (trimmed) ticketSet.add(trimmed);
-    }
-    for (const line of lines) {
-      const trimmed = String(line.refControlTicketNo ?? '').trim();
-      if (trimmed) ticketSet.add(trimmed);
-    }
-    if (ticketSet.size > 0) {
-      const sortedTickets = Array.from(ticketSet).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      out.push(...wrapBookingText(`ตั๋วคุม ${sortedTickets.join(', ')}`, MAX_LINE_LEN));
-    }
-  }
-
-  // Group 4: Giveaways greedily packed into <= 100-char lines
+  // 3. Giveaway chunks (chunked to <= 120 chars per chunk, each fed into secondary pack)
   const giftTokens: string[] = [];
   for (const line of lines) {
     if (!line.isGiveaway) continue;
@@ -243,16 +303,31 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
       } else if (giftBuf.length + 2 + token.length <= MAX_LINE_LEN) {
         giftBuf = `${giftBuf}, ${token}`;
       } else {
-        out.push(...wrapBookingText(giftBuf, MAX_LINE_LEN));
+        secondaryParts.push(giftBuf);
         giftBuf = `ของแถม: ${token}`;
       }
     }
     if (giftBuf) {
-      out.push(...wrapBookingText(giftBuf, MAX_LINE_LEN));
+      secondaryParts.push(giftBuf);
     }
   }
 
-  // Group 5: Rebate summary
+  // 4. Each unique remark (billRemark, tripRemark, truckRemark, billLegacyRemark)
+  const seenRemarks = new Set<string>();
+  for (const rawNote of [
+    input.billRemark,
+    input.tripRemark,
+    input.truckRemark,
+    input.billLegacyRemark,
+  ]) {
+    const trimmed = String(rawNote ?? '').trim();
+    if (trimmed && !seenRemarks.has(trimmed)) {
+      seenRemarks.add(trimmed);
+      secondaryParts.push(trimmed);
+    }
+  }
+
+  // 5. Rebate summary
   const rebate = Number(input.rebateDiscountAmt ?? 0);
   if (Number.isFinite(rebate) && rebate > 0) {
     const computedNet =
@@ -268,8 +343,45 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
           );
     const full = Number.isFinite(computedNet) ? computedNet : 0;
     const remaining = full - rebate;
-    const rebateLine = `หักรีเบท = ${formatMoney2(rebate)} บาท  คงเหลือชำระ = ${formatMoney2(remaining)} บาท`;
-    out.push(...wrapBookingText(rebateLine, MAX_LINE_LEN));
+    secondaryParts.push(
+      `หักรีเบท = ${formatMoney2(rebate)} บาท  คงเหลือชำระ = ${formatMoney2(remaining)} บาท`
+    );
+  }
+
+  let packBuf = '';
+  for (const part of secondaryParts) {
+    if (!part) continue;
+    if (!packBuf) {
+      packBuf = part;
+    } else if (packBuf.length + 3 + part.length <= MAX_LINE_LEN) {
+      packBuf = `${packBuf} / ${part}`;
+    } else {
+      out.push(...wrapBookingText(packBuf, MAX_LINE_LEN));
+      packBuf = part;
+    }
+  }
+  if (packBuf) {
+    out.push(...wrapBookingText(packBuf, MAX_LINE_LEN));
+  }
+
+  // Standalone Control Ticket (mirrors wf.usp_WriteControlTicketRemark -> wf.usp_AppendBookingText at 100 chars)
+  const headerTicket = String(input.controlTicketNo ?? '').trim();
+  if (headerTicket) {
+    out.push(...wrapBookingText(`ตั๋วคุม ${headerTicket}`, 100));
+  } else {
+    const ticketSet = new Set<string>();
+    for (const ref of input.refControlTicketNos ?? []) {
+      const trimmed = String(ref ?? '').trim();
+      if (trimmed) ticketSet.add(trimmed);
+    }
+    for (const line of lines) {
+      const trimmed = String(line.refControlTicketNo ?? '').trim();
+      if (trimmed) ticketSet.add(trimmed);
+    }
+    if (ticketSet.size > 0) {
+      const sortedTickets = Array.from(ticketSet).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      out.push(...wrapBookingText(`ตั๋วคุม ${sortedTickets.join(', ')}`, 100));
+    }
   }
 
   return out;

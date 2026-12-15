@@ -275,7 +275,8 @@
     "tests/explicit-split-and-warehouse-truck-type.test.js",
     "tests/booking-description-packed-and-draft.test.js",
     "tests/winspeed-trigger-decouple.test.js",
-    "tests/phase2-conflict-and-smid.test.js"
+    "tests/phase2-conflict-and-smid.test.js",
+    "tests/compact-booking-description-3lines.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -443,6 +444,7 @@
     "tests/winspeed-trigger-decouple.test.js",
     "tests/phase2-conflict-and-smid.test.js",
     "tests/winspeed-103-valid-days-and-mixed-cut-ticket.test.js",
-    "tests/native-ai-approver-position.test.js"
+    "tests/native-ai-approver-position.test.js",
+    "tests/compact-booking-description-3lines.test.js"
   ]
 }
