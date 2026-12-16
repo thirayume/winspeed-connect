@@ -492,6 +492,8 @@ export function SaleTripManager({
                         align="right"
                         salesUserId={order.salesUserId ?? null}
                         salesName={order.salesName ?? null}
+                        customerPrimarySalesName={order.customerPrimarySalesName ?? null}
+                        empIdSource={order.empIdSource ?? null}
                         createdByUserId={order.createdByUserId ?? order.enteredByUserId ?? order.createdBy ?? null}
                         createdByName={order.createdByName ?? null}
                         createdByActorName={order.createdByActorName ?? null}

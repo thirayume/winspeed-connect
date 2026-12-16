@@ -6,6 +6,7 @@ import {
   isCreatedOnBehalf,
   hasMeaningfulUpdate,
   formatTraceActorLabel,
+  formatEmpIdSourceLabel,
 } from '../src/utils/recordTrace.ts';
 
 test('deriveSaleOwners deduplicates by userId, empId, and name preserving order', () => {
@@ -157,4 +158,16 @@ test('formatTraceActorLabel appends actor attribution only when actor differs', 
     'Sales User (โดย Admin Support)',
   );
   assert.equal(formatTraceActorLabel(null, 'Admin Support'), 'Admin Support');
+});
+
+test('formatEmpIdSourceLabel maps fallback and over-access-as sources concisely', () => {
+  assert.equal(formatEmpIdSourceLabel(null), null);
+  assert.equal(formatEmpIdSourceLabel('SELF_SALES'), null);
+  assert.equal(formatEmpIdSourceLabel('CUSTOMER_PRIMARY_OVER_ACCESS_AS'), 'ประจำลูกค้า (แทน Access As)');
+  assert.equal(formatEmpIdSourceLabel('CUSTOMER_PRIMARY_FALLBACK'), 'ประจำลูกค้า');
+  assert.equal(formatEmpIdSourceLabel('ACCESS_AS_SALES'), 'ผู้ขาย Access As');
+  assert.equal(formatEmpIdSourceLabel('ON_BEHALF_SALES'), 'สร้างแทนผู้ขายประจำลูกค้า');
+  assert.equal(formatEmpIdSourceLabel('ACCESS_AS_SALES_FALLBACK'), 'ผู้ขาย Access As');
+  assert.equal(formatEmpIdSourceLabel('ON_BEHALF_SALES_FALLBACK'), 'ผู้ขายที่ระบุแทน');
+  assert.equal(formatEmpIdSourceLabel('UNRESOLVED'), 'ไม่พบใน EMSales');
 });

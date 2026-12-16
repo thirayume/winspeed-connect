@@ -2014,6 +2014,8 @@ export function TripSummaryModal({
                                 const trace = serverOrderTraceById[String(order.id ?? '')];
                                 const salesUserId = trace?.salesUserId ?? order.salesUserId ?? null;
                                 const salesName = trace?.salesName ?? order.salesName ?? null;
+                                const customerPrimarySalesName = trace?.customerPrimarySalesName ?? order.customerPrimarySalesName ?? null;
+                                const empIdSource = trace?.empIdSource ?? order.empIdSource ?? null;
                                 const createdByUserId = trace?.createdByUserId ?? order.createdByUserId ?? order.enteredByUserId ?? order.createdBy ?? null;
                                 const createdByName = trace?.createdByName ?? order.createdByName ?? null;
                                 const createdByActorName = trace?.createdByActorName ?? order.createdByActorName ?? null;
@@ -2028,6 +2030,8 @@ export function TripSummaryModal({
                                     align="right"
                                     salesUserId={salesUserId}
                                     salesName={salesName}
+                                    customerPrimarySalesName={customerPrimarySalesName}
+                                    empIdSource={empIdSource}
                                     createdByUserId={createdByUserId}
                                     createdByName={createdByName}
                                     createdByActorName={createdByActorName}

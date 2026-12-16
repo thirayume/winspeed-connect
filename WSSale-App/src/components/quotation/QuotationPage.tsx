@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
 import { FileText, RefreshCw, Plus, X, ArrowRightCircle, AlertTriangle, Package, Send, Clock, User, Printer, Sparkles, Lock } from 'lucide-react';
-import { fetchQuotations, createQuotation, updateQuotationStatus, extendQuotationValidity, fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, listUsers, fetchCustomerTopGoods, fetchCustomerCreditStatus, fetchSystemSettings, fetchQuotationPriceCoverage, type CustomerTopGood } from '../../services/api';
+import { fetchQuotations, createQuotation, updateQuotationStatus, extendQuotationValidity, fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, listUsers, fetchCustomerTopGoods, fetchCustomerCreditStatus, fetchSystemSettings, fetchQuotationPriceCoverage, getSalesAttributionPreview, type CustomerTopGood, type SalesAttributionPreview } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { useAppStore } from '../../store/app-store';
 import type { Quotation, QuoteStatus, EMCust, EMGood, CurrentPrice, AdminUser, CustomerCreditStatus } from '../../types';
@@ -378,6 +378,8 @@ export function QuotationPage() {
                               align="right"
                               salesUserId={q.SalesUserId ?? null}
                               salesName={q.SalesName ?? null}
+                              customerPrimarySalesName={q.CustomerPrimarySalesName ?? null}
+                              empIdSource={q.EmpIdSource ?? null}
                               createdByUserId={q.EnteredByUserId ?? q.SalesUserId ?? null}
                               createdByName={q.CreatedByName ?? q.SalesName ?? null}
                               createdByActorName={q.CreatedByActorName ?? null}
@@ -590,6 +592,7 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
   const [customerTopGoods, setCustomerTopGoods] = useState<CustomerTopGood[]>([]);
   const [creditStatus, setCreditStatus] = useState<CustomerCreditStatus | null>(null);
   const [creditLoading, setCreditLoading] = useState(false);
+  const [attributionPreview, setAttributionPreview] = useState<{ custId: string; data: SalesAttributionPreview } | null>(null);
 
   const [salesUserId, setSalesUserId]   = useState<string | number>('');
   const [salesUsers, setSalesUsers]     = useState<AdminUser[]>([]);
@@ -771,6 +774,18 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
       .finally(() => { if (!cancelled) setCreditLoading(false); });
     return () => { cancelled = true; };
   }, [custId, total]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!custId) {
+      setAttributionPreview(null);
+      return;
+    }
+    getSalesAttributionPreview(custId, salesUserId || null)
+      .then(data => { if (!cancelled) setAttributionPreview({ custId: String(custId), data }); })
+      .catch(() => { if (!cancelled) setAttributionPreview(null); });
+    return () => { cancelled = true; };
+  }, [custId, salesUserId]);
 
   async function submit() {
     if (!custId || lines.length === 0) { setErr('กรุณาเลือกลูกค้า และเพิ่มสินค้าอย่างน้อย 1 รายการ'); return; }
@@ -1036,7 +1051,34 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                     </div>
                   )}
                   {custId && (
-                    <CustomerCreditAlertBanner creditStatus={creditStatus} loading={creditLoading} />
+                    <>
+                      <CustomerCreditAlertBanner creditStatus={creditStatus} loading={creditLoading} />
+                      {attributionPreview?.custId === String(custId) &&
+                        attributionPreview.data &&
+                        (attributionPreview.data.isFallback || attributionPreview.data.isOverAccessAs || attributionPreview.data.isUnresolved) &&
+                        attributionPreview.data.warningMessage && (
+                        <div
+                          role="status"
+                          data-testid="quotation-sales-attribution-banner"
+                          className={`mt-1.5 rounded-lg border px-2.5 py-1.5 text-xs leading-snug flex items-start gap-2 ${
+                            attributionPreview.data.isUnresolved
+                              ? 'border-amber-300 bg-amber-50 text-amber-900'
+                              : 'border-blue-200 bg-blue-50 text-[#0C447C]'
+                          }`}
+                        >
+                          <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-medium">{attributionPreview.data.warningMessage}</div>
+                            <div className="mt-0.5 text-[11px] opacity-85">
+                              WinSpeed: <strong>{attributionPreview.data.resolvedSalesName || 'ไม่พบใน EMSales'}</strong>
+                              {attributionPreview.data.customerPrimarySalesName ? ` · ประจำลูกค้า: ${attributionPreview.data.customerPrimarySalesName}` : ''}
+                              {attributionPreview.data.effectiveDisplayName ? ` · ทำรายการ: ${attributionPreview.data.effectiveDisplayName}` : ''}
+                              {attributionPreview.data.actorDisplayName && attributionPreview.data.actorUserId !== attributionPreview.data.effectiveUserId ? ` (โดย ${attributionPreview.data.actorDisplayName})` : ''}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
 

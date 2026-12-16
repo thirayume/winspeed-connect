@@ -63,7 +63,9 @@ const SCHEMA_FIXTURE = {
     // Added by migration 314 (record owner and audit trace)
     'EnteredActorUserId', 'UpdatedBy', 'UpdatedActorUserId',
     // Added by migration 316 (promo zero control ticket)
-    'IsPromoZeroControlTicket'
+    'IsPromoZeroControlTicket',
+    // Added by migration 318 (3-party sales attribution)
+    'CustomerPrimaryEmpId', 'CustomerPrimarySalesUserId', 'ResolvedEmpId', 'EmpIdSource'
   ],
   SalesOrderExt: [
     'SOID', 'WfRef', 'SoPrefix', 'SalesUserId', 'ControlTicketNo', 'DeliveryDate',
@@ -77,7 +79,9 @@ const SCHEMA_FIXTURE = {
     // Added by migration 314 (record owner and audit trace)
     'EnteredActorUserId', 'UpdatedBy', 'UpdatedActorUserId',
     // Added by migration 316 (promo zero control ticket)
-    'IsPromoZeroControlTicket'
+    'IsPromoZeroControlTicket',
+    // Added by migration 318 (3-party sales attribution)
+    'CustomerPrimaryEmpId', 'CustomerPrimarySalesUserId', 'ResolvedEmpId', 'EmpIdSource'
   ],
   SalesOrderLine: [
     'Id', 'SoId', 'LineNum', 'GoodId', 'GoodCode', 'GoodName', 'QtyTon', 'QtyBag',

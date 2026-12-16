@@ -148,6 +148,8 @@ export function SODetailsPanel({
               align="left"
               salesUserId={so.salesUserId ?? null}
               salesName={so.salesName ?? null}
+              customerPrimarySalesName={so.customerPrimarySalesName ?? null}
+              empIdSource={so.empIdSource ?? null}
               createdByUserId={so.createdByUserId ?? so.enteredByUserId ?? so.createdBy ?? null}
               createdByName={so.createdByName ?? null}
               createdByActorName={so.createdByActorName ?? null}

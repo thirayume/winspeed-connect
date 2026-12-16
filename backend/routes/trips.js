@@ -37,6 +37,7 @@ const {
   dedupeSaleOwners,
   extractTraceFields,
 } = require('../services/record-trace');
+const { hasAttributionColumns } = require('../services/sales-attribution');
 const { isControlTicketPlate, isPlaceholderPlate, stripCutTicketSuffix, formatCutTicketPlate, notControlTicketPlateSql } = require('../services/plate-utils');
 
 const excludedCutTicketColumnsCache = new Map();
@@ -490,6 +491,10 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           WHERE r.Status = 'PENDING' AND r.TripId IN (${idList})`;
 
       const includeExcludedCutTicketLines = await hasExcludedCutTicketColumns();
+      const [hasAttrBoardDraft, hasAttrBoardExt] = await Promise.all([
+        hasAttributionColumns(readQuery, 'wf.SalesOrder'),
+        hasAttributionColumns(readQuery, 'wf.SalesOrderExt'),
+      ]);
       [membersRes, draftLinesRes, confLinesRes, weighRes, holdRes, tripApprovalsRes, minCustThreshold] = await Promise.all([
         readQuery(`SELECT m.*, document.DocuDate,
             CASE WHEN m.MemberKind = 'DRAFT' THEN 0 ELSE document.DocuType END AS DocuType,
@@ -498,6 +503,11 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
             COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
             RTRIM(eSale.EmpCode) AS SalesEmpCode,
             COALESCE(eSale.EmpID, document.EmpID) AS SalesEmpId,
+            COALESCE(${hasAttrBoardDraft ? 'draft.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'}, ${hasAttrBoardExt ? 'ext.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'}) AS CustomerPrimaryEmpId,
+            COALESCE(${hasAttrBoardDraft ? 'draft.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'}, ${hasAttrBoardExt ? 'ext.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'}) AS CustomerPrimarySalesUserId,
+            COALESCE(NULLIF(LTRIM(RTRIM(uPrim.DisplayName)), N''), NULLIF(LTRIM(RTRIM(ePrim.EmpName)), N'')) AS CustomerPrimarySalesName,
+            COALESCE(${hasAttrBoardDraft ? 'draft.ResolvedEmpId' : 'CAST(NULL AS INT)'}, ${hasAttrBoardExt ? 'ext.ResolvedEmpId' : 'CAST(NULL AS INT)'}, document.EmpID) AS ResolvedEmpId,
+            COALESCE(${hasAttrBoardDraft ? 'draft.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'}, ${hasAttrBoardExt ? 'ext.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'}) AS EmpIdSource,
             COALESCE(draft.EnteredByUserId, ext.EnteredByUserId) AS EnteredByUserId,
             uEnt.DisplayName AS CreatedByName,
             COALESCE(draft.EnteredActorUserId, ext.EnteredActorUserId) AS EnteredActorUserId,
@@ -526,7 +536,9 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = COALESCE(draft.EnteredByUserId, ext.EnteredByUserId)
           LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = COALESCE(draft.EnteredActorUserId, ext.EnteredActorUserId)
           LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = COALESCE(draft.UpdatedBy, ext.UpdatedBy)
-          LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = COALESCE(draft.UpdatedActorUserId, ext.UpdatedActorUserId)${memberExtraApply}
+          LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = COALESCE(draft.UpdatedActorUserId, ext.UpdatedActorUserId)
+          LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = COALESCE(${hasAttrBoardDraft ? 'draft.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'}, ${hasAttrBoardExt ? 'ext.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'})
+          LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = COALESCE(${hasAttrBoardDraft ? 'draft.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'}, ${hasAttrBoardExt ? 'ext.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'})${memberExtraApply}
           WHERE m.TripId IN (${idList})
             AND ISNULL(m.Status, '') NOT IN ('CANCELLED', 'DELETED')
             AND NOT (m.MemberKind = 'DRAFT' AND ISNULL(draft.Status, '') IN ('CANCELLED', 'DELETED'))
@@ -1805,6 +1817,10 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
       updatedBy: planTripTrace.updatedByUserId,
     };
 
+    const [hasAttrDetailDraft, hasAttrDetailExt] = await Promise.all([
+      hasAttributionColumns(wfQuery, 'wf.SalesOrder'),
+      hasAttributionColumns(wfQuery, 'wf.SalesOrderExt'),
+    ]);
     const membersRes = await wfQuery(`SELECT m.*, document.DocuDate,
         CASE WHEN m.MemberKind = 'DRAFT' THEN 0 ELSE document.DocuType END AS DocuType,
         COALESCE(draft.CreatedAt, ext.CreatedAt, CAST(document.DocuDate AS DATETIME2)) AS CreatedAt,
@@ -1812,6 +1828,11 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
         COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
         RTRIM(eSale.EmpCode) AS SalesEmpCode,
         COALESCE(eSale.EmpID, document.EmpID) AS SalesEmpId,
+        COALESCE(${hasAttrDetailDraft ? 'draft.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'}, ${hasAttrDetailExt ? 'ext.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'}) AS CustomerPrimaryEmpId,
+        COALESCE(${hasAttrDetailDraft ? 'draft.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'}, ${hasAttrDetailExt ? 'ext.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'}) AS CustomerPrimarySalesUserId,
+        COALESCE(NULLIF(LTRIM(RTRIM(uPrim.DisplayName)), N''), NULLIF(LTRIM(RTRIM(ePrim.EmpName)), N'')) AS CustomerPrimarySalesName,
+        COALESCE(${hasAttrDetailDraft ? 'draft.ResolvedEmpId' : 'CAST(NULL AS INT)'}, ${hasAttrDetailExt ? 'ext.ResolvedEmpId' : 'CAST(NULL AS INT)'}, document.EmpID) AS ResolvedEmpId,
+        COALESCE(${hasAttrDetailDraft ? 'draft.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'}, ${hasAttrDetailExt ? 'ext.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'}) AS EmpIdSource,
         COALESCE(draft.EnteredByUserId, ext.EnteredByUserId) AS EnteredByUserId,
         uEnt.DisplayName AS CreatedByName,
         COALESCE(draft.EnteredActorUserId, ext.EnteredActorUserId) AS EnteredActorUserId,
@@ -1837,6 +1858,8 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
       LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = COALESCE(draft.EnteredActorUserId, ext.EnteredActorUserId)
       LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = COALESCE(draft.UpdatedBy, ext.UpdatedBy)
       LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = COALESCE(draft.UpdatedActorUserId, ext.UpdatedActorUserId)
+      LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = COALESCE(${hasAttrDetailDraft ? 'draft.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'}, ${hasAttrDetailExt ? 'ext.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'})
+      LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = COALESCE(${hasAttrDetailDraft ? 'draft.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'}, ${hasAttrDetailExt ? 'ext.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'})
       WHERE m.TripId = @id
         AND ISNULL(m.Status, '') NOT IN ('CANCELLED', 'DELETED')
         AND NOT (m.MemberKind = 'DRAFT' AND ISNULL(draft.Status, '') IN ('CANCELLED', 'DELETED'))

@@ -12,7 +12,7 @@ import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock, Info, Users, Lock, GripVertical, ArrowUp, ArrowDown } from 'lucide-react';
-import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, type CustomerTopGood, type PriceBook } from '../../services/api';
+import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, getSalesAttributionPreview, type CustomerTopGood, type PriceBook, type SalesAttributionPreview } from '../../services/api';
 import type { EffectivePriceRow, AtpStockRow, PriceLevel } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { socketService } from '../../services/socket';
@@ -638,6 +638,23 @@ export function CreateSODialog({
 
   const activeBill = bills.find(b => b.id === activeBillId) || bills[0];
   const currentBillCustId = activeBill?.custId || '';
+  const [attributionPreview, setAttributionPreview] = useState<{ custId: string; data: SalesAttributionPreview } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!currentBillCustId) {
+      setAttributionPreview(null);
+      return;
+    }
+    getSalesAttributionPreview(currentBillCustId, salesUserId || null)
+      .then(data => {
+        if (!cancelled) setAttributionPreview({ custId: String(currentBillCustId), data });
+      })
+      .catch(() => {
+        if (!cancelled) setAttributionPreview(null);
+      });
+    return () => { cancelled = true; };
+  }, [currentBillCustId, salesUserId]);
 
   useEffect(() => {
     if (!currentBillCustId || customers.length === 0) return;
@@ -2837,6 +2854,31 @@ export function CreateSODialog({
                     <>
                       <CustomerCreditAlertBanner creditStatus={creditStatus} loading={creditLoading || creditSnapshot.signature !== custCreditSignature} />
                       {activeCreditFailed && !creditLoading && <div role="alert" className="mt-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] text-amber-900">ตรวจสอบเครดิตไม่ได้ กรุณาลองใหม่ก่อนบันทึก <button type="button" className="font-bold underline" onClick={() => setCreditRetry(value => value + 1)}>ลองตรวจอีกครั้ง</button></div>}
+                      {attributionPreview?.custId === String(currentBillCustId) &&
+                        attributionPreview.data &&
+                        (attributionPreview.data.isFallback || attributionPreview.data.isOverAccessAs || attributionPreview.data.isUnresolved) &&
+                        attributionPreview.data.warningMessage && (
+                        <div
+                          role="status"
+                          data-testid="so-sales-attribution-banner"
+                          className={`mt-1 rounded-md border px-2 py-1 text-[11px] leading-snug flex items-start gap-1.5 ${
+                            attributionPreview.data.isUnresolved
+                              ? 'border-amber-300 bg-amber-50 text-amber-900'
+                              : 'border-blue-200 bg-blue-50 text-[#0C447C]'
+                          }`}
+                        >
+                          <Info size={13} className="shrink-0 mt-0.5" />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-medium">{attributionPreview.data.warningMessage}</div>
+                            <div className="mt-0.5 text-[10px] opacity-85">
+                              WinSpeed: <strong>{attributionPreview.data.resolvedSalesName || 'ไม่พบใน EMSales'}</strong>
+                              {attributionPreview.data.customerPrimarySalesName ? ` · ประจำลูกค้า: ${attributionPreview.data.customerPrimarySalesName}` : ''}
+                              {attributionPreview.data.effectiveDisplayName ? ` · ทำรายการ: ${attributionPreview.data.effectiveDisplayName}` : ''}
+                              {attributionPreview.data.actorDisplayName && attributionPreview.data.actorUserId !== attributionPreview.data.effectiveUserId ? ` (โดย ${attributionPreview.data.actorDisplayName})` : ''}
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>

@@ -35,6 +35,7 @@ const {initialManualRedemption,manualRedemptionHttpError}=require('../services/i
 const { isControlTicketPlate, isPromoControlTicketPlate, resolvePromoZeroControlTicket, isPlaceholderPlate, stripCutTicketSuffix, isCutTicketLine, isMixedCutTicketLines, formatPlateForBillLines, isControlTicketPlateSql, notControlTicketPlateSql } = require('../services/plate-utils');
 const { hasColumn } = require('../services/request-context');
 const { resolveTraceStamp, resolveActorIfDifferent, extractTraceFields } = require('../services/record-trace');
+const { hasAttributionColumns, resolveSalesAttribution, logSalesAttribution } = require('../services/sales-attribution');
 const {initialInvoice,invoiceHttpError}=require('../services/initial-invoice');
 
 const _has141Cache = new Set();
@@ -943,9 +944,11 @@ router.get('/', async (req, res) => {
     const pageSize = Math.min(100, Math.max(1, Number.parseInt(String(limit), 10) || 50));
     const offset = (pageNumber - 1) * pageSize;
     const has292 = await checkMigration292();
-    const [hasPromoZeroDraft, hasPromoZeroExt] = await Promise.all([
+    const [hasPromoZeroDraft, hasPromoZeroExt, hasAttrDraft, hasAttrExt] = await Promise.all([
       hasColumn(wfQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket'),
       hasColumn(wfQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
+      hasAttributionColumns(wfQuery, 'wf.SalesOrder'),
+      hasAttributionColumns(wfQuery, 'wf.SalesOrderExt'),
     ]);
     const reservedFilterSql = has292 ? ' AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)' : '';
 
@@ -1071,6 +1074,10 @@ router.get('/', async (req, res) => {
           CAST(0 AS BIT) AS AwaitingAi,CAST(NULL AS datetime2) AS DocuDate,CAST(0 AS int) AS DocuType,
           ISNULL(so.SplitSpecified, 0) AS SplitSpecified,
           ${hasPromoZeroDraft ? 'ISNULL(so.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+          ${hasAttrDraft ? 'so.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'} AS CustomerPrimaryEmpId,
+          ${hasAttrDraft ? 'so.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'} AS CustomerPrimarySalesUserId,
+          ${hasAttrDraft ? 'so.ResolvedEmpId' : 'CAST(NULL AS INT)'} AS ResolvedEmpId,
+          ${hasAttrDraft ? 'so.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'} AS EmpIdSource,
           so.EnteredByUserId,
           so.EnteredActorUserId,
           so.UpdatedBy,
@@ -1130,6 +1137,10 @@ router.get('/', async (req, res) => {
           CAST(CASE WHEN hd.DocuType = 103 AND hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 1 ELSE 0 END AS BIT) AS AwaitingAi,CAST(hd.DocuDate AS datetime2) AS DocuDate,hd.DocuType,
           ISNULL(ext.SplitSpecified, 0) AS SplitSpecified,
           ${hasPromoZeroExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+          ${hasAttrExt ? 'ext.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'} AS CustomerPrimaryEmpId,
+          ${hasAttrExt ? 'ext.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'} AS CustomerPrimarySalesUserId,
+          ${hasAttrExt ? 'COALESCE(ext.ResolvedEmpId, hd.EmpID)' : 'hd.EmpID'} AS ResolvedEmpId,
+          ${hasAttrExt ? 'ext.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'} AS EmpIdSource,
           ext.EnteredByUserId,
           ext.EnteredActorUserId,
           ext.UpdatedBy,
@@ -1177,6 +1188,7 @@ router.get('/', async (req, res) => {
              RTRIM(emc.CustCode) AS CustCode,
              COALESCE(fo.SalesName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS ResolvedSalesName,
              RTRIM(eSale.EmpCode) AS SalesEmpCode,
+             COALESCE(NULLIF(LTRIM(RTRIM(uPrim.DisplayName)), N''), NULLIF(LTRIM(RTRIM(ePrim.EmpName)), N'')) AS CustomerPrimarySalesName,
              uEnt.DisplayName AS CreatedByName,
              uEntAct.DisplayName AS CreatedByActorName,
              uUpd.DisplayName AS UpdatedByName,
@@ -1202,6 +1214,8 @@ router.get('/', async (req, res) => {
       LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = fo.EnteredActorUserId
       LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = fo.UpdatedBy
       LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = fo.UpdatedActorUserId
+      LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = fo.CustomerPrimarySalesUserId
+      LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = fo.CustomerPrimaryEmpId
       WHERE fo.RowNum > ${offset} AND fo.RowNum <= (${offset} + ${pageSize})
       ORDER BY fo.RowNum ASC
       -- 18 Nov 2026: plan for the actual dates and scope; a cached plan timed out at 30 s, this one runs in 0.3 s
@@ -1775,6 +1789,34 @@ router.post('/:id/rebate-pricing-approval', requireCapability('rebate.approve-ov
   } catch(e) {res.status(e.status||500).json({code:e.code||'REBATE_PRICE_ERROR',message:e.message});}
 });
 
+// ── GET /api/so/sales-attribution-preview — 3-party sales attribution preview ──
+router.get('/sales-attribution-preview', async (req, res) => {
+  try {
+    const rawCustId = String(req.query.custId ?? '').trim();
+    if (!rawCustId) {
+      return res.status(400).json({ message: 'กรุณาระบุรหัสลูกค้า (custId)' });
+    }
+    const rawSalesUserId = req.query.salesUserId;
+    const requestedSalesId = rawSalesUserId === undefined || rawSalesUserId === null || String(rawSalesUserId).trim() === ''
+      ? null
+      : rawSalesUserId;
+    const salesOwner = resolveSalesOwner(req, requestedSalesId);
+    const scope = await getVisibleScope(req.user);
+    if (!inScope(scope, { userId: salesOwner.salesUserId })) {
+      return res.status(403).json({ message: 'ผู้ขายอยู่นอกสายงานที่มีสิทธิ์' });
+    }
+    await assertCustomerWithinWriteScope(req.user, rawCustId, wfQuery, scope);
+    const preview = await resolveSalesAttribution(wfQuery, {
+      custId: rawCustId,
+      req,
+      explicitSalesUserId: salesOwner.salesUserId,
+    });
+    res.json(preview);
+  } catch (e) {
+    res.status(e.status || 500).json({ message: e.message, code: e.code });
+  }
+});
+
 // ── GET /api/so/:id/weigh — WeighTicket ของ SO ───────────────
 router.get('/:id/weigh', requireSoInScope, async (req, res) => {
   try {
@@ -1795,10 +1837,18 @@ router.get('/:id', async (req, res) => {
     const lines = await getLines(so.Id, { isDraft: !so.ImportedDocuNo });
     let hdrMeta = null;
     if (!so.ImportedDocuNo) {
-      const hasPromoZeroDraft = await hasColumn(wfQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket');
+      const [hasPromoZeroDraft, hasAttrDraft] = await Promise.all([
+        hasColumn(wfQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket'),
+        hasAttributionColumns(wfQuery, 'wf.SalesOrder'),
+      ]);
       hdrMeta = (await wfQuery(
         `SELECT TOP 1 so.TripId, so.SplitSpecified,
                 ${hasPromoZeroDraft ? 'ISNULL(so.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+                ${hasAttrDraft ? 'so.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'} AS CustomerPrimaryEmpId,
+                ${hasAttrDraft ? 'so.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'} AS CustomerPrimarySalesUserId,
+                ${hasAttrDraft ? "COALESCE(NULLIF(LTRIM(RTRIM(uPrim.DisplayName)), N''), NULLIF(LTRIM(RTRIM(ePrim.EmpName)), N''))" : 'CAST(NULL AS NVARCHAR(200))'} AS CustomerPrimarySalesName,
+                ${hasAttrDraft ? 'so.ResolvedEmpId' : 'CAST(NULL AS INT)'} AS ResolvedEmpId,
+                ${hasAttrDraft ? 'so.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'} AS EmpIdSource,
                 so.EnteredByUserId, so.EnteredActorUserId,
                 so.UpdatedBy, so.UpdatedActorUserId,
                 so.CreatedAt AS RecordCreatedAt, so.UpdatedAt AS RecordUpdatedAt,
@@ -1811,6 +1861,7 @@ router.get('/:id', async (req, res) => {
          LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = so.EnteredActorUserId
          LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = so.UpdatedBy
          LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = so.UpdatedActorUserId
+         ${hasAttrDraft ? 'LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = so.CustomerPrimarySalesUserId LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = so.CustomerPrimaryEmpId' : ''}
          WHERE so.Id = @id`,
         { id: { type: sql.Int, value: Number(so.Id) } },
       ).catch(() => wfQuery(
@@ -1818,10 +1869,18 @@ router.get('/:id', async (req, res) => {
         { id: { type: sql.Int, value: Number(so.Id) } },
       )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
     } else {
-      const hasPromoZeroExt = await hasColumn(wfQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket');
+      const [hasPromoZeroExt, hasAttrExt] = await Promise.all([
+        hasColumn(wfQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
+        hasAttributionColumns(wfQuery, 'wf.SalesOrderExt'),
+      ]);
       hdrMeta = (await wfQuery(
         `SELECT TOP 1 ext.TripId, ext.SplitSpecified,
                 ${hasPromoZeroExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+                ${hasAttrExt ? 'ext.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'} AS CustomerPrimaryEmpId,
+                ${hasAttrExt ? 'ext.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'} AS CustomerPrimarySalesUserId,
+                ${hasAttrExt ? "COALESCE(NULLIF(LTRIM(RTRIM(uPrim.DisplayName)), N''), NULLIF(LTRIM(RTRIM(ePrim.EmpName)), N''))" : 'CAST(NULL AS NVARCHAR(200))'} AS CustomerPrimarySalesName,
+                ${hasAttrExt ? 'ext.ResolvedEmpId' : 'CAST(NULL AS INT)'} AS ResolvedEmpId,
+                ${hasAttrExt ? 'ext.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'} AS EmpIdSource,
                 ext.EnteredByUserId, ext.EnteredActorUserId,
                 ext.UpdatedBy, ext.UpdatedActorUserId,
                 ext.CreatedAt AS RecordCreatedAt, ext.UpdatedAt AS RecordUpdatedAt,
@@ -1834,6 +1893,7 @@ router.get('/:id', async (req, res) => {
          LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = ext.EnteredActorUserId
          LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = ext.UpdatedBy
          LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = ext.UpdatedActorUserId
+         ${hasAttrExt ? 'LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = ext.CustomerPrimarySalesUserId LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = ext.CustomerPrimaryEmpId' : ''}
          WHERE ext.SOID = @id`,
         { id: { type: sql.VarChar(50), value: String(so.Id) } },
       ).catch(() => wfQuery(
@@ -2016,6 +2076,11 @@ router.get('/:id', async (req, res) => {
       SalesUserId: so.SalesUserId,
       SalesName: party.SalesName || null,
       SalesEmpCode: party.SalesEmpCode || null,
+      CustomerPrimaryEmpId: hdrMeta?.CustomerPrimaryEmpId ?? so.CustomerPrimaryEmpId ?? null,
+      CustomerPrimarySalesUserId: hdrMeta?.CustomerPrimarySalesUserId ?? so.CustomerPrimarySalesUserId ?? null,
+      CustomerPrimarySalesName: hdrMeta?.CustomerPrimarySalesName ?? null,
+      ResolvedEmpId: hdrMeta?.ResolvedEmpId ?? so.ResolvedEmpId ?? null,
+      EmpIdSource: hdrMeta?.EmpIdSource ?? so.EmpIdSource ?? null,
       EnteredByUserId: hdrMeta?.EnteredByUserId ?? so.EnteredByUserId ?? null,
       CreatedByName: hdrMeta?.CreatedByName || null,
       EnteredActorUserId: hdrMeta?.EnteredActorUserId ?? null,
@@ -2555,13 +2620,19 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         const { salesUserId: actualSalesUserId, enteredByUserId } = resolveSalesOwner(req, impersonatedId);
         const createStamp = resolveTraceStamp(req.user);
         const enteredActorUserId = resolveActorIfDifferent(enteredByUserId, createStamp.actorUserId ?? createStamp.userId);
-        soReq.input('salesUserId',        sql.Int,           actualSalesUserId);
+        const attribution = await resolveSalesAttribution(queryTx, {
+          custId,
+          req,
+          explicitSalesUserId: actualSalesUserId,
+        });
+        const resolvedSalesUserId = attribution.salesUserId ?? actualSalesUserId;
+        soReq.input('salesUserId',        sql.Int,           resolvedSalesUserId);
         soReq.input('enteredByUserId',    sql.Int,           enteredByUserId);
         soReq.input('enteredActorUserId', sql.Int,           enteredActorUserId);
-        salesOwnerIds.add(actualSalesUserId);
+        salesOwnerIds.add(resolvedSalesUserId);
 
         // R11 U-7/U-8: ของแถมต้องไม่เกินโควต้าของภาคผู้ขาย (นับรวมบิลร่างอื่นที่ยังไม่ยืนยัน)
-        const quota = await checkGiveawayQuota({ queryFn: txQueryFn(tx), salesUserId: actualSalesUserId, lines });
+        const quota = await checkGiveawayQuota({ queryFn: txQueryFn(tx), salesUserId: resolvedSalesUserId, lines });
         if (!quota.ok) {
           throw Object.assign(new Error(quotaErrorMessage(quota.problems)), { status: 400, code: 'GIVEAWAY_OVER_QUOTA', problems: quota.problems });
         }
@@ -2582,20 +2653,43 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         soReq.input('documentRevision', sql.Int,           1);
         soReq.input('pricingFingerprint', sql.VarChar(64), pricingFingerprint);
         const hasPromoZeroDraftCol = await hasColumn(queryTx, 'wf.SalesOrder', 'IsPromoZeroControlTicket');
+        const hasAttrDraftCols = await hasAttributionColumns(queryTx, 'wf.SalesOrder');
         soReq.input('splitSpecified',   sql.Bit,           order.splitSpecified ? 1 : 0);
         if (hasPromoZeroDraftCol) {
           soReq.input('isPromoZeroControlTicket', sql.Bit, isPromoZeroValidated ? 1 : 0);
         }
+        if (hasAttrDraftCols) {
+          soReq.input('customerPrimaryEmpId',       sql.Int,          attribution.customerPrimaryEmpId ?? null);
+          soReq.input('customerPrimarySalesUserId', sql.Int,          attribution.customerPrimarySalesUserId ?? null);
+          soReq.input('resolvedEmpId',              sql.Int,          attribution.resolvedEmpId ?? null);
+          soReq.input('empIdSource',                sql.NVarChar(40), attribution.empIdSource ?? null);
+        }
 
         const soR = await soReq.query(`
           INSERT INTO wf.SalesOrder
-            (WfRef, SoPrefix, CustId, CustName, TruckPlate, ControlTicketNo, DeliveryDate, RequestedAt, IsOwnTruck, NoTruckRequired, PSling, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, RebateDiscountAmt, Status, CreditDays, TruckRemark, BillRemark, TranspId, TripId, RequiresPriceApproval, PriceApprovalStatus, DocumentRevision, PricingFingerprint, SplitSpecified${hasPromoZeroDraftCol ? ', IsPromoZeroControlTicket' : ''})
+            (WfRef, SoPrefix, CustId, CustName, TruckPlate, ControlTicketNo, DeliveryDate, RequestedAt, IsOwnTruck, NoTruckRequired, PSling, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, RebateDiscountAmt, Status, CreditDays, TruckRemark, BillRemark, TranspId, TripId, RequiresPriceApproval, PriceApprovalStatus, DocumentRevision, PricingFingerprint, SplitSpecified${hasPromoZeroDraftCol ? ', IsPromoZeroControlTicket' : ''}${hasAttrDraftCols ? ', CustomerPrimaryEmpId, CustomerPrimarySalesUserId, ResolvedEmpId, EmpIdSource' : ''})
             OUTPUT inserted.Id
-          VALUES (@wfRef, @soPrefix, @custId, @custName, @truckPlate, @controlTicketNo, @deliveryDate, @requestedAt, @isOwnTruck, @noTruckRequired, @pSling, @remark, @salesUserId, @enteredByUserId, @enteredActorUserId, @rebateDiscountAmt, 'DRAFT', @creditDays, @truckRemark, @billRemark, @transpId, @tripId, @requiresPriceApproval, @priceApprovalStatus, @documentRevision, @pricingFingerprint, @splitSpecified${hasPromoZeroDraftCol ? ', @isPromoZeroControlTicket' : ''})
+          VALUES (@wfRef, @soPrefix, @custId, @custName, @truckPlate, @controlTicketNo, @deliveryDate, @requestedAt, @isOwnTruck, @noTruckRequired, @pSling, @remark, @salesUserId, @enteredByUserId, @enteredActorUserId, @rebateDiscountAmt, 'DRAFT', @creditDays, @truckRemark, @billRemark, @transpId, @tripId, @requiresPriceApproval, @priceApprovalStatus, @documentRevision, @pricingFingerprint, @splitSpecified${hasPromoZeroDraftCol ? ', @isPromoZeroControlTicket' : ''}${hasAttrDraftCols ? ', @customerPrimaryEmpId, @customerPrimarySalesUserId, @resolvedEmpId, @empIdSource' : ''})
         `);
         const soId = soR.recordset[0].Id;
         createdIds.push(soId);
         createdRefs.push(wfRef);
+        await logSalesAttribution(queryTx, {
+          entityType: 'SO_DRAFT',
+          eventType: 'CREATE',
+          salesOrderId: soId,
+          docuNo: wfRef,
+          docuType: 0,
+          custId,
+          customerPrimaryEmpId: attribution.customerPrimaryEmpId,
+          customerPrimarySalesUserId: attribution.customerPrimarySalesUserId,
+          resolvedEmpId: attribution.resolvedEmpId,
+          resolvedDeptId: attribution.resolvedDeptId,
+          resolvedSalesUserId,
+          effectiveUserId: attribution.effectiveUserId ?? enteredByUserId,
+          actorUserId: attribution.actorUserId ?? enteredActorUserId,
+          empIdSource: attribution.empIdSource,
+        });
 
         // Record below-announced price approval requests
         for (let i = 0; i < lines.length; i++) {
@@ -3424,12 +3518,38 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       const has141 = await checkMigration141();
       const has292 = await checkMigration292(txQueryFn(tx));
       const existingRow = (await tx.request().input('id', sql.Int, so.Id).query(`
-        SELECT SoPrefix, DocumentRevision, PricingFingerprint, RequiresPriceApproval, PriceApprovalStatus,
+        SELECT SoPrefix, CustId, SalesUserId, DocumentRevision, PricingFingerprint, RequiresPriceApproval, PriceApprovalStatus,
                TripId, RebateDiscountAmt${has141 ? ', AppliedRebateClaimId, ClaimDiscountAmt' : ''}${has292 ? ', ReservedSOID' : ''}
         FROM wf.SalesOrder WITH (UPDLOCK, HOLDLOCK)
         WHERE Id = @id
       `)).recordset[0];
       if (!existingRow) throw Object.assign(new Error('Draft no longer exists'), { status: 409 });
+
+      const queryTx = txQueryFn(tx);
+      const custChanged = String(custId) !== String(existingRow.CustId || '');
+      const rawUpdSalesId = order.salesUserId !== undefined && order.salesUserId !== null && String(order.salesUserId).trim() !== ''
+        ? Number(order.salesUserId)
+        : null;
+      const salesUserChanged = Boolean(rawUpdSalesId && rawUpdSalesId !== Number(existingRow.SalesUserId));
+      if (salesUserChanged) {
+        const updOwner = resolveSalesOwner(req, rawUpdSalesId);
+        const updScope = await getVisibleScope(req.user, queryTx);
+        if (!inScope(updScope, { userId: updOwner.salesUserId })) {
+          throw Object.assign(Error('สิทธิ์ของผู้ขายเปลี่ยนแล้ว กรุณาโหลดใหม่'), { status: 403 });
+        }
+      }
+      let nextSalesUserId = existingRow.SalesUserId ?? so.SalesUserId;
+      let updateAttribution = null;
+      if (custChanged || salesUserChanged) {
+        updateAttribution = await resolveSalesAttribution(queryTx, {
+          custId,
+          req,
+          explicitSalesUserId: salesUserChanged ? rawUpdSalesId : null,
+        });
+        if (updateAttribution?.salesUserId) {
+          nextSalesUserId = updateAttribution.salesUserId;
+        }
+      }
 
       const hasReservedNative103 = Boolean(has292 && existingRow.ReservedSOID);
       if (hasReservedNative103 && String(soPrefix) !== String(existingRow.SoPrefix)) {
@@ -3462,7 +3582,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
 
       // R11 U-7/U-8: แก้จำนวนของแถมต้องตรวจโควต้าใหม่ (ไม่นับบรรทัดเดิมของบิลนี้)
-      const editQuota = await checkGiveawayQuota({ queryFn: txQueryFn(tx), salesUserId: so.SalesUserId, lines, excludeSoId: so.Id });
+      const editQuota = await checkGiveawayQuota({ queryFn: txQueryFn(tx), salesUserId: nextSalesUserId, lines, excludeSoId: so.Id });
       if (!editQuota.ok) {
         throw Object.assign(new Error(quotaErrorMessage(editQuota.problems)), { status: 400, code: 'GIVEAWAY_OVER_QUOTA', problems: editQuota.problems });
       }
@@ -3494,7 +3614,6 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         throw Object.assign(new Error(`ยอดส่วนลดรีเบท (฿${effectiveRebateDiscount.toLocaleString()}) ต้องไม่น้อยกว่าส่วนลดเคลมที่ผูกไว้ (฿${claimDiscountAmt.toLocaleString()})`), { status: 400 });
       }
 
-      const queryTx = txQueryFn(tx);
       await assertPriceBookLinesSellable({ lines, asOfDate: deliveryDate || null, queryFn: queryTx });
       await assertPricesAboveCost({
         lines,
@@ -3534,9 +3653,19 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       soReq.input('pricingFingerprint',  sql.VarChar(64),   pricingFingerprint);
       const editDraftStamp = resolveTraceStamp(req.user);
       const hasPromoZeroDraftCol = await hasColumn(queryTx, 'wf.SalesOrder', 'IsPromoZeroControlTicket');
+      const hasAttrUpdateCols = Boolean(updateAttribution) && await hasAttributionColumns(queryTx, 'wf.SalesOrder');
       soReq.input('splitSpecified',      sql.Bit,           splitSpecified ? 1 : 0);
       if (hasPromoZeroDraftCol) {
         soReq.input('isPromoZeroControlTicket', sql.Bit, isPromoZeroValidated ? 1 : 0);
+      }
+      if (updateAttribution) {
+        soReq.input('salesUserId', sql.Int, nextSalesUserId);
+      }
+      if (hasAttrUpdateCols) {
+        soReq.input('customerPrimaryEmpId',       sql.Int,          updateAttribution.customerPrimaryEmpId ?? null);
+        soReq.input('customerPrimarySalesUserId', sql.Int,          updateAttribution.customerPrimarySalesUserId ?? null);
+        soReq.input('resolvedEmpId',              sql.Int,          updateAttribution.resolvedEmpId ?? null);
+        soReq.input('empIdSource',                sql.NVarChar(40), updateAttribution.empIdSource ?? null);
       }
       soReq.input('updatedBy',           sql.Int,           editDraftStamp.userId);
       soReq.input('updatedActor',        sql.Int,           editDraftStamp.actorUserId);
@@ -3555,6 +3684,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           NoTruckRequired = @noTruckRequired,
           PSling = @pSling,
           Remark = @remark,
+          ${updateAttribution ? 'SalesUserId = @salesUserId,' : ''}
           RebateDiscountAmt = @rebateDiscountAmt,
           CreditDays = @creditDays,
           TruckRemark = @truckRemark,
@@ -3567,11 +3697,30 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           PricingFingerprint = @pricingFingerprint,
           SplitSpecified = @splitSpecified,
           ${hasPromoZeroDraftCol ? 'IsPromoZeroControlTicket = @isPromoZeroControlTicket,' : ''}
+          ${hasAttrUpdateCols ? 'CustomerPrimaryEmpId = @customerPrimaryEmpId, CustomerPrimarySalesUserId = @customerPrimarySalesUserId, ResolvedEmpId = @resolvedEmpId, EmpIdSource = @empIdSource,' : ''}
           UpdatedBy = @updatedBy,
           UpdatedActorUserId = @updatedActor,
           UpdatedAt = GETUTCDATE()
         WHERE Id = @id
       `);
+      if (updateAttribution) {
+        await logSalesAttribution(queryTx, {
+          entityType: 'SO_DRAFT',
+          eventType: 'UPDATE',
+          salesOrderId: so.Id,
+          docuNo: newWfRef,
+          docuType: 0,
+          custId,
+          customerPrimaryEmpId: updateAttribution.customerPrimaryEmpId,
+          customerPrimarySalesUserId: updateAttribution.customerPrimarySalesUserId,
+          resolvedEmpId: updateAttribution.resolvedEmpId,
+          resolvedDeptId: updateAttribution.resolvedDeptId,
+          resolvedSalesUserId: nextSalesUserId,
+          effectiveUserId: updateAttribution.effectiveUserId ?? editDraftStamp.userId,
+          actorUserId: updateAttribution.actorUserId ?? editDraftStamp.actorUserId,
+          empIdSource: updateAttribution.empIdSource,
+        });
+      }
 
       // Find previous coupon reservations to cancel any lines removed in this edit
       const prevCouponLines = (await tx.request()

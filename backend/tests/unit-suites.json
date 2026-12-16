@@ -278,7 +278,8 @@
     "tests/phase2-conflict-and-smid.test.js",
     "tests/compact-booking-description-3lines.test.js",
     "tests/promo-zero-control-ticket.test.js",
-    "tests/so-status-deleted-constraint.test.js"
+    "tests/so-status-deleted-constraint.test.js",
+    "tests/sales-attribution.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -449,6 +450,7 @@
     "tests/native-ai-approver-position.test.js",
     "tests/compact-booking-description-3lines.test.js",
     "tests/promo-zero-control-ticket.test.js",
-    "tests/so-status-deleted-constraint.test.js"
+    "tests/so-status-deleted-constraint.test.js",
+    "tests/sales-attribution.test.js"
   ]
 }

@@ -1,5 +1,21 @@
 # R740 deployment and business acceptance
 
+**16 December 2026 (`d031a9e4` — Fix `chk_SO_Status` `'DELETED'` Conflict on Sale Trip/SO Delete & Harden All `'DELETED'` Filters, Migration 317) — Deployed to UAT, CO2 & PROD + Exact-SHA Decoupled Native Writer Releases.**
+Commit `d031a9e4bd001f136ca461c24df04e101783fdce` (`d031a9e4`, 12 files, pushed fast-forward to `origin/main` and `origin/uat`):
+1. **Delivered & Verified Locally**:
+   - **Migration `317_allow_deleted_so_status.sql` (+ `down/`)**: Safely drops `wf.chk_SO_Status` (plus any dynamic `Status` CHECK constraint on `wf.SalesOrder`) and recreates `chk_SO_Status` allowing `('DRAFT', 'CONFIRMED', 'PICKING', 'LOADED', 'SHIPPED', 'IMPORTED', 'CANCELLED', 'QUOTATION', 'DELETED')`. Rollback safeguards against active `Status = 'DELETED'` rows via `RAISERROR`.
+   - **Backend Fixes (`so.js`, `coupon-service.js`, `quotation.js`, `master.js`, `reports.js`, `trip-record-scope.js`)**: Adds `releaseRebateOnCancel` in `POST /api/so/bulk-cancel-delete` (`op === 'DELETE'`), blocks `'DELETED'` in `PATCH /api/so/:id/cancel`, and excludes `'DELETED'` across legacy coupon validation, quotation cancel restore, truck stats/history, status report CTE, and `wf.v_TripMember` scope queries.
+   - **Verification**: `DB_MODE=local REBATE_POOL_103_ENABLED=false npm --prefix backend test` **1,620/1,620 PASS** (incl. `so-status-deleted-constraint.test.js`); `test:rehearsal:offline` **99/99 PASS**; rolled-back UAT `317` `UPDATE Status='DELETED'` SQL test **PASS (`@@TRANCOUNT = 0`)**.
+2. **UAT, Pre-Deploy Backups, CO2, PROD Rollout & Exact-SHA Native Releases (`d031a9e4`)**:
+   - UAT (`deploy-r740.ps1 -Environment uat -Auto`): applied `317` (`312 unchanged; 1 applied; 4 excluded`, `pending=0 drift=0`); receipt `D:\SaleApp\uat\deploy-logs\20261216-054200-uat-apply-d031a9e.txt`; UAT Native Writer `PlanEnable` `17a4ddbfadeff4edbd5f83d81752f93de62b3033fa9741f511484f538972eae2` -> `NATIVE_RELEASE_APPLIED=ENABLE` (`ReleaseId = AB3BFCC6-78E7-498D-B476-094F01D896A0`).
+   - Verified `COPY_ONLY` pre-deploy backups (`CHECKSUM` + `RESTORE VERIFYONLY`): `D:\MSSQL\MSSQL10_50.SQL2008\Backup\dbwins_worldfert9_predeploy_20261216-055514.bak` and `D:\MSSQL\MSSQL10_50.SQL2008\Backup\dbwins_worldfert2_predeploy_20261216-055532.bak`.
+   - CO2 (`migrate-company.sh dbwins_worldfert2 apply`): `SALEAPP_COMPANY_MIGRATED dbwins_worldfert2 pending=0 drift=0` (`312 unchanged; 1 applied; 4 excluded`).
+   - PROD (`deploy-r740.ps1 -Environment prod`): applied `317` (`312 unchanged; 1 applied; 4 excluded`, `pending=0 drift=0`); receipt `D:\SaleApp\prod\deploy-logs\20261216-055733-prod-apply-d031a9e.txt`; PROD Native Writer `PlanEnable` `e31b6e416ab523d972167de44f92b0f5d3161c0be2c37a4ceb1ce3b8002e4ccd` -> `NATIVE_RELEASE_APPLIED=ENABLE` (`ReleaseId = A93BED9F-71EB-476A-8633-D24E1A9C59C0`).
+3. **Post-Deploy Live R740-SRV Verification**:
+   - `/api/health` on `https://wfuat.duckdns.org` and `https://worldfert.duckdns.org`: **HTTP 200** (`ok: true`, `sqlserver: "up"`, `weighing: "winspeed:WGHD"`).
+   - 5-way SHA parity: local `HEAD === origin/main === origin/uat === /mnt/d/SaleApp/prod/app === /mnt/d/SaleApp/uat/app === d031a9e4bd001f136ca461c24df04e101783fdce`.
+   - All 3 DBs (`dbwins_worldfert9`, `dbwins_worldfert9_uat`, `dbwins_worldfert2`): Ledger **`313`** (`MaxMig = 317_allow_deleted_so_status.sql`), `chk_SO_Status` includes `'DELETED'`, `DboCustomTrig = 0 / 0 / 0`, `wf.fn_IsNativeDocumentTarget() = 1 / 1 / 0`, `NativeWriterContract.IsEnabled = 1` (PROD & UAT). `T6912-0055` (`TripId = 61`, `I69-05742` & `I69-05743`) preserved in `DRAFT` for user deletion test. *(Kept local-only so `origin/main === origin/uat === server HEAD` stays at `d031a9e4`.)*
+
 **16 December 2026 (`144e0b1f` — Zero-Price Promotional Control-Ticket Bookings `ตั๋วคุมส่งเสริมการขาย 0 บาท`, Migration 316) — Deployed to UAT, CO2 & PROD + Exact-SHA Decoupled Native Writer Releases + Full Post-Deploy Verification.**
 Commit `144e0b1fe59be74e60fd6af6d023048c2cc6e5cd` (`144e0b1f`, 27 files, pushed fast-forward to `origin/main` and `origin/uat`):
 1. **Historical 2569 Audit & Delivered Changes**:

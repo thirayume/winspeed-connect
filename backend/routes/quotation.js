@@ -18,6 +18,7 @@ const { getSettingValue, logChangeEvent } = require('../services/policy-contract
 const { businessIds } = require('../services/business-identity');
 const { currentActorId, hasColumn } = require('../services/request-context');
 const { resolveTraceStamp, resolveActorIfDifferent } = require('../services/record-trace');
+const { hasAttributionColumns, resolveSalesAttribution, logSalesAttribution } = require('../services/sales-attribution');
 const { resolveAuthoritativePrice } = require('../services/price-authority');
 const { assertPricesAboveCost, assertPriceBookLinesSellable, evaluateSellingPriceFloor } = require('../services/cost-authority');
 
@@ -537,6 +538,16 @@ async function syncNativeQuotation(tx, quoteId, sourceRefs = [], opts = {}) {
     return { quoteSoid: q.WinspeedQuoteSOID, quoteNo: q.WinspeedQuoteNo };
   }
 
+  const queryTx = (text, inputs = {}) => {
+    const r = tx.request();
+    for (const [k, v] of Object.entries(inputs)) r.input(k, v.type, v.value);
+    return r.query(text);
+  };
+  const attribution = opts.attribution || await resolveSalesAttribution(queryTx, {
+    custId,
+    req: opts.req || { user: { sub: q.EnteredByUserId ?? q.SalesUserId, actorSub: q.EnteredActorUserId } },
+    explicitSalesUserId: q.SalesUserId,
+  });
   const quoteSoid = await nextWinspeedSoid(tx);
   const quoteNo = matchesNativeDocNo('QU', q.QuoteNo) ? cleanText(q.QuoteNo, 30) : await nextNativeDocNo(tx, 'QU');
   const docDate = new Date();
@@ -545,7 +556,13 @@ async function syncNativeQuotation(tx, quoteId, sourceRefs = [], opts = {}) {
   const totalAmount = lines.reduce((sum, l) => sum + (Number(l.QtyTon || 0) * Number(l.PricePerTon || 0)), 0);
   const vatGroupId = await keepNativeIdIfExists(tx, 'dbo.EMVATGroup', 'VATGroupID', cust.VATGroupID) || Number(defaults.VATGroupID || 0) || null;
   const saleAreaId = await keepNativeIdIfExists(tx, 'dbo.EMSaleArea', 'SaleAreaID', cust.SaleAreaID);
-  const empId = await keepNativeIdIfExists(tx, 'dbo.EMEmp', 'EmpID', q.SalesEmpId);
+  const candidateEmpId = attribution.resolvedEmpId ?? q.ResolvedEmpId ?? q.SalesEmpId;
+  const empId = await keepNativeIdIfExists(tx, 'dbo.EMSales', 'EmpID', candidateEmpId);
+  const empDeptRow = empId
+    ? (await tx.request().input('eid', sql.Int, Number(empId)).query(`SELECT TOP 1 DeptID FROM dbo.EMEmp WITH (NOLOCK) WHERE EmpID=@eid`)).recordset?.[0]
+    : null;
+  const resolvedDeptId = attribution.resolvedDeptId ?? (empDeptRow?.DeptID ? Number(empDeptRow.DeptID) : null);
+  const deptId = resolvedDeptId || 1000;
   const vatType = cleanText(cust.VatType || cust.VATType || '3', 1) || '3';
   const creditDays = sourceSo?.CreditDays != null ? Number(sourceSo.CreditDays) : (cust.CreditDays != null ? Number(cust.CreditDays) : 30);
   const transpId = sourceSo?.TranspId != null ? await keepNativeIdIfExists(tx, 'dbo.EMTransp', 'TranspID', sourceSo.TranspId) : null;
@@ -627,7 +644,7 @@ async function syncNativeQuotation(tx, quoteId, sourceRefs = [], opts = {}) {
     await execProc(tx, 'wf.sp_QuotationInsertNativeHeader', [
       ['SOID', sql.Int, Number(quoteSoid)],
       ['SaleAreaID', sql.Int, saleAreaId],
-      ['DeptID', sql.Int, 1000],
+      ['DeptID', sql.Int, deptId],
       ['DocuNo', sql.NVarChar(30), quoteNo],
       ['CustID', sql.Int, custId],
       ['CustName', sql.NVarChar(200), cleanText(q.CustName || cust.CustName, 200)],
@@ -641,7 +658,7 @@ async function syncNativeQuotation(tx, quoteId, sourceRefs = [], opts = {}) {
       ['Desc1', sql.NVarChar(500), cleanText(truckRemark, 500)],
       ['Desc2', sql.NVarChar(500), cleanText(billRemark, 500)],
       ['TransRegistration', sql.NVarChar(30), cleanText(truckPlate, 30)],
-      ['EmpID', sql.Int, empId || 1000],
+      ['EmpID', sql.Int, empId ?? null],
       ['BrchID', sql.Int, Number(defaults.BrchID)],
       ['VATRate', sql.Float, 0],
       ['VATType', sql.VarChar(1), vatType],
@@ -660,7 +677,7 @@ async function syncNativeQuotation(tx, quoteId, sourceRefs = [], opts = {}) {
   } else await tx.request()
     .input('SOID', sql.VarChar(50), String(quoteSoid))
     .input('SaleAreaID', sql.Int, saleAreaId)
-    .input('DeptID', sql.Int, 1000)
+    .input('DeptID', sql.Int, deptId)
     .input('DocuNo', sql.NVarChar(30), quoteNo)
     .input('CustID', sql.Int, custId)
     .input('CustName', sql.NVarChar(200), cleanText(q.CustName || cust.CustName, 200))
@@ -674,7 +691,7 @@ async function syncNativeQuotation(tx, quoteId, sourceRefs = [], opts = {}) {
     .input('Desc1', sql.NVarChar(500), cleanText(truckRemark, 500))
     .input('Desc2', sql.NVarChar(500), cleanText(billRemark, 500))
     .input('TransRegistration', sql.NVarChar(30), cleanText(truckPlate, 30))
-    .input('EmpID', sql.Int, empId || 1000)
+    .input('EmpID', sql.Int, empId ?? null)
     .input('BrchID', sql.Int, Number(defaults.BrchID))
     .input('VATRate', sql.Float, 0)
     .input('VATType', sql.VarChar(1), vatType)
@@ -783,6 +800,24 @@ async function syncNativeQuotation(tx, quoteId, sourceRefs = [], opts = {}) {
       .query(`INSERT INTO dbo.SOHDRemark (SOID, ListNo, Remark) VALUES (@SOID, @ListNo, @Remark)`)
       .catch(err => { throw nativeWriteError(err); });
   }
+
+  await logSalesAttribution(queryTx, {
+    entityType: 'QUOTATION',
+    eventType: 'NATIVE_QUOTATION',
+    quotationId: quoteId,
+    soid: quoteSoid,
+    docuNo: quoteNo,
+    docuType: 102,
+    custId,
+    customerPrimaryEmpId: attribution.customerPrimaryEmpId ?? q.CustomerPrimaryEmpId ?? null,
+    customerPrimarySalesUserId: attribution.customerPrimarySalesUserId ?? q.CustomerPrimarySalesUserId ?? null,
+    resolvedEmpId: empId ?? null,
+    resolvedDeptId: resolvedDeptId ?? null,
+    resolvedSalesUserId: attribution.salesUserId ?? q.SalesUserId ?? null,
+    effectiveUserId: attribution.effectiveUserId ?? q.EnteredByUserId ?? null,
+    actorUserId: attribution.actorUserId ?? q.EnteredActorUserId ?? null,
+    empIdSource: empId ? (attribution.empIdSource || q.EmpIdSource || 'SELF_SALES') : 'UNRESOLVED',
+  });
 
   const syncStamp = resolveTraceStamp();
   await tx.request()
@@ -1271,6 +1306,8 @@ async function quotationParty(custId, salesUserId, nativeSoid, traceIds = {}) {
            COALESCE((SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @uid),
                     (SELECT TOP 1 e.EmpName FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp e WITH (NOLOCK) ON e.EmpID = h.EmpID
                      WHERE h.SOID = @nsoid)) AS SalesName,
+           COALESCE((SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @primUid),
+                    (SELECT TOP 1 NULLIF(LTRIM(RTRIM(e.EmpName)), N'') FROM dbo.EMEmp e WITH (NOLOCK) WHERE e.EmpID = @primEmpId)) AS CustomerPrimarySalesName,
            (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @ebUid) AS CreatedByName,
            (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @eaUid) AS CreatedByActorName,
            (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @ubUid) AS UpdatedByName,
@@ -1279,6 +1316,8 @@ async function quotationParty(custId, salesUserId, nativeSoid, traceIds = {}) {
     LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustID = @cid`, {
     uid: { type: sql.Int, value: salesUserId ? Number(salesUserId) : null },
     nsoid: { type: sql.Int, value: nativeSoid ? Number(nativeSoid) : null },
+    primUid: { type: sql.Int, value: traceIds.customerPrimarySalesUserId ? Number(traceIds.customerPrimarySalesUserId) : null },
+    primEmpId: { type: sql.Int, value: traceIds.customerPrimaryEmpId ? Number(traceIds.customerPrimaryEmpId) : null },
     cid: { type: sql.Int, value: /^\d+$/.test(String(custId || '').trim()) ? Number(custId) : null },
     ebUid: { type: sql.Int, value: traceIds.enteredByUserId ? Number(traceIds.enteredByUserId) : null },
     eaUid: { type: sql.Int, value: enteredActorId },
@@ -1292,6 +1331,7 @@ async function quotationParty(custId, salesUserId, nativeSoid, traceIds = {}) {
       .map(v => String(v || '').trim()).filter(Boolean).join(' ') || null,
     CustTel: [p.ContTel1, p.ContTel].map(v => String(v || '').trim()).find(v => v && !/^tax/i.test(v)) || null,
     SalesName: p.SalesName || null,
+    CustomerPrimarySalesName: p.CustomerPrimarySalesName || null,
     CreatedByName: p.CreatedByName || null,
     CreatedByActorName: enteredActorId ? (p.CreatedByActorName || null) : null,
     UpdatedByName: p.UpdatedByName || null,
@@ -1376,6 +1416,7 @@ router.get('/', async (req, res) => {
     const { status } = req.query;
     const hasSource = await hasQuoteSourceTable();
     const hasGiveaway = await hasQuoteLineGiveawayColumn();
+    const hasAttrQuote = await hasAttributionColumns(wfQuery, 'wf.Quotation');
     const giveawayFilter = hasGiveaway ? 'AND ISNULL(l.IsGiveaway, 0) = 0' : '';
     const maePuiMaxValidDays = await getMaePuiMaxValidDays();
     // R12 O-4: own + team quotations only (ADMIN/C_LEVEL/ACCOUNTING and operational roles see all)
@@ -1422,6 +1463,11 @@ router.get('/', async (req, res) => {
           q.WinspeedQuoteNo AS WinspeedEstimateNo,
           q.WinspeedQuoteSyncedAt AS WinspeedEstimateSyncedAt,
           COALESCE(u.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
+          ${hasAttrQuote ? 'q.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'} AS CustomerPrimaryEmpId,
+          ${hasAttrQuote ? 'q.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'} AS CustomerPrimarySalesUserId,
+          ${hasAttrQuote ? "COALESCE(uPrim.DisplayName, NULLIF(LTRIM(RTRIM(ePrim.EmpName)), ''))" : 'CAST(NULL AS NVARCHAR(200))'} AS CustomerPrimarySalesName,
+          ${hasAttrQuote ? 'COALESCE(q.ResolvedEmpId, qh.EmpID)' : 'qh.EmpID'} AS ResolvedEmpId,
+          ${hasAttrQuote ? 'q.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'} AS EmpIdSource,
           q.EnteredByUserId,
           q.EnteredActorUserId,
           uEnt.DisplayName AS CreatedByName,
@@ -1473,6 +1519,7 @@ router.get('/', async (req, res) => {
         LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = q.EnteredActorUserId
         LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = q.UpdatedBy
         LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = q.UpdatedActorUserId
+        ${hasAttrQuote ? 'LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = q.CustomerPrimarySalesUserId LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = q.CustomerPrimaryEmpId' : ''}
         OUTER APPLY (
           SELECT COUNT(1) AS LineCount,
                  SUM(CAST(ISNULL(l.QtyTon, 0) AS DECIMAL(18,3))) AS TotalTon,
@@ -1516,6 +1563,11 @@ router.get('/', async (req, res) => {
           qu.DocuNo AS WinspeedEstimateNo,
           CAST(NULL AS DATETIME2) AS WinspeedEstimateSyncedAt,
           NULLIF(LTRIM(RTRIM(eSale.EmpName)), '') AS SalesName,
+          CAST(NULL AS INT) AS CustomerPrimaryEmpId,
+          CAST(NULL AS INT) AS CustomerPrimarySalesUserId,
+          CAST(NULL AS NVARCHAR(200)) AS CustomerPrimarySalesName,
+          qu.EmpID AS ResolvedEmpId,
+          CAST(NULL AS NVARCHAR(40)) AS EmpIdSource,
           CAST(NULL AS INT) AS EnteredByUserId,
           CAST(NULL AS INT) AS EnteredActorUserId,
           CAST(NULL AS NVARCHAR(100)) AS CreatedByName,
@@ -1795,6 +1847,8 @@ router.get('/:id', async (req, res) => {
       enteredActorUserId: q.EnteredActorUserId,
       updatedBy: q.UpdatedBy,
       updatedActorUserId: q.UpdatedActorUserId,
+      customerPrimaryEmpId: q.CustomerPrimaryEmpId ?? null,
+      customerPrimarySalesUserId: q.CustomerPrimarySalesUserId ?? null,
     });
     const resolvedPrefix = custBillType.DefaultBillPrefix || q.SoPrefix || sourceSos[0]?.SoPrefix || 'I';
     const enteredActorId = resolveActorIfDifferent(q.EnteredByUserId, q.EnteredActorUserId);
@@ -1870,6 +1924,18 @@ router.post('/', requireCapability('quotation.create'), async (req, res) => {
 
     const createStamp = resolveTraceStamp(req.user);
     const result = await wfTransaction(async tx => {
+      const queryTx = (text, inputs = {}) => {
+        const r = tx.request();
+        for (const [k, v] of Object.entries(inputs)) r.input(k, v.type, v.value);
+        return r.query(text);
+      };
+      const attribution = await resolveSalesAttribution(queryTx, {
+        custId,
+        req,
+        explicitSalesUserId: actualSalesUserId,
+      });
+      const resolvedSalesUserId = attribution.salesUserId ?? actualSalesUserId;
+      const hasAttrQuoteCols = await hasAttributionColumns(queryTx, 'wf.Quotation');
       const quoteNo = await nextNativeDocNo(tx, 'QU');
       const qr = tx.request();
       qr.input('no', sql.NVarChar(30), quoteNo);
@@ -1877,14 +1943,35 @@ router.post('/', requireCapability('quotation.create'), async (req, res) => {
       qr.input('cnm', sql.NVarChar(200), String(custName || ''));
       qr.input('vu', sql.Date, normalizedValidUntil);
       qr.input('rm', sql.NVarChar(500), remark || null);
-      qr.input('su', sql.Int, actualSalesUserId);
+      qr.input('su', sql.Int, resolvedSalesUserId);
       qr.input('eb', sql.Int, createStamp.userId);
       qr.input('ea', sql.Int, createStamp.actorUserId);
       if (hasSoPrefixCol) qr.input('sp', sql.NVarChar(5), effectiveSoPrefix);
+      if (hasAttrQuoteCols) {
+        qr.input('cpe', sql.Int, attribution.customerPrimaryEmpId ?? null);
+        qr.input('cps', sql.Int, attribution.customerPrimarySalesUserId ?? null);
+        qr.input('rei', sql.Int, attribution.resolvedEmpId ?? null);
+        qr.input('eis', sql.NVarChar(40), attribution.empIdSource ?? null);
+      }
       const qres = await qr.query(`
-        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, Status${hasSoPrefixCol ? ', SoPrefix' : ''})
-        OUTPUT inserted.Id VALUES (@no, @cid, @cnm, @vu, @rm, @su, @eb, @ea, 'DRAFT'${hasSoPrefixCol ? ', @sp' : ''})`);
+        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, Status${hasSoPrefixCol ? ', SoPrefix' : ''}${hasAttrQuoteCols ? ', CustomerPrimaryEmpId, CustomerPrimarySalesUserId, ResolvedEmpId, EmpIdSource' : ''})
+        OUTPUT inserted.Id VALUES (@no, @cid, @cnm, @vu, @rm, @su, @eb, @ea, 'DRAFT'${hasSoPrefixCol ? ', @sp' : ''}${hasAttrQuoteCols ? ', @cpe, @cps, @rei, @eis' : ''})`);
       const qid = qres.recordset[0].Id;
+      await logSalesAttribution(queryTx, {
+        entityType: 'QUOTATION',
+        eventType: 'CREATE',
+        quotationId: qid,
+        docuNo: quoteNo,
+        custId,
+        customerPrimaryEmpId: attribution.customerPrimaryEmpId,
+        customerPrimarySalesUserId: attribution.customerPrimarySalesUserId,
+        resolvedEmpId: attribution.resolvedEmpId,
+        resolvedDeptId: attribution.resolvedDeptId,
+        resolvedSalesUserId,
+        effectiveUserId: attribution.effectiveUserId ?? createStamp.userId,
+        actorUserId: attribution.actorUserId ?? createStamp.actorUserId,
+        empIdSource: attribution.empIdSource,
+      });
       for (let i = 0; i < lines.length; i++) {
         const l = lines[i]; const lr = tx.request();
         lr.input('q', sql.Int, qid); lr.input('n', sql.Int, i + 1);
@@ -1897,7 +1984,7 @@ router.post('/', requireCapability('quotation.create'), async (req, res) => {
         await lr.query(`INSERT INTO wf.QuotationLine (QuoteId, LineNum, GoodId, GoodCode, GoodName, QtyTon, PricePerTon, NetPricePerTon${hasGiveaway ? ', IsGiveaway' : ''})
           VALUES (@q,@n,@gid,@gc,@gn,@qt,@pp,@np${hasGiveaway ? ',@ig' : ''})`);
       }
-      const native = await syncNativeQuotation(tx, qid, [], { hasGiveawayColumn: hasGiveaway });
+      const native = await syncNativeQuotation(tx, qid, [], { hasGiveawayColumn: hasGiveaway, req, attribution });
       await auditQuotation(tx, req, qid, 'CREATE', null, { status: 'DRAFT', lineCount: lines.length, soPrefix: effectiveSoPrefix });
       return { id: qid, quoteNo, native, soPrefix: effectiveSoPrefix };
     });
@@ -2126,21 +2213,54 @@ router.post('/from-so-trip', requireCapability('quotation.create'), async (req, 
       }
       const quoteNo = await nextNativeDocNo(tx, 'QU');
       const fromTripStamp = resolveTraceStamp(req.user);
+      const queryTx = (text, inputs = {}) => {
+        const r = tx.request();
+        for (const [k, v] of Object.entries(inputs)) r.input(k, v.type, v.value);
+        return r.query(text);
+      };
+      const attribution = await resolveSalesAttribution(queryTx, {
+        custId,
+        req,
+        explicitSalesUserId: salesUserId,
+      });
+      const resolvedSalesUserId = attribution.salesUserId ?? salesUserId;
+      const hasAttrQuoteCols = await hasAttributionColumns(queryTx, 'wf.Quotation');
       const qr = tx.request();
       qr.input('no', sql.NVarChar(30), quoteNo);
       qr.input('cid', sql.NVarChar(20), custId);
       qr.input('cnm', sql.NVarChar(200), orders[0].CustName || '');
       qr.input('vu', sql.Date, validUntil);
       qr.input('rm', sql.NVarChar(500), remark);
-      qr.input('su', sql.Int, salesUserId);
+      qr.input('su', sql.Int, resolvedSalesUserId);
       qr.input('eb', sql.Int, fromTripStamp.userId);
       qr.input('ea', sql.Int, fromTripStamp.actorUserId);
+      if (hasAttrQuoteCols) {
+        qr.input('cpe', sql.Int, attribution.customerPrimaryEmpId ?? null);
+        qr.input('cps', sql.Int, attribution.customerPrimarySalesUserId ?? null);
+        qr.input('rei', sql.Int, attribution.resolvedEmpId ?? null);
+        qr.input('eis', sql.NVarChar(40), attribution.empIdSource ?? null);
+      }
       const qres = await qr.query(`
-        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, Status)
+        INSERT INTO wf.Quotation (QuoteNo, CustId, CustName, ValidUntil, Remark, SalesUserId, EnteredByUserId, EnteredActorUserId, Status${hasAttrQuoteCols ? ', CustomerPrimaryEmpId, CustomerPrimarySalesUserId, ResolvedEmpId, EmpIdSource' : ''})
         OUTPUT inserted.Id
-        VALUES (@no, @cid, @cnm, @vu, @rm, @su, @eb, @ea, 'DRAFT')
+        VALUES (@no, @cid, @cnm, @vu, @rm, @su, @eb, @ea, 'DRAFT'${hasAttrQuoteCols ? ', @cpe, @cps, @rei, @eis' : ''})
       `);
       const qid = qres.recordset[0].Id;
+      await logSalesAttribution(queryTx, {
+        entityType: 'QUOTATION',
+        eventType: 'CREATE',
+        quotationId: qid,
+        docuNo: quoteNo,
+        custId,
+        customerPrimaryEmpId: attribution.customerPrimaryEmpId,
+        customerPrimarySalesUserId: attribution.customerPrimarySalesUserId,
+        resolvedEmpId: attribution.resolvedEmpId,
+        resolvedDeptId: attribution.resolvedDeptId,
+        resolvedSalesUserId,
+        effectiveUserId: attribution.effectiveUserId ?? fromTripStamp.userId,
+        actorUserId: attribution.actorUserId ?? fromTripStamp.actorUserId,
+        empIdSource: attribution.empIdSource,
+      });
 
       for (let i = 0; i < quoteLines.length; i++) {
         const l = quoteLines[i];
@@ -2181,7 +2301,7 @@ router.post('/from-so-trip', requireCapability('quotation.create'), async (req, 
         }
       }
 
-      const native = await syncNativeQuotation(tx, qid, orders.map(o => o.WfRef).filter(Boolean), { hasGiveawayColumn: false });
+      const native = await syncNativeQuotation(tx, qid, orders.map(o => o.WfRef).filter(Boolean), { hasGiveawayColumn: false, req, attribution });
       await auditQuotation(tx, req, qid, 'CREATE_FROM_TRIP', null, { status: 'DRAFT', sourceCount: orders.length, lineCount: quoteLines.length });
       return { id: qid, quoteNo, native };
     }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });

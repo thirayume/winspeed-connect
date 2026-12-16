@@ -203,6 +203,8 @@ function BookingCard({
           align="right"
           salesUserId={b.salesUserId ?? null}
           salesName={b.salesName ?? null}
+          customerPrimarySalesName={b.customerPrimarySalesName ?? null}
+          empIdSource={b.empIdSource ?? null}
           createdByUserId={b.createdByUserId ?? b.enteredByUserId ?? b.createdBy ?? null}
           createdByName={b.createdByName ?? null}
           createdByActorName={b.createdByActorName ?? null}

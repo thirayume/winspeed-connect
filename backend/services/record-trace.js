@@ -235,6 +235,28 @@ function extractTraceFields(row, { isTrip = false } = {}) {
     : null;
   const updatedAt = toUtcIso(row.UpdatedAt ?? row.updatedAt);
 
+  const hasAttribution =
+    'CustomerPrimaryEmpId' in row ||
+    'customerPrimaryEmpId' in row ||
+    'CustomerPrimarySalesUserId' in row ||
+    'customerPrimarySalesUserId' in row ||
+    'CustomerPrimarySalesName' in row ||
+    'customerPrimarySalesName' in row ||
+    'ResolvedEmpId' in row ||
+    'resolvedEmpId' in row ||
+    'EmpIdSource' in row ||
+    'empIdSource' in row;
+
+  const attributionFields = hasAttribution
+    ? {
+        customerPrimaryEmpId: positiveInt(row.CustomerPrimaryEmpId ?? row.customerPrimaryEmpId),
+        customerPrimarySalesUserId: positiveInt(row.CustomerPrimarySalesUserId ?? row.customerPrimarySalesUserId),
+        customerPrimarySalesName: cleanStr(row.CustomerPrimarySalesName ?? row.customerPrimarySalesName),
+        resolvedEmpId: positiveInt(row.ResolvedEmpId ?? row.resolvedEmpId),
+        empIdSource: cleanStr(row.EmpIdSource ?? row.empIdSource),
+      }
+    : {};
+
   return {
     salesUserId,
     salesName,
@@ -250,6 +272,7 @@ function extractTraceFields(row, { isTrip = false } = {}) {
     updatedByActorUserId,
     updatedByActorName,
     updatedAt,
+    ...attributionFields,
   };
 }
 

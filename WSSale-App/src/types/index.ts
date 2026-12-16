@@ -440,6 +440,11 @@ export type SalesOrder = {
   salesUserId?: number | null;
   salesName?: string | null;
   salesEmpCode?: string | null;
+  customerPrimaryEmpId?: number | null;
+  customerPrimarySalesUserId?: number | null;
+  customerPrimarySalesName?: string | null;
+  resolvedEmpId?: number | null;
+  empIdSource?: string | null;
   enteredByUserId?: number | null;
   createdByUserId?: number | null;
   createdBy?: number | null;
@@ -1109,6 +1114,11 @@ export type Quotation = {
   Status: QuoteStatus;
   SalesUserId?: number | null;
   SalesName?: string | null;
+  CustomerPrimaryEmpId?: number | null;
+  CustomerPrimarySalesUserId?: number | null;
+  CustomerPrimarySalesName?: string | null;
+  ResolvedEmpId?: number | null;
+  EmpIdSource?: string | null;
   EnteredByUserId?: number | null;
   EnteredActorUserId?: number | null;
   CreatedByName?: string | null;

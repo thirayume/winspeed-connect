@@ -199,3 +199,19 @@ export function formatTraceActorLabel(
   }
   return `${primary} (โดย ${actor})`;
 }
+
+const EMP_SOURCE_LABELS: Record<string, string> = {
+  CUSTOMER_PRIMARY_OVER_ACCESS_AS: 'ประจำลูกค้า (แทน Access As)',
+  CUSTOMER_PRIMARY_FALLBACK: 'ประจำลูกค้า',
+  ACCESS_AS_SALES: 'ผู้ขาย Access As',
+  ON_BEHALF_SALES: 'สร้างแทนผู้ขายประจำลูกค้า',
+  ACCESS_AS_SALES_FALLBACK: 'ผู้ขาย Access As',
+  ON_BEHALF_SALES_FALLBACK: 'ผู้ขายที่ระบุแทน',
+  UNRESOLVED: 'ไม่พบใน EMSales',
+};
+
+export function formatEmpIdSourceLabel(source?: string | null): string | null {
+  const key = cleanName(source).toUpperCase();
+  if (!key || key === 'SELF_SALES') return null;
+  return EMP_SOURCE_LABELS[key] || null;
+}

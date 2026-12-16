@@ -274,7 +274,9 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
 
       // 3. Ensure native SO preserves PickupDueDate, PickupDueType, ConfirmedAt, PickupPolicySnapshotId, NoTruckRequired (SO-03, C1)
       // R9-8: Remove redundant UPDATE dbo.SOHD SET TransRegistration (sp_ConfirmSalesOrder already wrote the plate)
+      const { hasAttributionColumns } = require('./sales-attribution');
       const hasPromoZeroExtCol = await hasColumn(confirmationQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket');
+      const hasAttrExtCols = await hasAttributionColumns(confirmationQuery, 'wf.SalesOrderExt');
       await confirmationQuery(`
         UPDATE wf.SalesOrderExt
         SET SourceDraftId = @sourceDraftId,
@@ -287,6 +289,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
             ClaimDiscountAmt = @claimDiscountAmt,
             SplitSpecified = @splitSpecified,
             ${hasPromoZeroExtCol ? 'IsPromoZeroControlTicket = @isPromoZeroControlTicket,' : ''}
+            ${hasAttrExtCols ? 'CustomerPrimaryEmpId = COALESCE(CustomerPrimaryEmpId, @customerPrimaryEmpId), CustomerPrimarySalesUserId = COALESCE(CustomerPrimarySalesUserId, @customerPrimarySalesUserId), ResolvedEmpId = COALESCE(ResolvedEmpId, @resolvedEmpId), EmpIdSource = COALESCE(EmpIdSource, @empIdSource),' : ''}
             EnteredActorUserId = COALESCE(EnteredActorUserId, @enteredActorUserId),
             UpdatedBy = @updatedBy,
             UpdatedActorUserId = @updatedActor,
@@ -304,6 +307,12 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         claimDiscountAmt: { type: sql.Decimal(12, 2), value: Number(so.ClaimDiscountAmt || 0) },
         splitSpecified: { type: sql.Bit, value: so.SplitSpecified ? 1 : 0 },
         ...(hasPromoZeroExtCol ? { isPromoZeroControlTicket: { type: sql.Bit, value: isPromoZeroValidated ? 1 : 0 } } : {}),
+        ...(hasAttrExtCols ? {
+          customerPrimaryEmpId: { type: sql.Int, value: so.CustomerPrimaryEmpId ? Number(so.CustomerPrimaryEmpId) : null },
+          customerPrimarySalesUserId: { type: sql.Int, value: so.CustomerPrimarySalesUserId ? Number(so.CustomerPrimarySalesUserId) : null },
+          resolvedEmpId: { type: sql.Int, value: so.ResolvedEmpId ? Number(so.ResolvedEmpId) : null },
+          empIdSource: { type: sql.NVarChar(40), value: so.EmpIdSource || null },
+        } : {}),
         enteredActorUserId: { type: sql.Int, value: so.EnteredActorUserId ? Number(so.EnteredActorUserId) : null },
         updatedBy: { type: sql.Int, value: confirmStamp.userId },
         updatedActor: { type: sql.Int, value: confirmStamp.actorUserId }

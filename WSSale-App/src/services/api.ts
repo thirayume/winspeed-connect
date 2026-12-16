@@ -618,6 +618,46 @@ export const fetchSalesOrders = (params?: {
 
 export const fetchSalesOrder = (id: number | string) => req<SalesOrder>(`/so/${id}`);
 
+export type SalesAttributionPreview = {
+  custId: number | null;
+  salesUserId: number | null;
+  resolvedSalesUserId: number | null;
+  resolvedEmpId: number | null;
+  resolvedDeptId: number | null;
+  resolvedEmpCode: string | null;
+  resolvedSalesName: string | null;
+  customerPrimaryEmpId: number | null;
+  customerPrimarySalesUserId: number | null;
+  customerPrimaryEmpCode: string | null;
+  customerPrimarySalesName: string | null;
+  customerPrimarySource: string | null;
+  effectiveUserId: number | null;
+  effectiveDisplayName: string | null;
+  actorUserId: number | null;
+  actorDisplayName: string | null;
+  requestedSalesUserId: number | null;
+  requestedSalesName: string | null;
+  requestedEmpId: number | null;
+  empIdSource: string;
+  isAccessAs: boolean;
+  isOnBehalf: boolean;
+  isFallback: boolean;
+  isOverAccessAs: boolean;
+  isUnresolved: boolean;
+  warningMessage: string | null;
+};
+
+export const getSalesAttributionPreview = (
+  custId: string | number,
+  salesUserId?: string | number | null,
+) => {
+  const sp = new URLSearchParams({ custId: String(custId) });
+  if (salesUserId != null && String(salesUserId).trim() !== '') {
+    sp.set('salesUserId', String(salesUserId));
+  }
+  return req<SalesAttributionPreview>(`/so/sales-attribution-preview?${sp.toString()}`, { silent: true });
+};
+
 export const fetchSoStats = (bust = false) =>
   req<{ byStatus: Record<string, number>; total: number }>(`/so/stats${bust ? '?bust=1' : ''}`);
 
@@ -2903,6 +2943,11 @@ export type TripBooking = {
   salesUserId?: number | null;
   salesName?: string | null;
   salesEmpCode?: string | null;
+  customerPrimaryEmpId?: number | null;
+  customerPrimarySalesUserId?: number | null;
+  customerPrimarySalesName?: string | null;
+  resolvedEmpId?: number | null;
+  empIdSource?: string | null;
   enteredByUserId?: number | null;
   createdByUserId?: number | null;
   createdBy?: number | null;

@@ -5,6 +5,7 @@ import type { SaleOwnerSummary } from '../../types';
 import { formatThaiShortDateTime } from '../../utils/date';
 import {
   deriveSaleOwners,
+  formatEmpIdSourceLabel,
   formatSaleOwnersSummary,
   formatTraceActorLabel,
   hasMeaningfulUpdate,
@@ -76,6 +77,8 @@ export type RecordTracePopoverProps = {
   saleOwners?: ReadonlyArray<SaleOwnerSummary | null | undefined> | null;
   salesUserId?: number | null;
   salesName?: string | null;
+  customerPrimarySalesName?: string | null;
+  empIdSource?: string | null;
   createdByUserId?: number | null;
   createdByName?: string | null;
   createdByActorName?: string | null;
@@ -100,6 +103,8 @@ export const RecordTracePopover: React.FC<RecordTracePopoverProps> = ({
   saleOwners,
   salesUserId,
   salesName,
+  customerPrimarySalesName,
+  empIdSource,
   createdByUserId,
   createdByName,
   createdByActorName,
@@ -145,7 +150,8 @@ export const RecordTracePopover: React.FC<RecordTracePopoverProps> = ({
       : owners.length === 1 &&
         isCreatedOnBehalf(owners[0].userId, createdByUserId, owners[0].displayName, createdByName);
 
-  const hasContent = Boolean(ownerSummary.text || hasCreated || showUpdated);
+  const hasContent = Boolean(ownerSummary.text || customerPrimarySalesName || hasCreated || showUpdated);
+  const empSourceLabel = formatEmpIdSourceLabel(empIdSource);
   const isOpen = hasContent && (pinned || hovered);
 
   const clearHoverTimer = () => {
@@ -316,7 +322,25 @@ export const RecordTracePopover: React.FC<RecordTracePopoverProps> = ({
                       สร้างแทน
                     </span>
                   )}
+                  {empSourceLabel && (
+                    <span className={`inline-flex items-center rounded border px-1.5 py-px text-[10px] font-semibold ${
+                      empIdSource === 'UNRESOLVED'
+                        ? 'border-red-200 bg-red-50 text-red-700'
+                        : 'border-blue-200 bg-blue-50 text-[#0C447C]'
+                    }`}>
+                      {empSourceLabel}
+                    </span>
+                  )}
                 </div>
+              </div>
+            )}
+
+            {customerPrimarySalesName && (
+              <div className="flex items-start gap-1.5">
+                <span className="text-gray-400 shrink-0">ประจำลูกค้า:</span>
+                <span className="min-w-0 flex-1 font-medium text-gray-800 break-words">
+                  {customerPrimarySalesName}
+                </span>
               </div>
             )}
 
