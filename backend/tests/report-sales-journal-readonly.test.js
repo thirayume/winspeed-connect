@@ -333,7 +333,7 @@ test('native receipt, as-of cheque and sales-target reports expose typed columns
   const typesRes = await fetch(`${baseUrl}/api/reports/types`, { headers });
   assert.equal(typesRes.status, 200);
   const types = await typesRes.json();
-  for (const key of ['ar-receipt-history', 'cq-cheque-register', 'sales-target-comparison']) {
+  for (const key of ['ar-receipt-history', 'cq-cheque-register', 'sales-performance']) {
     assert.equal(types.find(t => t.key === key)?.available, true);
     const params = '?from=2026-10-01&to=2026-10-31';
     const response = await fetch(`${baseUrl}/api/reports/${key}${params}`, { headers });

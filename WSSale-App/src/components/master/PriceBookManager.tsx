@@ -90,7 +90,7 @@ export function PriceBookManager({
   const role = user?.role || '';
   const [databaseMode, setDatabaseMode] = useState<'checking' | 'primary' | 'secondary' | 'unavailable'>('checking');
   const hasPricingPermission = actions ? actions.includes('pricing.manage') : ['MANAGER', 'ADMIN', 'C_LEVEL', 'ACCOUNTING'].includes(role);
-  const canViewCost = actions ? (actions.includes('cost.view') || actions.includes('cost.manage')) : ['MANAGER', 'ADMIN', 'C_LEVEL', 'ACCOUNTING'].includes(role);
+  const canViewCost = actions ? (actions.includes('cost.view') || actions.includes('cost.manage')) : role === 'ADMIN';
 
   const [books, setBooks] = useState<PriceBook[]>([]);
   const [governance, setGovernance] = useState<PricingGovernanceResponse | null>(null);
@@ -184,6 +184,8 @@ export function PriceBookManager({
         fetchActiveCostMap(b.EffectiveFrom ? b.EffectiveFrom.slice(0, 10) : undefined)
           .then(cm => setCostMap(cm.items || {}))
           .catch(() => setCostMap({}));
+      } else {
+        setCostMap({});
       }
     } catch (e: unknown) {
       await appAlert((e as Error).message, 'error');

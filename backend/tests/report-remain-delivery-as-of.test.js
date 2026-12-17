@@ -23,10 +23,8 @@ test('remain-delivery-as-of is registered with org scope, catalog order, and no 
   assert.equal(def.organizationScope, true);
   assert.equal(REPORT_ROLES['remain-delivery-as-of'], null);
   assert.equal(ORDERED_REPORT_KEYS.includes('remain-delivery-as-of'), true);
-  assert.ok(
-    ORDERED_REPORT_KEYS.indexOf('remain-delivery-as-of') > ORDERED_REPORT_KEYS.indexOf('product-profit-analysis'),
-    'Must not disturb top-7 priority report order',
-  );
+  assert.equal(ORDERED_REPORT_KEYS.indexOf('remain-delivery-as-of'), 0, 'remain-delivery-as-of must be #1 in default report order');
+  assert.equal(ORDERED_REPORT_KEYS.indexOf('sales-performance'), 1, 'sales-performance must be #2 right below remain-delivery-as-of');
 
   const keys = def.columns.map(c => c.key);
   for (const expected of ['DocuNo', 'DocuDate', 'CustName', 'GoodName', 'SalesName', 'OrderQty', 'PricePerTon', 'OrderAmount', 'ShippedQty', 'ReturnedQty', 'RemainQty', 'RemainAmount']) {
@@ -78,6 +76,8 @@ test('runRemainDeliveryAsOfReport queries WFCoupon minus WFRedemtion, WFCrCoupon
   );
 
   assert.match(capturedSql, /FROM dbo\.WFCoupon cp WITH \(NOLOCK\)/);
+  assert.match(capturedSql, /LEFT JOIN wf\.SalesOrderExt ext WITH \(NOLOCK\) ON ext\.SOID = CONVERT\(VARCHAR\(50\), hd\.SOID\)/);
+  assert.doesNotMatch(capturedSql, /CONVERT\(VARCHAR\(50\), ext\.SOID\)/);
   assert.match(capturedSql, /FROM dbo\.WFRedemtionDT dt WITH \(NOLOCK\)/);
   assert.match(capturedSql, /FROM dbo\.WFCrCoupon cr WITH \(NOLOCK\)/);
   assert.match(capturedSql, /inv\.Docutype = 109/);
@@ -87,6 +87,8 @@ test('runRemainDeliveryAsOfReport queries WFCoupon minus WFRedemtion, WFCrCoupon
   assert.match(capturedSql, /CONVERT\(datetime, @asOfDate, 120\)/);
   assert.match(capturedSql, /TOP \(@limit\)/);
   assert.doesNotMatch(capturedSql, /\b(CONCAT|IIF|TRY_CAST|TRY_CONVERT|FORMAT)\s*\(|\bOFFSET\s+\d+\s+ROWS/i);
+  assert.doesNotMatch(capturedSql, /ISNULL\(cp\.RemaQty, 0\) > 0/, 'historical back-date must not filter by current RemaQty');
+  assert.equal((capturedSql.match(/cp\.DocuID IN \(SELECT SOID FROM CpAgg\)/g) || []).length, 3, 'scoped historical path must constrain RedAgg/CrAgg/ClAgg to CpAgg');
 
   assert.equal(capturedInputs.asOfDate.value, '2026-11-30');
   assert.equal(capturedInputs.custFilter.value, 'CUST01');
@@ -100,6 +102,44 @@ test('runRemainDeliveryAsOfReport queries WFCoupon minus WFRedemtion, WFCrCoupon
   assert.equal(result.meta.filters.docNo, 'I69-');
   assert.equal(result.meta.salespersonName, 'พนักงานตัวอย่าง');
   assert.equal(result.rows.length, 1);
+});
+
+test('runRemainDeliveryAsOfReport uses OpenCoupons fast path (RemaQty > 0) for current/default as-of date and full historical scan for back-date', async () => {
+  const captured = [];
+  const queryFn = async (text, inputs) => {
+    captured.push({ text, inputs });
+    return { recordset: [] };
+  };
+
+  // 1) Default (today) -> fast path via OpenCoupons with RemaQty > 0
+  await runRemainDeliveryAsOfReport(
+    {},
+    {
+      queryFn,
+      scopes: [{ all: false, userIds: [10], empIds: ['1010'] }],
+    },
+  );
+  const currentSql = captured[0].text;
+  assert.match(currentSql, /WITH OpenCoupons AS \(/);
+  assert.match(currentSql, /WHERE ISNULL\(cp\.RemaQty, 0\) > 0/);
+  assert.match(currentSql, /LEFT JOIN wf\.SalesOrderExt ext WITH \(NOLOCK\) ON ext\.SOID = CONVERT\(VARCHAR\(50\), hd\.SOID\)/);
+  assert.doesNotMatch(currentSql, /CONVERT\(VARCHAR\(50\), ext\.SOID\)/);
+  assert.equal((currentSql.match(/cp\.CouponID IN \(SELECT CouponID FROM OpenCoupons\)/g) || []).length, 3);
+  assert.doesNotMatch(currentSql, /\b(CONCAT|IIF|TRY_CAST|TRY_CONVERT|FORMAT)\s*\(|\bOFFSET\s+\d+\s+ROWS/i);
+
+  // 2) Historical back-date with global scope -> no RemaQty > 0 and no CpAgg semi-join
+  await runRemainDeliveryAsOfReport(
+    { asOfDate: '2020-06-30' },
+    {
+      queryFn,
+      scopes: [{ all: true }],
+    },
+  );
+  const globalHistSql = captured[1].text;
+  assert.doesNotMatch(globalHistSql, /WITH OpenCoupons AS \(/);
+  assert.doesNotMatch(globalHistSql, /ISNULL\(cp\.RemaQty, 0\) > 0/);
+  assert.match(globalHistSql, /LEFT JOIN wf\.SalesOrderExt ext WITH \(NOLOCK\) ON ext\.SOID = CONVERT\(VARCHAR\(50\), hd\.SOID\)/);
+  assert.doesNotMatch(globalHistSql, /cp\.DocuID IN \(SELECT SOID FROM CpAgg\)/);
 });
 
 test('applyReportFormulas emits OrderAmount, RemainQty, RemainAmount, and SUM totals for remain-delivery-as-of', () => {

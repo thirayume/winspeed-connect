@@ -10,10 +10,13 @@
 
 const router = require('express').Router();
 const { sql, wfQuery, wfTransaction } = require('../db');
-const { requireAuth, requireCapability } = require('../middleware/auth');
-const { hasPermission } = require('../services/role-capabilities');
+const { requireAuth } = require('../middleware/auth');
 const { getBangkokDateString } = require('../services/so-pickup-policy');
 const { businessIds } = require('../services/business-identity');
+const {
+  getCostlistAllowedPositions,
+  canAccessCostlistAcrossPerspectives,
+} = require('../services/costlist-access');
 const {
   resolveUserPricingAuthority,
   requirePricingMaker,
@@ -23,22 +26,31 @@ const { randomUUID } = require('node:crypto');
 
 router.use(requireAuth);
 
-function requireCostView(req, res, next) {
-  const canView = user => hasPermission(user, 'cost.view') || hasPermission(user, 'cost.manage');
-  const actor = req.user?.isImpersonating ? {
-    role:req.user.actorRole, roles:req.user.actorRoles, permissions:req.user.actorPermissions,
-    disabledActions:req.user.actorDisabledActions,
-  } : req.user;
-  if (canView(req.user) && canView(actor)) {
-    return next();
+async function requireCostlistAccess(req, res, next) {
+  try {
+    // Fast-path: pure ADMIN across all perspectives always passes without extra DB lookup.
+    if (canAccessCostlistAcrossPerspectives(req.user, [])) {
+      return next();
+    }
+    const allowedPositions = await getCostlistAllowedPositions();
+    if (canAccessCostlistAcrossPerspectives(req.user, allowedPositions)) {
+      return next();
+    }
+    return res.status(403).json({
+      code: 'FORBIDDEN_COST_VIEW',
+      message: 'ไม่มีสิทธิ์เข้าถึงข้อมูล Costlist (จำกัดตามตำแหน่งในผังองค์กร)',
+    });
+  } catch (e) {
+    console.error('[costbook/access]', e);
+    return res.status(e.status || 503).json({
+      code: e.code || 'COSTLIST_ACCESS_UNAVAILABLE',
+      message: 'ไม่สามารถตรวจสอบสิทธิ์เข้าถึงข้อมูล Costlist ได้ชั่วคราว',
+    });
   }
-  return res.status(403).json({
-    code: 'FORBIDDEN_COST_VIEW',
-    message: 'ไม่มีสิทธิ์เข้าถึงข้อมูล Costlist',
-  });
 }
 
-const requireCostManage = requireCapability('cost.manage');
+const requireCostView = requireCostlistAccess;
+const requireCostManage = requireCostlistAccess;
 
 async function hasCostSubmittedColumns(queryFn = wfQuery) {
   try {

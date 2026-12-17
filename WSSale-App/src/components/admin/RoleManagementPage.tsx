@@ -998,6 +998,11 @@ export function RoleManagementPage({
                                     <small className="block text-slate-400 font-mono text-[10px]">
                                       {key}
                                     </small>
+                                    {(key === "cost.view" || key === "cost.manage") && (
+                                      <span className="mt-1 inline-flex items-center gap-1 rounded-md bg-rose-50 border border-rose-200 px-1.5 py-0.5 text-[10px] font-medium text-rose-800 leading-snug">
+                                        ควบคุมตามตำแหน่งในผังองค์กรที่ App Settings → ขาย · ราคา · เครดิต (ADMIN เข้าถึงได้เสมอ)
+                                      </span>
+                                    )}
                                   </div>
                                 </label>
                               );

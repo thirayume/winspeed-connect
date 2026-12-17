@@ -1,5 +1,5 @@
 import {budgetDetailPages} from '../../utils/budgetReportDetails';
-import { Fragment } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, X, FileText, AlertCircle } from 'lucide-react';
 import type {
@@ -8,9 +8,18 @@ import type {
   ResolvedReportTemplateDto,
   SheetMonthGroup,
   SheetMonthGroupColumn,
+  UnifiedSalesGroup,
+  UnifiedSalesMetrics,
 } from '../../services/api';
 import { formatThaiDate } from '../../utils/date';
+import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import { DEFAULT_WF_LOGO_DATA_URL } from '../../utils/docHeaderSettings';
+import {
+  buildUnifiedSalesPrintPlan,
+  UNIFIED_CUSTOMER_PRINT_COL_WIDTHS,
+  UNIFIED_SUMMARY_PRINT_COL_WIDTHS,
+  type UnifiedSalesPrintScope,
+} from '../../utils/unifiedSalesPrint';
 import {ReportContext} from './ReportContext';
 import {ReportGroupHeading} from './ReportGroupHeading';
 import {useReportPagination} from './useReportPagination';
@@ -110,6 +119,7 @@ const WIDE_LANDSCAPE_REPORTS = new Set([
   'rebate-claim-detail',
   'product-profit-analysis',
   'remain-delivery-as-of',
+  'sales-performance',
 ]);
 
 function weightForFitColumn(col: ReportColumn): number {
@@ -176,11 +186,15 @@ export function LegacyReportPdfModal({
   filterLabels?: Record<string, string>;
   onClose: () => void;
 }) {
+  const safeColumns = Array.isArray(data?.columns) ? data.columns : [];
+  const safeRows = Array.isArray(data?.rows) ? data.rows : [];
   const effectiveSalespersonName = String(salespersonName || data.meta?.salespersonName || '').trim();
+  const isUnifiedSalesReport = data.type === 'sales-performance';
+  const [unifiedPrintScope, setUnifiedPrintScope] = useState<UnifiedSalesPrintScope>('all');
   const hideSalesColumn = Boolean(effectiveSalespersonName)
-    && data.type !== 'sales-target-comparison'
-    && data.columns.length > 1
-    && data.columns[0]?.key !== 'SalesName';
+    && !isUnifiedSalesReport
+    && safeColumns.length > 1
+    && safeColumns[0]?.key !== 'SalesName';
   const isSheetReport = data.type === 'pricelist_sheet' || data.type === 'costlist_sheet';
   const isProfitReport = data.type === 'product-profit-analysis';
   const sheetLayout = data.meta?.sheetLayout;
@@ -192,9 +206,9 @@ export function LegacyReportPdfModal({
   'daily-invoice':['BookingRefs','SaleRefs','DebtRefs','TicketRefs','SlipRefs','TruckPlates','TraceState','DetailState','CostState'],
   };
   const referenceKeys=referencesByType[data.type]||[];
-  const referenceColumns=data.columns.filter(c=>referenceKeys.includes(c.key) && !GLOBAL_HIDDEN_CODE_KEYS.has(c.key) && !(hideSalesColumn && c.key==='SalesName'));
+  const referenceColumns=safeColumns.filter(c=>referenceKeys.includes(c.key) && !GLOBAL_HIDDEN_CODE_KEYS.has(c.key) && !(hideSalesColumn && c.key==='SalesName'));
   const hideTripGroupCol = Boolean(data.meta?.groupBy?.includes('TripGroup'));
-  const printColumns=data.columns.filter(c=>
+  const printColumns=safeColumns.filter(c=>
     !(data.type==='daily-invoice'&&c.key==='DocBook')
     && !referenceKeys.includes(c.key)
     && !GLOBAL_HIDDEN_CODE_KEYS.has(c.key)
@@ -394,7 +408,7 @@ export function LegacyReportPdfModal({
   const nowStr = formatThaiDate(new Date(), true);
 
   // Totals for numeric measure columns
-  const totals = calculateReportTotals(data.columns, data.rows);
+  const totals = calculateReportTotals(safeColumns, safeRows);
 
   const handlePrint = () => {
     const prevTitle = document.title;
@@ -403,8 +417,20 @@ export function LegacyReportPdfModal({
     document.title = prevTitle;
   };
 
+  const unifiedPrintPlan = useMemo(() => {
+    if (!isUnifiedSalesReport) {
+      return { pages: [], summaryPageCount: 0, detailPageCount: 0, totalPages: 0 };
+    }
+    return buildUnifiedSalesPrintPlan({
+      rows: Array.isArray(data?.rows) ? data.rows : [],
+      groups: (Array.isArray(data.meta?.groups) ? data.meta.groups : []) as UnifiedSalesGroup[],
+      salespersonPages: Array.isArray(data.meta?.salespersonPages) ? data.meta.salespersonPages : [],
+      scope: unifiedPrintScope,
+    });
+  }, [isUnifiedSalesReport, data?.rows, data.meta?.groups, data.meta?.salespersonPages, unifiedPrintScope]);
+
   const appendix=budgetDetailPages(data.meta?.projects||[],Boolean(isLandscape),pageHeight);
-  const totalPages = pages.length+appendix.length;
+  const totalPages = isUnifiedSalesReport ? unifiedPrintPlan.totalPages : pages.length+appendix.length;
 
   // Logo rendering decision
   const hasLogo = typeof resolvedHeader.logoUrl === 'string' && resolvedHeader.logoUrl.trim().length > 0;
@@ -435,16 +461,45 @@ export function LegacyReportPdfModal({
               <FileText size={20} />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="font-bold text-gray-800 text-base">แม่แบบรายงาน {paperSize} — {data.title}</h2>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-800">
                   {resolvedHeader.templateName} ({isLandscape ? 'แนวนอน' : 'แนวตั้ง'})
                 </span>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-gray-100 text-gray-700">
-                  รวม {totalPages} หน้า ({data.rows.length.toLocaleString()} แถว)
+                  รวม {totalPages} หน้า ({safeRows.length.toLocaleString()} แถว)
                 </span>
+                {isUnifiedSalesReport && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                    สรุป {unifiedPrintPlan.summaryPageCount} หน้า · รายบุคคล {unifiedPrintPlan.detailPageCount} หน้า
+                  </span>
+                )}
               </div>
-              <p className="text-xs text-gray-500">รูปแบบเอกสาร {paperSize} จากข้อมูล WinSpeed</p>
+              {isUnifiedSalesReport ? (
+                <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                  <span className="text-[11px] font-semibold text-gray-500 mr-1">ขอบเขตการพิมพ์:</span>
+                  {([
+                    { key: 'all', label: 'ทั้งหมด (หน้าสรุป + แบ่งหน้ารายพนักงาน)' },
+                    { key: 'summary', label: 'เฉพาะหน้าสรุปภาพรวม' },
+                    { key: 'detail', label: 'เฉพาะรายละเอียดรายพนักงาน' },
+                  ] as const).map(opt => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setUnifiedPrintScope(opt.key)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                        unifiedPrintScope === opt.key
+                          ? 'bg-[#0C447C] text-white border-[#0C447C]'
+                          : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-gray-500">รูปแบบเอกสาร {paperSize} จากข้อมูล WinSpeed</p>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-3">
@@ -466,7 +521,322 @@ export function LegacyReportPdfModal({
 
         {/* Printable Multi-Page Area */}
         <div ref={areaRef} className="report-print-area flex-1 overflow-y-auto p-6 bg-gray-100 print:overflow-visible print:p-0 print:bg-transparent print:block space-y-8 print:space-y-0">
-          {pages.map((pageRows, pageIdx) => {
+          {isUnifiedSalesReport ? (
+            unifiedPrintPlan.pages.map((uPage, uIdx) => {
+              const isFinalDocPage = uIdx === unifiedPrintPlan.pages.length - 1;
+              const pageNumberStr = `หน้า ${uPage.globalPageNumber} / ${uPage.totalPages}`;
+              const dateFrom = data.meta?.from || data.meta?.filters?.from || '';
+              const dateTo = data.meta?.to || data.meta?.filters?.to || '';
+              const targetNote = data.meta?.targetSummary?.label || '';
+              const gt = data.meta?.grandTotal as Partial<UnifiedSalesMetrics> | undefined;
+              const fmtPct = (v: number | null | undefined) =>
+                v != null && Number.isFinite(Number(v))
+                  ? `${Number(v).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`
+                  : '—';
+
+              return (
+                <div
+                  key={`unified_${uPage.kind}_${uIdx}`}
+                  className="report-page-container mx-auto print:max-w-none"
+                  style={{ maxWidth: `${pageWidth}mm` }}
+                >
+                  <div className="report-page bg-white border border-gray-200 rounded-xl p-5 shadow-sm print:border-none print:shadow-none print:p-0 min-h-[700px] flex flex-col justify-between">
+                    <div>
+                      {/* Repeated Company & Report Header */}
+                      <div className="border-b border-black pb-2.5 mb-3">
+                        <div className="flex justify-between items-start gap-4">
+                          <div className="flex items-start gap-3">
+                            {hasLogo && (
+                              <img src={resolvedHeader.logoUrl!} alt="Logo" className="h-11 w-auto object-contain shrink-0 mt-0.5" />
+                            )}
+                            <div>
+                              <h1 className="text-lg font-bold tracking-tight text-black leading-none">
+                                {resolvedHeader.companyNameTh}
+                                {resolvedHeader.branchNameTh && (
+                                  <span className="ml-2 text-xs font-bold text-gray-700">({resolvedHeader.branchNameTh})</span>
+                                )}
+                              </h1>
+                              <p className="text-[11px] font-bold text-gray-800 mt-0.5 tracking-wide">{resolvedHeader.companyNameEn}</p>
+                              <p className="text-[10px] text-gray-700 leading-tight mt-0.5">{resolvedHeader.addressTh}</p>
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0 flex flex-col items-end gap-1">
+                            {resolvedHeader.showPageNumber && (
+                              <div className="text-[11px] font-mono text-gray-900 font-bold">{pageNumberStr}</div>
+                            )}
+                            {uPage.kind === 'salesperson' && uPage.personPageCount > 1 && (
+                              <div className="text-[10px] font-semibold text-blue-900 bg-blue-50 border border-blue-200 rounded px-2 py-0.5">
+                                หน้าของพนักงาน {uPage.personPageIndex}/{uPage.personPageCount}
+                              </div>
+                            )}
+                            <div className="text-[10px] text-gray-600">พิมพ์เมื่อ: {nowStr}</div>
+                          </div>
+                        </div>
+
+                        <div className="mt-2 pt-1.5 border-t border-gray-200 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h2 className="text-base font-bold text-black">
+                              {data.title}
+                              {uPage.kind === 'summary' ? ' — สรุปภาพรวมตามผังองค์กร' : ' — รายละเอียดรายพนักงานขาย'}
+                            </h2>
+                            <div className="text-[11px] text-gray-700 mt-0.5">
+                              {dateFrom && dateTo && (
+                                <span>ช่วงวันที่ {formatThaiDate(dateFrom)} ถึง {formatThaiDate(dateTo)}</span>
+                              )}
+                              {targetNote && <span> · โหมดเป้า: <b>{targetNote}</b></span>}
+                            </div>
+                          </div>
+                          {uPage.kind === 'salesperson' && (
+                            <div className="text-right">
+                              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-blue-800 bg-blue-50 text-xs font-bold text-blue-950">
+                                <span>{uPage.person.orgGroupName}</span>
+                                <span>·</span>
+                                <span>{uPage.person.salesName}</span>
+                                {uPage.person.positionName && <span className="font-normal text-gray-700">({uPage.person.positionName})</span>}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {uPage.kind === 'summary' ? (
+                        /* Section 1: Summary Table Page */
+                        <div className="overflow-x-auto print:overflow-visible mb-3">
+                          <table className="w-full text-xs text-left border-collapse border border-gray-300 report-fit-table">
+                            <colgroup>
+                              {UNIFIED_SUMMARY_PRINT_COL_WIDTHS.map((w, idx) => (
+                                <col key={idx} style={{ width: w }} />
+                              ))}
+                            </colgroup>
+                            <thead>
+                              <tr className="bg-[#1F3864] text-white font-semibold">
+                                <th className="border border-gray-400 text-center">#</th>
+                                <th className="border border-gray-400 text-left">พนักงานขาย</th>
+                                <th className="border border-gray-400 text-left">ตำแหน่ง</th>
+                                <th className="border border-gray-400 text-right">บิลขาย</th>
+                                <th className="border border-gray-400 text-right">ขายจริง (ตัน)</th>
+                                <th className="border border-gray-400 text-right">กระสอบ</th>
+                                <th className="border border-gray-400 text-right">ยอดขายสุทธิ (฿)</th>
+                                <th className="border border-gray-400 text-right">จำนวน SO</th>
+                                <th className="border border-gray-400 text-right">ยอดจอง (ตัน)</th>
+                                <th className="border border-gray-400 text-right">มูลค่า SO (฿)</th>
+                                <th className="border border-gray-400 text-right">เป้ายอดขาย (฿)</th>
+                                <th className="border border-gray-400 text-right">% บรรลุ</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {(uPage.items || []).length === 0 ? (
+                                <tr>
+                                  <td colSpan={12} className="py-10 text-center text-gray-400 border border-gray-300">
+                                    ไม่มีข้อมูลยอดขายในช่วงวันที่ที่เลือก
+                                  </td>
+                                </tr>
+                              ) : (
+                                (uPage.items || []).map((item, idx) => {
+                                  if (item.kind === 'group-header') {
+                                    return (
+                                      <tr key={`gh_${idx}`} className="bg-slate-200 font-bold text-gray-900">
+                                        <td colSpan={12} className="border border-gray-300">
+                                          สายงาน: {item.groupName}{item.continued ? ' (ต่อ)' : ` (${item.rowCount} คน)`}
+                                        </td>
+                                      </tr>
+                                    );
+                                  }
+                                  if (item.kind === 'group-subtotal') {
+                                    return (
+                                      <tr key={`gs_${idx}`} className="bg-blue-50 font-bold text-gray-900 border-b-2 border-gray-400">
+                                        <td colSpan={3} className="border border-gray-300 text-blue-950">
+                                          รวมทีม {item.groupName} ({item.rowCount} คน)
+                                        </td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(item.subtotal.InvoiceCount)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(item.subtotal.ActualTon, 3)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(item.subtotal.ActualBag)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap text-blue-950">{formatMoney(item.subtotal.ActualAmt)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(item.subtotal.SoCount)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(item.subtotal.SoTon, 3)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatMoney(item.subtotal.SoAmt)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">
+                                          {item.subtotal.TargetAmt != null ? formatMoney(item.subtotal.TargetAmt) : '—'}
+                                        </td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{fmtPct(item.subtotal.AchievedPct)}</td>
+                                      </tr>
+                                    );
+                                  }
+                                  const r = item.row;
+                                  const targetAmt = r.TargetAmt != null && r.TargetAmt !== '' ? Number(r.TargetAmt) : null;
+                                  const pct = r.AchievedPct != null && r.AchievedPct !== '' ? Number(r.AchievedPct) : null;
+                                  return (
+                                    <tr key={`sr_${item.rowNo}`} className={item.rowNo % 2 === 0 ? 'bg-gray-50/60' : 'bg-white'}>
+                                      <td className="border border-gray-300 text-center text-gray-500">{item.rowNo}</td>
+                                      <td className="border border-gray-300 font-semibold text-gray-900">{String(r.SalesName || '-')}</td>
+                                      <td className="border border-gray-300 text-gray-700">{String(r.PositionName || '-')}</td>
+                                      <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(Number(r.InvoiceCount || 0))}</td>
+                                      <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(Number(r.ActualTon || 0), 3)}</td>
+                                      <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(Number(r.ActualBag || 0))}</td>
+                                      <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap font-semibold text-blue-950">{formatMoney(Number(r.ActualAmt || 0))}</td>
+                                      <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(Number(r.SoCount || 0))}</td>
+                                      <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(Number(r.SoTon || 0), 3)}</td>
+                                      <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatMoney(Number(r.SoAmt || 0))}</td>
+                                      <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{targetAmt != null ? formatMoney(targetAmt) : '—'}</td>
+                                      <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{fmtPct(pct)}</td>
+                                    </tr>
+                                  );
+                                })
+                              )}
+                            </tbody>
+                            {uPage.isLastSummaryPage && safeRows.length > 0 && gt && (
+                              <tfoot>
+                                <tr className="bg-amber-100 font-bold border-t-2 border-gray-500 text-gray-950">
+                                  <td colSpan={3} className="border border-gray-300">รวมทั้งสิ้น ({safeRows.length} พนักงานขาย)</td>
+                                  <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(gt.InvoiceCount ?? 0)}</td>
+                                  <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(gt.ActualTon ?? 0, 3)}</td>
+                                  <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(gt.ActualBag ?? 0)}</td>
+                                  <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap text-blue-950">{formatMoney(gt.ActualAmt ?? 0)}</td>
+                                  <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(gt.SoCount ?? 0)}</td>
+                                  <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(gt.SoTon ?? 0, 3)}</td>
+                                  <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatMoney(gt.SoAmt ?? 0)}</td>
+                                  <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{gt.TargetAmt != null ? formatMoney(gt.TargetAmt) : '—'}</td>
+                                  <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{fmtPct(gt.AchievedPct)}</td>
+                                </tr>
+                              </tfoot>
+                            )}
+                          </table>
+                        </div>
+                      ) : (
+                        /* Section 2: Per-Salesperson Dedicated Page */
+                        <>
+                          {/* Compact 1-Row KPI Summary Strip */}
+                          <div className="grid grid-cols-3 gap-2 mb-3 text-[11px]">
+                            <div className="border border-blue-200 bg-blue-50/50 rounded-lg px-2.5 py-1.5">
+                              <div className="text-gray-600 font-semibold">ยอดขายสุทธิจริง ({formatNumber(uPage.person.summary.InvoiceCount)} บิล)</div>
+                              <div className="font-bold text-blue-950 font-mono tabular-nums">
+                                ฿{formatMoney(uPage.person.summary.ActualAmt)} · {formatQty(uPage.person.summary.ActualTon, 3)} ตัน · {formatNumber(uPage.person.summary.ActualBag)} กระสอบ
+                              </div>
+                            </div>
+                            <div className="border border-indigo-200 bg-indigo-50/50 rounded-lg px-2.5 py-1.5">
+                              <div className="text-gray-600 font-semibold">ยอดจอง SO 103 ({formatNumber(uPage.person.summary.SoCount)} ใบ)</div>
+                              <div className="font-bold text-indigo-950 font-mono tabular-nums">
+                                ฿{formatMoney(uPage.person.summary.SoAmt)} · {formatQty(uPage.person.summary.SoTon, 3)} ตัน · {formatNumber(uPage.person.summary.SoBag)} กระสอบ
+                              </div>
+                            </div>
+                            <div className="border border-emerald-200 bg-emerald-50/50 rounded-lg px-2.5 py-1.5">
+                              <div className="text-gray-600 font-semibold">เป้ายอดขาย WinSpeed &amp; % บรรลุ</div>
+                              <div className="font-bold text-emerald-950 font-mono tabular-nums">
+                                {uPage.person.summary.TargetAmt != null ? `฿${formatMoney(uPage.person.summary.TargetAmt)}` : 'ยังไม่กำหนดเป้า'} · {fmtPct(uPage.person.summary.AchievedPct)}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="overflow-x-auto print:overflow-visible mb-3">
+                            <table className="w-full text-xs text-left border-collapse border border-gray-300 report-fit-table">
+                              <colgroup>
+                                {UNIFIED_CUSTOMER_PRINT_COL_WIDTHS.map((w, idx) => (
+                                  <col key={idx} style={{ width: w }} />
+                                ))}
+                              </colgroup>
+                              <thead>
+                                <tr className="bg-[#1F3864] text-white font-semibold">
+                                  <th className="border border-gray-400 text-center">#</th>
+                                  <th className="border border-gray-400 text-left">ลูกค้า</th>
+                                  <th className="border border-gray-400 text-right">บิลขาย</th>
+                                  <th className="border border-gray-400 text-right">ขายจริง (ตัน)</th>
+                                  <th className="border border-gray-400 text-right">กระสอบ</th>
+                                  <th className="border border-gray-400 text-right">ยอดขายสุทธิ (฿)</th>
+                                  <th className="border border-gray-400 text-right">จำนวน SO</th>
+                                  <th className="border border-gray-400 text-right">ยอดจอง (ตัน)</th>
+                                  <th className="border border-gray-400 text-right">มูลค่า SO (฿)</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {(uPage.customers || []).length === 0 ? (
+                                  <tr>
+                                    <td colSpan={9} className="py-8 text-center text-gray-400 border border-gray-300">
+                                      ไม่มีรายการแยกรายลูกค้าในช่วงเวลาที่เลือก
+                                    </td>
+                                  </tr>
+                                ) : (
+                                  (uPage.customers || []).map((c, cIdx) => {
+                                    const rowNum = uPage.startCustomerIndex + cIdx + 1;
+                                    return (
+                                      <tr key={`cust_${rowNum}`} className={rowNum % 2 === 0 ? 'bg-gray-50/60' : 'bg-white'}>
+                                        <td className="border border-gray-300 text-center text-gray-500">{rowNum}</td>
+                                        <td className="border border-gray-300 font-medium text-gray-900">{c.CustName}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(c.InvoiceCount)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(c.ActualTon, 3)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(c.ActualBag)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap font-semibold text-blue-950">{formatMoney(c.ActualAmt)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(c.SoCount)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(c.SoTon, 3)}</td>
+                                        <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatMoney(c.SoAmt)}</td>
+                                      </tr>
+                                    );
+                                  })
+                                )}
+                              </tbody>
+                              {uPage.isLastPageOfPerson && (
+                                <tfoot>
+                                  <tr className="bg-blue-50 font-bold border-t-2 border-gray-400 text-gray-950">
+                                    <td colSpan={2} className="border border-gray-300 text-blue-950">
+                                      รวมยอดของ {uPage.person.salesName} ({(uPage.person.customers || []).length} ลูกค้า)
+                                    </td>
+                                    <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(uPage.person.summary.InvoiceCount)}</td>
+                                    <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(uPage.person.summary.ActualTon, 3)}</td>
+                                    <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(uPage.person.summary.ActualBag)}</td>
+                                    <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap text-blue-950">{formatMoney(uPage.person.summary.ActualAmt)}</td>
+                                    <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(uPage.person.summary.SoCount)}</td>
+                                    <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(uPage.person.summary.SoTon, 3)}</td>
+                                    <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatMoney(uPage.person.summary.SoAmt)}</td>
+                                  </tr>
+                                </tfoot>
+                              )}
+                            </table>
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {/* Page Footer */}
+                    <div className="mt-auto pt-2 border-t border-gray-300 space-y-2">
+                      {isFinalDocPage && showSignaturesSection && (
+                        <div className={`grid ${getGridColsClass(activeSigBoxesCount)} gap-4 text-center text-xs pb-1`}>
+                          {showSalesBox && (
+                            <div className="border border-black rounded-lg p-2 flex flex-col justify-between min-h-[72px] bg-white">
+                              <div className="border-b border-dotted border-gray-400 pb-1 min-h-[24px]" />
+                              <div className="mt-1 text-[10px] font-semibold text-gray-700">{resolvedHeader.signatureSalesLabel}</div>
+                            </div>
+                          )}
+                          {showApproverBox && (
+                            <div className="border border-black rounded-lg p-2 flex flex-col justify-between min-h-[72px] bg-white">
+                              <div className="border-b border-dotted border-gray-400 pb-1 min-h-[24px]" />
+                              <div className="mt-1 text-[10px] font-semibold text-gray-700">{resolvedHeader.signatureApprovedLabel}</div>
+                            </div>
+                          )}
+                          {showWarehouseBox && (
+                            <div className="border border-black rounded-lg p-2 flex flex-col justify-between min-h-[72px] bg-white">
+                              <div className="border-b border-dotted border-gray-400 pb-1 min-h-[24px]" />
+                              <div className="mt-1 text-[10px] font-semibold text-gray-700">{resolvedHeader.signatureWarehouseLabel}</div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between text-[10px] text-gray-600">
+                        <span>{resolvedHeader.footerNote || `เอกสารนี้ออกโดยระบบอัตโนมัติ WINSpeed-Connect · ${resolvedHeader.companyNameTh}`}</span>
+                        <div className="flex items-center gap-3">
+                          {data.isoStamp && (
+                            <span data-testid="report-iso-stamp" className="text-black font-medium">
+                              {data.isoStamp.code} Rev.{data.isoStamp.revision}{data.isoStamp.effectiveDate ? ` (${formatThaiDate(data.isoStamp.effectiveDate)})` : ''}
+                            </span>
+                          )}
+                          {resolvedHeader.showPageNumber && <span className="font-mono font-bold text-gray-800">{pageNumberStr}</span>}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          ) : (
+          pages.map((pageRows, pageIdx) => {
             const isLastPage = pageIdx === pages.length - 1;
             const pageNumberStr = `หน้า ${pageIdx + 1} / ${totalPages}`;
             const startRowIndex = pages.slice(0,pageIdx).reduce((count,rows)=>count+rows.length,0);
@@ -538,7 +908,7 @@ export function LegacyReportPdfModal({
                     {/* Summary Metadata Bar (First Page Only) */}
                     {pageIdx === 0 && (
                       <div className="flex items-center justify-between text-xs bg-gray-50 border border-gray-200 rounded-lg p-2.5 mb-4">
-                        <div><span className="text-gray-500">จำนวนรายการทั้งหมด:</span> <b className="font-semibold text-gray-800">{data.rows.length.toLocaleString()} รายการ</b></div>
+                        <div><span className="text-gray-500">จำนวนรายการทั้งหมด:</span> <b className="font-semibold text-gray-800">{safeRows.length.toLocaleString()} รายการ</b></div>
                         <div><span className="text-gray-500">สถานะข้อมูล:</span> <b className="font-semibold text-gray-700">อ่านจากต้นทางตามเงื่อนไขรายงาน</b></div>
                         <div><span className="text-gray-500">ระบบอ้างอิง:</span> <b className="font-mono text-gray-800">WINSpeed-Connect · แม่แบบ v{resolvedHeader.version}</b></div>
                       </div>
@@ -671,8 +1041,8 @@ export function LegacyReportPdfModal({
                               prevPageRow.TripGroup === row.TripGroup;
                             const headerOnlyKeys = new Set(['DocuNo', 'AppvDocuNo', 'DocuDate', 'CustName', 'SalesName', 'TruckPlate', 'Status']);
                             const nowrapKeys = new Set(['DocuNo', 'AppvDocuNo', 'DocuDate', 'TruckPlate', 'Status']);
-                            const prevGlobalRow = globalRowIdx > 0 ? data.rows[globalRowIdx - 1] : undefined;
-                            const nextGlobalRow = data.rows[globalRowIdx + 1];
+                            const prevGlobalRow = globalRowIdx > 0 ? safeRows[globalRowIdx - 1] : undefined;
+                            const nextGlobalRow = safeRows[globalRowIdx + 1];
                             const profitGroupKey = String(row._groupKey || '');
                             const showProfitGroupHeader =
                               isProfitReport &&
@@ -765,7 +1135,7 @@ export function LegacyReportPdfModal({
                               {referenceColumns.length>0&&<tr><td colSpan={printColumns.length + (isSheetReport ? 0 : 1)} className="border border-gray-300 px-3 py-2 text-[10px] leading-relaxed break-words"><div className="grid grid-cols-2 gap-x-4 gap-y-1">{referenceColumns.map(c=><div key={c.key}><strong>{c.label}: </strong>{formatReportCell(row[c.key],c)||'—'}</div>)}</div></td></tr>}</Fragment>
                             );
                           })}
-                          {data.rows.length === 0 && (
+                          {safeRows.length === 0 && (
                             <tr>
                               <td colSpan={printColumns.length + (isSheetReport ? 0 : 1)} className="py-10 text-center text-gray-400">
                                 ไม่มีข้อมูลสำหรับรายงานนี้
@@ -774,7 +1144,7 @@ export function LegacyReportPdfModal({
                           )}
                         </tbody>
                         {/* Table Totals Row on the Final Page */}
-                        {!isSheetReport && isLastPage && data.rows.length > 0 && (
+                        {!isSheetReport && isLastPage && safeRows.length > 0 && (
                           <tfoot>
                             {isProfitReport && data.meta?.grandTotal ? (
                               <tr className="bg-amber-100 font-bold border-t-2 border-gray-500 text-gray-950">
@@ -914,8 +1284,9 @@ export function LegacyReportPdfModal({
                 </div>
               </div>
             );
-          })}
-          {appendix.map((rows,index)=><div key={'budget-appendix-'+index} className="report-page-container mx-auto" style={{maxWidth:`${pageWidth}mm`}}><div className="report-page bg-white border rounded-xl p-8 shadow-sm min-h-[700px] flex flex-col" data-testid="budget-project-appendix">
+          })
+          )}
+          {!isUnifiedSalesReport && appendix.map((rows,index)=><div key={'budget-appendix-'+index} className="report-page-container mx-auto" style={{maxWidth:`${pageWidth}mm`}}><div className="report-page bg-white border rounded-xl p-8 shadow-sm min-h-[700px] flex flex-col" data-testid="budget-project-appendix">
             <header className="border-b border-black pb-3 mb-4"><h2 className="font-bold">{resolvedHeader.companyNameTh}</h2><p>{data.title}</p><p className="text-xs">รายละเอียดโครงการและผู้มีส่วนร่วม · เอกสารแนบคำขออนุมัติ</p></header>
             <table className="w-full text-xs border-collapse table-fixed"><tbody>{rows.map((r,i)=><tr key={i}><th className="border p-2 text-left align-top w-1/4 font-semibold">{r.label}</th><td className="border p-2 align-top" style={{overflowWrap:'anywhere'}}>{r.value}</td></tr>)}</tbody></table>
             <footer className="mt-auto pt-4 text-[10px] flex justify-between"><span>{resolvedHeader.showPageNumber?`หน้า ${pages.length+index+1} / ${totalPages}`:''}</span>{data.isoStamp&&<span data-testid="report-iso-stamp">{data.isoStamp.code} Rev.{data.isoStamp.revision}{data.isoStamp.effectiveDate?` (${formatThaiDate(data.isoStamp.effectiveDate)})`:''}</span>}</footer>

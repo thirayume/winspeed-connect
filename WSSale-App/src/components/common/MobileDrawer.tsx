@@ -27,10 +27,11 @@ type Props = {
   userRole?: UserRole;
   capMenus?: string[];
   pendingUnlocks: number;
+  resolveLabel?: (item: NavItem) => { label: string; sub: string };
   onNavigate: (key: string) => void;
 };
 
-export function MobileDrawer({ isOpen, onClose, groups, activePortal, userRole, capMenus, pendingUnlocks, onNavigate }: Props) {
+export function MobileDrawer({ isOpen, onClose, groups, activePortal, userRole, capMenus, pendingUnlocks, resolveLabel, onNavigate }: Props) {
   const backdropRef = useRef<HTMLDivElement>(null);
 
   // Prevent body scroll when drawer is open
@@ -95,6 +96,7 @@ export function MobileDrawer({ isOpen, onClose, groups, activePortal, userRole, 
                   {visibleItems.map(n => {
                     const Icon = n.icon;
                     const isActive = activePortal === n.key;
+                    const labelText = resolveLabel ? resolveLabel(n).label : n.label;
                     return (
                       <button
                         key={n.key}
@@ -106,7 +108,7 @@ export function MobileDrawer({ isOpen, onClose, groups, activePortal, userRole, 
                         }`}
                       >
                         <Icon size={20} className={isActive ? 'text-white' : (group.color || 'text-gray-500')} />
-                        <span className="text-[11px] font-semibold leading-tight">{n.label}</span>
+                        <span className="text-[11px] font-semibold leading-tight">{labelText}</span>
                         {n.badge && pendingUnlocks > 0 && (
                           <span className="absolute top-1.5 right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-white">
                             {pendingUnlocks}

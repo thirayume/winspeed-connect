@@ -560,8 +560,8 @@ test('Cost authority: assertPriceBookLinesSellable blocks SUSPENDED ("งดข�
   );
 });
 
-// ── 3. Costlist Route Security ────────────────────────────────────────────────
-test('Costlist API: non-cost roles get 403; ACCOUNTING/MANAGER can inspect costbook', async () => {
+// ── 3. Costlist Route Security (Org-Position Based + ADMIN) ──────────────────
+test('Costlist API: non-cost positions/roles get 403; ADMIN and allowed Costlist positions can inspect costbook', async () => {
   const salesList = await app.call('GET', '/api/costbook', { user: { sub: 10, role: 'SALES' } });
   assert.equal(salesList.status, 403);
   assert.equal(salesList.body.code, 'FORBIDDEN_COST_VIEW');
@@ -572,13 +572,22 @@ test('Costlist API: non-cost roles get 403; ACCOUNTING/MANAGER can inspect costb
   const whCreate = await app.call('POST', '/api/costbook', { body: { name: 'x' }, user: { sub: 2, role: 'WAREHOUSE' } });
   assert.equal(whCreate.status, 403);
 
-  const accList = await app.call('GET', '/api/costbook', { user: { sub: 12, role: 'ACCOUNTING' } });
-  assert.equal(accList.status, 200);
-  assert.equal(accList.body.length, 1);
+  // ACCOUNTING/MANAGER without an allowed Costlist Org Position are blocked 403
+  const accNoPos = await app.call('GET', '/api/costbook', { user: { sub: 12, role: 'ACCOUNTING' } });
+  assert.equal(accNoPos.status, 403);
+  assert.equal(accNoPos.body.code, 'FORBIDDEN_COST_VIEW');
 
-  const mgrMap = await app.call('GET', '/api/costbook/active-map', { user: { sub: 25, role: 'MANAGER' } });
-  assert.equal(mgrMap.status, 200);
-  assert.equal(mgrMap.body.items['1094'], 15000);
+  const mgrNoPos = await app.call('GET', '/api/costbook/active-map', { user: { sub: 25, role: 'MANAGER' } });
+  assert.equal(mgrNoPos.status, 403);
+
+  // ADMIN always passes
+  const adminList = await app.call('GET', '/api/costbook', { user: { sub: 1, role: 'ADMIN' } });
+  assert.equal(adminList.status, 200);
+  assert.equal(adminList.body.length, 1);
+
+  const adminMap = await app.call('GET', '/api/costbook/active-map', { user: { sub: 1, role: 'ADMIN' } });
+  assert.equal(adminMap.status, 200);
+  assert.equal(adminMap.body.items['1094'], 15000);
 });
 
 // ── 4. Editable Pricelist + Two-Way WinSpeed Sync ─────────────────────────────
@@ -793,15 +802,19 @@ test('Reports: -2..+2 contiguous window validation, BE dd/mm/yyyy format, Sheet 
   const salesCostReport = await app.call('GET', '/api/reports/costlist_sheet?mode=current', { user: { sub: 10, role: 'SALES' } });
   assert.equal(salesCostReport.status, 403);
 
-  const accCostPeriods = await app.call('GET', '/api/reports/costlist-periods?granularity=month', { user: { sub: 12, role: 'ACCOUNTING' } });
-  assert.equal(accCostPeriods.status, 200);
+  // ACCOUNTING without an allowed Costlist position is blocked 403; ADMIN accesses costlist_sheet
+  const accNoPosCostPeriods = await app.call('GET', '/api/reports/costlist-periods?granularity=month', { user: { sub: 12, role: 'ACCOUNTING' } });
+  assert.equal(accNoPosCostPeriods.status, 403);
 
-  const accCostCompare = await app.call('GET', '/api/reports/costlist_sheet?mode=compare&granularity=month&offsets=0', { user: { sub: 12, role: 'ACCOUNTING' } });
-  assert.equal(accCostCompare.status, 200);
-  assert.equal(accCostCompare.body.type, 'costlist_sheet');
-  assert.equal(accCostCompare.body.columns.some(c => c.key === 'Delta'), false);
-  assert.ok(accCostCompare.body.meta.sheetLayout.monthGroups.length >= 1);
-  assert.ok(accCostCompare.body.meta.sheetLayout.monthGroups[0].columns.some(c => c.isAverage));
+  const adminCostPeriods = await app.call('GET', '/api/reports/costlist-periods?granularity=month', { user: { sub: 1, role: 'ADMIN' } });
+  assert.equal(adminCostPeriods.status, 200);
+
+  const adminCostCompare = await app.call('GET', '/api/reports/costlist_sheet?mode=compare&granularity=month&offsets=0', { user: { sub: 1, role: 'ADMIN' } });
+  assert.equal(adminCostCompare.status, 200);
+  assert.equal(adminCostCompare.body.type, 'costlist_sheet');
+  assert.equal(adminCostCompare.body.columns.some(c => c.key === 'Delta'), false);
+  assert.ok(adminCostCompare.body.meta.sheetLayout.monthGroups.length >= 1);
+  assert.ok(adminCostCompare.body.meta.sheetLayout.monthGroups[0].columns.some(c => c.isAverage));
 });
 
 // ── 7. Non-Overlapping Cycles (Future & Backdated) + WinSpeed Two-Way Auto-Sync ──

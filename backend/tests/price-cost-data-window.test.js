@@ -49,12 +49,12 @@ test('failed global policy prevents price reconciliation and audit exposure',asy
   assert.equal(reconcileCalls,0);
   assert.ok(!db.calls.some(c=>/FROM wf\.(PriceBookAudit|CostBookAudit)/.test(c.text)));
 });
-test('CostBook denies Access As unless both real and effective users have cost permission',async()=>{
-  currentUser={sub:1,role:'ADMIN',isImpersonating:true,actorRole:'SALES',actorRoles:['SALES']};
+test('CostBook denies Access As unless both real and effective users have cost position access',async()=>{
+  currentUser={sub:1,role:'ADMIN',isImpersonating:true,actorSub:2,actorRole:'SALES',actorRoles:['SALES'],actorPositionCode:'SALE-NORTH'};
   assert.equal((await app.call('GET','/api/costbook/1')).status,403);
   assert.ok(!db.calls.some(c=>/FROM wf\.CostBook/.test(c.text)));
-  currentUser={sub:1,role:'ADMIN',isImpersonating:true,actorRole:'MANAGER',actorRoles:['MANAGER']};
+  currentUser={sub:1,role:'ADMIN',isImpersonating:true,actorSub:3,actorRole:'ACCOUNTING',actorRoles:['ACCOUNTING'],actorPositionCode:'MGR-ACC'};
   assert.equal((await app.call('GET','/api/costbook/1')).status,200);
-  currentUser={sub:1,role:'ADMIN',isImpersonating:true,actorRole:'MANAGER',actorRoles:['MANAGER'],actorPermissions:[]};
+  currentUser={sub:1,role:'ADMIN',isImpersonating:true,actorSub:4,actorRole:'ACCOUNTING',actorRoles:['ACCOUNTING'],actorPositionCode:'ACC-CHIEF'};
   assert.equal((await app.call('GET','/api/costbook/1')).status,403);
 });

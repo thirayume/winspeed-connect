@@ -159,6 +159,7 @@ app.use('/api/weighing', require('./routes/weighing'));
 app.use('/api/recon', require('./routes/recon'));
 app.use('/api/ops', require('./routes/ops'));
 app.use('/api/policy', require('./routes/policy'));
+app.use('/api/settings', require('./routes/settings'));
 app.use('/api/pricebook', require('./routes/pricebook'));
 app.use('/api/costbook', require('./routes/costbook'));
 app.use('/api/credit', require('./routes/credit'));

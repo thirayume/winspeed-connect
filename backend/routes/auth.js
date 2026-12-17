@@ -82,6 +82,8 @@ function toClientUser(user, actor = null) {
     roleCode: user.RoleCode || user.Role,
     authVersion: user.AuthVersion || 0,
     empId: user.EmpId ?? user.empId ?? null,
+    positionCode: user.PositionCode ?? user.positionCode ?? null,
+    positionName: user.PositionName ?? user.positionName ?? null,
     isActive: user.IsActive === undefined ? true : Boolean(user.IsActive),
     address: user.Address ?? user.address ?? null,
     phone: user.Phone ?? user.phone ?? null,
@@ -297,6 +299,88 @@ router.get('/company', async (req, res) => {
   }
 });
 
+async function lookupPositionName(positionCode) {
+  const code = String(positionCode || '').trim();
+  if (!code) return null;
+  try {
+    const r = await wfQuery(
+      `IF OBJECT_ID('wf.OrgPosition', 'U') IS NULL SELECT NULL AS PositionName
+       ELSE SELECT TOP 1 PositionName FROM wf.OrgPosition WITH (NOLOCK) WHERE PositionCode = @code`,
+      { code: { type: sql.VarChar(30), value: code } }
+    );
+    const name = r?.recordset?.[0]?.PositionName;
+    return name ? String(name).trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function applyDynamicAccessCapabilities(capabilities, accessUser) {
+  const caps = capabilities || { menus: [], actions: [] };
+  const menus = new Set(Array.isArray(caps.menus) ? caps.menus : []);
+  const actions = new Set(Array.isArray(caps.actions) ? caps.actions : []);
+
+  const costAccess = require('../services/costlist-access');
+  const reportAccess = require('../services/report-access');
+  const { featureEnabled } = require('../services/role-capabilities');
+
+  let costlistPositions = [...costAccess.DEFAULT_COSTLIST_ALLOWED_POSITIONS];
+  try {
+    costlistPositions = await costAccess.getCostlistAllowedPositions();
+  } catch {
+    costlistPositions = [...costAccess.DEFAULT_COSTLIST_ALLOWED_POSITIONS];
+  }
+
+  // Costlist actions are strictly position-based (+ ADMIN), ignoring role checkboxes.
+  actions.delete('cost.view');
+  actions.delete('cost.manage');
+  const canCost = costAccess.canAccessCostlistAcrossPerspectives(accessUser, costlistPositions);
+  if (canCost) {
+    if (featureEnabled('cost.view')) actions.add('cost.view');
+    if (featureEnabled('cost.manage')) actions.add('cost.manage');
+  }
+
+  // Recompute `master` menu visibility using effective cost actions.
+  const hasMasterAction = ['master.manage', 'pricing.view', 'pricing.manage', 'cost.view', 'cost.manage'].some(a => actions.has(a));
+  if (hasMasterAction) menus.add('master');
+  else menus.delete('master');
+
+  // Recompute `reports` menu dynamically based on per-report access rules + catalog visibility.
+  let rulesMap = {};
+  try {
+    rulesMap = await reportAccess.getReportAccessRules();
+  } catch {
+    rulesMap = {};
+  }
+  let reportKeys = [];
+  let visibilityMap = {};
+  try {
+    const reportsTesting = require('./reports').__testing;
+    if (reportsTesting?.REPORTS) {
+      reportKeys = Object.entries(reportsTesting.REPORTS)
+        .filter(([, r]) => !r?.hideFromReportCenter)
+        .map(([k]) => k);
+    }
+    if (reportsTesting?.reportCatalog) {
+      const cfg = await reportsTesting.reportCatalog.get();
+      visibilityMap = cfg?.visibility || {};
+    }
+  } catch {
+    // Fallback to default keys handled inside hasAnyAccessibleReport
+  }
+  if (reportAccess.hasAnyAccessibleReport(accessUser, { reportKeys, visibilityMap, rulesMap, costlistPositions })) {
+    menus.add('reports');
+  } else {
+    menus.delete('reports');
+  }
+
+  return {
+    ...caps,
+    menus: [...menus],
+    actions: [...actions],
+  };
+}
+
 // POST /api/auth/login
 router.post('/login', async (req, res) => {
   try {
@@ -328,9 +412,26 @@ router.post('/login', async (req, res) => {
     await closeOpenAccessAsSession(user.Id, req);
 
     const token = signAppToken(user);
+    const clientUser = toClientUser(user);
+    if (clientUser.positionCode && !clientUser.positionName) {
+      clientUser.positionName = await lookupPositionName(clientUser.positionCode);
+    }
+    try {
+      clientUser.capabilities = await applyDynamicAccessCapabilities(clientUser.capabilities, {
+        id: clientUser.id,
+        sub: clientUser.id,
+        actorSub: clientUser.id,
+        role: clientUser.role,
+        roles: [clientUser.role],
+        positionCode: clientUser.positionCode,
+        positionName: clientUser.positionName,
+      });
+    } catch {
+      // Preserve baseline capabilities if dynamic policy tables unavailable
+    }
     res.json({
       accessToken: token,
-      user: toClientUser(user),
+      user: clientUser,
     });
   } catch (e) {
     console.error(e);
@@ -579,7 +680,17 @@ router.get('/me', requireAuth, async (req, res) => {
     const client=toClientUser(user, actor);
     client.roleCode=req.user.roleCode||user.Role;
     client.roleCodes=req.user.roleCodes; client.roles=req.user.roles;
-    client.capabilities=require('../services/role-profiles').filteredCapabilities({...req.user,positionCode:user.PositionCode});
+    client.positionCode = user.PositionCode ?? req.user.positionCode ?? null;
+    client.positionName = req.user.positionName ?? (client.positionCode ? await lookupPositionName(client.positionCode) : null);
+    const accessUser = {
+      ...req.user,
+      positionCode: client.positionCode,
+      positionName: client.positionName,
+    };
+    client.capabilities=require('../services/role-profiles').filteredCapabilities(accessUser);
+    try {
+      client.capabilities = await applyDynamicAccessCapabilities(client.capabilities, accessUser);
+    } catch (e) { console.warn('[auth/me] dynamic access capabilities unavailable:', e.message); }
     // Menus an ADMIN switched off (routes/menu-switches.js) are hidden here; ADMIN keeps them, listed as disabledMenus.
     try {
       client.capabilities = await require('./menu-switches').switches.apply(client.capabilities, hasRole(req.user, 'ADMIN'));

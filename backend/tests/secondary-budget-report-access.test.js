@@ -53,8 +53,8 @@ test('stale database, missing binding, inactive target and attempt audit failure
  failAudit=true;assert.equal((await call('/api/budget/plans','POST',{expectedDatabase:'secondary'})).status,503);
 });
 test('report list and financial report require both company roles and all-record scopes',async()=>{
- let r=await call('/api/reports/types');assert.equal(r.status,200);assert.equal(r.body.length,39);assert.ok(!r.body.some(v=>v.key==='sequence-counters'||v.key==='budget-plan-approval'));assert.ok(r.body.some(v=>v.key==='unbilled-103-by-trip'));assert.ok(r.body.some(v=>v.key==='product-profit-analysis'));assert.ok(r.body.some(v=>v.key==='remain-delivery-as-of'));
- targetRole='SALES';r=await call('/api/reports/types');assert.equal(r.status,200);assert.ok(r.body.some(v=>v.key==='so-status'));assert.ok(!r.body.some(v=>v.key==='daily-invoice'));assert.ok(!r.body.some(v=>v.key==='product-profit-analysis'));assert.equal((await call('/api/reports/daily-invoice/export')).status,403);assert.equal((await call('/api/reports/product-profit-analysis')).status,403);
+ let r=await call('/api/reports/types');assert.equal(r.status,200);assert.equal(r.body.length,38);assert.equal(r.body[0].key,'remain-delivery-as-of');assert.equal(r.body[1].key,'sales-performance');assert.ok(!r.body.some(v=>v.key==='sequence-counters'||v.key==='budget-plan-approval'||v.key==='sales-target-comparison'));assert.ok(r.body.some(v=>v.key==='unbilled-103-by-trip'));assert.ok(r.body.some(v=>v.key==='product-profit-analysis'));
+ targetRole='SALES';r=await call('/api/reports/types');assert.equal(r.status,200);assert.deepEqual(r.body.map(v=>v.key),['pricelist_sheet']);assert.ok(!r.body.some(v=>v.key==='daily-invoice'));assert.ok(!r.body.some(v=>v.key==='product-profit-analysis'));assert.equal((await call('/api/reports/daily-invoice/export')).status,403);assert.equal((await call('/api/reports/product-profit-analysis')).status,403);
  targetRole='ACCOUNTING';targetPermissions=[];assert.equal((await call('/api/reports/costlist_sheet')).status,403);assert.equal((await call('/api/reports/daily-invoice/template')).status,503,'allowed role reaches native template resolution; none is seeded in this fixture');
 });
 test('different permitted roles retain budget read while target cannot acquire admin create rights',async()=>{
@@ -62,7 +62,7 @@ test('different permitted roles retain budget read while target cannot acquire a
 });
 test('both Access As parties need mapping/profiles; effective privilege cannot widen actor report scope',async()=>{
  const r=await call('/api/budget/plans','GET',undefined,{actorSub:8,actorRole:'ADMIN',impersonating:true});assert.equal(r.status,200);assert.equal(r.body.ids.actor,108);assert.equal(attempts.at(-1).actor,8);assert.equal(attempts.at(-1).businessActor,108);
- targetRole='SALES';const reports=await call('/api/reports/types','GET',undefined,{actorSub:8,actorRole:'ADMIN',impersonating:true});assert.equal(reports.status,200);assert.ok(reports.body.some(v=>v.key==='so-status'));assert.ok(!reports.body.some(v=>v.key==='gl-sales-journal'));
+ targetRole='SALES';const reports=await call('/api/reports/types','GET',undefined,{actorSub:8,actorRole:'ADMIN',impersonating:true});assert.equal(reports.status,200);assert.deepEqual(reports.body.map(v=>v.key),['pricelist_sheet']);assert.ok(!reports.body.some(v=>v.key==='gl-sales-journal'));
 });
 test('unreviewed methods and routes remain closed and forged JWT authorization is ignored',async()=>{
  for(const [m,p]of [['PUT','/api/reports/catalog-config'],['POST','/api/reports/daily-invoice'],['PATCH','/api/budget/plans/111'],['POST','/api/budget/plans/111/unknown']])assert.equal((await call(p,m,{expectedDatabase:'secondary'})).status,409,p);

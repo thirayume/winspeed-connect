@@ -10,9 +10,13 @@ const XLSX = require('xlsx');
 const { wfQuery, sql } = require('../db');
 const { requireAuth, canViewAllRebateAmounts } = require('../middleware/auth');
 const { getVisibleScope } = require('../services/visible-scope');
-const { hasPermission } = require('../services/role-capabilities');
+const { hasPermission, ROLES } = require('../services/role-capabilities');
+const { businessIds } = require('../services/business-identity');
 const nativeFinanceReports = require('../services/native-finance-reports');
-const salesTargetReport = require('../services/sales-target-report');
+const unifiedSalesReport = require('../services/unified-sales-report');
+const reportAccess = require('../services/report-access');
+const costAccess = require('../services/costlist-access');
+const { buildUnifiedSalesExcelWorkbook } = require('../services/report-excel-formulas');
 const { resolveSalespersonName } = require('../services/invoice-register-report');
 const productProfitReport = require('../services/product-profit-report');
 const { buildProfitAnalysisWorkbook } = require('../services/product-profit-workbook');
@@ -438,31 +442,13 @@ const REPORTS = {
           ORDER BY s.GoodId ASC`,
   },
   'sales-performance': {
-    title: 'รายงานสรุปยอดขายแยกรายพนักงานและรายภาค (Sales Performance Breakdown) — เดือนปัจจุบัน',
+    title: unifiedSalesReport.REPORT_NAME,
     category: 'sales',
-    columns: [
-      { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
-      { key: 'OrderCount', label: 'จำนวน SO', type: 'integer', unit: 'ใบ', aggregation: 'sum' },
-      { key: 'TotalTon', label: 'ปริมาณรวม (ตัน)', type: 'quantity', precision: 3, unit: 'ตัน', aggregation: 'sum' },
-      { key: 'TotalBag', label: 'กระสอบ', type: 'integer', unit: 'กระสอบ', aggregation: 'sum' },
-      { key: 'TotalAmount', label: 'มูลค่ายอดขาย (บาท)', type: 'money', precision: 2, unit: 'บาท', aggregation: 'sum' },
-    ],
-    sql: `SELECT 
-            ISNULL(emp.EmpName, N'พนักงานขายทั่วไป') AS SalesName,
-            COUNT(DISTINCT hd.SOID) AS OrderCount,
-            CAST(SUM(dt.GoodQty2) AS DECIMAL(10,2)) AS TotalTon,
-            CAST(SUM(dt.GoodQty2 * 20) AS INT) AS TotalBag,
-            CAST(SUM(dt.GoodAmnt) AS DECIMAL(14,2)) AS TotalAmount
-          FROM dbo.SOHD hd WITH (NOLOCK)
-          JOIN dbo.SODT dt WITH (NOLOCK) ON dt.SOID = hd.SOID
-          LEFT JOIN dbo.EMEmp emp WITH (NOLOCK) ON emp.EmpID = hd.EmpID
-          -- bookings taken this Bangkok month: it summed bookings and their closing documents (each sale twice)
-          -- over all history since 2019 (UAT RPT-06)
-          WHERE hd.DocuType = 103 AND ISNULL(hd.DocuStatus, 'N') <> 'C' AND /*ORG_SCOPE:-:hd.EmpID*/
-            AND hd.DocuDate >= DATEADD(month, DATEDIFF(month, 0, DATEADD(hour, 7, GETUTCDATE())), 0)
-            AND hd.DocuDate >= @globalStartDate
-          GROUP BY emp.EmpName
-          ORDER BY TotalTon DESC`,
+    organizationScope: true,
+    defaultDays: 30,
+    defaultOrientation: 'landscape',
+    columns: unifiedSalesReport.columns,
+    run: (params, options) => unifiedSalesReport.run(params, options),
   },
   'weighbridge-variance': {
     title: 'รายงานวิเคราะห์ส่วนต่างน้ำหนักชั่ง (Weighbridge Variance & Discretion Log)',
@@ -657,12 +643,6 @@ const REPORTS = {
     category: 'finance',
     columns: nativeFinanceReports.chequeColumns,
     run: params => nativeFinanceReports.cheques(params),
-  },
-  'sales-target-comparison': {
-    title: 'รายงานเปรียบเทียบยอดขายกับเป้าหมาย (Sales vs Target Breakdown)',
-    category: 'sales',
-    columns: salesTargetReport.columns,
-    run: params => salesTargetReport.run(params),
   },
   'rebate-claim-detail': {
     title: 'รายงานรายละเอียดใบขอเคลียร์รีเบทและการอนุมัติ (Rebate Claim Detail)',
@@ -939,7 +919,6 @@ const REPORT_ROLES = {
   'ap-liabilities': ['ACCOUNTING', 'ADMIN', 'MANAGER', 'C_LEVEL'],
   'gl-sales-journal': ['ACCOUNTING', 'ADMIN', 'MANAGER', 'C_LEVEL'],
   'cq-cheque-register': ['ACCOUNTING', 'ADMIN', 'MANAGER', 'C_LEVEL'],
-  'sales-target-comparison': null,
   'rebate-claim-detail': (user) => canViewAllRebateAmounts(user) || ['ACCOUNTING', 'ADMIN', 'MANAGER', 'C_LEVEL'].includes(user?.role),
   'special-price-detail': ['MANAGER', 'APPROVER', 'ADMIN', 'C_LEVEL'],
   'weighbridge-detail': ['WEIGHBRIDGE', 'WAREHOUSE', 'ACCOUNTING', 'ADMIN', 'MANAGER', 'C_LEVEL'],
@@ -980,20 +959,29 @@ function isUserAdmin(user) {
   return require('../services/secondary-budget-report-access').perspectives(user,true).every(p=>require('../services/role-capabilities').hasRole(p.user,'ADMIN'));
 }
 
-function canRunReport(req, type) {
-  const rule = REPORT_ROLES[type];
-  if (rule === undefined) return false;
-  const shared=['pricelist_sheet','costlist_sheet'].includes(type),scoped=REPORTS[type]?.organizationScope||REPORTS[type]?.sql?.includes('/*ORG_SCOPE:');
-  if (req.scopeSeesAll !== true&&!shared&&!(scoped&&Array.isArray(req.reportScopes)&&req.reportScopes.length)) return false;
-  return require('../services/secondary-budget-report-access').perspectives(req.user,true).every(({user})=>{
-    if(rule===null)return Boolean(user);
-    if(typeof rule==='function')return Boolean(rule(user));
-    return Array.isArray(rule)&&rule.some(r=>require('../services/role-capabilities').hasRole(user,r));
-  });
+function canRunReport(req, type, ctx = {}) {
+  if (!Object.hasOwn(REPORTS, type)) return false;
+  return reportAccess.canAccessReportAcrossPerspectives(req.user, type, ctx);
+}
+
+async function loadReportAccessContext(ctx = null) {
+  if (ctx && ctx.rulesMap && ctx.costlistPositions) return ctx;
+  const rulesMap = await reportAccess.getReportAccessRules();
+  const costlistPositions = await costAccess.getCostlistAllowedPositions();
+  return { rulesMap, costlistPositions };
+}
+
+async function canRunReportAsync(req, type, ctx = null) {
+  if (!Object.hasOwn(REPORTS, type)) return false;
+  const resolved = await loadReportAccessContext(ctx);
+  return reportAccess.canAccessReportAcrossPerspectives(req.user, type, resolved);
 }
 
 const DEFAULT_REPORT_ORDER = [
-  // Top 6 priority reports
+  // Top 2 featured reports (owner 2026-12-17)
+  'remain-delivery-as-of',
+  'sales-performance',
+  // Priority reports
   'pricelist_sheet',
   'costlist_sheet',
   'ar-receipt-history',
@@ -1001,14 +989,11 @@ const DEFAULT_REPORT_ORDER = [
   'net-sales-detail',
   'unbilled-103-by-trip',
   'product-profit-analysis',
-  'remain-delivery-as-of',
   // Sales, orders, rebates & promotions
   'so-backlog',
   'sales-order-detail',
   'customer-dispatch',
   'so-status',
-  'sales-performance',
-  'sales-target-comparison',
   'special-price-detail',
   'giveaway',
   'rebate-pools',
@@ -1097,10 +1082,11 @@ router.put('/catalog-config', async (req, res) => {
 router.get('/types', async (req, res) => {
   try {
     const config = await getReportCatalogConfig();
+    const accessCtx = await loadReportAccessContext();
     const isAdmin = isUserAdmin(req.user);
 
     let list = Object.entries(REPORTS)
-      .filter(([key, r]) => !r.hideFromReportCenter && canRunReport(req, key))
+      .filter(([key, r]) => !r.hideFromReportCenter && reportAccess.canAccessReportAcrossPerspectives(req.user, key, accessCtx))
       .map(([key, r]) => {
         const isEnabled = config.visibility[key] !== false;
         const orderIdx = config.order.indexOf(key);
@@ -1112,6 +1098,8 @@ router.get('/types', async (req, res) => {
           unavailableReason: r.available === false ? r.unavailableReason : null,
           enabled: isEnabled,
           orderIndex: orderIdx >= 0 ? orderIdx : 9999,
+          ...(r.defaultDays ? { defaultDays: r.defaultDays } : {}),
+          ...(r.defaultOrientation ? { defaultOrientation: r.defaultOrientation } : {}),
         };
       });
 
@@ -1128,6 +1116,97 @@ router.get('/types', async (req, res) => {
   } catch (err) {
     console.error('Failed to get report types:', err);
     res.status(500).json({ message: 'ไม่สามารถดึงรายการรายงานได้' });
+  }
+});
+
+router.get('/admin/access-rules', async (req, res) => {
+  try {
+    if (!isUserAdmin(req.user)) {
+      return res.status(403).json({ message: 'เฉพาะผู้ดูแลระบบ (ADMIN) เท่านั้นที่สามารถดูการตั้งค่าสิทธิ์รายงาน' });
+    }
+    const config = await getReportCatalogConfig();
+    const rulesMap = await reportAccess.getReportAccessRules();
+    const costDir = await costAccess.getCostlistAccessDirectory();
+
+    let availableRoles = [];
+    try {
+      const rpRes = await wfQuery(
+        `SELECT Code, Name FROM wf.RoleProfile WITH (NOLOCK) WHERE Code <> 'SEPARATION' ORDER BY Code ASC`
+      );
+      availableRoles = (rpRes?.recordset || []).map(row => ({
+        roleCode: String(row.Code || '').trim(),
+        roleName: String(row.Name || row.Code || '').trim(),
+      })).filter(r => r.roleCode);
+    } catch {
+      availableRoles = [];
+    }
+    if (availableRoles.length === 0) {
+      availableRoles = ROLES.map(code => ({ roleCode: code, roleName: code }));
+    }
+
+    const reports = ORDERED_REPORT_KEYS
+      .filter(key => !REPORTS[key]?.hideFromReportCenter)
+      .map(key => {
+        const r = REPORTS[key];
+        const orderIdx = config.order.indexOf(key);
+        const rule = rulesMap[key];
+        const accessMode = key === 'costlist_sheet'
+          ? 'COSTLIST_POLICY'
+          : (rule?.accessMode || 'DEFAULT');
+        const allowedRoles = accessMode === 'RESTRICTED' ? (rule?.allowedRoles || []) : [];
+        const allowedPositions = accessMode === 'RESTRICTED' ? (rule?.allowedPositions || []) : [];
+        const defaultSummary = key === 'costlist_sheet'
+          ? 'จำกัดตามตำแหน่ง Costlist (+ ADMIN)'
+          : key === 'pricelist_sheet'
+            ? 'ทุกบทบาท (รวม SALES)'
+            : 'ทุกบทบาท ยกเว้น SALES (ค่าเริ่มต้น)';
+        return {
+          key,
+          name: r.title,
+          title: r.title,
+          category: r.category || 'general',
+          order: orderIdx >= 0 ? orderIdx : 9999,
+          enabled: config.visibility[key] !== false,
+          accessMode,
+          allowedRoles,
+          allowedPositions,
+          defaultSummary,
+        };
+      })
+      .sort((a, b) => a.order - b.order);
+
+    res.json({
+      reports,
+      availableRoles,
+      availablePositions: costDir.allPositions,
+      costlistAllowedPositions: costDir.allowedPositions,
+    });
+  } catch (err) {
+    console.error('[reports/admin/access-rules:get]', err);
+    res.status(err.status || 500).json({ message: err.message });
+  }
+});
+
+router.put('/admin/access-rules', async (req, res) => {
+  try {
+    if (!isUserAdmin(req.user) || req.user.isImpersonating) {
+      return res.status(403).json({ message: 'เฉพาะผู้ดูแลระบบ (ADMIN) เท่านั้นที่สามารถแก้ไขสิทธิ์รายงาน' });
+    }
+    const payload = Array.isArray(req.body?.rules)
+      ? req.body.rules
+      : (Array.isArray(req.body) ? req.body : req.body);
+    const ids = businessIds(req.user);
+    const rules = await reportAccess.saveReportAccessRules(payload, {
+      knownReportKeys: ORDERED_REPORT_KEYS,
+      actorUserId: ids.actor,
+      effectiveUserId: ids.effective,
+      ipAddress: req.ip || null,
+    });
+    res.json({ ok: true, rules });
+  } catch (err) {
+    const status = err.status || 500;
+    if (status >= 500) console.error('[reports/admin/access-rules:put]', err);
+    res.status(status).json({ message: err.message, code: err.code, missing: err.missing });
   }
 });
 
@@ -1161,13 +1240,14 @@ async function runReport(type, params = {},options={}) {
     category: def.category || 'general',
     columns: Array.isArray(structured?.columns) ? structured.columns : def.columns,
     rows,
+    ...(structured?.total !== undefined ? { total: structured.total } : {}),
     ...(meta ? { meta } : {}),
   };
 }
 
 router.get('/pricelist-periods', async (req, res) => {
   try {
-    if (!canRunReport(req, 'pricelist_sheet')) {
+    if (!(await canRunReportAsync(req, 'pricelist_sheet'))) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์เข้าถึงช่วงตารางราคาขาย' });
     }
     const data = await listSelectablePeriods({ kind: 'pricelist', granularity: req.query.granularity });
@@ -1180,7 +1260,7 @@ router.get('/pricelist-periods', async (req, res) => {
 
 router.get('/costlist-periods', async (req, res) => {
   try {
-    if (!canRunReport(req, 'costlist_sheet')) {
+    if (!(await canRunReportAsync(req, 'costlist_sheet'))) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์เข้าถึงช่วงตารางราคาทุน' });
     }
     const data = await listSelectablePeriods({ kind: 'costlist', granularity: req.query.granularity });
@@ -1193,7 +1273,7 @@ router.get('/costlist-periods', async (req, res) => {
 
 router.get('/product-profit-analysis/options', async (req, res) => {
   try {
-    if (!canRunReport(req, 'product-profit-analysis')) {
+    if (!(await canRunReportAsync(req, 'product-profit-analysis'))) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์เข้าถึงตัวกรองรายงานวิเคราะห์กำไรของสินค้า' });
     }
     const opts = await productProfitReport.getFilterOptions();
@@ -1206,7 +1286,7 @@ router.get('/product-profit-analysis/options', async (req, res) => {
 
 router.get('/product-profit-analysis/expenses', async (req, res) => {
   try {
-    if (!canRunReport(req, 'product-profit-analysis')) {
+    if (!(await canRunReportAsync(req, 'product-profit-analysis'))) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์เข้าถึงข้อมูลค่าใช้จ่ายของรายงานวิเคราะห์กำไร' });
     }
     const data = await productProfitReport.listMonthlyExpenses(req.query.year);
@@ -1219,7 +1299,7 @@ router.get('/product-profit-analysis/expenses', async (req, res) => {
 
 router.get('/product-profit-analysis/expenses/gl', async (req, res) => {
   try {
-    if (!canRunReport(req, 'product-profit-analysis')) {
+    if (!(await canRunReportAsync(req, 'product-profit-analysis'))) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์ดึงข้อมูลอ้างอิงจาก WinSpeed GL' });
     }
     const data = await productProfitReport.getWinSpeedGlExpenses(req.query.year, req.query.month);
@@ -1232,7 +1312,7 @@ router.get('/product-profit-analysis/expenses/gl', async (req, res) => {
 
 router.put('/product-profit-analysis/expenses/batch', async (req, res) => {
   try {
-    if (!canRunReport(req, 'product-profit-analysis') || !canManageReports(req.user)) {
+    if (!(await canRunReportAsync(req, 'product-profit-analysis')) || !canManageReports(req.user)) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์บันทึกข้อมูลค่าใช้จ่ายรายงานวิเคราะห์กำไรของสินค้า' });
     }
     const saved = await productProfitReport.saveMonthlyExpensesBatch(req.body || {}, req.user, { ip: req.ip });
@@ -1245,7 +1325,7 @@ router.put('/product-profit-analysis/expenses/batch', async (req, res) => {
 
 router.put('/product-profit-analysis/expenses', async (req, res) => {
   try {
-    if (!canRunReport(req, 'product-profit-analysis') || !canManageReports(req.user)) {
+    if (!(await canRunReportAsync(req, 'product-profit-analysis')) || !canManageReports(req.user)) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์บันทึกข้อมูลค่าใช้จ่ายรายงานวิเคราะห์กำไรของสินค้า' });
     }
     const saved = await productProfitReport.saveMonthlyExpense(req.body || {}, req.user, { ip: req.ip });
@@ -1258,14 +1338,14 @@ router.put('/product-profit-analysis/expenses', async (req, res) => {
 
 router.get('/:type', async (req, res) => {
   try {
-    if (!canRunReport(req, req.params.type)) {
+    if (!(await canRunReportAsync(req, req.params.type))) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์เข้าถึงรายงานนี้' });
     }
     const config = await getReportCatalogConfig();
     if (config.visibility[req.params.type] === false && !isUserAdmin(req.user)) {
       return res.status(403).json({ message: 'รายงานนี้ถูกปิดการแสดงผลโดยผู้ดูแลระบบ' });
     }
-    const data = await runReport(req.params.type, req.query,{scopes:req.reportScopes});
+    const data = await runReport(req.params.type, req.query, { scopes: req.reportScopes, user: req.user });
     if (!data) return res.status(404).json({ message: 'ไม่พบรายงาน' });
     data.isoStamp = config.isoStamps?.[req.params.type] || null;
     res.json(data);
@@ -1371,7 +1451,7 @@ async function resolveReportTemplate(reportKey) {
 
 router.get('/:type/template', async (req, res) => {
   try {
-    if (!canRunReport(req, req.params.type)) {
+    if (!(await canRunReportAsync(req, req.params.type))) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์เข้าถึงเทมเพลตของรายงานนี้' });
     }
     const def = REPORTS[req.params.type];
@@ -1393,14 +1473,14 @@ router.get('/:type/template', async (req, res) => {
 
 router.get('/:type/export', async (req, res) => {
   try {
-    if (!canRunReport(req, req.params.type)) {
+    if (!(await canRunReportAsync(req, req.params.type))) {
       return res.status(403).json({ message: 'ไม่มีสิทธิ์ export รายงานนี้' });
     }
     const config = await getReportCatalogConfig();
     if (config.visibility[req.params.type] === false && !isUserAdmin(req.user)) {
       return res.status(403).json({ message: 'รายงานนี้ถูกปิดการแสดงผลโดยผู้ดูแลระบบ' });
     }
-    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-target-comparison','unbilled-103-by-trip','product-profit-analysis','remain-delivery-as-of'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes});
+    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-performance','unbilled-103-by-trip','product-profit-analysis','remain-delivery-as-of'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes,user:req.user});
     if (!data) return res.status(404).json({ message: 'ไม่พบรายงาน' });
     data.isoStamp = config.isoStamps?.[req.params.type] || null;
 
@@ -1471,7 +1551,7 @@ router.get('/:type/export', async (req, res) => {
     headerRows.push([]); // บรรทัดว่างคั่นหัวกระดาษกับตาราง
 
     const hideSalesColInExport = Boolean(data.meta?.salespersonName)
-      && data.type !== 'sales-target-comparison'
+      && data.type !== 'sales-performance'
       && data.columns.length > 1
       && data.columns[0]?.key !== 'SalesName';
     const exportCols = hideSalesColInExport
@@ -1572,14 +1652,16 @@ router.get('/:type/export', async (req, res) => {
 
     const wb = (req.params.type === 'pricelist_sheet' || req.params.type === 'costlist_sheet')
       ? buildSheetWorkbook({ reportData: data })
-      : req.params.type === 'product-profit-analysis'
-        ? buildProfitAnalysisWorkbook(data, header)
-        : data.type.startsWith('budget-') ? require('../services/promotion-budget-workbook').workbook(data)
-        : (() => {
-            const book = XLSX.utils.book_new();
-            XLSX.utils.book_append_sheet(book, ws, 'Report');
-            return book;
-          })();
+      : req.params.type === 'sales-performance'
+        ? buildUnifiedSalesExcelWorkbook(data, header)
+        : req.params.type === 'product-profit-analysis'
+          ? buildProfitAnalysisWorkbook(data, header)
+          : data.type.startsWith('budget-') ? require('../services/promotion-budget-workbook').workbook(data)
+          : (() => {
+              const book = XLSX.utils.book_new();
+              XLSX.utils.book_append_sheet(book, ws, 'Report');
+              return book;
+            })();
     if (data.isoStamp && (data.type === 'pricelist_sheet' || data.type === 'costlist_sheet')) {
       for (const name of wb.SheetNames) XLSX.utils.sheet_add_aoa(wb.Sheets[name],[[`${data.isoStamp.code} Rev.${data.isoStamp.revision} ${formatThaiBeDate(data.isoStamp.effectiveDate, false) || ''}`.trim()]],{origin:-1});
     }
@@ -1794,7 +1876,90 @@ async function runRemainDeliveryAsOfReport(params = {}, options = {}) {
   const salesFilter = String(params?.sales || params?.empCode || params?.salesperson || '').trim();
   const docNoFilter = String(params?.docNo || '').trim();
 
-  const sqlText = `
+  const isAsOfCurrentOrFuture = parsedAsOf >= bangkokDateIso();
+  const scopeIsAll = options.scopes === undefined
+    || (Array.isArray(options.scopes) && options.scopes.length > 0 && options.scopes.every(s => Boolean(s?.all)));
+
+  const cteSql = isAsOfCurrentOrFuture
+    ? `
+    WITH OpenCoupons AS (
+      SELECT
+        cp.CouponID,
+        cp.DocuID,
+        cp.SONo,
+        cp.GoodID,
+        cp.GoodPrice,
+        cp.GoodQty,
+        hd.DocuDate,
+        hd.CustID,
+        hd.EmpID,
+        ext.SalesUserId
+      FROM dbo.WFCoupon cp WITH (NOLOCK)
+      JOIN dbo.SOHD hd WITH (NOLOCK) ON hd.SOID = cp.DocuID
+      LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
+      WHERE ISNULL(cp.RemaQty, 0) > 0
+        AND ISNULL(hd.DocuStatus, 'N') <> 'C'
+        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+        AND (${scope.sql})
+    ),
+    CpAgg AS (
+      SELECT
+        oc.DocuID AS SOID,
+        RTRIM(oc.SONo) AS DocuNo,
+        oc.DocuDate,
+        oc.CustID,
+        oc.EmpID,
+        MAX(oc.SalesUserId) AS SalesUserId,
+        oc.GoodID,
+        CAST(oc.GoodPrice AS DECIMAL(18,2)) AS PricePerTon,
+        SUM(CAST(oc.GoodQty AS DECIMAL(18,3))) AS OrderQty
+      FROM OpenCoupons oc
+      GROUP BY oc.DocuID, RTRIM(oc.SONo), oc.DocuDate, oc.CustID, oc.EmpID, oc.GoodID, CAST(oc.GoodPrice AS DECIMAL(18,2))
+    ),
+    RedAgg AS (
+      SELECT
+        cp.DocuID AS SOID,
+        cp.GoodID,
+        CAST(cp.GoodPrice AS DECIMAL(18,2)) AS PricePerTon,
+        SUM(CAST(dt.GoodQty AS DECIMAL(18,3))) AS ShippedQty
+      FROM dbo.WFRedemtionDT dt WITH (NOLOCK)
+      JOIN dbo.WFRedemtionHD hd WITH (NOLOCK) ON hd.RedemtionID = dt.RedemtionID
+      JOIN dbo.WFCoupon cp WITH (NOLOCK) ON cp.CouponID = dt.CouponID
+      WHERE cp.CouponID IN (SELECT CouponID FROM OpenCoupons)
+        AND ISNULL(hd.DocuStatus, 'N') <> 'C'
+        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+      GROUP BY cp.DocuID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
+    ),
+    CrAgg AS (
+      SELECT
+        cp.DocuID AS SOID,
+        cp.GoodID,
+        CAST(cp.GoodPrice AS DECIMAL(18,2)) AS PricePerTon,
+        SUM(CAST(cr.GoodQty AS DECIMAL(18,3))) AS ReturnedQty
+      FROM dbo.WFCrCoupon cr WITH (NOLOCK)
+      JOIN dbo.SOInvHD inv WITH (NOLOCK) ON inv.SOInvID = cr.DocuID
+      JOIN dbo.WFCoupon cp WITH (NOLOCK) ON cp.CouponID = cr.CouponID
+      WHERE cp.CouponID IN (SELECT CouponID FROM OpenCoupons)
+        AND inv.Docutype = 109
+        AND ISNULL(inv.DocuStatus, 'N') <> 'C'
+        AND inv.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+      GROUP BY cp.DocuID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
+    ),
+    ClAgg AS (
+      SELECT
+        cp.DocuID AS SOID,
+        cp.GoodID,
+        CAST(cp.GoodPrice AS DECIMAL(18,2)) AS PricePerTon,
+        SUM(CAST(dt.ClearQty AS DECIMAL(18,3))) AS ClearedQty
+      FROM dbo.WFClearCouponDT dt WITH (NOLOCK)
+      JOIN dbo.WFClearCouponHD hd WITH (NOLOCK) ON hd.DocuID = dt.DocuID
+      JOIN dbo.WFCoupon cp WITH (NOLOCK) ON cp.CouponID = dt.CouponID
+      WHERE cp.CouponID IN (SELECT CouponID FROM OpenCoupons)
+        AND ISNULL(hd.DocuStatus, 'N') <> 'C'
+        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+      GROUP BY cp.DocuID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
+    )`
+    : `
     WITH CpAgg AS (
       SELECT
         cp.DocuID AS SOID,
@@ -1808,7 +1973,7 @@ async function runRemainDeliveryAsOfReport(params = {}, options = {}) {
         SUM(CAST(cp.GoodQty AS DECIMAL(18,3))) AS OrderQty
       FROM dbo.WFCoupon cp WITH (NOLOCK)
       JOIN dbo.SOHD hd WITH (NOLOCK) ON hd.SOID = cp.DocuID
-      LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), hd.SOID)
+      LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
       WHERE ISNULL(hd.DocuStatus, 'N') <> 'C'
         AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
         AND (${scope.sql})
@@ -1824,7 +1989,7 @@ async function runRemainDeliveryAsOfReport(params = {}, options = {}) {
       JOIN dbo.WFRedemtionHD hd WITH (NOLOCK) ON hd.RedemtionID = dt.RedemtionID
       JOIN dbo.WFCoupon cp WITH (NOLOCK) ON cp.CouponID = dt.CouponID
       WHERE ISNULL(hd.DocuStatus, 'N') <> 'C'
-        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))${scopeIsAll ? '' : '\n        AND cp.DocuID IN (SELECT SOID FROM CpAgg)'}
       GROUP BY cp.DocuID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
     ),
     CrAgg AS (
@@ -1838,7 +2003,7 @@ async function runRemainDeliveryAsOfReport(params = {}, options = {}) {
       JOIN dbo.WFCoupon cp WITH (NOLOCK) ON cp.CouponID = cr.CouponID
       WHERE inv.Docutype = 109
         AND ISNULL(inv.DocuStatus, 'N') <> 'C'
-        AND inv.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+        AND inv.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))${scopeIsAll ? '' : '\n        AND cp.DocuID IN (SELECT SOID FROM CpAgg)'}
       GROUP BY cp.DocuID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
     ),
     ClAgg AS (
@@ -1851,9 +2016,11 @@ async function runRemainDeliveryAsOfReport(params = {}, options = {}) {
       JOIN dbo.WFClearCouponHD hd WITH (NOLOCK) ON hd.DocuID = dt.DocuID
       JOIN dbo.WFCoupon cp WITH (NOLOCK) ON cp.CouponID = dt.CouponID
       WHERE ISNULL(hd.DocuStatus, 'N') <> 'C'
-        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))
+        AND hd.DocuDate < DATEADD(day, 1, CONVERT(datetime, @asOfDate, 120))${scopeIsAll ? '' : '\n        AND cp.DocuID IN (SELECT SOID FROM CpAgg)'}
       GROUP BY cp.DocuID, cp.GoodID, CAST(cp.GoodPrice AS DECIMAL(18,2))
-    )
+    )`;
+
+  const sqlText = `${cteSql}
     SELECT TOP (@limit)
       c.DocuNo,
       CONVERT(VARCHAR(10), c.DocuDate, 120) AS DocuDate,
@@ -2592,7 +2759,7 @@ async function runNativeDocumentsReport(params = {}, options = {}) {
 
 module.exports = router;
 module.exports.resolveReportTemplate = resolveReportTemplate;
-module.exports.__testing = { REPORTS, REPORT_ROLES, DEFAULT_REPORT_ORDER, ORDERED_REPORT_KEYS, runReport, runArAgingReport, runUnbilled103ByTripReport, runRemainDeliveryAsOfReport, runCustomerDispatchReport, runSalesJournalReport, runNativeDocumentsReport, fetchInvoicesByPostIds, resolveReportTemplate,
+module.exports.__testing = { REPORTS, REPORT_ROLES, DEFAULT_REPORT_ORDER, ORDERED_REPORT_KEYS, reportCatalog: catalog, runReport, runArAgingReport, runUnbilled103ByTripReport, runRemainDeliveryAsOfReport, runCustomerDispatchReport, runSalesJournalReport, runNativeDocumentsReport, fetchInvoicesByPostIds, resolveReportTemplate,
   runPolicyHistoryReport, runSequenceCountersReport, runTruckHoldLogReport, runTicketAlertHistoryReport, runNativePrintLogReport,
-  getReportCatalogConfig, saveReportCatalogConfig, isUserAdmin, canRunReport };
+  getReportCatalogConfig, saveReportCatalogConfig, isUserAdmin, canRunReport, canRunReportAsync };
 

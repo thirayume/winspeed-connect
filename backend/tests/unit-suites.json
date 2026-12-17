@@ -280,7 +280,9 @@
     "tests/promo-zero-control-ticket.test.js",
     "tests/so-status-deleted-constraint.test.js",
     "tests/sales-attribution.test.js",
-    "tests/transaction-rollback-hardening.test.js"
+    "tests/transaction-rollback-hardening.test.js",
+    "tests/unified-sales-report.test.js",
+    "tests/report-and-costlist-access.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -453,6 +455,8 @@
     "tests/promo-zero-control-ticket.test.js",
     "tests/so-status-deleted-constraint.test.js",
     "tests/sales-attribution.test.js",
-    "tests/transaction-rollback-hardening.test.js"
+    "tests/transaction-rollback-hardening.test.js",
+    "tests/unified-sales-report.test.js",
+    "tests/report-and-costlist-access.test.js"
   ]
 }

@@ -48,7 +48,7 @@ export function CostBookManager() {
   const navigate = useAppStore(s => s.navigate);
   const actions = user?.capabilities?.actions;
   const role = user?.role || '';
-  const canManageCost = actions ? actions.includes('cost.manage') : ['ADMIN', 'C_LEVEL', 'MANAGER', 'ACCOUNTING'].includes(role);
+  const canManageCost = actions ? actions.includes('cost.manage') : role === 'ADMIN';
 
   const [books, setBooks] = useState<CostBook[]>([]);
   const [governance, setGovernance] = useState<PricingGovernanceResponse | null>(null);
@@ -348,7 +348,7 @@ export function CostBookManager() {
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={() => navigate('reports')}
+            onClick={() => navigate('reports', { reportKey: 'costlist_sheet' })}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-rose-200 bg-white text-rose-800 hover:bg-rose-50"
           >
             <FileSpreadsheet size={14} /> รายงาน Costlist

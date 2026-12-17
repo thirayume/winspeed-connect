@@ -99,10 +99,14 @@ test('weighing and current sales report use the business-date boundary', async (
   let call = db.calls.at(-1);
   assert.match(call.text, /COALESCE\(w\.DateOut, w\.DateIn, w\.DateReg\) >= @globalStartDate/);
   assert.equal(call.inputs.globalStartDate, cutoff);
-  await runReport('sales-performance');
-  call = db.calls.at(-1);
-  assert.match(call.text, /hd\.DocuDate >= @globalStartDate/);
-  assert.equal(call.inputs.globalStartDate, cutoff);
+  const beforeSales = db.calls.length;
+  await runReport('sales-performance', { from: '2020-01-01', to: '2026-12-31' }, { user: { id: 1, role: 'ADMIN' } });
+  const salesCalls = db.calls.slice(beforeSales);
+  const invCall = salesCalls.find(c => /UNIFIED_SALES_NET_INVOICES/.test(c.text));
+  const soCall = salesCalls.find(c => /UNIFIED_SALES_SO_BOOKINGS/.test(c.text));
+  assert.ok(invCall && soCall, 'unified sales report must query both invoices and SOs');
+  assert.equal(invCall.inputs.globalStartDate, cutoff);
+  assert.equal(soCall.inputs.globalStartDate, cutoff);
 });
 
 test('rebate claim detail hides pre-cutoff claims without removing opening balances', async () => {

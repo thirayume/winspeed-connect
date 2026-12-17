@@ -351,9 +351,15 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
   const capMenus = user?.capabilities?.menus;
   const capActions = user?.capabilities?.actions;
   const hasMasterGeneral = capActions ? capActions.includes('master.manage') : ['C_LEVEL', 'ADMIN'].includes(role || '');
+  const canAccessCost = capActions
+    ? (capActions.includes('cost.view') || capActions.includes('cost.manage'))
+    : role === 'ADMIN';
   const hasPricingOrCost = capActions
     ? ['pricing.view', 'pricing.manage', 'cost.view', 'cost.manage'].some(a => capActions.includes(a))
     : ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING'].includes(role || '');
+  const canAccessReports = capMenus
+    ? capMenus.includes('reports')
+    : ['C_LEVEL', 'ADMIN', 'ACCOUNTING', 'APPROVER', 'MANAGER', 'SALES'].includes(role || '');
   const hasSettingsManage = capActions ? capActions.includes('settings.manage') : role === 'ADMIN';
   const hasReportsManage = capActions ? capActions.includes('reports.manage') : ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'].includes(role || '');
   const hasPolicyManage = capActions ? capActions.includes('policy.manage') : ['MANAGER', 'C_LEVEL', 'ADMIN'].includes(role || '');
@@ -365,8 +371,15 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
       return capMenus ? capMenus.includes(n.key) : (!n.roles || (role && n.roles.includes(role)));
     });
   const displayNavLabel = (n: NavItem) => {
-    if (n.key === 'master' && !hasMasterGeneral && hasPricingOrCost) {
-      return { label: 'ต้นทุน & ราคาขาย', sub: 'Pricelist · Costlist · WinSpeed' };
+    if (n.key === 'master') {
+      if (!hasMasterGeneral && hasPricingOrCost) {
+        return canAccessCost
+          ? { label: 'ต้นทุน & ราคาขาย', sub: 'Pricelist · Costlist · WinSpeed' }
+          : { label: 'ราคาขาย (Pricelist)', sub: 'Pricelist · WinSpeed' };
+      }
+      if (!canAccessCost) {
+        return { label: n.label, sub: 'สินค้า · ลูกค้า · ราคาขาย (Pricelist)' };
+      }
     }
     if (n.key === 'app-settings' && !hasSettingsManage && hasReportsManage) {
       return { label: 'แม่แบบรายงาน', sub: 'หัวกระดาษ · เทมเพลตเอกสาร' };
@@ -628,7 +641,7 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
                 {activePortal === 'papertrail' && <PaperTrailPage />}
                 {activePortal === 'rebate'     && <RebatePage />}
                 {(activePortal === 'control-ticket'||activePortal==='voucher') && (ticketMenus.control||ticketMenus.hierarchy) && <ControlTicketPage key={activePortal} warningsOnly={!ticketMenus.control} allowHierarchy={ticketMenus.hierarchy} initialHierarchy={activePortal==='voucher'}/>}
-                {activePortal === 'reports'    && <ReportsPage />}
+                {activePortal === 'reports'    && canAccessReports && <ReportsPage />}
                 {activePortal === 'scale-reports' && <StorePortal initialTab="WEIGHING" />}
                 {/* ปิดไว้ 03/09/2569 — IncentiveReport */}
                 {(activePortal === 'budget-plan'||activePortal==='rebate-plan') && (capMenus?capMenus.includes('budget-plan'):['SALES','COUNTER_SALES','ACCOUNTING','MANAGER','C_LEVEL','ADMIN'].includes(role||'')) && <BudgetPlanPage />}
@@ -722,6 +735,7 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
         userRole={role}
         capMenus={capMenus}
         pendingUnlocks={pendingApprovals}
+        resolveLabel={displayNavLabel}
         onNavigate={(key) => {
           if (key === 'approvals') {
             setShowUnlockReview(true);

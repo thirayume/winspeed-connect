@@ -34,6 +34,10 @@ function actorPerspective(user) {
   return { ...user, sub: primaryActor, id: primaryActor, actorSub: primaryActor, actorId: primaryActor,
     isImpersonating: false, role: user.actorRole, roles: user.actorRoles,
     permissions: user.actorPermissions, disabledActions: user.actorDisabledActions,
+    positionCode: user.actorPositionCode ?? null,
+    positionName: user.actorPositionName ?? null,
+    positionTier: user.actorPositionTier ?? null,
+    orgUnit: user.actorOrgUnit ?? null,
     identityMapping: mapped ? { ...mapped, primaryActorUserId: primaryActor, primaryEffectiveUserId: primaryActor,
       businessActorUserId: ids.actor, businessEffectiveUserId: ids.actor } : undefined };
 }

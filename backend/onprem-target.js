@@ -138,6 +138,7 @@ function onpremConnectionConfig(env = process.env, operation = 'runtime', isWind
     return {
       connectionString: `Driver={ODBC Driver 17 for SQL Server};Server=${server};Database=${t.database};` +
         `Uid=${t.login};Pwd={${String(t.password).replace(/}/g, '}}')}};Encrypt=${t.encrypt ? 'yes' : 'no'};TrustServerCertificate=yes;`,
+      requestTimeout: 30000,
       pool,
     };
   }

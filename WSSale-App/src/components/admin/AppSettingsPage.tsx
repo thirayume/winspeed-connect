@@ -15,9 +15,11 @@ import {
   ToggleLeft,
   History,
   KeyRound,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { SystemSettingsModal, type TabKey } from './SystemSettingsModal';
 import { AdminReportTemplateModal } from './AdminReportTemplateModal';
+import { AdminReportCatalogModal } from './AdminReportCatalogModal';
 import { GlobalDataWindowSetting } from './GlobalDataWindowSetting';
 import { SystemDatabaseSetting } from './SystemDatabaseSetting';
 import { MenuSwitchesSetting } from './MenuSwitchesSetting';
@@ -59,6 +61,8 @@ export function AppSettingsPage() {
 
   const [activeTab, setActiveTab] = useState<string>(() => (canManageSettings ? 'sales-credit' : 'reports'));
   const [systemSubTab, setSystemSubTab] = useState<SystemSubTabKey>('data-window');
+  const [reportsSubTab, setReportsSubTab] = useState<'templates' | 'catalog-access'>('templates');
+  const isAdmin = authUser?.role === 'ADMIN' || (Array.isArray(authUser?.roles) && authUser.roles.includes('ADMIN'));
   const [revision, setRevision] = useState<number | undefined>(undefined);
 
   const canManagePolicy = canDo(authUser, 'policy.manage');
@@ -245,9 +249,46 @@ export function AppSettingsPage() {
             id="tabpanel-reports"
             aria-labelledby="tab-reports"
             hidden={shownTab !== 'reports' || showRebateReset}
-            className="w-full"
+            className="w-full space-y-4"
           >
-            <AdminReportTemplateModal isOpen={true} embedded={true} onClose={() => {}} />
+            {isAdmin && (
+              <div className="flex flex-wrap items-center gap-2 bg-white border border-gray-200 rounded-2xl p-2 shadow-2xs">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (reportsSubTab === 'templates' || (await confirmLeaveEditors())) setReportsSubTab('templates');
+                  }}
+                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors ${
+                    reportsSubTab === 'templates'
+                      ? 'bg-[#0C447C] text-white shadow-xs'
+                      : 'text-gray-600 hover:bg-slate-100 hover:text-gray-900'
+                  }`}
+                >
+                  <FileSpreadsheet size={15} />
+                  <span>หัวกระดาษ &amp; แม่แบบเอกสาร</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (reportsSubTab === 'catalog-access' || (await confirmLeaveEditors())) setReportsSubTab('catalog-access');
+                  }}
+                  className={`px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors ${
+                    reportsSubTab === 'catalog-access'
+                      ? 'bg-[#0C447C] text-white shadow-xs'
+                      : 'text-gray-600 hover:bg-slate-100 hover:text-gray-900'
+                  }`}
+                >
+                  <SlidersHorizontal size={15} />
+                  <span>สิทธิ์ &amp; แค็ตตาล็อกรายงาน</span>
+                </button>
+              </div>
+            )}
+
+            {(!isAdmin || reportsSubTab === 'templates') ? (
+              <AdminReportTemplateModal isOpen={true} embedded={true} onClose={() => {}} />
+            ) : (
+              <AdminReportCatalogModal isOpen={true} embedded={true} onClose={() => {}} onCatalogUpdated={() => {}} />
+            )}
           </div>
         )}
         {canManagePolicy && shownTab === 'approval-policy' && !showRebateReset && (

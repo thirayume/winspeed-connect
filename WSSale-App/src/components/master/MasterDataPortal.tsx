@@ -18,6 +18,9 @@ export const MasterDataPortal = () => {
   const canAccessGeneralMaster = actions
     ? actions.includes('master.manage')
     : ['ADMIN', 'C_LEVEL'].includes(role);
+  const canAccessCost = actions
+    ? (actions.includes('cost.view') || actions.includes('cost.manage'))
+    : role === 'ADMIN';
   const canAccessPricingOrCost = actions
     ? ['pricing.view', 'pricing.manage', 'cost.view', 'cost.manage'].some(a => actions.includes(a))
     : ['ADMIN', 'C_LEVEL', 'MANAGER', 'ACCOUNTING'].includes(role);
@@ -50,12 +53,20 @@ export const MasterDataPortal = () => {
         <div>
           <h1 className="text-xl sm:text-2xl font-black flex items-center gap-2" style={{ color: '#0C447C' }}>
             <Database className="w-5 h-5 sm:w-[26px] sm:h-[26px]" />
-            {canAccessGeneralMaster ? 'จัดการข้อมูลหลัก' : 'ต้นทุน & ราคาขาย'}
+            {canAccessGeneralMaster
+              ? 'จัดการข้อมูลหลัก'
+              : canAccessCost
+                ? 'ต้นทุน & ราคาขาย'
+                : 'ราคาขาย (Pricelist)'}
           </h1>
           <p className="hidden sm:block text-sm text-gray-500 mt-0.5">
             {canAccessGeneralMaster
-              ? 'ตั้งค่าข้อมูลสินค้า รูปภาพ หมายเหตุลูกค้า ตารางราคาขาย (Pricelist) และราคาทุน (Costlist)'
-              : 'จัดการตารางราคาขาย (Pricelist / WinSpeed Sync) และตารางราคาทุน (Costlist)'}
+              ? (canAccessCost
+                  ? 'ตั้งค่าข้อมูลสินค้า รูปภาพ หมายเหตุลูกค้า ตารางราคาขาย (Pricelist) และราคาทุน (Costlist)'
+                  : 'ตั้งค่าข้อมูลสินค้า รูปภาพ หมายเหตุลูกค้า และตารางราคาขาย (Pricelist)')
+              : (canAccessCost
+                  ? 'จัดการตารางราคาขาย (Pricelist / WinSpeed Sync) และตารางราคาทุน (Costlist)'
+                  : 'จัดการตารางราคาขาย (Pricelist / WinSpeed Sync)')}
           </p>
         </div>
       </div>
@@ -78,7 +89,7 @@ export const MasterDataPortal = () => {
               activeTab === 'prices' ? 'border-[#0C447C] text-[#0C447C]' : 'border-transparent text-gray-500 hover:text-gray-700'
             }`}
           >
-            <Tag size={16} /> ต้นทุน & ราคาขาย
+            <Tag size={16} /> {canAccessCost ? 'ต้นทุน & ราคาขาย' : 'ราคาขาย (Pricelist)'}
           </button>
         )}
         {canAccessGeneralMaster && (

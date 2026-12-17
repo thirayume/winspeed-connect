@@ -176,17 +176,16 @@ test('under Access As the scope follows the impersonated user', async () => {
   assert.equal(r.status, 404);
 });
 
-test('reports: own-team sales reports are available while company ledgers require all-record scope', async () => {
+test('reports: SALES-only sees only pricelist_sheet while non-SALES roles see non-Costlist reports by default', async () => {
   const m = await app.call('GET', '/api/reports/so-status', { user: { sub: 31, role: 'MANAGER' } });
   assert.equal(m.status, 200);
   const types = await app.call('GET', '/api/reports/types', { user: { sub: 31, role: 'MANAGER' } });
-  assert.ok(types.body.some(r=>r.key==='so-status'));assert.ok(!types.body.some(r=>r.key==='gl-sales-journal'));
+  assert.ok(types.body.some(r=>r.key==='so-status'));assert.ok(!types.body.some(r=>r.key==='costlist_sheet'));
   const s = await app.call('GET', '/api/reports/types', { user: { sub: 20, role: 'SALES' } });
-  assert.ok(s.body.some(r=>r.key==='so-status'));assert.ok(!s.body.some(r=>r.key==='daily-invoice'));
-  const unplaced = await app.call('GET', '/api/reports/types', { user: { sub: 30, role: 'MANAGER' } });
-  assert.ok(!unplaced.body.some(r=>r.key==='gl-sales-journal'));
+  assert.deepEqual(s.body.map(r=>r.key),['pricelist_sheet']);
   const a = await app.call('GET', '/api/reports/types', { user: { sub: 40, role: 'ACCOUNTING' } });
   assert.ok(a.body.length > 0);
+  assert.ok(!a.body.some(r=>r.key==='costlist_sheet'));
 });
 
 test('SR-6 (live finding): a native bill\'s owner comes from its own SOID, not from a DocuNo shared with a 103 booking', async () => {

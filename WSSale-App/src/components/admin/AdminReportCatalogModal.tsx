@@ -18,18 +18,25 @@ import {
   EyeOff,
   SlidersHorizontal,
   FileSpreadsheet,
-  ListOrdered
+  ListOrdered,
+  Shield,
+  Lock,
 } from 'lucide-react';
 import {
   fetchReportCatalogConfig,
   saveReportCatalogConfig,
-  type ReportCatalogConfigItem
+  fetchReportAccessRules,
+  saveReportAccessRules,
+  type ReportCatalogConfigItem,
+  type ReportAccessMode,
+  type CostlistPositionDirectoryItem,
 } from '../../services/api';
 
 interface AdminReportCatalogModalProps {
   isOpen: boolean;
-  onClose: () => void;
-  onCatalogUpdated: () => void;
+  embedded?: boolean;
+  onClose?: () => void;
+  onCatalogUpdated?: () => void;
 }
 
 const CATEGORY_NAMES: Record<string, string> = {
@@ -39,15 +46,41 @@ const CATEGORY_NAMES: Record<string, string> = {
   weighing: 'การชั่ง',
   rebate: 'รีเบท',
   finance: 'การเงิน/บัญชี',
+  accounting: 'ต้นทุน/บัญชี',
   audit: 'ตรวจสอบ/Audit',
   ops: 'ปฏิบัติการ',
   general: 'ทั่วไป'
 };
 
+const FALLBACK_ROLES: Array<{ code: string; name: string }> = [
+  { code: 'ADMIN', name: 'ผู้ดูแลระบบ (ADMIN)' },
+  { code: 'C_LEVEL', name: 'ผู้บริหาร (C_LEVEL)' },
+  { code: 'MANAGER', name: 'ผู้จัดการ (MANAGER)' },
+  { code: 'ACCOUNTING', name: 'บัญชี (ACCOUNTING)' },
+  { code: 'APPROVER', name: 'ผู้อนุมัติ (APPROVER)' },
+  { code: 'SALES', name: 'พนักงานขาย (SALES)' },
+  { code: 'COUNTER_SALES', name: 'เคาน์เตอร์เซลล์ (COUNTER_SALES)' },
+  { code: 'WAREHOUSE', name: 'คลังสินค้า (WAREHOUSE)' },
+  { code: 'WEIGHBRIDGE', name: 'ตาชั่ง (WEIGHBRIDGE)' },
+];
+
+type AccessRuleEntry = {
+  accessMode: ReportAccessMode;
+  allowedRoles: string[];
+  allowedPositions: string[];
+};
+
+const DEFAULT_RULE: AccessRuleEntry = {
+  accessMode: 'DEFAULT',
+  allowedRoles: [],
+  allowedPositions: [],
+};
+
 export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = ({
   isOpen,
-  onClose,
-  onCatalogUpdated,
+  embedded = false,
+  onClose = () => {},
+  onCatalogUpdated = () => {},
 }) => {
   const [items, setItems] = useState<ReportCatalogConfigItem[]>([]);
   const [defaultOrder, setDefaultOrder] = useState<string[]>([]);
@@ -63,6 +96,16 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
 
+  // Per-Report Access Policy state
+  const [accessRules, setAccessRules] = useState<Record<string, AccessRuleEntry>>({});
+  const [roleOptions, setRoleOptions] = useState<Array<{ code: string; name: string }>>(FALLBACK_ROLES);
+  const [positionOptions, setPositionOptions] = useState<CostlistPositionDirectoryItem[]>([]);
+  const [costlistPositionsCount, setCostlistPositionsCount] = useState<number | null>(null);
+  const [editingAccessKey, setEditingAccessKey] = useState<string | null>(null);
+  const [accessDraft, setAccessDraft] = useState<AccessRuleEntry>(DEFAULT_RULE);
+  const [accessPosSearch, setAccessPosSearch] = useState('');
+  const [accessSaving, setAccessSaving] = useState(false);
+
   useEffect(() => {
     if (!isOpen) return;
     loadCatalog();
@@ -73,10 +116,56 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
     setError(null);
     setSuccessMsg(null);
     try {
-      const res = await fetchReportCatalogConfig();
+      const [res, rulesRes] = await Promise.all([
+        fetchReportCatalogConfig(),
+        fetchReportAccessRules().catch(() => null),
+      ]);
       setItems(res.reports || []);
       setDefaultOrder(Array.isArray(res.defaultOrder) ? res.defaultOrder : []);
       setBaseline(signature(res.reports || []));
+
+      if (rulesRes) {
+        const normalized: Record<string, AccessRuleEntry> = {};
+        if (Array.isArray(rulesRes.reports)) {
+          for (const r of rulesRes.reports) {
+            normalized[r.key] = {
+              accessMode: r.accessMode || 'DEFAULT',
+              allowedRoles: Array.isArray(r.allowedRoles) ? r.allowedRoles : [],
+              allowedPositions: Array.isArray(r.allowedPositions) ? r.allowedPositions : [],
+            };
+          }
+        } else if (Array.isArray(rulesRes.rules)) {
+          for (const r of rulesRes.rules) {
+            normalized[r.reportKey] = {
+              accessMode: r.accessMode || 'DEFAULT',
+              allowedRoles: Array.isArray(r.allowedRoles) ? r.allowedRoles : [],
+              allowedPositions: Array.isArray(r.allowedPositions) ? r.allowedPositions : [],
+            };
+          }
+        } else if (rulesRes.rules && typeof rulesRes.rules === 'object') {
+          for (const [k, v] of Object.entries(rulesRes.rules)) {
+            normalized[k] = {
+              accessMode: v?.accessMode || 'DEFAULT',
+              allowedRoles: Array.isArray(v?.allowedRoles) ? v.allowedRoles : [],
+              allowedPositions: Array.isArray(v?.allowedPositions) ? v.allowedPositions : [],
+            };
+          }
+        }
+        setAccessRules(normalized);
+        if (Array.isArray(rulesRes.availableRoles) && rulesRes.availableRoles.length > 0) {
+          setRoleOptions(rulesRes.availableRoles.map(r => ({ code: r.roleCode, name: r.roleName || r.roleCode })));
+        } else if (Array.isArray(rulesRes.roles) && rulesRes.roles.length > 0) {
+          setRoleOptions(rulesRes.roles);
+        }
+        if (Array.isArray(rulesRes.availablePositions)) {
+          setPositionOptions(rulesRes.availablePositions);
+        } else if (Array.isArray(rulesRes.positions)) {
+          setPositionOptions(rulesRes.positions);
+        }
+        if (Array.isArray(rulesRes.costlistAllowedPositions)) {
+          setCostlistPositionsCount(rulesRes.costlistAllowedPositions.length);
+        }
+      }
     } catch (err: any) {
       console.error('Failed to load report catalog config:', err);
       setError(err?.message || 'ไม่สามารถโหลดข้อมูลแคตตาล็อกรายงานได้');
@@ -84,6 +173,58 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
       setLoading(false);
     }
   }
+
+  const getRuleForKey = (key: string): AccessRuleEntry => {
+    if (key === 'costlist_sheet') {
+      return { accessMode: 'COSTLIST_POLICY', allowedRoles: [], allowedPositions: [] };
+    }
+    return accessRules[key] || DEFAULT_RULE;
+  };
+
+  const openAccessEditor = (key: string) => {
+    const cur = getRuleForKey(key);
+    setEditingAccessKey(key);
+    setAccessDraft({
+      accessMode: cur.accessMode,
+      allowedRoles: [...cur.allowedRoles],
+      allowedPositions: [...cur.allowedPositions],
+    });
+    setAccessPosSearch('');
+  };
+
+  const handleSaveAccessRule = async () => {
+    if (!editingAccessKey || accessSaving) return;
+    if (accessDraft.accessMode === 'RESTRICTED' && accessDraft.allowedRoles.length === 0 && accessDraft.allowedPositions.length === 0) {
+      setError('กรุณาเลือกอย่างน้อย 1 บทบาท (Role) หรือ 1 ตำแหน่ง (Org Position) สำหรับโหมดกำหนดสิทธิ์เฉพาะ');
+      return;
+    }
+    setAccessSaving(true);
+    setError(null);
+    try {
+      await saveReportAccessRules({
+        reportKey: editingAccessKey,
+        accessMode: accessDraft.accessMode,
+        allowedRoles: accessDraft.accessMode === 'RESTRICTED' ? accessDraft.allowedRoles : [],
+        allowedPositions: accessDraft.accessMode === 'RESTRICTED' ? accessDraft.allowedPositions : [],
+      });
+      setAccessRules(prev => ({
+        ...prev,
+        [editingAccessKey]: {
+          accessMode: accessDraft.accessMode,
+          allowedRoles: accessDraft.accessMode === 'RESTRICTED' ? [...accessDraft.allowedRoles] : [],
+          allowedPositions: accessDraft.accessMode === 'RESTRICTED' ? [...accessDraft.allowedPositions] : [],
+        },
+      }));
+      setEditingAccessKey(null);
+      setSuccessMsg(`บันทึกสิทธิ์การเข้าถึงรายงาน ${editingAccessKey} เรียบร้อยแล้ว`);
+      onCatalogUpdated();
+      setTimeout(() => setSuccessMsg(null), 3000);
+    } catch (err: any) {
+      setError(err?.message || 'บันทึกสิทธิ์การเข้าถึงรายงานไม่สำเร็จ');
+    } finally {
+      setAccessSaving(false);
+    }
+  };
 
   // Move item in array
   const moveItem = (index: number, direction: 'up' | 'down' | 'top' | 'bottom') => {
@@ -183,9 +324,19 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
 
   if (!isOpen) return null;
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in duration-200">
-      <div inert={saving} className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
+  const editingItem = editingAccessKey ? items.find(i => i.key === editingAccessKey) : null;
+  const filteredAccessPositions = positionOptions.filter(p => {
+    const q = accessPosSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      p.positionCode.toLowerCase().includes(q) ||
+      p.positionName.toLowerCase().includes(q) ||
+      (p.orgUnit || '').toLowerCase().includes(q)
+    );
+  });
+
+  const panelBody = (
+      <div inert={saving} className={embedded ? 'bg-white rounded-2xl border border-gray-200 shadow-xs w-full flex flex-col overflow-hidden' : 'bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200'}>
         {/* Header */}
         <div className="px-6 py-4 border-b border-gray-200 bg-gradient-to-r from-blue-900 to-[#0C447C] text-white flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
@@ -194,22 +345,24 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-lg font-bold">จัดการการแสดงผลรายงาน (Report Catalog)</h2>
+                <h2 className="text-lg font-bold">จัดการสิทธิ์ &amp; แค็ตตาล็อกรายงาน (Report Catalog &amp; Access)</h2>
                 <span className="text-[10px] bg-amber-400 text-amber-950 font-black px-2 py-0.5 rounded-full uppercase tracking-wider">
                   Admin Only
                 </span>
               </div>
               <p className="text-xs text-blue-100/80 mt-0.5">
-                จัดเรียงลำดับการแสดงผล และเปิด/ปิด การเข้าถึงรายงานต่างๆ ทั้งระบบ (มีผลกับผู้ใช้งานทุกคนทันที)
+                จัดเรียงลำดับ เปิด/ปิดรายงาน และกำหนดสิทธิ์การเข้าถึงแยกรายรายงานตาม Role / ตำแหน่ง (มีผลทันที)
               </p>
             </div>
           </div>
-          <button
-            onClick={requestClose}
-            className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/10 transition-colors"
-          >
-            <X size={20} />
-          </button>
+          {!embedded && (
+            <button
+              onClick={requestClose}
+              className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/10 transition-colors"
+            >
+              <X size={20} />
+            </button>
+          )}
         </div>
 
         {/* Toolbar & Stats Bar */}
@@ -293,7 +446,7 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
                     </div>
 
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-sm font-semibold text-gray-900 truncate">
                           {item.title}
                         </span>
@@ -306,12 +459,56 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
                           {CATEGORY_NAMES[item.category] || item.category}
                         </span>
                       </div>
-                      <div className="text-[11px] text-gray-400 font-mono truncate">{item.key}</div>
+                      <div className="flex items-center gap-2 flex-wrap mt-1">
+                        <span className="text-[11px] text-gray-400 font-mono truncate">{item.key}</span>
+                        {(() => {
+                          const rule = getRuleForKey(item.key);
+                          if (item.key === 'costlist_sheet' || rule.accessMode === 'COSTLIST_POLICY') {
+                            return (
+                              <span
+                                className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200"
+                                title="ผูกกับสิทธิ์ตำแหน่ง Costlist ที่ App Settings → ขาย · ราคา · เครดิต"
+                              >
+                                <Lock size={10} />
+                                ผูกสิทธิ์ตำแหน่ง Costlist{costlistPositionsCount != null ? ` (${costlistPositionsCount} ตำแหน่ง)` : ''}
+                              </span>
+                            );
+                          }
+                          if (rule.accessMode === 'RESTRICTED') {
+                            return (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                <Shield size={10} />
+                                กำหนดเฉพาะ: {rule.allowedRoles.length} Role / {rule.allowedPositions.length} ตำแหน่ง
+                              </span>
+                            );
+                          }
+                          return (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+                              ค่าเริ่มต้น
+                            </span>
+                          );
+                        })()}
+                      </div>
                     </div>
                   </div>
 
                   {/* Right side controls */}
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+                    {/* Access Policy Button */}
+                    <button
+                      type="button"
+                      onClick={() => openAccessEditor(item.key)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                        item.key === 'costlist_sheet'
+                          ? 'bg-rose-50/70 text-rose-800 border-rose-200 hover:bg-rose-100'
+                          : getRuleForKey(item.key).accessMode === 'RESTRICTED'
+                            ? 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Shield size={13} />
+                      <span>ตั้งค่าสิทธิ์</span>
+                    </button>
                     {/* Move buttons */}
                     <div className="flex items-center bg-gray-100 rounded-lg p-0.5 border border-gray-200">
                       <button
@@ -403,14 +600,16 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
           </button>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={requestClose}
-              disabled={saving}
-              className="px-4 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-200 rounded-lg transition-colors"
-            >
-              ยกเลิก
-            </button>
+            {!embedded && (
+              <button
+                type="button"
+                onClick={requestClose}
+                disabled={saving}
+                className="px-4 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-200 rounded-lg transition-colors"
+              >
+                ยกเลิก
+              </button>
+            )}
             <button
               type="button"
               onClick={handleSave}
@@ -423,6 +622,222 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
           </div>
         </div>
       </div>
+  );
+
+  const accessModal = editingAccessKey && (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+      onClick={() => !accessSaving && setEditingAccessKey(null)}
+    >
+      <div
+        className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden"
+        onClick={e => e.stopPropagation()}
+      >
+        <div className="px-5 py-3.5 border-b border-gray-200 bg-slate-50 flex items-center justify-between">
+          <div>
+            <h3 className="text-sm font-bold text-[#0C447C] flex items-center gap-2">
+              <Shield size={16} />
+              ตั้งค่าสิทธิ์การเข้าถึงรายงาน
+            </h3>
+            <p className="text-xs text-gray-600 mt-0.5">
+              {editingItem?.title || editingAccessKey} <span className="font-mono text-gray-400">({editingAccessKey})</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={accessSaving}
+            onClick={() => setEditingAccessKey(null)}
+            className="p-1.5 rounded-lg text-gray-500 hover:bg-gray-200"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+          <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-blue-950 font-medium">
+            เงื่อนไข OR: ตรง Role <strong>หรือ</strong> ตรงตำแหน่ง = เข้าดูได้ · <strong>ADMIN เข้าดูได้เสมอ</strong>
+          </div>
+
+          {editingAccessKey === 'costlist_sheet' ? (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-rose-950 space-y-1.5">
+              <div className="font-bold flex items-center gap-1.5 text-rose-900">
+                <Lock size={15} /> ผูกสิทธิ์ตำแหน่ง Costlist (COSTLIST_POLICY)
+              </div>
+              <p className="leading-relaxed">
+                รายงานตารางราคาทุน (<code>costlist_sheet</code>) ถูกล็อกให้ใช้กติกาตำแหน่ง Costlist ชุดเดียวกันทั้งระบบ
+                กรุณาปรับรายชื่อตำแหน่งที่อนุญาตได้ที่ <strong>App Settings → ขาย · ราคา · เครดิต → ตำแหน่งที่มีสิทธิ์เข้าถึงตารางราคาทุน (Costlist)</strong>
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setAccessDraft(d => ({ ...d, accessMode: 'DEFAULT' }))}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    accessDraft.accessMode === 'DEFAULT'
+                      ? 'border-[#0C447C] bg-blue-50/60 ring-1 ring-[#0C447C]'
+                      : 'border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  <div className="font-bold text-gray-900">ค่าเริ่มต้น (Default)</div>
+                  <div className="text-[11px] text-gray-500 mt-0.5">
+                    ใช้สิทธิ์ตามระบบ (ฝ่ายขายเฉพาะบทบาท SALES เห็นเฉพาะ Pricelist · บทบาทอื่นเข้าดูได้ตามปกติ)
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAccessDraft(d => ({ ...d, accessMode: 'RESTRICTED' }))}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    accessDraft.accessMode === 'RESTRICTED'
+                      ? 'border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600'
+                      : 'border-gray-200 hover:bg-gray-50'
+                  }`}
+                >
+                  <div className="font-bold text-indigo-950">กำหนดสิทธิ์เฉพาะ (Restricted)</div>
+                  <div className="text-[11px] text-gray-500 mt-0.5">
+                    อนุญาตเฉพาะบทบาท (Role) และ/หรือ ตำแหน่ง (Org Position) ที่เลือกด้านล่าง
+                  </div>
+                </button>
+              </div>
+
+              {accessDraft.accessMode === 'RESTRICTED' && (
+                <div className="space-y-4">
+                  {/* Roles picker */}
+                  <div className="space-y-2">
+                    <div className="font-bold text-gray-800">
+                      บทบาทที่อนุญาต (Roles) — เลือกแล้ว {accessDraft.allowedRoles.length}
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      {roleOptions.map(roleOpt => {
+                        const checked = accessDraft.allowedRoles.includes(roleOpt.code);
+                        return (
+                          <label
+                            key={roleOpt.code}
+                            className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 cursor-pointer transition-colors ${
+                              checked
+                                ? 'bg-indigo-50 border-indigo-300 text-indigo-950 font-semibold'
+                                : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setAccessDraft(d => ({
+                                  ...d,
+                                  allowedRoles: checked
+                                    ? d.allowedRoles.filter(c => c !== roleOpt.code)
+                                    : [...d.allowedRoles, roleOpt.code],
+                                }))
+                              }
+                              className="accent-indigo-700 rounded"
+                            />
+                            <span className="truncate">{roleOpt.name || roleOpt.code}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Org Positions picker */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-bold text-gray-800">
+                        ตำแหน่งในผังองค์กรที่อนุญาต (Org Positions) — เลือกแล้ว {accessDraft.allowedPositions.length}
+                      </div>
+                      <input
+                        type="text"
+                        value={accessPosSearch}
+                        onChange={e => setAccessPosSearch(e.target.value)}
+                        placeholder="ค้นหาตำแหน่ง..."
+                        className="border border-gray-200 rounded-lg px-2.5 py-1 text-xs w-44"
+                      />
+                    </div>
+                    <div className="max-h-52 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 border border-gray-200 rounded-xl p-2.5 bg-slate-50/40">
+                      {filteredAccessPositions.length === 0 ? (
+                        <div className="col-span-full py-4 text-center text-gray-400">ไม่พบตำแหน่ง</div>
+                      ) : (
+                        filteredAccessPositions.map(pos => {
+                          const checked = accessDraft.allowedPositions.includes(pos.positionCode);
+                          return (
+                            <label
+                              key={pos.positionCode}
+                              className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 cursor-pointer transition-colors ${
+                                checked
+                                  ? 'bg-indigo-50 border-indigo-300 text-indigo-950'
+                                  : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setAccessDraft(d => ({
+                                    ...d,
+                                    allowedPositions: checked
+                                      ? d.allowedPositions.filter(c => c !== pos.positionCode)
+                                      : [...d.allowedPositions, pos.positionCode],
+                                  }))
+                                }
+                                className="mt-0.5 accent-indigo-700 rounded"
+                              />
+                              <div className="min-w-0">
+                                <div className="font-semibold truncate">{pos.positionName}</div>
+                                <div className="text-[10px] text-gray-400 font-mono">
+                                  {pos.positionCode}{pos.orgUnit ? ` · ${pos.orgUnit}` : ''}
+                                </div>
+                              </div>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="px-5 py-3 border-t border-gray-200 bg-gray-50 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            disabled={accessSaving}
+            onClick={() => setEditingAccessKey(null)}
+            className="px-4 py-1.5 text-xs font-semibold text-gray-600 hover:bg-gray-200 rounded-lg"
+          >
+            ปิด
+          </button>
+          {editingAccessKey !== 'costlist_sheet' && (
+            <button
+              type="button"
+              disabled={accessSaving}
+              onClick={handleSaveAccessRule}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-bold text-white bg-[#0C447C] hover:bg-[#0a3866] rounded-lg disabled:opacity-50 cursor-pointer"
+            >
+              <Save size={14} />
+              <span>{accessSaving ? 'กำลังบันทึก...' : 'บันทึกสิทธิ์รายงาน'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  if (embedded) {
+    return (
+      <>
+        {panelBody}
+        {accessModal}
+      </>
+    );
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in duration-200">
+      {panelBody}
+      {accessModal}
     </div>
   );
 };

@@ -49,9 +49,10 @@ test('Linux (tedious): TDS 7.3 for SQL 2008 R2, and the TLS floor is lowered onl
   assert.equal(named.port, undefined);
 });
 
-test('Windows (ODBC 17): TCP with the password escaped', () => {
+test('Windows (ODBC 17): TCP with the password escaped and 30s requestTimeout', () => {
   const cfg = onpremConnectionConfig(ENV, 'runtime', true);
   assert.match(cfg.connectionString, /Server=tcp:10\.0\.0\.10,1433;Database=dbwins_worldfert9_test;Uid=wf_app;Pwd=\{app-secret}}x\};/);
+  assert.equal(cfg.requestTimeout, 30000);
 });
 
 test('the approved server, database, login and engine pass', () => {

@@ -79,7 +79,10 @@ async function resolveProfile(code) {
 }
 async function sessionProfile(user, payload) {
   const r = await wfQuery(
-    "IF COL_LENGTH('wf.AppUser','AuthVersion') IS NULL SELECT 1 AS PolicySchemaMissing ELSE EXEC sp_executesql N'SELECT Role,RoleCode,AuthVersion,MustChangePassword,IsActive FROM wf.AppUser WHERE Id=@id',N'@id int',@id=@id",
+    "IF COL_LENGTH('wf.AppUser','AuthVersion') IS NULL SELECT 1 AS PolicySchemaMissing " +
+    "ELSE IF COL_LENGTH('wf.AppUser','PositionCode') IS NOT NULL AND OBJECT_ID('wf.OrgPosition','U') IS NOT NULL " +
+      "EXEC sp_executesql N'SELECT au.Role,au.RoleCode,au.AuthVersion,au.MustChangePassword,au.IsActive,au.PositionCode,p.PositionName,p.Tier AS PositionTier,p.OrgUnit FROM wf.AppUser au LEFT JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = au.PositionCode WHERE au.Id=@id',N'@id int',@id=@id " +
+    "ELSE EXEC sp_executesql N'SELECT Role,RoleCode,AuthVersion,MustChangePassword,IsActive FROM wf.AppUser WHERE Id=@id',N'@id int',@id=@id",
     { id: { type: sql.Int, value: Number(user.id) } },
   );
   const row = r.recordset?.[0];
@@ -98,6 +101,10 @@ async function sessionProfile(user, payload) {
     )
   ).recordset;
   if (!assignments.length || assignments.some((p) => p.Code === 'SEPARATION')) reject("ROLE_UNAVAILABLE", 403);
+  const hasPosCol = Object.prototype.hasOwnProperty.call(row, 'PositionCode');
+  const hasPosName = Object.prototype.hasOwnProperty.call(row, 'PositionName');
+  const hasPosTier = Object.prototype.hasOwnProperty.call(row, 'PositionTier');
+  const hasOrgUnit = Object.prototype.hasOwnProperty.call(row, 'OrgUnit');
   return {
     ...user,
     role: row.Role,
@@ -107,6 +114,10 @@ async function sessionProfile(user, payload) {
     permissions: [
       ...new Set(assignments.map((p) => p.PermissionCode).filter(Boolean)),
     ],
+    positionCode: hasPosCol ? (row.PositionCode ? String(row.PositionCode).trim() : null) : (user.positionCode ?? null),
+    positionName: hasPosName ? (row.PositionName ? String(row.PositionName).trim() : null) : (user.positionName ?? null),
+    positionTier: hasPosTier ? (row.PositionTier != null ? Number(row.PositionTier) : null) : (user.positionTier ?? null),
+    orgUnit: hasOrgUnit ? (row.OrgUnit ? String(row.OrgUnit).trim() : null) : (user.orgUnit ?? null),
     mustChangePassword: Boolean(row.MustChangePassword),
   };
 }

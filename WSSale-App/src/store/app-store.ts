@@ -10,11 +10,13 @@ type NavParams = {
   quoteNo?: string;
   action?: 'edit' | 'view';
   search?: string;
+  reportKey?: string | null;
 };
 
 type AppState = {
   activePortal: PortalKey;
   navParams: NavParams | null;
+  initialReportKey: string | null;
   globalLoadingCount: number;
   /** Saves in flight among globalLoadingCount: they are never cancelled from the loader. */
   globalWritingCount: number;
@@ -22,6 +24,7 @@ type AppState = {
 
 type AppActions = {
   navigate: (portal: PortalKey, params?: NavParams) => void;
+  setInitialReportKey: (reportKey: string | null) => void;
   clearNavParams: () => void;
   startLoading: (write?: boolean) => void;
   stopLoading: (write?: boolean) => void;
@@ -30,18 +33,24 @@ type AppActions = {
 export const useAppStore = create<AppState & AppActions>((set, get) => ({
   activePortal: 'dashboard',
   navParams: null,
+  initialReportKey: null,
   globalLoadingCount: 0,
   globalWritingCount: 0,
 
   navigate: (portal, params) => {
+    const nextReportKey = params?.reportKey !== undefined
+      ? (params.reportKey || null)
+      : (portal === 'reports' ? get().initialReportKey : null);
     if ((portal !== get().activePortal || params) && hasUnsavedEditors()) {
       void confirmLeaveEditors().then((ok) => {
-        if (ok) set({ activePortal: portal, navParams: params || null });
+        if (ok) set({ activePortal: portal, navParams: params || null, initialReportKey: nextReportKey });
       });
       return;
     }
-    set({ activePortal: portal, navParams: params || null });
+    set({ activePortal: portal, navParams: params || null, initialReportKey: nextReportKey });
   },
+
+  setInitialReportKey: (reportKey) => set({ initialReportKey: reportKey }),
 
   clearNavParams: () => set({ navParams: null }),
   

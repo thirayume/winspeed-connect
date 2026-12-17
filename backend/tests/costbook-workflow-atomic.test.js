@@ -69,7 +69,7 @@ test('failure of the final audit rolls back the earlier archive and its audit',a
  assert.equal(r.status,500);assert.equal(books[0].Status,'APPROVED');assert.equal(books[1].Status,'ACTIVE');assert.deepEqual(events,[]);
 });
 test('Access As records business actor and effective identities in the same transaction',async()=>{
- testUser={sub:8,actorSub:63,role:'ACCOUNTING',isImpersonating:true,identityMapping:{primaryEffectiveUserId:8,primaryActorUserId:63,businessEffectiveUserId:17,businessActorUserId:31}};
+ testUser={sub:8,actorSub:63,role:'ADMIN',actorRole:'ADMIN',isImpersonating:true,identityMapping:{primaryEffectiveUserId:8,primaryActorUserId:63,businessEffectiveUserId:17,businessActorUserId:31}};
  const r=await app.call('PUT','/api/costbook/1',{body:{name:'Changed'}});
  assert.equal(r.status,200);assert.equal(changeEvents.length,1);
  assert.equal(changeEvents[0].user,'17');assert.equal(changeEvents[0].actor,'31');

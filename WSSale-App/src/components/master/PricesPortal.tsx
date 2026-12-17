@@ -22,7 +22,7 @@ export const PricesPortal = ({
     : ['ADMIN', 'C_LEVEL', 'MANAGER', 'ACCOUNTING'].includes(role);
   const canAccessCost = actions
     ? (actions.includes('cost.view') || actions.includes('cost.manage'))
-    : ['ADMIN', 'C_LEVEL', 'MANAGER', 'ACCOUNTING'].includes(role);
+    : role === 'ADMIN';
 
   const [activeTab, setActiveTab] = useState<PriceTab>(canAccessPricing ? 'pricebook' : 'costlist');
 

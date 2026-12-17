@@ -42,27 +42,37 @@ test('Report Catalog - isUserAdmin recognizes single and multi-role ADMIN users'
   assert.equal(isUserAdmin(undefined), false);
 });
 
-test('Report Catalog - canRunReport validates role permissions accurately', () => {
-  const adminReq = { user: { role: 'ADMIN' }, scopeSeesAll: true };
-  const warehouseReq = { user: { role: 'WAREHOUSE' }, scopeSeesAll: true };
-  const multiRoleReq = { user: { role: 'SALES', roles: ['SALES', 'ACCOUNTING'] }, scopeSeesAll: true };
-  const restrictedScopeReq = { user: { role: 'ADMIN' }, scopeSeesAll: false };
+test('Report Catalog - canRunReport validates per-report role, position, and SALES-only default rules accurately', () => {
+  const adminReq = { user: { role: 'ADMIN' } };
+  const salesReq = { user: { role: 'SALES', positionCode: 'SALE-NORTH' } };
+  const warehouseReq = { user: { role: 'WAREHOUSE' } };
+  const multiRoleReq = { user: { role: 'SALES', roles: ['SALES', 'ACCOUNTING'] } };
+  const mgrAccReq = { user: { role: 'ACCOUNTING', positionCode: 'MGR-ACC' } };
+  const accChiefReq = { user: { role: 'ACCOUNTING', positionCode: 'ACC-CHIEF' } };
 
-  // so-status is null (anyone authenticated seeing all)
+  // Default: non-SALES roles access non-Costlist reports; SALES-only sees ONLY pricelist_sheet
   assert.equal(canRunReport(adminReq, 'so-status'), true);
   assert.equal(canRunReport(warehouseReq, 'so-status'), true);
-
-  // Restricted scope blocks company-wide reports
-  assert.equal(canRunReport(restrictedScopeReq, 'so-status'), false);
-
-  // rule-incidents: WAREHOUSE, ACCOUNTING, MANAGER, C_LEVEL, ADMIN
-  assert.equal(canRunReport(adminReq, 'rule-incidents'), true);
-  assert.equal(canRunReport(warehouseReq, 'rule-incidents'), true);
   assert.equal(canRunReport(multiRoleReq, 'rule-incidents'), true);
+  assert.equal(canRunReport(salesReq, 'pricelist_sheet'), true);
+  assert.equal(canRunReport(salesReq, 'so-status'), false);
+  assert.equal(canRunReport(salesReq, 'sales-performance'), false);
 
-  // special-price-detail: MANAGER, APPROVER, ADMIN, C_LEVEL
-  assert.equal(canRunReport(warehouseReq, 'special-price-detail'), false);
-  assert.equal(canRunReport(adminReq, 'special-price-detail'), true);
+  // Costlist strictly follows allowed Org Positions (+ ADMIN)
+  assert.equal(canRunReport(adminReq, 'costlist_sheet'), true);
+  assert.equal(canRunReport(mgrAccReq, 'costlist_sheet'), true);
+  assert.equal(canRunReport(accChiefReq, 'costlist_sheet'), false);
+  assert.equal(canRunReport(warehouseReq, 'costlist_sheet'), false);
+
+  // RESTRICTED OR rule: Role OR Position
+  const restrictedCtx = {
+    rulesMap: {
+      'special-price-detail': { reportKey: 'special-price-detail', accessMode: 'RESTRICTED', allowedRoles: ['MANAGER'], allowedPositions: ['ACC-CHIEF'] },
+    },
+  };
+  assert.equal(canRunReport(warehouseReq, 'special-price-detail', restrictedCtx), false);
+  assert.equal(canRunReport(accChiefReq, 'special-price-detail', restrictedCtx), true);
+  assert.equal(canRunReport(adminReq, 'special-price-detail', restrictedCtx), true);
 });
 
 test('Report Catalog - sorting and visibility logic handles custom ordering and admin toggle', () => {
@@ -123,8 +133,12 @@ test('Report Catalog - removes sequence-counters, hides budget-plan-approval, an
   assert.equal(REPORTS['net-sales-detail'].columns.some(c => c.key === 'RefNo'), true);
 });
 
-test('Report Catalog - places 6 priority reports first, places product-profit-analysis after unbilled-103-by-trip, and emphasizes sales reports before logistics/audit', () => {
-  assert.deepEqual(ORDERED_REPORT_KEYS.slice(0, 7), [
+test('Report Catalog - places remain-delivery-as-of #1 and unified sales-performance #2, removes sales-target-comparison, and preserves priority order', () => {
+  assert.equal('sales-target-comparison' in REPORTS, false);
+  assert.equal('sales-target-comparison' in REPORT_ROLES, false);
+  assert.deepEqual(ORDERED_REPORT_KEYS.slice(0, 9), [
+    'remain-delivery-as-of',
+    'sales-performance',
     'pricelist_sheet',
     'costlist_sheet',
     'ar-receipt-history',

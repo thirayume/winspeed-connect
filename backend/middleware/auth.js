@@ -326,7 +326,17 @@ function requireAuth(req, res, next) {
         req.user = await runOnIdentityDatabase(() => sessionProfile(req.user, req.tokenPayload));
         if (Number(actorId) !== Number(effectiveId)) {
           const actor = await runOnIdentityDatabase(() => sessionProfile(
-            { ...req.user, id: actorId, role: req.tokenPayload.actorRole || req.user.role, roles: undefined, permissions: undefined },
+            {
+              ...req.user,
+              id: actorId,
+              role: req.tokenPayload.actorRole || req.user.role,
+              roles: undefined,
+              permissions: undefined,
+              positionCode: undefined,
+              positionName: undefined,
+              positionTier: undefined,
+              orgUnit: undefined,
+            },
             { authVersion: req.tokenPayload.actorAuthVersion || 0 }
           ));
           if (!hasPermission(actor, 'access-as')) throw Object.assign(new Error('ACCESS_AS_REVOKED'), { status: 403 });
@@ -336,6 +346,10 @@ function requireAuth(req, res, next) {
           req.user.actorRoles = actor.roles;
           req.user.actorPermissions = actor.permissions;
           req.user.actorDisabledActions = actor.disabledActions;
+          req.user.actorPositionCode = actor.positionCode ?? null;
+          req.user.actorPositionName = actor.positionName ?? null;
+          req.user.actorPositionTier = actor.positionTier ?? null;
+          req.user.actorOrgUnit = actor.orgUnit ?? null;
           req.user.disabledActions = [...new Set([...(req.user.disabledActions || []), ...(actor.disabledActions || [])])];
           req.user.mustChangePassword = actor.mustChangePassword;
         }

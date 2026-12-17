@@ -2137,6 +2137,82 @@ export interface SheetLayout {
   footnote?: string;
 }
 
+export interface UnifiedSalesMetrics {
+  InvoiceCount: number;
+  ActualTon: number;
+  ActualBag: number;
+  ActualAmt: number;
+  SoCount: number;
+  SoTon: number;
+  SoBag: number;
+  SoAmt: number;
+  TargetAmt?: number | null;
+  AchievedPct?: number | null;
+  TargetState?: string | null;
+}
+
+export interface UnifiedSalesTargetSummary {
+  mode: 'EXACT_PERIOD' | 'PRORATED' | 'NO_TARGET' | string;
+  label: string;
+  coveredDays: number;
+  totalDays: number;
+  periodCount: number;
+}
+
+export interface UnifiedSalesScope {
+  seesAll: boolean;
+  scopeLabel: string;
+  viewerPositionCode?: string | null;
+  viewerPositionName?: string | null;
+}
+
+export interface UnifiedSalesFilterOptions {
+  orgGroups: Array<{ code: string; name: string; tier?: number | null }>;
+  salespeople: Array<{
+    empId?: string | number | null;
+    empCode: string;
+    salesName: string;
+    orgGroupCode: string;
+    positionCode?: string | null;
+    positionName?: string | null;
+  }>;
+}
+
+export interface UnifiedSalesGroup {
+  groupKey: string;
+  groupName: string;
+  headPositionCode?: string | null;
+  tier?: number | null;
+  rowCount: number;
+  subtotal: UnifiedSalesMetrics;
+}
+
+export interface UnifiedSalesCustomerRow {
+  CustId?: string | number | null;
+  CustCode?: string | null;
+  CustName: string;
+  InvoiceCount: number;
+  ActualTon: number;
+  ActualBag: number;
+  ActualAmt: number;
+  SoCount: number;
+  SoTon: number;
+  SoBag: number;
+  SoAmt: number;
+}
+
+export interface UnifiedSalesPersonPage {
+  empId?: string | number | null;
+  empCode: string;
+  salesName: string;
+  orgGroupKey: string;
+  orgGroupName: string;
+  positionCode?: string | null;
+  positionName?: string | null;
+  summary: UnifiedSalesMetrics;
+  customers: UnifiedSalesCustomerRow[];
+}
+
 export type ReportMeta = {
   notes?: string[];
   groupBy?: string[];
@@ -2144,6 +2220,13 @@ export type ReportMeta = {
   amountBasis?: string;
   filters?: Record<string,string>;
   salespersonName?: string;
+  from?: string;
+  to?: string;
+  defaultDays?: number;
+  orientation?: 'portrait' | 'landscape';
+  targetSummary?: UnifiedSalesTargetSummary;
+  filterOptions?: UnifiedSalesFilterOptions;
+  salespersonPages?: UnifiedSalesPersonPage[];
   periodFrom?: string;
   periodTo?: string;
   basis?: string;
@@ -2166,7 +2249,7 @@ export type ReportMeta = {
   isTruncated?: boolean;
   isCompleteScope?: boolean;
   isPartialScope?: boolean;
-  scope?: string;
+  scope?: string | UnifiedSalesScope;
   missingDetailCount?: number;
   missingDetailVouchers?: Array<{
     GLID: number;
@@ -2183,19 +2266,35 @@ export type ReportMeta = {
   selectedPeriods?: ReportPeriodItem[];
   sheetLayout?: SheetLayout;
   groups?: Array<{
-    id: string;
-    name: string;
+    id?: string;
+    name?: string;
     key?: string;
     code?: string;
     title?: string;
     itemCount?: number;
     totals?: Record<string, number>;
+    groupKey?: string;
+    groupName?: string;
+    headPositionCode?: string | null;
+    tier?: number | null;
+    rowCount?: number;
+    subtotal?: UnifiedSalesMetrics;
   }>;
   grandTotal?: {
-    groupCount: number;
-    itemCount: number;
-    summaryCount: number;
-    totals: Record<string, number>;
+    groupCount?: number;
+    itemCount?: number;
+    summaryCount?: number;
+    totals?: Record<string, number>;
+    InvoiceCount?: number;
+    ActualTon?: number;
+    ActualBag?: number;
+    ActualAmt?: number;
+    SoCount?: number;
+    SoTon?: number;
+    SoBag?: number;
+    SoAmt?: number;
+    TargetAmt?: number | null;
+    AchievedPct?: number | null;
   };
   profitExpenseSummary?: {
     totalSellingExpense: number;
@@ -2363,13 +2462,92 @@ export const saveReportCatalogConfig = (payload: { order: string[]; visibility: 
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-// รายงานบางตัว (เช่น customer-dispatch) รับช่วงวัน ส่วนตัวอื่นไม่สนใจพารามิเตอร์
+
+// ── Costlist Org-Position Access Policy & Per-Report Access Rules ───────
+export interface CostlistPositionDirectoryItem {
+  positionCode: string;
+  positionName: string;
+  tier?: number | null;
+  orgUnit?: string | null;
+  defaultRole?: string | null;
+  isActive?: boolean;
+  activeUserCount?: number;
+}
+
+export interface CostlistAccessDirectoryResponse {
+  allowedPositions: string[];
+  defaultPositions: string[];
+  allPositions: CostlistPositionDirectoryItem[];
+}
+
+export const fetchCostlistAccess = () =>
+  req<CostlistAccessDirectoryResponse>('/settings/costlist-access');
+
+export const saveCostlistAccess = (allowedPositions: string[]) =>
+  req<{ ok: boolean; allowedPositions: string[] }>('/settings/costlist-access', {
+    method: 'PUT',
+    body: JSON.stringify({ allowedPositions }),
+  });
+
+export type ReportAccessMode = 'DEFAULT' | 'RESTRICTED' | 'COSTLIST_POLICY';
+
+export interface ReportAccessRuleItem {
+  reportKey: string;
+  accessMode: ReportAccessMode;
+  allowedRoles: string[];
+  allowedPositions: string[];
+  updatedAt?: string | null;
+}
+
+export interface ReportAccessRulesResponse {
+  rules?: Record<string, { accessMode: ReportAccessMode; allowedRoles: string[]; allowedPositions: string[]; updatedAt?: string | null }> | ReportAccessRuleItem[];
+  reports?: Array<{
+    key: string;
+    name?: string;
+    category?: string;
+    order?: number;
+    enabled?: boolean;
+    accessMode: ReportAccessMode;
+    allowedRoles: string[];
+    allowedPositions: string[];
+    defaultSummary?: string;
+  }>;
+  roles?: Array<{ code: string; name: string; baseRole?: string }>;
+  availableRoles?: Array<{ roleCode: string; roleName: string }>;
+  positions?: CostlistPositionDirectoryItem[];
+  availablePositions?: CostlistPositionDirectoryItem[];
+  costlistAllowedPositions?: string[];
+}
+
+export const fetchReportAccessRules = () =>
+  req<ReportAccessRulesResponse>('/reports/admin/access-rules');
+
+export const saveReportAccessRules = (rules: ReportAccessRuleItem | ReportAccessRuleItem[]) =>
+  req<{ ok: boolean; rules?: unknown }>('/reports/admin/access-rules', {
+    method: 'PUT',
+    body: JSON.stringify(Array.isArray(rules) ? { rules } : { rules: [rules] }),
+  });
+
+// รายงานบางตัว (เช่น customer-dispatch, sales-performance) รับช่วงวันและพารามิเตอร์กรอง (รวม orgGroup, customerSearch)
 export const fetchReport = (type: string, params?: Record<string, string>, init?: RequestInit) => {
-  const qs = params && Object.keys(params).length ? '?' + new URLSearchParams(params).toString() : '';
+  const clean: Record<string, string> = {};
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && String(v).trim() !== '') clean[k] = String(v).trim();
+    }
+  }
+  const qs = Object.keys(clean).length ? '?' + new URLSearchParams(clean).toString() : '';
   return req<ReportData>(`/reports/${type}${qs}`, init);
 };
+export const fetchReportData = fetchReport;
 export async function exportReport(type: string, params?: Record<string, string>) {
-  const qs = params && Object.keys(params).length ? '?' + new URLSearchParams(params).toString() : '';
+  const clean: Record<string, string> = {};
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && String(v).trim() !== '') clean[k] = String(v).trim();
+    }
+  }
+  const qs = Object.keys(clean).length ? '?' + new URLSearchParams(clean).toString() : '';
   const res = await fetch(`${API_BASE}/reports/${type}/export${qs}`, { headers: { ...authHeaders(), ...dbTargetHeader() } });
   if (!res.ok) {
     const errBody = await res.json().catch(() => null) as { message?: string } | null;
@@ -2382,6 +2560,7 @@ export async function exportReport(type: string, params?: Record<string, string>
   document.body.appendChild(a); a.click(); a.remove();
   URL.revokeObjectURL(url);
 }
+export const exportReportExcel = exportReport;
 
 // ── SO-10 Report Templates & Admin Header Masters ──────────────
 export interface ReportHeaderMasterItem {

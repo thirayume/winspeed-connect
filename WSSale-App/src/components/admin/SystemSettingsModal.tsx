@@ -16,8 +16,19 @@ import {
   ClipboardList,
   Tag,
   UserCheck,
+  Lock,
 } from 'lucide-react';
-import { req, fetchSystemSettings, updateSystemSettings, fetchEditReasons, listUsers } from '../../services/api';
+import {
+  req,
+  fetchSystemSettings,
+  updateSystemSettings,
+  fetchEditReasons,
+  listUsers,
+  fetchCostlistAccess,
+  saveCostlistAccess,
+  type CostlistPositionDirectoryItem,
+} from '../../services/api';
+import { useAuthStore } from '../../store/auth-store';
 import type { AdminUser } from '../../types';
 import { ThaiDateTimePicker } from '../ui/ThaiDateTimePicker';
 import { ThaiMoneyInput } from '../ui/ThaiMoneyInput';
@@ -128,6 +139,16 @@ export function SystemSettingsModal({
   const [nativeAiApproverPos, setNativeAiApproverPos] = useState<string>('EXEC-SALE');
   const [allActiveUsers, setAllActiveUsers] = useState<AdminUser[]>([]);
 
+  // Costlist Org-Position Access Policy (wf.PositionAccessPolicy)
+  const authUser = useAuthStore(s => s.user);
+  const isAdmin = authUser?.role === 'ADMIN' || (Array.isArray(authUser?.roles) && authUser.roles.includes('ADMIN'));
+  const [costlistPositions, setCostlistPositions] = useState<CostlistPositionDirectoryItem[]>([]);
+  const [costlistAllowed, setCostlistAllowed] = useState<string[]>([]);
+  const [costlistSavedAllowed, setCostlistSavedAllowed] = useState<string[]>([]);
+  const [costlistLoading, setCostlistLoading] = useState<boolean>(false);
+  const [costlistSaving, setCostlistSaving] = useState<boolean>(false);
+  const [costlistFeedback, setCostlistFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
   // Concurrency & Original Settings Tracking
   const [loadedRevision, setLoadedRevision] = useState<number | undefined>(undefined);
   const [originalSettings, setOriginalSettings] = useState<Record<string, any>>({});
@@ -170,6 +191,22 @@ export function SystemSettingsModal({
       listUsers({ activeOnly: true })
         .then(users => setAllActiveUsers((users || []).filter(isActiveUserOption)))
         .catch(() => setAllActiveUsers([]));
+
+      if (isAdmin) {
+        setCostlistLoading(true);
+        setCostlistFeedback(null);
+        fetchCostlistAccess()
+          .then(res => {
+            const allowed = Array.isArray(res.allowedPositions) ? res.allowedPositions : [];
+            setCostlistPositions(Array.isArray(res.allPositions) ? res.allPositions : []);
+            setCostlistAllowed(allowed);
+            setCostlistSavedAllowed(allowed);
+          })
+          .catch(() => {
+            setCostlistPositions([]);
+          })
+          .finally(() => setCostlistLoading(false));
+      }
 
       fetchSystemSettings()
         .then(res => {
@@ -934,6 +971,168 @@ export function SystemSettingsModal({
                         </div>
                       </div>
                     </div>
+
+                    {/* Costlist Allowed Org Positions (wf.PositionAccessPolicy) */}
+                    {isAdmin && (
+                      <div className="pt-4 border-t border-slate-200 space-y-3">
+                        <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-rose-950 flex items-start gap-2">
+                          <Lock size={16} className="text-rose-700 shrink-0 mt-0.5" />
+                          <div className="text-xs leading-relaxed">
+                            <div className="font-bold text-rose-900 mb-0.5">
+                              ตำแหน่งที่มีสิทธิ์เข้าถึงตารางราคาทุน (Costlist)
+                            </div>
+                            <div>
+                              <strong>ADMIN เข้าถึงได้ทุกหน้า/ทุกรายงานเสมอ</strong> · การเลือกตำแหน่งด้านล่างมีผลทันทีกับ{' '}
+                              <strong>หน้า Costlist, คอลัมน์ราคาทุนใน Pricelist, รายงาน Costlist และ API <code>/api/costbook/*</code></strong>
+                            </div>
+                          </div>
+                        </div>
+
+                        {costlistFeedback && (
+                          <div
+                            className={`rounded-xl px-3 py-2 text-xs font-semibold flex items-center gap-2 border ${
+                              costlistFeedback.type === 'ok'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-red-50 border-red-200 text-red-700'
+                            }`}
+                          >
+                            {costlistFeedback.type === 'ok' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+                            <span>{costlistFeedback.text}</span>
+                          </div>
+                        )}
+
+                        {costlistLoading ? (
+                          <div className="text-xs text-gray-400 py-4 text-center">กำลังโหลดรายชื่อตำแหน่งในผังองค์กร...</div>
+                        ) : costlistPositions.length === 0 ? (
+                          <div className="text-xs text-gray-500 py-3 px-3 rounded-xl bg-gray-50 border border-gray-200">
+                            ยังไม่มีข้อมูลตำแหน่งในผังองค์กร หรือระบบยังไม่พร้อม
+                          </div>
+                        ) : (
+                          (() => {
+                            const grouped = new Map<string, CostlistPositionDirectoryItem[]>();
+                            for (const pos of costlistPositions) {
+                              const tierLabel = pos.tier != null ? `ระดับ ${pos.tier}` : 'ไม่ระบุระดับ';
+                              const unitLabel = pos.orgUnit ? ` · ${pos.orgUnit}` : '';
+                              const groupKey = `${tierLabel}${unitLabel}`;
+                              if (!grouped.has(groupKey)) grouped.set(groupKey, []);
+                              grouped.get(groupKey)!.push(pos);
+                            }
+                            const isCostlistDirty =
+                              JSON.stringify([...costlistAllowed].sort()) !== JSON.stringify([...costlistSavedAllowed].sort());
+
+                            const togglePosition = (code: string) => {
+                              setCostlistFeedback(null);
+                              setCostlistAllowed(prev =>
+                                prev.includes(code) ? prev.filter(c => c !== code) : [...prev, code]
+                              );
+                            };
+
+                            const handleSaveCostlistPositions = async () => {
+                              if (costlistSaving) return;
+                              if (costlistAllowed.length === 0) {
+                                setCostlistFeedback({ type: 'err', text: 'กรุณาเลือกอย่างน้อย 1 ตำแหน่งที่มีสิทธิ์เข้าถึง Costlist' });
+                                return;
+                              }
+                              setCostlistSaving(true);
+                              setCostlistFeedback(null);
+                              try {
+                                const res = await saveCostlistAccess(costlistAllowed);
+                                const saved = Array.isArray(res.allowedPositions) ? res.allowedPositions : costlistAllowed;
+                                setCostlistAllowed(saved);
+                                setCostlistSavedAllowed(saved);
+                                setCostlistFeedback({
+                                  type: 'ok',
+                                  text: `บันทึกสิทธิ์ตำแหน่ง Costlist เรียบร้อยแล้ว (${saved.length} ตำแหน่ง)`,
+                                });
+                              } catch (err: unknown) {
+                                setCostlistFeedback({
+                                  type: 'err',
+                                  text: (err as Error)?.message || 'บันทึกสิทธิ์ตำแหน่ง Costlist ไม่สำเร็จ',
+                                });
+                              } finally {
+                                setCostlistSaving(false);
+                              }
+                            };
+
+                            return (
+                              <div className="space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <span className="text-gray-600">
+                                    เลือกแล้ว <strong className="text-rose-800">{costlistAllowed.length}</strong> จาก {costlistPositions.length} ตำแหน่ง
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    {isCostlistDirty && (
+                                      <button
+                                        type="button"
+                                        disabled={costlistSaving}
+                                        onClick={() => {
+                                          setCostlistAllowed(costlistSavedAllowed);
+                                          setCostlistFeedback(null);
+                                        }}
+                                        className="px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-gray-600 hover:bg-gray-50 font-semibold"
+                                      >
+                                        คืนค่าที่บันทึกไว้
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={costlistSaving || !isCostlistDirty}
+                                      onClick={handleSaveCostlistPositions}
+                                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-bold disabled:opacity-40 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                                    >
+                                      <Save size={14} />
+                                      <span>{costlistSaving ? 'กำลังบันทึก...' : 'บันทึกสิทธิ์ตำแหน่ง Costlist'}</span>
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+                                  {Array.from(grouped.entries()).map(([groupLabel, list]) => (
+                                    <div key={groupLabel} className="rounded-xl border border-slate-200 bg-slate-50/50 p-2.5">
+                                      <div className="text-[11px] font-bold text-slate-600 mb-2">{groupLabel}</div>
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                        {list.map(pos => {
+                                          const checked = costlistAllowed.includes(pos.positionCode);
+                                          const usersCount = pos.activeUserCount ?? 0;
+                                          return (
+                                            <label
+                                              key={pos.positionCode}
+                                              className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs cursor-pointer transition-colors ${
+                                                checked
+                                                  ? 'bg-rose-50 border-rose-300 text-rose-950'
+                                                  : 'bg-white border-slate-200 text-gray-700 hover:bg-slate-50'
+                                              }`}
+                                            >
+                                              <input
+                                                type="checkbox"
+                                                checked={checked}
+                                                disabled={costlistSaving}
+                                                onChange={() => togglePosition(pos.positionCode)}
+                                                className="mt-0.5 accent-rose-700 rounded"
+                                              />
+                                              <div className="min-w-0 flex-1">
+                                                <div className="font-semibold leading-tight truncate">{pos.positionName}</div>
+                                                <div className="flex items-center gap-1.5 text-[10px] text-gray-500 mt-0.5">
+                                                  <span className="font-mono">{pos.positionCode}</span>
+                                                  <span>·</span>
+                                                  <span className={usersCount > 0 ? 'text-emerald-700 font-semibold' : 'text-gray-400'}>
+                                                    {usersCount > 0 ? `${usersCount} คน` : 'ว่าง'}
+                                                  </span>
+                                                </div>
+                                              </div>
+                                            </label>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })()
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Card 5: ผู้ลงนามอนุมัติเอกสารใบสั่งจอง (AI / 119) */}

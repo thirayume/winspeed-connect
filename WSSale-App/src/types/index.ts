@@ -48,8 +48,13 @@ export type AppUser = {
   actorUsername?: string;
   actorDisplayName?: string;
   actorRole?: UserRole;
+  actorPositionCode?: string | null;
+  actorPositionName?: string | null;
   isImpersonating?: boolean;
   empId?: string | null;
+  positionCode?: string | null;
+  positionName?: string | null;
+  positionTier?: number | null;
   isActive: boolean;
   address?: string | null;
   phone?: string | null;
