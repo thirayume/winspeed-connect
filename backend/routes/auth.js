@@ -1145,7 +1145,12 @@ router.put('/native-employees/:code',requireAuth,mayManageOrganization,async(req
 
 async function organizationUserFilter(user,queryFn=wfQuery){
  const {getVisibleScope,scopeFilter}=require('../services/visible-scope'),{actorPerspective}=require('../services/business-identity');
- const filters=await Promise.all([...new Set([user,actorPerspective(user)])].map(async(u,i)=>scopeFilter(await getVisibleScope(u,queryFn),{userCol:'u.Id',empCol:'u.EmpId',prefix:'directory'+i})));
+ // Sequential: assertManagedUserInScope passes a single-transaction queryFn here.
+ const filters=[];
+ let i=0;
+ for(const u of new Set([user,actorPerspective(user)])){
+  filters.push(scopeFilter(await getVisibleScope(u,queryFn),{userCol:'u.Id',empCol:'u.EmpId',prefix:'directory'+(i++)}));
+ }
  return {sql:filters.map(f=>'('+f.sql+')').join(' AND '),inputs:Object.assign({},...filters.map(f=>f.inputs))};
 }
 async function assertManagedUserInScope(user,id,queryFn=wfQuery){

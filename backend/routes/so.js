@@ -2531,8 +2531,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         const rawTruckInput = String(truckPlate || '').trim();
         const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI' || isPromoZeroValidated);
         if (isControlTicket && !isPromoZeroValidated && !hasPermission(req.user, 'so.control-ticket')) {
-          await tx.rollback();
-          return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
+          throw Object.assign(new Error('Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)'), { status: 403 });
         }
 
         // Validate and lock all coupon reservations for this order before pricing and line generation
@@ -3172,8 +3171,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         const rawTruckInput = String(truckPlate || '').trim();
         const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI' || isPromoZeroValidated);
         if (isControlTicket && !hasPermission(req.user, 'so.control-ticket')) {
-          await tx.rollback();
-          return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
+          throw Object.assign(new Error('Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)'), { status: 403 });
         }
         let effectiveTruckPlate = isPromoZeroValidated
           ? promoResolved.truckPlate
@@ -3480,8 +3478,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       const rawTruckInput = String(truckPlate || '').trim();
       const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI' || isPromoZeroValidated);
       if (isControlTicket && !isPromoZeroValidated && !hasPermission(req.user, 'so.control-ticket')) {
-        await tx.rollback();
-        return res.status(403).json({ message: 'Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)' });
+        throw Object.assign(new Error('Role ของท่านไม่มีสิทธิ์จำหน่ายตั๋วคุม (อนุญาตเฉพาะ Counter Sale และผู้มีสิทธิ์เท่านั้น)'), { status: 403 });
       }
 
       // R5-2: Validate and lock coupon reservations BEFORE evaluating line prices

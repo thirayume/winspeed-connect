@@ -21,6 +21,122 @@ async function setLockTimeout(tx, ms) {
   await tx.request().batch(`SET LOCK_TIMEOUT ${Number(ms)}`);
 }
 
+const DEFAULT_ROLLBACK_RETRY_TIMEOUT_MS = 500;
+const ROLLBACK_POLL_INTERVAL_MS = 25;
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function closePhysicalConnection(conn) {
+  if (!conn) return false;
+  if (conn.closed) return true;
+  if (typeof conn.close === 'function') {
+    try {
+      conn.close();
+      return true;
+    } catch (_) {
+      return Boolean(conn.closed);
+    }
+  }
+  if (typeof conn.destroy === 'function') {
+    try {
+      conn.destroy();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Best-effort recovery when `tx.rollback()` throws (e.g. `EREQINPROG` because a
+ * request is still in flight on the pinned connection, or a driver/wire failure).
+ * Guarantees that a failed rollback NEVER leaks a pool slot or leaves an abandoned
+ * `open_tran = 1` session holding locks on SQL Server.
+ *
+ * Returns `true` only if a subsequent `tx.rollback()` call succeeded cleanly.
+ */
+async function recoverFailedRollback(tx, rollbackError, initialConnection, retryTimeoutMs) {
+  const hadActiveRequest = Boolean(tx?._activeRequest);
+  let finalError = rollbackError;
+
+  if (tx?._activeRequest) {
+    try {
+      tx._activeRequest.cancel?.();
+    } catch (_) {}
+
+    const waitBudget = Number.isSafeInteger(retryTimeoutMs) && retryTimeoutMs >= 0
+      ? retryTimeoutMs
+      : DEFAULT_ROLLBACK_RETRY_TIMEOUT_MS;
+    const deadline = Date.now() + waitBudget;
+    while (tx._activeRequest && tx._acquiredConnection && Date.now() < deadline) {
+      await sleep(Math.min(ROLLBACK_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())));
+    }
+
+    if (!tx._activeRequest && tx._acquiredConnection && !tx._aborted) {
+      try {
+        await tx.rollback();
+        console.warn('[transaction] ROLLBACK_RETRY_SUCCEEDED', {
+          code: rollbackError?.code || null,
+          hadActiveRequest,
+        });
+        return true;
+      } catch (retryErr) {
+        finalError = retryErr;
+      }
+    }
+  }
+
+  // Case 1: The driver never released `_acquiredConnection` (e.g. BaseTransaction._rollback
+  // rejected early on EREQINPROG before tedious could call `parent.release`). Force-close
+  // the physical connection so SQL Server immediately aborts the SPID & releases all locks,
+  // mark it errored, detach it from `tx`, and return it to `tx.parent` so tarn discards it
+  // and reclaims the pool slot.
+  const leakedConn = tx?._acquiredConnection || null;
+  if (leakedConn) {
+    leakedConn.hasError = true;
+    if (typeof tx._abort === 'function' && typeof leakedConn.removeListener === 'function') {
+      try { leakedConn.removeListener('rollbackTransaction', tx._abort); } catch (_) {}
+    }
+    const closed = closePhysicalConnection(leakedConn);
+    tx._acquiredConnection = null;
+    tx._acquiredConfig = null;
+    tx._activeRequest = null;
+    let released = false;
+    if (tx.parent && typeof tx.parent.release === 'function') {
+      try {
+        tx.parent.release(leakedConn);
+        released = true;
+      } catch (_) {}
+    }
+    console.error('[transaction] ROLLBACK_FAILED', {
+      code: finalError?.code || null,
+      hadActiveRequest,
+      closed,
+      released,
+    });
+    return false;
+  }
+
+  // Case 2: The driver already released the connection back to the pool during a failed
+  // `rollbackTransaction` (not a normal driver XACT_ABORT auto-rollback). Mark it errored
+  // and close it so tarn never reuses a session that may still have `open_tran = 1`.
+  if (initialConnection && !tx?._aborted && finalError?.code !== 'EABORT') {
+    initialConnection.hasError = true;
+    const closed = closePhysicalConnection(initialConnection);
+    console.error('[transaction] ROLLBACK_FAILED', {
+      code: finalError?.code || null,
+      hadActiveRequest,
+      closed,
+      released: true,
+    });
+  }
+
+  return false;
+}
+
 /**
  * Runs fn inside the already begun transaction, commits, and rolls back on any error.
  *
@@ -32,12 +148,15 @@ async function setLockTimeout(tx, ms) {
  */
 async function runTransaction(tx, fn, onRollbackConfirmed, options = {}) {
   const lockTimeoutMs = Number.isSafeInteger(options.lockTimeoutMs) && options.lockTimeoutMs > 0 ? options.lockTimeoutMs : null;
+  const rollbackRetryTimeoutMs = Number.isSafeInteger(options.rollbackRetryTimeoutMs) && options.rollbackRetryTimeoutMs >= 0
+    ? options.rollbackRetryTimeoutMs
+    : DEFAULT_ROLLBACK_RETRY_TIMEOUT_MS;
   let commitStarted=false;
   let timeoutSet=false;
-  // node-mssql releases a driver-aborted transaction's connection before our
-  // catch handler can issue a reset. Its supported pool drivers validate this
-  // marker on the next acquire and discard the session rather than reuse it.
-  const connection = lockTimeoutMs ? tx._acquiredConnection : null;
+  // Always capture the pinned connection so we can both invalidate tainted
+  // session settings (e.g. LOCK_TIMEOUT) on auto-abort and force-close/release
+  // the physical connection if rollback fails (e.g. EREQINPROG).
+  const connection = tx._acquiredConnection || null;
   const invalidate = () => { if (connection) connection.hasError = true; };
   const onAutoRollback = aborted => { if (aborted && timeoutSet) invalidate(); };
   if (connection && typeof tx.on === 'function') tx.on('rollback', onAutoRollback);
@@ -55,7 +174,12 @@ async function runTransaction(tx, fn, onRollbackConfirmed, options = {}) {
     // from being reused with this transaction's session setting.
     if (timeoutSet && !commitStarted) { try { await setLockTimeout(tx, -1); } catch (_) { invalidate(); } }
     let rolledBack=false;
-    try { await tx.rollback(); rolledBack=true; } catch (_) {}
+    try {
+      await tx.rollback();
+      rolledBack=true;
+    } catch (rollbackError) {
+      rolledBack = await recoverFailedRollback(tx, rollbackError, connection, rollbackRetryTimeoutMs);
+    }
     if (!commitStarted && rolledBack && typeof onRollbackConfirmed==='function') {
       try { await onRollbackConfirmed(); } catch (_) { console.error('[transaction] ROLLBACK_CLEANUP_FAILED'); }
     }

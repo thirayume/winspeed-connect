@@ -15,6 +15,18 @@ const { sql } = require('../db');
 const { resolveTraceStamp } = require('./record-trace');
 
 const ATTRIBUTION_TABLES = new Set(['wf.SalesOrder', 'wf.SalesOrderExt', 'wf.Quotation']);
+const _attributionColsCache = new Set();
+const _attributionLogTableCache = new Set();
+
+function attributionSchemaCacheKey(extra = '') {
+  const db = require('../db');
+  return JSON.stringify([db.getTarget?.() || '', db.getDbName?.() || '', extra]);
+}
+
+function clearSalesAttributionSchemaCache() {
+  _attributionColsCache.clear();
+  _attributionLogTableCache.clear();
+}
 
 function toPositiveInt(val) {
   if (val == null || val === '') return null;
@@ -30,6 +42,8 @@ function cleanStr(val) {
 
 async function hasAttributionColumns(queryFn, tableName) {
   if (!ATTRIBUTION_TABLES.has(tableName)) return false;
+  const cacheKey = attributionSchemaCacheKey(tableName);
+  if (_attributionColsCache.has(cacheKey)) return true;
   try {
     const r = await queryFn(
       `SELECT CASE
@@ -41,18 +55,24 @@ async function hasAttributionColumns(queryFn, tableName) {
        END AS HasCols`,
       { tbl: { type: sql.NVarChar(128), value: tableName } }
     );
-    return Number(r?.recordset?.[0]?.HasCols || 0) === 1;
+    const present = Number(r?.recordset?.[0]?.HasCols || 0) === 1;
+    if (present) _attributionColsCache.add(cacheKey);
+    return present;
   } catch {
     return false;
   }
 }
 
 async function hasSalesAttributionLogTable(queryFn) {
+  const cacheKey = attributionSchemaCacheKey('wf.SalesAttributionLog');
+  if (_attributionLogTableCache.has(cacheKey)) return true;
   try {
     const r = await queryFn(
       `SELECT CASE WHEN OBJECT_ID('wf.SalesAttributionLog', 'U') IS NOT NULL THEN 1 ELSE 0 END AS HasTbl`
     );
-    return Number(r?.recordset?.[0]?.HasTbl || 0) === 1;
+    const present = Number(r?.recordset?.[0]?.HasTbl || 0) === 1;
+    if (present) _attributionLogTableCache.add(cacheKey);
+    return present;
   } catch {
     return false;
   }
@@ -229,16 +249,16 @@ async function resolveSalesAttribution(queryFn, { custId, req, explicitSalesUser
   const isAccessAs = Boolean(actorUserId && effectiveUserId && actorUserId !== effectiveUserId);
   const isOnBehalf = Boolean(requestedSalesUserId && effectiveUserId && requestedSalesUserId !== effectiveUserId);
 
-  const [customerPrimary, reqUser, effUser, actorUser] = await Promise.all([
-    resolveCustomerPrimarySalesperson(queryFn, custId),
-    lookupUserSalesman(queryFn, requestedSalesUserId),
-    effectiveUserId && effectiveUserId !== requestedSalesUserId
-      ? lookupUserSalesman(queryFn, effectiveUserId)
-      : Promise.resolve(null),
-    actorUserId && actorUserId !== effectiveUserId && actorUserId !== requestedSalesUserId
-      ? lookupUserSalesman(queryFn, actorUserId)
-      : Promise.resolve(null),
-  ]);
+  // Execute strictly sequentially: callers frequently pass `txQueryFn(tx)` (single mssql.Transaction),
+  // which owns one physical connection and rejects concurrent queries with `EREQINPROG`.
+  const customerPrimary = await resolveCustomerPrimarySalesperson(queryFn, custId);
+  const reqUser = await lookupUserSalesman(queryFn, requestedSalesUserId);
+  const effUser = effectiveUserId && effectiveUserId !== requestedSalesUserId
+    ? await lookupUserSalesman(queryFn, effectiveUserId)
+    : null;
+  const actorUser = actorUserId && actorUserId !== effectiveUserId && actorUserId !== requestedSalesUserId
+    ? await lookupUserSalesman(queryFn, actorUserId)
+    : null;
 
   const effectiveProfile = effectiveUserId === requestedSalesUserId ? reqUser : effUser;
   const actorProfile = actorUserId === requestedSalesUserId ? reqUser : actorUser;
@@ -391,6 +411,7 @@ async function logSalesAttribution(queryFn, entry = {}) {
 module.exports = {
   hasAttributionColumns,
   hasSalesAttributionLogTable,
+  clearSalesAttributionSchemaCache,
   resolveCustomerPrimarySalesperson,
   resolveSalesAttribution,
   logSalesAttribution,

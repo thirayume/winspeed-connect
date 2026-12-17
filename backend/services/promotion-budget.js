@@ -33,10 +33,9 @@ function validate(payload){
 }
 function actor(user){return require('./business-identity').businessIds(user);}
 async function resolveAnnualSigners(q){
- const [posRes,userRes]=await Promise.all([
-  q(`SELECT PositionCode, PositionName, ReportsTo, Tier, OrgUnit, DefaultRole FROM wf.OrgPosition WITH (NOLOCK) WHERE IsActive = 1 AND Tier IN (1, 2, 3) ORDER BY Tier ASC, PositionName ASC, PositionCode ASC`),
-  q(`SELECT u.Id, u.Username, u.DisplayName, u.Role, u.PositionCode, p.PositionName, p.Tier, p.OrgUnit FROM wf.AppUser u WITH (NOLOCK) JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = u.PositionCode WHERE u.IsActive = 1 AND p.IsActive = 1 AND p.Tier IN (1, 2, 3) ORDER BY p.Tier ASC, p.PositionName ASC, u.DisplayName ASC, u.Id ASC`),
- ]);
+ // Sequential: called inside wfTransaction with `q = query(tx, db.sql)`.
+ const posRes=await q(`SELECT PositionCode, PositionName, ReportsTo, Tier, OrgUnit, DefaultRole FROM wf.OrgPosition WITH (NOLOCK) WHERE IsActive = 1 AND Tier IN (1, 2, 3) ORDER BY Tier ASC, PositionName ASC, PositionCode ASC`);
+ const userRes=await q(`SELECT u.Id, u.Username, u.DisplayName, u.Role, u.PositionCode, p.PositionName, p.Tier, p.OrgUnit FROM wf.AppUser u WITH (NOLOCK) JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = u.PositionCode WHERE u.IsActive = 1 AND p.IsActive = 1 AND p.Tier IN (1, 2, 3) ORDER BY p.Tier ASC, p.PositionName ASC, u.DisplayName ASC, u.Id ASC`);
  const positions=posRes?.recordset||[];
  const managers=userRes?.recordset||[];
  let getSettingValue=null;
@@ -84,7 +83,10 @@ async function write(db,user,input,id,action,reason,ip){
  if(body&&year(body.periodYear)<Number(businessDate.slice(0,4)))throw bad('ปีอยู่ก่อนวันเริ่มข้อมูล');
  return db.wfTransaction(async tx=>{
   const q=query(tx,db.sql);
-  const localScopes=await Promise.all([...new Set([user,require('./business-identity').actorPerspective(user)])].map(u=>require('./visible-scope').getVisibleScope(u,q,{includePositions:true})));
+  const localScopes=[];
+  for(const u of new Set([user,require('./business-identity').actorPerspective(user)])){
+   localScopes.push(await require('./visible-scope').getVisibleScope(u,q,{includePositions:true}));
+  }
   user={...user,budgetRecordScopes:[...(user.budgetRecordScopes||[]),...localScopes]};
   const before=id?await load(q,id,true,action==='restore'):null;
   if(before&&year(before.PeriodYear)<Number(businessDate.slice(0,4)))throw bad('แผนอยู่ก่อนวันเริ่มข้อมูล',404);
@@ -194,7 +196,10 @@ async function savePromoBreakdown(db,user,id,input={},ip){
  const {businessDate}=await require('./global-data-window-store').readGlobalDataWindow();
  return db.wfTransaction(async tx=>{
   const q=query(tx,db.sql);
-  const localScopes=await Promise.all([...new Set([user,require('./business-identity').actorPerspective(user)])].map(u=>require('./visible-scope').getVisibleScope(u,q,{includePositions:true})));
+  const localScopes=[];
+  for(const u of new Set([user,require('./business-identity').actorPerspective(user)])){
+   localScopes.push(await require('./visible-scope').getVisibleScope(u,q,{includePositions:true}));
+  }
   user={...user,budgetRecordScopes:[...(user.budgetRecordScopes||[]),...localScopes]};
   const before=await load(q,id,true,false);
   if(year(before.PeriodYear)<Number(businessDate.slice(0,4)))throw bad('แผนอยู่ก่อนวันเริ่มข้อมูล',404);

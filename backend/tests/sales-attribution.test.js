@@ -313,7 +313,14 @@ require.cache[counterPath].exports = {
 };
 
 const { wfQuery } = require('../db');
-const { resolveCustomerPrimarySalesperson, resolveSalesAttribution } = require('../services/sales-attribution');
+const {
+  hasAttributionColumns,
+  hasSalesAttributionLogTable,
+  clearSalesAttributionSchemaCache,
+  resolveCustomerPrimarySalesperson,
+  resolveSalesAttribution,
+  logSalesAttribution,
+} = require('../services/sales-attribution');
 const { extractTraceFields } = require('../services/record-trace');
 
 let currentUser = { sub: 21, role: 'SALES' };
@@ -339,7 +346,10 @@ test.before(async () => {
   ]);
 });
 test.after(async () => { await app.close(); });
-test.beforeEach(() => resetState());
+test.beforeEach(() => {
+  resetState();
+  clearSalesAttributionSchemaCache();
+});
 
 test('resolveCustomerPrimarySalesperson follows 4-step priority and skips non-EMSales candidates', async () => {
   const c1 = await resolveCustomerPrimarySalesperson(wfQuery, 5001);
@@ -561,4 +571,176 @@ test('extractTraceFields projects 3-party attribution fields when present while 
   assert.equal(traced.customerPrimarySalesName, 'Sales User B');
   assert.equal(traced.resolvedEmpId, 9022);
   assert.equal(traced.empIdSource, 'CUSTOMER_PRIMARY_OVER_ACCESS_AS');
+});
+
+function createSingleFlightTxQuery(delegate) {
+  let inFlight = 0;
+  let totalCalls = 0;
+  let maxConcurrent = 0;
+  const queryFn = async (text, inputs = {}) => {
+    if (inFlight > 0) {
+      const err = new Error("Can't acquire connection for the request. There is another request in progress.");
+      err.name = 'TransactionError';
+      err.code = 'EREQINPROG';
+      throw err;
+    }
+    inFlight++;
+    totalCalls++;
+    if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+    try {
+      // Yield across a macrotask boundary just like tedious/node-mssql so any
+      // concurrent Promise.all on the same Transaction deterministically triggers EREQINPROG.
+      await new Promise(resolve => setImmediate(resolve));
+      return await delegate(text, inputs);
+    } finally {
+      inFlight--;
+    }
+  };
+  queryFn.stats = () => ({ totalCalls, maxConcurrent, inFlight });
+  return queryFn;
+}
+
+test('resolveSalesAttribution and logSalesAttribution are strictly single-flight safe on a sql.Transaction (never EREQINPROG)', async () => {
+  const txQuery = createSingleFlightTxQuery(wfQuery);
+
+  // 1. Direct SALES user (SELF_SALES)
+  const direct = await resolveSalesAttribution(txQuery, {
+    custId: 5003,
+    req: { user: { sub: 21, role: 'SALES' } },
+  });
+  assert.equal(direct.empIdSource, 'SELF_SALES');
+  assert.equal(direct.resolvedEmpId, 9021);
+  assert.equal(txQuery.stats().maxConcurrent, 1);
+
+  // 2. Access-As with distinct effective, actor, and explicit salesUserId (exercises all 4 lookups sequentially)
+  const accessAsOver = await resolveSalesAttribution(txQuery, {
+    custId: 5001,
+    req: { user: { sub: 20, actorSub: 1, role: 'ACCOUNTING', actorRole: 'ADMIN', isImpersonating: true } },
+    explicitSalesUserId: 21,
+  });
+  assert.equal(accessAsOver.empIdSource, 'CUSTOMER_PRIMARY_OVER_ACCESS_AS');
+  assert.equal(accessAsOver.resolvedEmpId, 9022);
+  assert.equal(accessAsOver.effectiveUserId, 20);
+  assert.equal(accessAsOver.actorUserId, 1);
+  assert.equal(accessAsOver.requestedSalesUserId, 21);
+  assert.equal(txQuery.stats().maxConcurrent, 1);
+
+  // 3. Access-As matching customer's primary salesperson (ACCESS_AS_SALES)
+  const accessAsMatch = await resolveSalesAttribution(txQuery, {
+    custId: 5001,
+    req: { user: { sub: 22, actorSub: 20, role: 'SALES', actorRole: 'ACCOUNTING', isImpersonating: true } },
+  });
+  assert.equal(accessAsMatch.empIdSource, 'ACCESS_AS_SALES');
+  assert.equal(accessAsMatch.resolvedEmpId, 9022);
+  assert.equal(txQuery.stats().maxConcurrent, 1);
+
+  // 4. On-behalf explicit sales user (ON_BEHALF_SALES)
+  const onBehalf = await resolveSalesAttribution(txQuery, {
+    custId: 5001,
+    req: { user: { sub: 1, role: 'ADMIN' } },
+    explicitSalesUserId: 22,
+  });
+  assert.equal(onBehalf.empIdSource, 'ON_BEHALF_SALES');
+  assert.equal(onBehalf.resolvedEmpId, 9022);
+  assert.equal(txQuery.stats().maxConcurrent, 1);
+
+  // 5. Non-sales user -> customer-primary fallback (CUSTOMER_PRIMARY_FALLBACK)
+  const fallback = await resolveSalesAttribution(txQuery, {
+    custId: 5001,
+    req: { user: { sub: 20, role: 'ACCOUNTING' } },
+  });
+  assert.equal(fallback.empIdSource, 'CUSTOMER_PRIMARY_FALLBACK');
+  assert.equal(fallback.resolvedEmpId, 9022);
+  assert.equal(txQuery.stats().maxConcurrent, 1);
+
+  // 6. logSalesAttribution on same single-flight transaction
+  const logged = await logSalesAttribution(txQuery, {
+    entityType: 'SO_DRAFT',
+    eventType: 'CREATE',
+    salesOrderId: 9901,
+    custId: 5001,
+    resolvedEmpId: fallback.resolvedEmpId,
+    empIdSource: fallback.empIdSource,
+  });
+  assert.equal(logged, true);
+  assert.equal(txQuery.stats().maxConcurrent, 1);
+  assert.ok(txQuery.stats().totalCalls >= 10);
+});
+
+test('hasAttributionColumns and hasSalesAttributionLogTable cache positive results per target/database and never cache false or errors', async () => {
+  const origTarget = db.stub.getTarget;
+  const origDbName = db.stub.getDbName;
+  let currentTarget = 'onprem';
+  let currentDb = 'db_prod';
+  db.stub.getTarget = () => currentTarget;
+  db.stub.getDbName = () => currentDb;
+  try {
+    clearSalesAttributionSchemaCache();
+    let colCalls = 0;
+    let tblCalls = 0;
+    let shouldFail = false;
+    let present = false;
+
+    const countingQuery = async (text) => {
+      if (/COL_LENGTH\(@tbl,\s*'CustomerPrimaryEmpId'\)/.test(text)) {
+        colCalls++;
+        if (shouldFail) throw new Error('transient db error');
+        return { recordset: [{ HasCols: present ? 1 : 0 }] };
+      }
+      if (/OBJECT_ID\('wf\.SalesAttributionLog',\s*'U'\)/.test(text)) {
+        tblCalls++;
+        if (shouldFail) throw new Error('transient db error');
+        return { recordset: [{ HasTbl: present ? 1 : 0 }] };
+      }
+      return { recordset: [] };
+    };
+
+    // Transient error is NOT cached
+    shouldFail = true;
+    assert.equal(await hasAttributionColumns(countingQuery, 'wf.SalesOrder'), false);
+    assert.equal(await hasSalesAttributionLogTable(countingQuery), false);
+    assert.equal(colCalls, 1);
+    assert.equal(tblCalls, 1);
+
+    // Negative `false` is NOT cached (so applying Migration 318 takes effect without restart)
+    shouldFail = false;
+    present = false;
+    assert.equal(await hasAttributionColumns(countingQuery, 'wf.SalesOrder'), false);
+    assert.equal(await hasSalesAttributionLogTable(countingQuery), false);
+    assert.equal(colCalls, 2);
+    assert.equal(tblCalls, 2);
+
+    // Positive `true` IS cached for the same (target, dbName, table)
+    present = true;
+    assert.equal(await hasAttributionColumns(countingQuery, 'wf.SalesOrder'), true);
+    assert.equal(await hasAttributionColumns(countingQuery, 'wf.SalesOrder'), true);
+    assert.equal(await hasSalesAttributionLogTable(countingQuery), true);
+    assert.equal(await hasSalesAttributionLogTable(countingQuery), true);
+    assert.equal(colCalls, 3);
+    assert.equal(tblCalls, 3);
+
+    // Different table in same DB queries independently and caches
+    assert.equal(await hasAttributionColumns(countingQuery, 'wf.SalesOrderExt'), true);
+    assert.equal(await hasAttributionColumns(countingQuery, 'wf.SalesOrderExt'), true);
+    assert.equal(colCalls, 4);
+
+    // Different database name is isolated (not poisoned by db_prod cache)
+    currentDb = 'db_secondary';
+    present = false;
+    assert.equal(await hasAttributionColumns(countingQuery, 'wf.SalesOrder'), false);
+    assert.equal(await hasSalesAttributionLogTable(countingQuery), false);
+    assert.equal(colCalls, 5);
+    assert.equal(tblCalls, 4);
+
+    // Switching back to db_prod still hits cache with 0 extra queries
+    currentDb = 'db_prod';
+    assert.equal(await hasAttributionColumns(countingQuery, 'wf.SalesOrder'), true);
+    assert.equal(await hasSalesAttributionLogTable(countingQuery), true);
+    assert.equal(colCalls, 5);
+    assert.equal(tblCalls, 4);
+  } finally {
+    db.stub.getTarget = origTarget;
+    db.stub.getDbName = origDbName;
+    clearSalesAttributionSchemaCache();
+  }
 });

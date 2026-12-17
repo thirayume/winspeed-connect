@@ -172,7 +172,9 @@ router.get('/', async (req, res) => {
     }
 
     const rows = await withPriceBookRead(null, async query => {
-      const [syncCols, subCols] = await Promise.all([hasSyncColumns(query), hasSubmittedColumns(query)]);
+      // Sequential: on secondary DB, `withPriceBookRead` runs inside a single mssql.Transaction.
+      const syncCols = await hasSyncColumns(query);
+      const subCols = await hasSubmittedColumns(query);
       const extraCols = syncCols ? ', b.SourceSetPriceIds, b.WinSpeedSyncAt, sb.DisplayName AS LastSyncedByName' : '';
       const extraJoin = syncCols ? 'LEFT JOIN wf.AppUser sb ON sb.Id = b.LastSyncedBy' : '';
       const subColsSql = subCols ? ', b.SubmittedAt, subu.DisplayName AS SubmittedByName' : '';
@@ -596,7 +598,9 @@ router.get('/:id', async (req, res) => {
     try { window = await require('../services/global-data-window-store').readGlobalDataWindow(); }
     catch { return res.status(503).json({ code:'DATA_WINDOW_UNAVAILABLE', message:'ไม่สามารถตรวจวันเริ่มข้อมูลได้' }); }
     const result = await withPriceBookRead(id, async query => {
-    const [syncCols, subCols] = await Promise.all([hasSyncColumns(query), hasSubmittedColumns(query)]);
+    // Sequential: on secondary DB, `withPriceBookRead` runs inside a single mssql.Transaction.
+    const syncCols = await hasSyncColumns(query);
+    const subCols = await hasSubmittedColumns(query);
     const pbCols = syncCols ? ', b.SourceSetPriceIds, b.WinSpeedSyncAt' : '';
     const subColsSql = subCols ? ', b.SubmittedBy, b.SubmittedAt, subu.DisplayName AS SubmittedByName' : '';
     const subJoinSql = subCols ? 'LEFT JOIN wf.AppUser subu ON subu.Id = b.SubmittedBy' : '';

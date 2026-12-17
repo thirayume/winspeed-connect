@@ -296,11 +296,10 @@ async function preparePlanWriteContext(db, tx, user, planId, expectedDatabase) {
       throw bad('ไม่สามารถบันทึกตัวตนผู้ทำแทนได้', 503, 'ACTOR_UNAVAILABLE');
     }
   }
-  const localScopes = await Promise.all(
-    [...new Set([user, require('./business-identity').actorPerspective(user)])].map((u) =>
-      require('./visible-scope').getVisibleScope(u, q, { includePositions: true })
-    )
-  );
+  const localScopes = [];
+  for (const u of new Set([user, require('./business-identity').actorPerspective(user)])) {
+    localScopes.push(await require('./visible-scope').getVisibleScope(u, q, { includePositions: true }));
+  }
   const scopedUser = { ...user, budgetRecordScopes: [...(user.budgetRecordScopes || []), ...localScopes] };
   const plan = await budget.load(q, Number(planId), true, false);
   const { businessDate } = await require('./global-data-window-store').readGlobalDataWindow();
