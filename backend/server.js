@@ -58,7 +58,7 @@ const isWildcard = rawOrigins.includes('*');
 const corsOptions = {
   origin: isWildcard ? true : rawOrigins,  // true = reflect request origin (for credentials)
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-DB-Target', 'X-Org-Branch'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-DB-Target', 'X-Org-Branch', 'X-Device-Id', 'X-Device-Meta'],
   credentials: true,
   optionsSuccessStatus: 200, // some legacy browsers choke on 204
 };
@@ -116,6 +116,9 @@ app.use((req, res, next) => {
     .catch(() => runWithTarget(target, next, activeDb.primaryDatabase()));
 });
 app.get('/api/dbinfo', (req, res) => res.json({ target: getTarget(), default: DEFAULT_TARGET, database: getDbName() || activeDb.primaryDatabase() }));
+const deviceAudit = require('./services/device-audit');
+deviceAudit.startFlushWorker();
+app.use(deviceAudit.deviceContextMiddleware);
 app.use(require('./middleware/apiAudit')());
 
 // ── Global Param Validator ────────────────────────────────────

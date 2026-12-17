@@ -282,7 +282,8 @@
     "tests/sales-attribution.test.js",
     "tests/transaction-rollback-hardening.test.js",
     "tests/unified-sales-report.test.js",
-    "tests/report-and-costlist-access.test.js"
+    "tests/report-and-costlist-access.test.js",
+    "tests/device-audit.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -457,6 +458,7 @@
     "tests/sales-attribution.test.js",
     "tests/transaction-rollback-hardening.test.js",
     "tests/unified-sales-report.test.js",
-    "tests/report-and-costlist-access.test.js"
+    "tests/report-and-costlist-access.test.js",
+    "tests/device-audit.test.js"
   ]
 }

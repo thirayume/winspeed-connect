@@ -19,6 +19,7 @@ import type {
 import { dbTargetHeader } from '../store/db-mode';
 import { bangkokDate } from '../utils/date';
 import {useOrgScopeStore} from '../store/org-scope-store';
+import { deviceHeaders, getOrCreateDeviceId, type DeviceMetaPayload } from '../utils/deviceIdentity';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
 
@@ -60,7 +61,7 @@ export async function req<T>(path: string, init: ApiOptions = {}): Promise<T> {
   const { silent, timeoutMs, ...options } = init;
   const method = (options.method || 'GET').toUpperCase();
   const requestToken = getToken();
-  const headers = new Headers({ 'Content-Type': 'application/json', ...authHeaders(), ...dbTargetHeader() });
+  const headers = new Headers({ 'Content-Type': 'application/json', ...authHeaders(), ...dbTargetHeader(), ...deviceHeaders() });
   new Headers(options.headers).forEach((value, key) => headers.set(key, value));
   const isRead = method === 'GET';
   // Only coalesce concurrent reads, never replay writes or cache mutable query results.
@@ -126,19 +127,26 @@ async function performRequest<T>(path: string, options: RequestInit, silent: boo
 }
 
 // ── Auth ──────────────────────────────────────────────────────
-export const login = (username: string, password: string) =>
+export const login = (username: string, password: string, deviceInfo?: DeviceMetaPayload) =>
   req<{ accessToken: string; user: AppUser }>('/auth/login', {
-    method: 'POST', body: JSON.stringify({ username, password }),
+    method: 'POST', body: JSON.stringify(deviceInfo ? { username, password, deviceInfo } : { username, password }),
   });
 
 export const getMe = () => req<AppUser>('/auth/me');
 
-export const lineLoginUrl = () => `${API_BASE}/auth/line/start`;
+export const lineLoginUrl = () =>
+  `${API_BASE}/auth/line/start?deviceId=${encodeURIComponent(getOrCreateDeviceId())}`;
 
-export const linkLineLogin = (username: string, password: string, lineLinkToken: string) =>
+export const linkLineLogin = (username: string, password: string, lineLinkToken: string, deviceInfo?: DeviceMetaPayload) =>
   req<{ accessToken: string; user: AppUser; linked: boolean }>('/auth/line/link', {
-    method: 'POST', body: JSON.stringify({ username, password, lineLinkToken }),
+    method: 'POST',
+    body: JSON.stringify(
+      deviceInfo ? { username, password, lineLinkToken, deviceInfo } : { username, password, lineLinkToken }
+    ),
   });
+
+export const postLogoutAudit = () =>
+  req<{ ok: boolean }>('/auth/logout', { method: 'POST', body: '{}', silent: true }).catch(() => ({ ok: false }));
 
 export const listAccessAsCandidates = () =>
   req<AdminUser[]>('/auth/access-as/candidates', { silent: true });
@@ -1642,6 +1650,7 @@ export interface OpsStatus {
   version: string; env: string; startedAt: string; uptimeSec: number;
   requests: number; errors: number; lastErrorAt: string | null;
   byStatus: Record<string, number>; alertConfigured: boolean;
+  openDeviceAlerts?: number;
   db: { sqlserver: string; weighing?: string };
   performance?: {
     activeRequests: number; peakRequests: number;
@@ -1674,6 +1683,12 @@ export interface UserActivityItem {
   firstActiveTime: string;
   lastActiveTime: string;
   lastActiveAt: string;
+  deviceSummary?: {
+    totalDevices: number;
+    sharedAlertCount: number;
+    hasSharedAlert: boolean;
+    primaryDeviceLabel: string | null;
+  };
 }
 export interface UserActivityResponse {
   date: string;
@@ -1694,6 +1709,248 @@ export const syncDatabaseUsers = (targetDb: string) =>
   req<{ ok: boolean; message: string; synced?: { users: number; roles: number; permissions: number; memberships: number } }>('/ops/sync-users', {
     method: 'POST',
     body: JSON.stringify({ targetDb }),
+  });
+
+// ── Device Audit Trail & Shared-Device Detection (Migration 320) ──
+export type DeviceAlertStatus = 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED' | 'DISMISSED_KIOSK';
+
+export interface DeviceAuditUserBinding {
+  userId: number;
+  username: string;
+  displayName: string;
+  role: string;
+  positionName?: string | null;
+  loginCount: number;
+  requestCount: number;
+  firstSeenAt?: string | null;
+  lastSeenAt?: string | null;
+  lastLoginAt?: string | null;
+  lastIpAddress?: string | null;
+  lastAuthMethod?: string | null;
+  isAdmin?: boolean;
+}
+
+export interface DeviceRegistryItem {
+  deviceId: string;
+  signatureHash?: string | null;
+  deviceType: string;
+  deviceModel?: string | null;
+  osName?: string | null;
+  browserName?: string | null;
+  gpuRenderer?: string | null;
+  screenSpec?: string | null;
+  lastIpAddress?: string | null;
+  lastUserAgent?: string | null;
+  deviceLabel?: string | null;
+  assignedOwnerUserId?: number | null;
+  assignedOwnerName?: string | null;
+  assignedOwnerUsername?: string | null;
+  assetTag?: string | null;
+  companySimPhone?: string | null;
+  isAllowedShared: boolean;
+  sharedReason?: string | null;
+  adminNotes?: string | null;
+  firstSeenAt?: string | null;
+  lastSeenAt?: string | null;
+  totalRequests: number;
+  isOnline?: boolean;
+  userCount?: number;
+  nonAdminUserCount?: number;
+  hasOpenAlert?: boolean;
+  users?: DeviceAuditUserBinding[];
+}
+
+export interface DeviceSecurityAlertItem {
+  alertId: number;
+  deviceId: string;
+  severity: string;
+  alertType: string;
+  status: DeviceAlertStatus;
+  userIdsCsv?: string;
+  userCount: number;
+  triggerUserId?: number;
+  previousUserId?: number | null;
+  summary: string;
+  firstDetectedAt?: string | null;
+  lastDetectedAt?: string | null;
+  occurrenceCount?: number;
+  resolvedBy?: number | null;
+  resolvedByName?: string | null;
+  resolvedAt?: string | null;
+  resolutionNote?: string | null;
+  deviceLabel?: string | null;
+  deviceType?: string | null;
+  deviceModel?: string | null;
+  osName?: string | null;
+  browserName?: string | null;
+  gpuRenderer?: string | null;
+  lastIpAddress?: string | null;
+  assignedOwnerUserId?: number | null;
+  assignedOwnerName?: string | null;
+  isAllowedShared?: boolean;
+  users?: DeviceAuditUserBinding[];
+}
+
+export interface DeviceSoftSignatureHint {
+  signatureHash: string;
+  ipAddress: string;
+  deviceIds: string[];
+  deviceCount: number;
+  userCount: number;
+  users: Array<{ userId: number; username: string; displayName: string; role?: string }>;
+  deviceModel?: string | null;
+  osName?: string | null;
+  browserName?: string | null;
+  lastSeenAt?: string | null;
+}
+
+export interface DeviceUserProfileDevice {
+  deviceId: string;
+  deviceLabel?: string | null;
+  deviceType?: string | null;
+  deviceModel?: string | null;
+  osName?: string | null;
+  browserName?: string | null;
+  lastIpAddress?: string | null;
+  isAllowedShared?: boolean;
+  isOwner?: boolean;
+  isPrimary?: boolean;
+  isOnline?: boolean;
+  hasOpenAlert?: boolean;
+  usagePct?: number;
+  loginCount: number;
+  requestCount: number;
+  firstSeenAt?: string | null;
+  lastSeenAt?: string | null;
+  lastLoginAt?: string | null;
+  lastAuthMethod?: string | null;
+}
+
+export interface DeviceUserProfileItem {
+  userId: number;
+  username: string;
+  displayName: string;
+  role: string;
+  positionName?: string | null;
+  totalDevices: number;
+  totalRequests: number;
+  isOnline?: boolean;
+  hasSharedAlert?: boolean;
+  sharedAlertCount?: number;
+  lastSeenAt?: string | null;
+  primaryDevice?: DeviceUserProfileDevice | null;
+  devices: DeviceUserProfileDevice[];
+}
+
+export interface DeviceAuditOverviewResponse {
+  days: number;
+  canManage: boolean;
+  linePushEnabled: boolean;
+  kpis: {
+    openCriticalAlerts: number;
+    totalDevices: number;
+    onlineDevices: number;
+    allowedSharedDevices: number;
+    usersTracked: number;
+    softSignatureHints: number;
+  };
+  alerts: DeviceSecurityAlertItem[];
+  softHints: DeviceSoftSignatureHint[];
+  users: DeviceUserProfileItem[];
+  devices: DeviceRegistryItem[];
+  allUsers?: Array<{ id: number; username: string; displayName: string; role?: string; positionName?: string | null }>;
+}
+
+export interface DeviceForensicActionRow {
+  id: number;
+  createdAt: string;
+  actorUserId: number;
+  actorUsername?: string | null;
+  actorDisplayName?: string | null;
+  actorRole?: string | null;
+  effectiveUserId?: number | null;
+  effectiveUsername?: string | null;
+  effectiveDisplayName?: string | null;
+  isAccessAs?: boolean;
+  method: string;
+  path: string;
+  actionLabel: string;
+  statusCode: number;
+  durationMs?: number | null;
+  ipAddress?: string | null;
+}
+
+export interface DeviceForensicDetailResponse {
+  device: DeviceRegistryItem;
+  users: DeviceAuditUserBinding[];
+  actions: DeviceForensicActionRow[];
+  ips: Array<{ ipAddress: string; hitCount: number; lastSeenAt?: string | null }>;
+}
+
+export const fetchDeviceAuditOverview = (params?: {
+  days?: number;
+  search?: string;
+  onlyShared?: boolean;
+  onlyOpenAlerts?: boolean;
+}) => {
+  const qs = new URLSearchParams();
+  if (params?.days !== undefined) qs.set('days', String(params.days));
+  if (params?.search && params.search.trim()) qs.set('search', params.search.trim());
+  if (params?.onlyShared) qs.set('onlyShared', 'true');
+  if (params?.onlyOpenAlerts) qs.set('onlyOpenAlerts', 'true');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return req<DeviceAuditOverviewResponse>(`/ops/devices/overview${suffix}`);
+};
+
+export const fetchDeviceForensicDetail = (
+  deviceId: string,
+  params?: { days?: number; userId?: number; limit?: number }
+) => {
+  const qs = new URLSearchParams();
+  if (params?.days !== undefined) qs.set('days', String(params.days));
+  if (params?.userId !== undefined) qs.set('userId', String(params.userId));
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return req<DeviceForensicDetailResponse>(`/ops/devices/${encodeURIComponent(deviceId)}/detail${suffix}`);
+};
+
+export const updateDeviceRegistry = (
+  deviceId: string,
+  payload: {
+    deviceLabel?: string | null;
+    assignedOwnerUserId?: number | null;
+    assetTag?: string | null;
+    companySimPhone?: string | null;
+    isAllowedShared?: boolean;
+    sharedReason?: string | null;
+    adminNotes?: string | null;
+  }
+) =>
+  req<{ ok: boolean; device?: DeviceRegistryItem }>(`/ops/devices/${encodeURIComponent(deviceId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+
+export const resolveDeviceAlert = (
+  alertId: number,
+  payload: {
+    status: 'ACKNOWLEDGED' | 'RESOLVED' | 'DISMISSED_KIOSK';
+    note?: string;
+    markAllowedShared?: boolean;
+  }
+) =>
+  req<{ ok: boolean; alert?: DeviceSecurityAlertItem }>(`/ops/devices/alerts/${alertId}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+export const fetchDeviceAlertSettings = () =>
+  req<{ linePushEnabled: boolean }>('/ops/devices/settings');
+
+export const saveDeviceAlertSettings = (linePushEnabled: boolean) =>
+  req<{ ok: boolean; linePushEnabled: boolean }>('/ops/devices/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ linePushEnabled }),
   });
 
 // ── Approval Policy (FR-028) ──────────────────────────────────
@@ -2548,7 +2805,7 @@ export async function exportReport(type: string, params?: Record<string, string>
     }
   }
   const qs = Object.keys(clean).length ? '?' + new URLSearchParams(clean).toString() : '';
-  const res = await fetch(`${API_BASE}/reports/${type}/export${qs}`, { headers: { ...authHeaders(), ...dbTargetHeader() } });
+  const res = await fetch(`${API_BASE}/reports/${type}/export${qs}`, { headers: { ...authHeaders(), ...dbTargetHeader(), ...deviceHeaders() } });
   if (!res.ok) {
     const errBody = await res.json().catch(() => null) as { message?: string } | null;
     throw new Error(errBody?.message || 'Export ล้มเหลว');
@@ -4094,7 +4351,7 @@ export const updateTrip = (tripId: number, data: {
 
 // Budget downloads keep authentication and the selected database, like report exports.
 export async function exportBudget(path:string,filename:string){
- const res=await fetch(`${API_BASE}/budget/${path}`,{headers:{...authHeaders(),...dbTargetHeader()}});
+ const res=await fetch(`${API_BASE}/budget/${path}`,{headers:{...authHeaders(),...dbTargetHeader(),...deviceHeaders()}});
  if(!res.ok){const e=await res.json().catch(()=>null);throw Error(e?.message||'ดาวน์โหลดงบประมาณไม่สำเร็จ');}
  const url=URL.createObjectURL(await res.blob()),a=document.createElement('a');a.href=url;a.download=filename;
  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -4231,7 +4488,7 @@ export const listApiKeyAuditLogs = (params?: { keyId?: number; deniedOnly?: bool
 
 export async function downloadExternalOpenApiSpec(format: 'yaml' | 'json' = 'yaml') {
   const res = await fetch(`${API_BASE}/admin/api-keys/openapi?format=${format}`, {
-    headers: { ...authHeaders(), ...dbTargetHeader() },
+    headers: { ...authHeaders(), ...dbTargetHeader(), ...deviceHeaders() },
   });
   if (!res.ok) {
     const e = await res.json().catch(() => null);

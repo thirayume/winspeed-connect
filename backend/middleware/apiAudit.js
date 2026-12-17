@@ -13,15 +13,24 @@ async function hasApiAuditTable() {
       COL_LENGTH('wf.ApiAuditLog', 'BusinessActorUserId') AS BusinessActorColumn,
       COL_LENGTH('wf.ApiAuditLog', 'BusinessEffectiveUserId') AS BusinessEffectiveColumn,
       COL_LENGTH('wf.ApiAuditLog', 'IdentityServer') AS IdentityServerColumn,
-      COL_LENGTH('wf.ApiAuditLog', 'BusinessServer') AS BusinessServerColumn`);
+      COL_LENGTH('wf.ApiAuditLog', 'BusinessServer') AS BusinessServerColumn,
+      COL_LENGTH('wf.ApiAuditLog', 'DeviceId') AS DeviceIdColumn`);
     const row = result.recordset?.[0] || {};
-    const ready = { table: Boolean(row.ObjectId), provenance: row.IdentityColumn != null && row.BusinessColumn != null,
-      mapped: row.BusinessActorColumn != null && row.BusinessEffectiveColumn != null && row.IdentityServerColumn != null && row.BusinessServerColumn != null };
+    const ready = {
+      table: Boolean(row.ObjectId),
+      provenance: row.IdentityColumn != null && row.BusinessColumn != null,
+      mapped: row.BusinessActorColumn != null && row.BusinessEffectiveColumn != null && row.IdentityServerColumn != null && row.BusinessServerColumn != null,
+      deviceId: row.DeviceIdColumn != null,
+    };
     if (ready.table) apiAuditReady.set(key, ready);
     return ready;
   } catch {
-    return { table: false, provenance: false };
+    return { table: false, provenance: false, mapped: false, deviceId: false };
   }
+}
+
+function clearSchemaCache() {
+  apiAuditReady.clear();
 }
 
 // A read this slow is recorded too (route only, never the query string), so pages that keep staff waiting show
@@ -72,11 +81,13 @@ function apiAudit() {
           const mappedId = value => Number.isSafeInteger(value) && value > 0 ? value : null;
           const mappingColumns = ready.mapped ? ', BusinessActorUserId, BusinessEffectiveUserId, IdentityServer, BusinessServer' : '';
           const mappingValues = ready.mapped ? ', @businessActorUserId, @businessEffectiveUserId, @identityServer, @businessServer' : '';
+          const deviceColumns = ready.deviceId ? ', DeviceId' : '';
+          const deviceValues = ready.deviceId ? ', @deviceId' : '';
           return wfQuery(
             `INSERT INTO wf.ApiAuditLog
-              (ActorUserId, EffectiveUserId, Method, Path, StatusCode, DurationMs, IpAddress, UserAgent, CreatedAt${provenanceColumns}${mappingColumns})
+              (ActorUserId, EffectiveUserId, Method, Path, StatusCode, DurationMs, IpAddress, UserAgent, CreatedAt${provenanceColumns}${mappingColumns}${deviceColumns})
              VALUES
-              (@actorUserId, @effectiveUserId, @method, @path, @statusCode, @durationMs, @ipAddress, @userAgent, SYSUTCDATETIME()${provenanceValues}${mappingValues})`,
+              (@actorUserId, @effectiveUserId, @method, @path, @statusCode, @durationMs, @ipAddress, @userAgent, SYSUTCDATETIME()${provenanceValues}${mappingValues}${deviceValues})`,
             {
               actorUserId: { type: sql.Int, value: Number.isFinite(actorId) ? actorId : null },
               effectiveUserId: { type: sql.Int, value: Number.isFinite(effectiveId) ? effectiveId : null },
@@ -96,6 +107,9 @@ function apiAudit() {
                 identityServer: { type: sql.NVarChar(128), value: mapping?.identityServer || null },
                 businessServer: { type: sql.NVarChar(128), value: mapping?.businessServer || null },
               } : {}),
+              ...(ready.deviceId ? {
+                deviceId: { type: sql.NVarChar(64), value: req.deviceId || null },
+              } : {}),
             }
           );
         })
@@ -113,6 +127,65 @@ function apiAudit() {
   };
 }
 
+async function writeAuthAuditRow({
+  actorUserId,
+  effectiveUserId,
+  method,
+  path: auditPath,
+  statusCode = 200,
+  durationMs = 0,
+  ipAddress = null,
+  userAgent = null,
+  deviceId = null,
+} = {}) {
+  const target = getTarget();
+  const identityDatabase = target === 'onprem' ? require('../services/active-database').primaryDatabase() : db.getDbName?.() || null;
+  if (target === 'onprem' && !identityDatabase) return null;
+
+  const exec = async () => {
+    const ready = await hasApiAuditTable();
+    if (!ready.table) return null;
+    const actorId = Number(actorUserId);
+    const effId = Number(effectiveUserId ?? actorUserId);
+    const provenanceColumns = ready.provenance ? ', IdentityDatabase, BusinessDatabase' : '';
+    const provenanceValues = ready.provenance ? ', @identityDatabase, @businessDatabase' : '';
+    const deviceColumns = ready.deviceId ? ', DeviceId' : '';
+    const deviceValues = ready.deviceId ? ', @deviceId' : '';
+    const cleanPath = String(auditPath || '').split('?')[0].slice(0, 500);
+    return wfQuery(
+      `INSERT INTO wf.ApiAuditLog
+        (ActorUserId, EffectiveUserId, Method, Path, StatusCode, DurationMs, IpAddress, UserAgent, CreatedAt${provenanceColumns}${deviceColumns})
+       VALUES
+        (@actorUserId, @effectiveUserId, @method, @path, @statusCode, @durationMs, @ipAddress, @userAgent, SYSUTCDATETIME()${provenanceValues}${deviceValues})`,
+      {
+        actorUserId: { type: sql.Int, value: Number.isFinite(actorId) ? actorId : null },
+        effectiveUserId: { type: sql.Int, value: Number.isFinite(effId) ? effId : null },
+        method: { type: sql.NVarChar(12), value: String(method || 'POST').slice(0, 12) },
+        path: { type: sql.NVarChar(500), value: cleanPath },
+        statusCode: { type: sql.Int, value: Number.isFinite(Number(statusCode)) ? Number(statusCode) : 200 },
+        durationMs: { type: sql.Int, value: Math.max(0, Math.trunc(Number(durationMs) || 0)) },
+        ipAddress: { type: sql.NVarChar(80), value: ipAddress ? String(ipAddress).slice(0, 80) : null },
+        userAgent: { type: sql.NVarChar(500), value: userAgent ? String(userAgent).slice(0, 500) : null },
+        ...(ready.provenance ? {
+          identityDatabase: { type: sql.NVarChar(128), value: identityDatabase },
+          businessDatabase: { type: sql.NVarChar(128), value: identityDatabase },
+        } : {}),
+        ...(ready.deviceId ? {
+          deviceId: { type: sql.NVarChar(64), value: deviceId ? String(deviceId).slice(0, 64) : null },
+        } : {}),
+      }
+    );
+  };
+
+  try {
+    return target === 'onprem' ? await db.runWithTarget(target, exec, identityDatabase) : await exec();
+  } catch {
+    return null;
+  }
+}
+
 module.exports = apiAudit;
 module.exports.shouldAudit = shouldAudit;
 module.exports.SLOW_READ_MS = SLOW_READ_MS;
+module.exports.writeAuthAuditRow = writeAuthAuditRow;
+module.exports.clearSchemaCache = clearSchemaCache;

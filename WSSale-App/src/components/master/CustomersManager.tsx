@@ -19,6 +19,7 @@ import type { CustomerRequest, EMCust, CustomerGroup } from '../../types';
 import { Pagination, usePageSize } from '../ui/Pagination';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { formatMoney } from '../../utils/number';
+import { deviceHeaders } from '../../utils/deviceIdentity';
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
 
 function CreditAgingSection({
@@ -630,7 +631,7 @@ export const CustomersManager = ({ onViewTrucks }: { onViewTrucks?: (custName: s
     try {
       await fetch(`${API_BASE}/master/customers/${deletingId}`, { 
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${getToken()}` }
+        headers: { 'Authorization': `Bearer ${getToken()}`, ...deviceHeaders() }
       });
       setCustomers(prev => prev.filter(c => c.CustID !== deletingId));
       setDeletingId(null);

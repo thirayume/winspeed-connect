@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { AppUser } from '../types';
 import { getToken, setToken, clearToken } from '../services/api';
+import { deviceHeaders } from '../utils/deviceIdentity';
 
 const USER_KEY = 'wssale_user';
 
@@ -86,11 +87,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   logout: () => {
     // R12 item 4: end an open Access As session on the server so START/STOP stay paired (best effort)
+    // Preserve wf_device_id across logouts so multi-user device sharing is reliably caught.
     const current = get().user as { isImpersonating?: boolean } | null;
     const token = get().token;
-    if (current?.isImpersonating && token) {
+    if (token) {
       const base = (import.meta.env.VITE_API_BASE_URL as string | undefined) || 'http://localhost:3000/api';
-      fetch(`${base}/auth/access-as/stop`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+      const headers = { Authorization: `Bearer ${token}`, ...deviceHeaders() };
+      if (current?.isImpersonating) {
+        fetch(`${base}/auth/access-as/stop`, { method: 'POST', headers }).catch(() => {});
+      }
+      fetch(`${base}/auth/logout`, { method: 'POST', headers }).catch(() => {});
     }
     clearToken();
     clearStoredUser();

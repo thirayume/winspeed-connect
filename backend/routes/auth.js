@@ -11,6 +11,9 @@ const { sql, wfQuery, wfTransaction } = require('../db');
 const { ensureRebateDocCode } = require('../services/rebate-doc-code');
 const { activeAppUserSql } = require('../services/active-master-filters');
 const { syncNewWinSpeedEmployees } = require('../services/employee-auto-sync');
+const deviceAudit = require('../services/device-audit');
+const { writeAuthAuditRow } = require('../middleware/apiAudit');
+const safeUserAgent = (req) => (typeof req?.get === 'function' ? req.get('user-agent') : req?.headers?.['user-agent']) || null;
 
 /** best effort: the user is saved either way, and the code is given again on first use */
 async function giveRebateDocCode(userId) {
@@ -383,6 +386,7 @@ async function applyDynamicAccessCapabilities(capabilities, accessUser) {
 
 // POST /api/auth/login
 router.post('/login', async (req, res) => {
+  const startedAt = Date.now();
   try {
     const { username, password } = req.body;
     if (!username || !password) return res.status(400).json({ message: 'username และ password จำเป็น' });
@@ -429,6 +433,26 @@ router.post('/login', async (req, res) => {
     } catch {
       // Preserve baseline capabilities if dynamic policy tables unavailable
     }
+    const deviceCtx = deviceAudit.resolveDeviceContext(req, res, { generateIfMissing: true });
+    deviceAudit.recordDeviceAuthEvent({
+      deviceId: deviceCtx.deviceId,
+      actorUserId: user.Id,
+      ipAddress: req.ip,
+      userAgent: safeUserAgent(req),
+      meta: deviceCtx.meta,
+      authMethod: 'PASSWORD',
+    }).catch(() => {});
+    writeAuthAuditRow({
+      actorUserId: user.Id,
+      effectiveUserId: user.Id,
+      method: 'POST',
+      path: '/api/auth/login',
+      statusCode: 200,
+      durationMs: Date.now() - startedAt,
+      ipAddress: req.ip,
+      userAgent: safeUserAgent(req),
+      deviceId: deviceCtx.deviceId,
+    }).catch(() => {});
     res.json({
       accessToken: token,
       user: clientUser,
@@ -436,6 +460,51 @@ router.post('/login', async (req, res) => {
   } catch (e) {
     console.error(e);
     res.status(500).json({ message: 'Server error' });
+  }
+});
+
+// POST /api/auth/logout
+router.post('/logout', async (req, res) => {
+  try {
+    const authHeader = String(req.headers.authorization || '');
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const deviceCtx = deviceAudit.resolveDeviceContext(req, res, { generateIfMissing: false });
+    if (token) {
+      let payload = null;
+      try {
+        payload = jwt.verify(token, SECRET);
+      } catch {
+        payload = null;
+      }
+      const actorId = Number(payload?.actorSub || payload?.sub);
+      const effectiveId = Number(payload?.sub || actorId);
+      if (Number.isInteger(actorId) && actorId > 0) {
+        await writeAuthAuditRow({
+          actorUserId: actorId,
+          effectiveUserId: Number.isInteger(effectiveId) && effectiveId > 0 ? effectiveId : actorId,
+          method: 'POST',
+          path: '/api/auth/logout',
+          statusCode: 200,
+          durationMs: 0,
+          ipAddress: req.ip,
+          userAgent: safeUserAgent(req),
+          deviceId: deviceCtx.deviceId,
+        }).catch(() => {});
+        if (deviceCtx.deviceId) {
+          deviceAudit.recordDeviceAuthEvent({
+            deviceId: deviceCtx.deviceId,
+            actorUserId: actorId,
+            ipAddress: req.ip,
+            userAgent: safeUserAgent(req),
+            meta: deviceCtx.meta,
+            authMethod: 'LOGOUT',
+          }).catch(() => {});
+        }
+      }
+    }
+    res.json({ ok: true });
+  } catch {
+    res.json({ ok: true });
   }
 });
 
@@ -454,11 +523,20 @@ router.get('/line/start', (req, res) => {
     try { dynamicSuccessRedirect = new URL(referer).origin; } catch(e) {}
   }
 
+  const startDeviceCtx = deviceAudit.resolveDeviceContext(req, res, {
+    generateIfMissing: false,
+    fallbackDeviceId: req.query?.deviceId ? String(req.query.deviceId) : null,
+  });
+
   const params = new URLSearchParams({
     response_type: 'code',
     client_id: cfg.channelId,
     redirect_uri: dynamicCallbackUrl,
-    state: encodeLineState({ cb: dynamicCallbackUrl, rd: dynamicSuccessRedirect }),
+    state: encodeLineState({
+      cb: dynamicCallbackUrl,
+      rd: dynamicSuccessRedirect,
+      ...(startDeviceCtx.deviceId ? { did: startDeviceCtx.deviceId } : {}),
+    }),
     scope: 'profile openid',
   });
   res.redirect(`${LINE_AUTH_URL}?${params.toString()}`);
@@ -466,6 +544,7 @@ router.get('/line/start', (req, res) => {
 
 // GET /api/auth/line/callback
 router.get('/line/callback', async (req, res) => {
+  const startedAt = Date.now();
   const cfg = lineLoginConfig();
   try {
     if (!cfg.channelId || !cfg.channelSecret) throw new Error('LINE Login is not configured');
@@ -527,6 +606,30 @@ router.get('/line/callback', async (req, res) => {
       }
     }));
 
+    const deviceCtx = deviceAudit.resolveDeviceContext(req, res, {
+      generateIfMissing: true,
+      fallbackDeviceId: statePayload.did || null,
+    });
+    deviceAudit.recordDeviceAuthEvent({
+      deviceId: deviceCtx.deviceId,
+      actorUserId: user.Id,
+      ipAddress: req.ip,
+      userAgent: safeUserAgent(req),
+      meta: deviceCtx.meta,
+      authMethod: 'LINE',
+    }).catch(() => {});
+    writeAuthAuditRow({
+      actorUserId: user.Id,
+      effectiveUserId: user.Id,
+      method: 'GET',
+      path: '/api/auth/line/callback',
+      statusCode: 302,
+      durationMs: Date.now() - startedAt,
+      ipAddress: req.ip,
+      userAgent: safeUserAgent(req),
+      deviceId: deviceCtx.deviceId,
+    }).catch(() => {});
+
     res.redirect(appendHash(successRedirect, { line_token: signAppToken(user) }));
   } catch (e) {
     console.error('[line-login] LOGIN_FAILED');
@@ -538,6 +641,7 @@ router.get('/line/callback', async (req, res) => {
 // POST /api/auth/line/link
 // First-time LINE login: user confirms their existing app username/password, then the LINE account is bound.
 router.post('/line/link', async (req, res) => {
+  const startedAt = Date.now();
   try {
     const { username, password, lineLinkToken } = req.body;
     if (!username || !password || !lineLinkToken) {
@@ -562,6 +666,27 @@ router.post('/line/link', async (req, res) => {
     }
 
     await onIdentityDatabase(() => require('../services/line-link-transaction').linkLine({user,line}));
+
+    const deviceCtx = deviceAudit.resolveDeviceContext(req, res, { generateIfMissing: true });
+    deviceAudit.recordDeviceAuthEvent({
+      deviceId: deviceCtx.deviceId,
+      actorUserId: user.Id,
+      ipAddress: req.ip,
+      userAgent: safeUserAgent(req),
+      meta: deviceCtx.meta,
+      authMethod: 'LINE',
+    }).catch(() => {});
+    writeAuthAuditRow({
+      actorUserId: user.Id,
+      effectiveUserId: user.Id,
+      method: 'POST',
+      path: '/api/auth/line/link',
+      statusCode: 200,
+      durationMs: Date.now() - startedAt,
+      ipAddress: req.ip,
+      userAgent: safeUserAgent(req),
+      deviceId: deviceCtx.deviceId,
+    }).catch(() => {});
 
     res.json({
       accessToken: signAppToken(user),

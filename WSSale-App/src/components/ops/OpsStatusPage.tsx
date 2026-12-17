@@ -2,13 +2,16 @@ import { useEffect, useState, useCallback } from 'react';
 import { refreshQueue } from '../../utils/refresh-queue';
 import {
   Activity, RefreshCw, Database, Server, AlertTriangle, Bell, BellOff, Cpu,
-  CheckCircle, XCircle, Trash2, Users, Clock, ArrowRightLeft, ShieldCheck, Calendar
+  CheckCircle, XCircle, Trash2, Users, Clock, ArrowRightLeft, ShieldCheck, Calendar,
+  MonitorSmartphone, ShieldAlert
 } from 'lucide-react';
 import {
   fetchOpsStatus, fetchOpsErrors, fetchOpsOutbox, testOpsAlert, clearOpsErrors,
   fetchUserActivity, syncDatabaseUsers,
   type OpsStatus, type OpsError, type OutboxRow, type UserActivityResponse
 } from '../../services/api';
+import { useAuthStore } from '../../store/auth-store';
+import { DeviceAuditTab } from './DeviceAuditTab';
 import { appAlert, appConfirm } from '../ui/AppAlert';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
@@ -33,7 +36,16 @@ const norm = (e: OpsError) => ({
 });
 
 export function OpsStatusPage() {
-  const [activeTab, setActiveTab] = useState<'telemetry' | 'activity' | 'dbsync'>('telemetry');
+  const authUser = useAuthStore(s => s.user);
+  const roleList = Array.isArray(authUser?.roles) && authUser.roles.length > 0
+    ? authUser.roles
+    : (authUser?.role ? [authUser.role] : []);
+  const isAdmin = roleList.includes('ADMIN');
+  const isCLevel = roleList.includes('C_LEVEL');
+  const canViewDeviceAudit = isAdmin || isCLevel;
+
+  const [activeTab, setActiveTab] = useState<'telemetry' | 'activity' | 'devices' | 'dbsync'>('telemetry');
+  const [focusDeviceUserId, setFocusDeviceUserId] = useState<number | null>(null);
   const [status, setStatus] = useState<OpsStatus | null>(null);
   const [errors, setErrors] = useState<OpsError[]>([]);
   const [outbox, setOutbox] = useState<{ summary: { Status: string; n: number }[]; recent: OutboxRow[] }>({ summary: [], recent: [] });
@@ -197,30 +209,51 @@ export function OpsStatusPage() {
       </div>
 
       {/* Tabs */}
-      <div className="bg-white border-b border-gray-200 px-4 sm:px-6 flex gap-2">
+      <div className="bg-white border-b border-gray-200 px-4 sm:px-6 flex gap-2 overflow-x-auto whitespace-nowrap">
         <button
           onClick={() => setActiveTab('telemetry')}
-          className={`py-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
+          className={`py-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors shrink-0 ${
             activeTab === 'telemetry'
               ? 'border-[#0C447C] text-[#0C447C]'
               : 'border-transparent text-gray-500 hover:text-gray-700'
           }`}
         >
-          <Server size={16} /> ภาพรวม & Telemetry
+          <Server size={16} /> ภาพรวม &amp; Telemetry
         </button>
         <button
           onClick={() => setActiveTab('activity')}
-          className={`py-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
+          className={`py-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors shrink-0 ${
             activeTab === 'activity'
               ? 'border-[#0C447C] text-[#0C447C]'
               : 'border-transparent text-gray-500 hover:text-gray-700'
           }`}
         >
-          <Users size={16} /> ผู้ใช้งาน & โหลดราย 15 นาที (HR Analytics)
+          <Users size={16} /> ผู้ใช้งาน &amp; โหลดราย 15 นาที (HR Analytics)
         </button>
+        {canViewDeviceAudit && (
+          <button
+            onClick={() => {
+              setFocusDeviceUserId(null);
+              setActiveTab('devices');
+            }}
+            className={`py-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors shrink-0 ${
+              activeTab === 'devices'
+                ? 'border-[#0C447C] text-[#0C447C]'
+                : 'border-transparent text-gray-500 hover:text-gray-700'
+            }`}
+          >
+            <MonitorSmartphone size={16} />
+            <span>อุปกรณ์ &amp; ตรวจจับใช้เครื่องร่วม</span>
+            {(status?.openDeviceAlerts || 0) > 0 && (
+              <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[10px] font-black bg-red-600 text-white animate-pulse">
+                {status?.openDeviceAlerts}
+              </span>
+            )}
+          </button>
+        )}
         <button
           onClick={() => setActiveTab('dbsync')}
-          className={`py-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors ${
+          className={`py-3 px-4 text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors shrink-0 ${
             activeTab === 'dbsync'
               ? 'border-[#0C447C] text-[#0C447C]'
               : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -484,12 +517,13 @@ export function OpsStatusPage() {
                     <th className="text-center px-4 py-3">ล่าสุด (Last Active)</th>
                     <th className="text-center px-4 py-3">ช่วงที่แอคทีฟ (15m Slots)</th>
                     <th className="text-right px-5 py-3">คำขอรวม (Requests)</th>
+                    {canViewDeviceAudit && <th className="text-center px-4 py-3">อุปกรณ์</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-50">
                   {(!userActivity?.users || userActivity.users.length === 0) ? (
                     <tr>
-                      <td colSpan={7} className="px-5 py-10 text-center text-gray-400">
+                      <td colSpan={canViewDeviceAudit ? 8 : 7} className="px-5 py-10 text-center text-gray-400">
                         ไม่พบข้อมูลกิจกรรมของผู้ใช้ในวันที่เลือก
                       </td>
                     </tr>
@@ -522,6 +556,33 @@ export function OpsStatusPage() {
                         <td className="px-5 py-3 text-right font-mono font-bold text-gray-800">
                           {u.totalRequests.toLocaleString()}
                         </td>
+                        {canViewDeviceAudit && (
+                          <td className="px-4 py-3 text-center">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFocusDeviceUserId(u.userId);
+                                setActiveTab('devices');
+                              }}
+                              title={u.deviceSummary?.primaryDeviceLabel ? `เครื่องหลัก: ${u.deviceSummary.primaryDeviceLabel}` : 'ดูโปรไฟล์อุปกรณ์'}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold transition-colors cursor-pointer ${
+                                u.deviceSummary?.hasSharedAlert
+                                  ? 'bg-red-100 text-red-800 border border-red-300 hover:bg-red-200'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-blue-100 hover:text-[#0C447C]'
+                              }`}
+                            >
+                              {u.deviceSummary?.hasSharedAlert ? (
+                                <>
+                                  <ShieldAlert size={12} /> ใช้เครื่องร่วม
+                                </>
+                              ) : (
+                                <>
+                                  <MonitorSmartphone size={12} /> {u.deviceSummary?.totalDevices ?? 0} เครื่อง
+                                </>
+                              )}
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     ))
                   )}
@@ -530,6 +591,13 @@ export function OpsStatusPage() {
             </div>
           </div>
         </div>
+      ) : activeTab === 'devices' && canViewDeviceAudit ? (
+        <DeviceAuditTab
+          isAdmin={isAdmin}
+          focusUserId={focusDeviceUserId}
+          onClearFocusUser={() => setFocusDeviceUserId(null)}
+          onAlertsChanged={() => { void load(); }}
+        />
       ) : (
         /* Database Sync Tab */
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">

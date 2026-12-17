@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useAuthStore } from '../store/auth-store';
 import { useCompanyStore } from '../store/company-store';
 import { getMe, lineLoginUrl, linkLineLogin, login as apiLogin, setToken } from '../services/api';
+import { collectDeviceMeta } from '../utils/deviceIdentity';
 import { Eye, EyeOff } from 'lucide-react';
 export default function LoginPage() {
   const [username, setUsername] = useState('');
@@ -17,6 +18,7 @@ export default function LoginPage() {
 
   useEffect(() => {
     fetchCompanyInfo();
+    collectDeviceMeta();
   }, [fetchCompanyInfo]);
 
   useEffect(() => {
@@ -62,9 +64,10 @@ export default function LoginPage() {
     setError('');
     setLoading(true);
     try {
+      const deviceInfo = collectDeviceMeta();
       const { accessToken, user } = lineLinkToken
-        ? await linkLineLogin(username, password, lineLinkToken)
-        : await apiLogin(username, password);
+        ? await linkLineLogin(username, password, lineLinkToken, deviceInfo)
+        : await apiLogin(username, password, deviceInfo);
       authLogin(accessToken, user);
     } catch (err: unknown) {
       setError((err as Error).message || (lineLinkToken

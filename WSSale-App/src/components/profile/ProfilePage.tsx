@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { useAuthStore } from '../../store/auth-store';
 import { getToken, req } from '../../services/api';
+import { deviceHeaders } from '../../utils/deviceIdentity';
 import { Lock, User, Save, Upload } from 'lucide-react';
 
 export default function ProfilePage() {
@@ -70,7 +71,8 @@ export default function ProfilePage() {
         const res = await fetch(`${import.meta.env.VITE_API_URL || '/api'}/auth/profile/signature`, {
           method: 'POST',
           headers: {
-            'Authorization': `Bearer ${token}`
+            'Authorization': `Bearer ${token}`,
+            ...deviceHeaders(),
           },
           body: formData
         });

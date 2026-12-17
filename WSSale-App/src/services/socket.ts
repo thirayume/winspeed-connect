@@ -1,4 +1,5 @@
 import { io, Socket } from 'socket.io-client';
+import { getOrCreateDeviceId } from '../utils/deviceIdentity';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000';
 
@@ -11,7 +12,10 @@ class SocketService {
       const serverUrl = API_BASE.replace(/\/api$/, '');
       this.socket = io(serverUrl, {
         reconnectionDelayMax: 10000,
-        transports: ['websocket', 'polling']
+        transports: ['websocket', 'polling'],
+        auth: {
+          deviceId: getOrCreateDeviceId(),
+        },
       });
 
       this.socket.on('connect', () => {

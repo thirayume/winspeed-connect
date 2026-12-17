@@ -1,5 +1,24 @@
 # R740 deployment and business acceptance
 
+**17 December 2026 (`931fbc84` — Unified Org-Grouped Sales Report, Per-Report & Position-Based Costlist Access & Remain-Delivery Perf Fix, Migration 319) — Deployed to UAT, CO2 & PROD + Exact-SHA Decoupled Native Writer Releases.**
+Commit `931fbc84abeff425ec9ae6c5ebde8c683996e28a` (`931fbc84`, 51 files, pushed fast-forward to `origin/main` and `origin/uat`):
+1. **Delivered & Verified Locally**:
+   - **Migration `319_unified_sales_report_and_access_control.sql` (+ `down/319`)**: Creates `wf.PositionAccessPolicy` (seeded `COSTLIST_ACCESS` for `EXEC-PUR`, `EXEC-SALE`, `MGR-ACC`, `ACC-COST-MAT`) and `wf.ReportAccessRule` (compat-80, `wf.*` only).
+   - **Unified Sales Performance & Target Report (`sales-performance` #2, `remain-delivery-as-of` #1, 38 reports)**: 30-day default date range, Net Sales `107–110` + SO `103` + WinSpeed Target (exact full-period / pro-rata overlap), dynamic `wf.OrgPosition` scoping/grouping, A4 Landscape per-salesperson PDF, and 2-sheet Excel export with live formulas.
+   - **Strict Position-Based Costlist Access (`COSTLIST_ACCESS`)**: Position-gated `/api/costbook/*`, `costlist_sheet`, Pricelist cost columns, and all UI surfaces (default `EXEC-PUR`/`EXEC-SALE`/`MGR-ACC`/`ACC-COST-MAT` + `ADMIN`) with zero leakage and Admin UI in App Settings.
+   - **Per-Report Access Control (`wf.ReportAccessRule`)**: OR Role/Position access rules, `SALES` default `pricelist_sheet` only + dynamic `reports` menu visibility, and Admin UI in App Settings.
+   - **Remain-Delivery Perf & UI Crash Fixes**: `remain-delivery-as-of` `OpenCoupons` CTE (`RemaQty > 0` fast path for current/future dates) + SARGABLE `wf.SalesOrderExt` join + Windows ODBC `requestTimeout: 30000`, and `ReportsPage`/`UnifiedSalesReportView`/`LegacyReportPdfModal` stale-data `.length` guards.
+   - **Pre-Commit Verification**: Backend `1,648/1,648 PASS`, offline rehearsal `99/99 PASS`, Frontend `tsc -b && vite build` **PASS** (`0` errors), Frontend unit `42/42 PASS`, trace `2/2 PASS`, rolled-back UAT & CO2 Migration `319` rehearsal **PASS**.
+2. **UAT, Pre-Deploy Backups, CO2, PROD Rollout & Exact-SHA Native Releases (`931fbc84`)**:
+   - UAT (`deploy-r740.ps1 -Environment uat -Auto`): applied `319` (`314 unchanged; 1 applied; 4 excluded`, `pending=0 drift=0`); receipt `D:\SaleApp\uat\deploy-logs\20261217-213801-uat-apply-931fbc8.txt`; UAT Native Writer `PlanEnable` `8d8d9bd46e29698f35ff38c9d71a0d130efffd3dc009c5162380af26007e24f1` -> `NATIVE_RELEASE_APPLIED=ENABLE`.
+   - Verified `COPY_ONLY` pre-deploy backups (`CHECKSUM` + `RESTORE VERIFYONLY`): `D:\MSSQL\MSSQL10_50.SQL2008\Backup\dbwins_worldfert9_predeploy_20261217-213938.bak` (`2702 MB`) and `D:\MSSQL\MSSQL10_50.SQL2008\Backup\dbwins_worldfert2_predeploy_20261217-214000.bak` (`1807 MB`).
+   - CO2 (`migrate-company.sh dbwins_worldfert2 apply`): `SALEAPP_COMPANY_MIGRATED dbwins_worldfert2 pending=0 drift=0` (`314 unchanged; 1 applied; 4 excluded`).
+   - PROD (`deploy-r740.ps1 -Environment prod`): applied `319` (`314 unchanged; 1 applied; 4 excluded`, `pending=0 drift=0`); receipt `D:\SaleApp\prod\deploy-logs\20261217-214632-prod-apply-931fbc8.txt`; PROD Native Writer `PlanEnable` `1d93b603b7edfe84418a5371f659c7589c445c1c90658a11bab569898f4b8df0` -> `NATIVE_RELEASE_APPLIED=ENABLE` (`ReleaseId = 9D402480-C11E-49ED-90BE-02022E756F74`).
+3. **Post-Deploy Live R740-SRV Verification**:
+   - `/api/health` on `https://wfuat.duckdns.org` and `https://worldfert.duckdns.org`: **HTTP 200** (`version: "3.1.0"`, `errors: 0`, `sqlserver: "up"`).
+   - 5-way SHA parity: local `HEAD === origin/main === origin/uat === /mnt/d/SaleApp/prod/app === /mnt/d/SaleApp/uat/app === 931fbc84abeff425ec9ae6c5ebde8c683996e28a`.
+   - All 3 DBs (`dbwins_worldfert9`, `dbwins_worldfert9_uat`, `dbwins_worldfert2`): Ledger **`315`** (`MaxMig = 319_unified_sales_report_and_access_control.sql`), `DboCustomTrig = 0 / 0 / 0`, `wf.fn_IsNativeDocumentTarget() = 1 / 1 / 0`, `OpenTran = 0`, `HasCostPol = 1 / 1 / 1`, `HasRptRule = 1 / 1 / 1`. *(Kept local-only so 5-way SHA parity stays exact at `931fbc84`.)*
+
 **17 December 2026 (`c905c10c` — Release `v3.1.0`: Sequential `sales-attribution`, Transaction Rollback Leak Hardening & Repo-Wide Transaction Concurrency Audit) — Deployed to UAT & PROD + Exact-SHA Decoupled Native Writer Releases.**
 Commit `c905c10c98413da0e920ddeb4603fb4563b39ba4` (`c905c10c`, annotated tag `v3.1.0`, 22 files, pushed fast-forward to `origin/main` and `origin/uat`, 0 new SQL migrations):
 1. **Delivered & Verified Locally**:
