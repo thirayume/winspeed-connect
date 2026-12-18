@@ -302,7 +302,7 @@ export function CreateSODialog({
     [truckTypes, truckTypeId]
   );
   const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 12;
+  const itemsPerPage = 20;
 
   // Mobile UX State
   const [mobileView, setMobileView] = useState<'products' | 'cart'>('products');
