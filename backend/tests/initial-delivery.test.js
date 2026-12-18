@@ -5,7 +5,7 @@ const {initialDelivery,deliveryHttpError,POLICY}=require('../services/initial-de
 const {capabilitiesFor}=require('../services/role-capabilities');
 const key='11111111-2222-4333-8444-555555555555';
 const sales={sub:11,role:'COUNTER_SALES',actorSub:99,actorRole:'ADMIN'};
-const account={sub:22,role:'ACCOUNTING',actorSub:99,actorRole:'ADMIN'};
+const account={sub:22,role:'MANAGER',actorSub:99,actorRole:'ADMIN'};
 const base=['SOHD','SODT','SOHDRemark','SODTRemark'].map(t=>'original:'+t);
 const originalHash=createHash('sha256').update(JSON.stringify(base)).digest('hex');
 function fixture(overrides={}) {
@@ -13,7 +13,7 @@ function fixture(overrides={}) {
  const state={request:null,receipt:null,applied:false,sourceChanged:false,targetChanged:false,procCalls:0,
   sourceNo:'I69-00501',deliveryNo:'I69-00601',
   accounts:[{Id:11,Role:'COUNTER_SALES',IsActive:true,MustChangePassword:false},
-   {Id:22,Role:'ACCOUNTING',IsActive:true,MustChangePassword:false},{Id:99,Role:'ADMIN',IsActive:true,MustChangePassword:false}],...overrides};
+   {Id:22,Role:'MANAGER',IsActive:true,MustChangePassword:false},{Id:99,Role:'ADMIN',IsActive:true,MustChangePassword:false}],...overrides};
  const q=async(text,p={})=>{
   calls.push({text,p});const rows=recordset=>({recordset});
   if(/SERVERPROPERTY/.test(text))return rows([{ServerName:'AMYOU-YOGA7\\V2008R2',DbName:state.dbName||'dbwins_worldfert9_uat2',DbId:10}]);
@@ -91,7 +91,7 @@ test('v3 selection refuses new pilot 104s but preserves verified legacy receipt 
 
 test('delivery and credit capabilities remain hidden and service closed by default',async()=>{
  const saved=process.env.NATIVE_DELIVERY_104_ENABLED;delete process.env.NATIVE_DELIVERY_104_ENABLED;
- try{assert.ok(!capabilitiesFor('ACCOUNTING').actions.includes('credit.approve-native'));await assert.rejects(initialDelivery({operation:'preview',soid:501,user:sales}),{code:'DO_NOT_ENABLED'});}
+ try{assert.ok(!capabilitiesFor('MANAGER').actions.includes('credit.approve-native'));await assert.rejects(initialDelivery({operation:'preview',soid:501,user:sales}),{code:'DO_NOT_ENABLED'});}
  finally{if(saved===undefined)delete process.env.NATIVE_DELIVERY_104_ENABLED;else process.env.NATIVE_DELIVERY_104_ENABLED=saved;}
 });
 test('preview reconstructs original AI fingerprint, reads exact amount, and performs no writes or allocation',async()=>{
@@ -131,7 +131,7 @@ test('Account self-approval counts the actual actor during Access As; request/ap
  assert.equal(r.RequestedById,22);assert.equal(r.RequesterActorId,99);assert.equal(r.ApprovedById,22);assert.equal(r.ApproverActorId,99);assert.equal(r.SelfApproval,true);
 });
 test('mapped Access As credit request and approval use business IDs',async()=>{
- const f=fixture();const user={sub:122,role:'ACCOUNTING',actorSub:199,actorRole:'ADMIN',
+ const f=fixture();const user={sub:122,role:'MANAGER',actorSub:199,actorRole:'ADMIN',
   identityMapping:{primaryEffectiveUserId:122,primaryActorUserId:199,businessEffectiveUserId:22,businessActorUserId:99}};
  await approved(f,user);
  assert.equal(f.state.request.RequestedById,22);assert.equal(f.state.request.RequesterActorId,99);

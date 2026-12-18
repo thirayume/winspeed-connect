@@ -9,6 +9,8 @@ const FALLBACK_ACTIONS: Record<string, string[]> = {
   'so.cancel': ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'so.verify': ['COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'so.confirm': ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'],
+  'so.giveaway-fertilizer': ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'ACCOUNTING', 'APPROVER', 'MANAGER', 'C_LEVEL', 'ADMIN'],
+  'credit.approve-native': ['MANAGER', 'C_LEVEL', 'ADMIN'],
   'trip.view': ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'quotation.create': ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'quotation.manage': ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'],
@@ -39,7 +41,7 @@ export function canDo(user: { role?: string; roles?: string[]; capabilities?: { 
       !roles.some(role => ['COUNTER_SALES', 'APPROVER', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'].includes(role))) return false;
   if (action === 'coupon.manual116' && !roles.some(role => ['COUNTER_SALES','APPROVER','WAREHOUSE','ACCOUNTING','MANAGER','C_LEVEL','ADMIN'].includes(role))) return false;
   if (user.capabilities?.actions) return user.capabilities.actions.includes(action);
-  return Boolean(user.role && (FALLBACK_ACTIONS[action] || []).includes(user.role));
+  return roles.some(r => (FALLBACK_ACTIONS[action] || []).includes(r));
 }
 
 /** A server feature switch, e.g. 'rebate-pool-103'. Off unless the backend says it is on. */

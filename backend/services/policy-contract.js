@@ -249,7 +249,7 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     min: 0,
     max: 1500,
     default: 300,
-    description: 'เพดานลดราคาต่ำกว่าราคาประกาศเมื่อผู้จัดการอนุมัติ เกินค่านี้บันทึกบิลไม่ได้ (บาท/ตัน, ทุกบิล ตั้งแต่ 18 พ.ย. 2569)',
+    description: 'เพดานลดราคาที่ผู้จัดการ (MANAGER+) อนุมัติได้ หากลดเกินกว่านี้แต่ไม่ต่ำกว่าต้นทุน Costlist รายวันจะส่งอนุมัติระดับผู้บริหาร (EXEC-SALE+) (บาท/ตัน)',
   },
   // Owner, 21 Nov 2026: a price moves up or down from the announced price only in whole steps of this many baht a
   // ton; the discount limits above must be whole steps too.
@@ -414,6 +414,58 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 'EXEC-SALE',
     description: 'รหัสตำแหน่งผังองค์กรผู้ลงนามอนุมัติเอกสาร AI (119) ใน WinSpeed (ค่าเริ่มต้น EXEC-SALE)',
     validator: (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,50}$/.test(v.trim()),
+  },
+  // Owner (Migration 322): POS Giveaway & Bag Tabs + Two-Tier Approval Escalation
+  POS_GIVEAWAY_TAB_LABEL: {
+    policyName: 'POS_TAB_POLICY',
+    type: 'STRING',
+    allowEmpty: false,
+    maxLength: 40,
+    default: 'ของแถม',
+    description: 'ชื่อแท็บของแถมปุ๋ยในหน้าเปิดบิลขาย (POS)',
+  },
+  POS_BAG_TAB_ENABLED: {
+    policyName: 'POS_TAB_POLICY',
+    type: 'BOOLEAN',
+    default: 'true',
+    description: 'เปิดใช้งานแท็บกระสอบ (แถม) ในหน้าเปิดบิลขาย (true = เปิด, false = ปิด)',
+  },
+  POS_BAG_TAB_LABEL: {
+    policyName: 'POS_TAB_POLICY',
+    type: 'STRING',
+    allowEmpty: false,
+    maxLength: 40,
+    default: 'กระสอบ (แถม)',
+    description: 'ชื่อแท็บกระสอบ (แถม) ในหน้าเปิดบิลขาย (POS)',
+  },
+  EXECUTIVE_APPROVER_POSITIONS: {
+    policyName: 'APPROVAL_ESCALATION_POLICY',
+    type: 'STRING',
+    allowEmpty: false,
+    maxLength: 200,
+    default: 'EXEC-SALE,EXEC',
+    description: 'รหัสตำแหน่งผังองค์กรระดับผู้บริหารที่มีสิทธิ์อนุมัติขั้น 2 (คั่นด้วยเครื่องหมายจุลภาค เช่น EXEC-SALE,EXEC)',
+    validator: (v) => {
+      if (typeof v !== 'string') return false;
+      const parts = v.split(',').map(s => s.trim());
+      return parts.length > 0 && parts.every(p => /^[A-Za-z0-9_-]{1,50}$/.test(p));
+    },
+  },
+  CREDIT_MANAGER_MAX_OVER_LIMIT_AMT: {
+    policyName: 'APPROVAL_ESCALATION_POLICY',
+    type: 'FLOAT',
+    min: 0,
+    max: 1000000000,
+    default: 0,
+    description: 'วงเงินเกินเครดิตสูงสุดที่ผู้จัดการ (MANAGER+) อนุมัติได้ หากเกินจะส่งอนุมัติระดับผู้บริหาร (0 = ปิดการยกระดับ)',
+  },
+  TRIP_MANAGER_MAX_CUSTOMERS: {
+    policyName: 'APPROVAL_ESCALATION_POLICY',
+    type: 'INT',
+    min: 0,
+    max: 50,
+    default: 0,
+    description: 'จำนวนลูกค้าต่อเที่ยวสูงสุดที่ผู้จัดการ (MANAGER+) อนุมัติได้ หากเกินจะส่งอนุมัติระดับผู้บริหาร (0 = ปิดการยกระดับ)',
   },
 }));
 

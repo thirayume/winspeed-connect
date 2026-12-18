@@ -109,6 +109,16 @@ export function SystemSettingsModal({
   const [legacyCutoff, setLegacyCutoff] = useState<string>('2026-01-01');
   const [maePuiMaxValidDays, setMaePuiMaxValidDays] = useState<string>('3');
 
+  // POS Tab Labels & Bag Giveaway Tab (Migration 322)
+  const [posGiveawayTabLabel, setPosGiveawayTabLabel] = useState<string>('ของแถม');
+  const [posBagTabEnabled, setPosBagTabEnabled] = useState<boolean>(true);
+  const [posBagTabLabel, setPosBagTabLabel] = useState<string>('กระสอบ (แถม)');
+
+  // Executive Escalation Authority (Migration 322)
+  const [execApproverPositions, setExecApproverPositions] = useState<string>('EXEC-SALE,EXEC');
+  const [creditManagerMaxOverLimitAmt, setCreditManagerMaxOverLimitAmt] = useState<string>('0');
+  const [tripManagerMaxCustomers, setTripManagerMaxCustomers] = useState<string>('0');
+
   // Credit Limit & AR Aging Strict Mode Policy
   const [creditLimitStrict, setCreditLimitStrict] = useState<boolean>(false);
   const [creditAgingStrict, setCreditAgingStrict] = useState<boolean>(false);
@@ -247,6 +257,13 @@ export function SystemSettingsModal({
             setLegacyCutoff(String(raw.GLOBAL_DATA_START_DATE ?? set.GLOBAL_DATA_START_DATE ?? raw.LEGACY_DOC_CUTOFF_DATE ?? set.LEGACY_DOC_CUTOFF_DATE ?? '2026-01-01'));
             setMaePuiMaxValidDays(String(raw.QUOTATION_MAE_PUI_MAX_VALID_DAYS ?? set.QUOTATION_MAE_PUI_MAX_VALID_DAYS ?? '3'));
 
+            setPosGiveawayTabLabel(String(raw.POS_GIVEAWAY_TAB_LABEL ?? set.POS_GIVEAWAY_TAB_LABEL ?? 'ของแถม'));
+            setPosBagTabEnabled(String(raw.POS_BAG_TAB_ENABLED ?? set.POS_BAG_TAB_ENABLED ?? 'true') !== 'false');
+            setPosBagTabLabel(String(raw.POS_BAG_TAB_LABEL ?? set.POS_BAG_TAB_LABEL ?? 'กระสอบ (แถม)'));
+            setExecApproverPositions(String(raw.EXECUTIVE_APPROVER_POSITIONS ?? set.EXECUTIVE_APPROVER_POSITIONS ?? 'EXEC-SALE,EXEC'));
+            setCreditManagerMaxOverLimitAmt(String(raw.CREDIT_MANAGER_MAX_OVER_LIMIT_AMT ?? set.CREDIT_MANAGER_MAX_OVER_LIMIT_AMT ?? '0'));
+            setTripManagerMaxCustomers(String(raw.TRIP_MANAGER_MAX_CUSTOMERS ?? set.TRIP_MANAGER_MAX_CUSTOMERS ?? '0'));
+
             setCreditLimitStrict(String(raw.CREDIT_LIMIT_STRICT_MODE ?? set.CREDIT_LIMIT_STRICT_MODE) === 'true');
             setCreditAgingStrict(String(raw.CREDIT_AGING_STRICT_MODE ?? set.CREDIT_AGING_STRICT_MODE) === 'true');
             setCreditAgingDefaultDays(String(raw.CREDIT_AGING_DEFAULT_DAYS ?? set.CREDIT_AGING_DEFAULT_DAYS ?? '60'));
@@ -364,6 +381,24 @@ export function SystemSettingsModal({
       if (maePuiDays < 1 || maePuiDays > 90) {
         throw new Error('จำนวนวันยืนราคาสูงสุดของใบเสนอราคากลุ่มแม่ปุ๋ยต้องอยู่ระหว่าง 1 ถึง 90 วัน');
       }
+      const cleanGiveawayTabLabel = posGiveawayTabLabel.trim() || 'ของแถม';
+      const cleanBagTabLabel = posBagTabLabel.trim() || 'กระสอบ (แถม)';
+      const cleanExecPositions = execApproverPositions
+        .split(',')
+        .map(s => s.trim().toUpperCase())
+        .filter(Boolean)
+        .join(',');
+      if (!cleanExecPositions) {
+        throw new Error('กรุณาระบุรหัสตำแหน่งผู้บริหารอนุมัติขั้นสูงอย่างน้อย 1 ตำแหน่ง (เช่น EXEC-SALE,EXEC)');
+      }
+      const creditMgrMaxOver = parseStrictFloat(creditManagerMaxOverLimitAmt, 0);
+      if (creditMgrMaxOver < 0) {
+        throw new Error('เพดานยอดเกินวงเงินเครดิตที่ ผจก. อนุมัติได้ต้องไม่ติดลบ');
+      }
+      const tripMgrMaxCust = parseStrictInt(tripManagerMaxCustomers, 0);
+      if (tripMgrMaxCust < 0) {
+        throw new Error('เพดานจำนวนลูกค้าต่อทริปที่ ผจก. อนุมัติได้ต้องไม่ติดลบ');
+      }
       const multiCustMin = parseStrictInt(tripMultiCustMin, 2);
       if (multiCustMin < 2 || multiCustMin > 50) {
         throw new Error('จำนวนลูกค้าขั้นต่ำต่อ Sale Trip ที่ต้องขออนุมัติต้องอยู่ระหว่าง 2 ถึง 50 ราย');
@@ -422,6 +457,12 @@ export function SystemSettingsModal({
         PRICE_STEP_PER_TON: step,
         REBATE_DEFAULT_PRICING_MODE: defaultRebatePricingMode,
         QUOTATION_MAE_PUI_MAX_VALID_DAYS: maePuiDays,
+        POS_GIVEAWAY_TAB_LABEL: cleanGiveawayTabLabel,
+        POS_BAG_TAB_ENABLED: posBagTabEnabled ? 'true' : 'false',
+        POS_BAG_TAB_LABEL: cleanBagTabLabel,
+        EXECUTIVE_APPROVER_POSITIONS: cleanExecPositions,
+        CREDIT_MANAGER_MAX_OVER_LIMIT_AMT: creditMgrMaxOver,
+        TRIP_MANAGER_MAX_CUSTOMERS: tripMgrMaxCust,
         TRIP_MULTI_CUST_APPROVAL_MIN_CUSTOMERS: multiCustMin,
         CREDIT_LIMIT_STRICT_MODE: creditLimitStrict ? 'true' : 'false',
         CREDIT_AGING_STRICT_MODE: creditAgingStrict ? 'true' : 'false',
@@ -624,10 +665,60 @@ export function SystemSettingsModal({
                         <p className="text-[11px] text-gray-500 mt-1">ต่ำกว่าราคาประกาศไม่เกินค่านี้ บันทึกบิลได้ทันที (สีฟ้า) · ค่าเริ่มต้น 200</p>
                       </div>
                       <div>
-                        <label className="block font-bold text-gray-700 mb-1">เพดานลดราคา เมื่อผู้จัดการอนุมัติ (บาท/ตัน)</label>
+                        <label className="block font-bold text-gray-700 mb-1">เพดานลดราคา ระดับผู้จัดการอนุมัติ (บาท/ตัน)</label>
                         <ThaiNumberInput decimals={0} min={0} value={discountMax} onChange={setDiscountMax}
                           className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 text-right tabular-nums focus:border-[#0C447C] outline-none" />
-                        <p className="text-[11px] text-gray-500 mt-1">เกินค่าแรกแต่ไม่เกินค่านี้ ต้องขออนุมัติ (สีเหลือง) · เกินค่านี้บันทึกบิลไม่ได้ (สีแดง) · ค่าเริ่มต้น 300</p>
+                        <p className="text-[11px] text-gray-500 mt-1">
+                          เกินค่าแรกแต่ไม่เกินค่านี้ → รออนุมัติ ผจก. (สีเหลือง) · เกินค่านี้ขึ้นไป (แต่ไม่ต่ำกว่าราคาทุน Costlist รายวัน) → รออนุมัติผู้บริหาร EXEC-SALE+ (สีส้ม) · ต่ำกว่าราคาทุนบันทึกไม่ได้ (สีแดง) · ค่าเริ่มต้น 300
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* POS Tab Labels & Bag Giveaway Tab */}
+                    <div className="rounded-xl border border-teal-200 bg-teal-50/40 p-3.5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-bold text-teal-950">ตั้งชื่อแท็บสินค้าในหน้าเปิดบิล (POS Tabs)</div>
+                          <div className="text-[11px] text-teal-800">
+                            ปรับชื่อแท็บของแถมและเปิด/ปิดแท็บกระสอบแถม (กลุ่มสินค้า 1000 · ไม่หักโควต้าของแถมรายภาค)
+                          </div>
+                        </div>
+                        <label className="inline-flex items-center gap-2 rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 font-bold text-teal-900 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={posBagTabEnabled}
+                            onChange={e => setPosBagTabEnabled(e.target.checked)}
+                            className="h-4 w-4 rounded border-teal-300 text-teal-700 focus:ring-teal-600"
+                          />
+                          <span>เปิดแท็บกระสอบแถม</span>
+                        </label>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-bold text-gray-700 mb-1">
+                            ชื่อแท็บของแถม — <span className="font-normal text-gray-500">POS_GIVEAWAY_TAB_LABEL</span>
+                          </label>
+                          <input
+                            type="text"
+                            value={posGiveawayTabLabel}
+                            onChange={e => setPosGiveawayTabLabel(e.target.value)}
+                            placeholder="ของแถม"
+                            className="w-full p-2 rounded-xl border border-teal-300 bg-white font-semibold text-gray-800 focus:border-[#0C447C] outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-gray-700 mb-1">
+                            ชื่อแท็บกระสอบ (แถม) — <span className="font-normal text-gray-500">POS_BAG_TAB_LABEL</span>
+                          </label>
+                          <input
+                            type="text"
+                            value={posBagTabLabel}
+                            onChange={e => setPosBagTabLabel(e.target.value)}
+                            disabled={!posBagTabEnabled}
+                            placeholder="กระสอบ (แถม)"
+                            className="w-full p-2 rounded-xl border border-teal-300 bg-white font-semibold text-gray-800 focus:border-[#0C447C] outline-none disabled:bg-gray-100 disabled:text-gray-400"
+                          />
+                        </div>
                       </div>
                     </div>
 
@@ -782,6 +873,67 @@ export function SystemSettingsModal({
                       <span><span className="font-bold text-emerald-700">0 วัน</span> = ขายเงินสด (ไม่มีเครดิต)</span>
                       <span><span className="font-bold text-blue-800">เว้นว่าง / NULL</span> = ใช้ค่ามาตรฐาน ({creditAgingDefaultDays || 60} วัน)</span>
                       <span><span className="font-bold text-rose-700">&gt; {creditAgingMaxDays || 120} วัน</span> = เกินเพดานนโยบาย</span>
+                    </div>
+                  </div>
+
+                  {/* Card 2.5: เพดานอำนาจอนุมัติระดับผู้บริหาร (Executive Escalation) */}
+                  <div className="rounded-2xl border border-orange-200 bg-white p-4 sm:p-5 space-y-4 shadow-2xs">
+                    <div className="bg-orange-50 border border-orange-200 rounded-xl p-3 text-orange-950 flex items-start gap-2">
+                      <ShieldAlert size={16} className="text-orange-700 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold text-orange-900 mb-0.5">เพดานอำนาจอนุมัติระดับผู้บริหาร (Executive Escalation Authority)</div>
+                        กำหนดตำแหน่งผู้บริหารที่มีสิทธิ์อนุมัติเคสเกินเพดานผู้จัดการ (ส่วนลด &gt; {discountMax || 300} บ./ตัน แต่ไม่ต่ำกว่าราคาทุน Costlist, เกินวงเงินเครดิต, และทริปหลายลูกค้า) · ผู้ดูแลระบบ (ADMIN) และผู้บริหารระดับสูง (C_LEVEL) มีสิทธิ์อนุมัติได้เสมอ
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block font-bold text-gray-800 mb-1">
+                          ตำแหน่งผู้บริหารอนุมัติขั้นสูง — <span className="font-normal text-gray-500">EXECUTIVE_APPROVER_POSITIONS</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={execApproverPositions}
+                          onChange={e => setExecApproverPositions(e.target.value)}
+                          placeholder="EXEC-SALE,EXEC"
+                          className="w-full p-2.5 rounded-xl border border-orange-300 bg-white font-bold text-gray-800 focus:border-[#0C447C] outline-none"
+                        />
+                        <p className="text-[11px] text-gray-500 mt-1">
+                          รหัสตำแหน่งในผังองค์กร คั่นด้วยจุลภาค (เช่น <code className="font-mono">EXEC-SALE,EXEC</code>)
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="block font-bold text-gray-800 mb-1">
+                          เพดานเกินวงเงินเครดิตที่ ผจก. อนุมัติได้ (บาท) — <span className="font-normal text-gray-500">CREDIT_MANAGER_MAX_OVER_LIMIT_AMT</span>
+                        </label>
+                        <ThaiNumberInput
+                          decimals={0}
+                          min={0}
+                          value={creditManagerMaxOverLimitAmt}
+                          onChange={setCreditManagerMaxOverLimitAmt}
+                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 text-right tabular-nums focus:border-[#0C447C] outline-none"
+                        />
+                        <p className="text-[11px] text-gray-500 mt-1">
+                          ตั้งเป็น <span className="font-bold">0</span> = ผจก. อนุมัติได้ทุกรายการ · หาก &gt; 0 และยอดเกินวงเงินเกินค่านี้ จะส่งให้ผู้บริหารอนุมัติ
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="block font-bold text-gray-800 mb-1">
+                          เพดานจำนวนลูกค้า/ทริปที่ ผจก. อนุมัติได้ (ราย) — <span className="font-normal text-gray-500">TRIP_MANAGER_MAX_CUSTOMERS</span>
+                        </label>
+                        <ThaiNumberInput
+                          decimals={0}
+                          min={0}
+                          value={tripManagerMaxCustomers}
+                          onChange={setTripManagerMaxCustomers}
+                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 text-right tabular-nums focus:border-[#0C447C] outline-none"
+                        />
+                        <p className="text-[11px] text-gray-500 mt-1">
+                          ตั้งเป็น <span className="font-bold">0</span> = ผจก. อนุมัติได้ทุกรายการ · หาก &gt; 0 และจำนวนลูกค้าในทริปเกินค่านี้ จะส่งให้ผู้บริหารอนุมัติ
+                        </p>
+                      </div>
                     </div>
                   </div>
 

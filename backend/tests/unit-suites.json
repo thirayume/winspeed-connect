@@ -284,7 +284,8 @@
     "tests/unified-sales-report.test.js",
     "tests/report-and-costlist-access.test.js",
     "tests/device-audit.test.js",
-    "tests/perf-tuning-321.test.js"
+    "tests/perf-tuning-321.test.js",
+    "tests/bag-tab-discount-approval-rbac.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -461,6 +462,7 @@
     "tests/unified-sales-report.test.js",
     "tests/report-and-costlist-access.test.js",
     "tests/device-audit.test.js",
-    "tests/perf-tuning-321.test.js"
+    "tests/perf-tuning-321.test.js",
+    "tests/bag-tab-discount-approval-rbac.test.js"
   ]
 }

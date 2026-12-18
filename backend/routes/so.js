@@ -43,6 +43,7 @@ function broadcast(event, payload) {
 const { enqueue } = require('../services/outbox');
 const { writeAudit, auditUser, SCREEN } = require('../services/winspeed-audit');
 const { evaluateLinePrice, readDiscountLimits, priceRuleError, PRICE_STEP_PER_TON, createPriceApprovalRequest, calculatePricingFingerprint, resolveAuthoritativePrice } = require('../services/price-authority');
+const { isManagerOrAbove, readApprovalEscalationSettings } = require('../services/approval-authority');
 const { normalizeRebatePricingMode } = require('../services/rebate-draft-mode');
 const { evaluateSellingPriceFloor, assertPricesAboveCost, assertPriceBookLinesSellable } = require('../services/cost-authority');
 const {initialBookingAi,aiHttpError,assertInitialAiShipmentReady}=require('../services/initial-booking-ai');
@@ -307,17 +308,25 @@ function quoteLockDetails(quote, mode = 'action') {
 
 function giveawayApprovalStatusForLine(req, line) {
   if (!line?.isGiveaway) return null;
-  if (['ADMIN', 'MANAGER'].includes(req.user?.role) && line.giveawayApprovalStatus === 'APPROVED') return 'APPROVED';
+  if (
+    line._isBagGiveaway ||
+    Number(line._serverGoodGroupId) === 1000 ||
+    (line._serverGoodGroupId === undefined && (line.isBagGiveaway || Number(line.goodGroupId ?? line.GoodGroupId) === 1000))
+  ) {
+    return 'APPROVED';
+  }
+  if (isManagerOrAbove(req.user) && line.giveawayApprovalStatus === 'APPROVED') return 'APPROVED';
   return 'PENDING';
 }
 
 function addGiveawayApprovalInputs(request, req, line, hasColumns) {
   if (!hasColumns) return;
   const status = giveawayApprovalStatusForLine(req, line);
+  const autoBagNote = line?._isBagGiveaway ? 'กระสอบแถม (อนุมัติอัตโนมัติ)' : null;
   request.input('giveawayApprovalStatus', sql.NVarChar(20), status);
   request.input('giveawayApprovedBy', sql.Int, status === 'APPROVED' ? req.user.sub : null);
   request.input('giveawayApprovedAt', sql.DateTime2, status === 'APPROVED' ? new Date() : null);
-  request.input('giveawayApprovalNote', sql.NVarChar(300), line.giveawayApprovalNote || null);
+  request.input('giveawayApprovalNote', sql.NVarChar(300), line.giveawayApprovalNote || autoBagNote || null);
 }
 
 function giveawayApprovalInsertColumns(hasColumns) {
@@ -618,6 +627,24 @@ async function getSoOrThrow(id, expectedStatus = null) {
       throw Object.assign(new Error('เลขภายในเอกสารซ้ำ กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
     }
     so = r.recordset?.[0] || null;
+    if (!so && !isString && Number.isInteger(idValue) && idValue > 0 && idValue <= 2147483647) {
+      const docLookup = await readQuery(`
+        SELECT DocuNo FROM dbo.SOHD WITH (NOLOCK) WHERE SOID = @id AND DocuDate >= @globalStartDate
+        UNION
+        SELECT ISNULL(ImportedDocuNo, WfRef) AS DocuNo FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id AND CreatedAt >= @globalStartUtc
+      `, { id: { type: sql.Int, value: idValue }, ...windowInputs });
+      if ((docLookup.recordset?.length || 0) > 1) {
+        throw Object.assign(new Error('เลขภายในเอกสารซ้ำ กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
+      }
+      if (docLookup.recordset?.length > 0 && docLookup.recordset[0].DocuNo) {
+        const docuNo = docLookup.recordset[0].DocuNo;
+        const byDoc = await readQuery(
+          `SELECT * FROM wf.v_AllSalesOrders WHERE (WfRef = @docuNo OR ImportedDocuNo = @docuNo) AND ${windowSql}`,
+          { docuNo: { type: sql.VarChar(50), value: docuNo }, ...windowInputs }
+        );
+        so = byDoc.recordset?.[0] || null;
+      }
+    }
   }
 
   if (!so) throw Object.assign(new Error(`SO id ${id} ไม่พบ`), { status: 404 });
@@ -646,9 +673,54 @@ const {
   checkGiveawayQuota,
   quotaErrorMessage,
   linePieces,
+  classifyGiveawayCatalogGood,
   findUncataloguedGiveawayLines,
   recordUncataloguedGiveawayIncidentsTx,
 } = require('../services/giveaway-quota');
+
+function requireSoManagerOrAbove(req, res, next) {
+  if (!isManagerOrAbove(req.user)) {
+    return res.status(403).json({ message: 'ต้องมีสิทธิ์ระดับผู้จัดการ (MANAGER) ขึ้นไปเท่านั้น' });
+  }
+  next();
+}
+
+/**
+ * Classifies all giveaway lines server-side against dbo.EMGood:
+ * - Marks GoodGroupID = 1000 ("กระสอบ (แถม)") with _isBagGiveaway = true (auto-approved, exempt from quota/incidents).
+ * - Enforces 'so.giveaway-fertilizer' capability (effective + Access-As actor) for fertilizer-as-giveaway (GoodGroupID 1003/1004).
+ */
+async function classifyAndAuthorizeGiveawayLines(req, queryFn, lines = []) {
+  for (const l of (lines || [])) {
+    if (!l || !l.isGiveaway) continue;
+    const cat = await classifyGiveawayCatalogGood(queryFn, l.goodId ?? l.GoodId);
+    let goodGroupId = null;
+    let isBagGiveaway = false;
+    let isFertilizerGood = false;
+    if (cat.found) {
+      goodGroupId = cat.goodGroupId;
+      isBagGiveaway = Boolean(cat.isBagGiveaway);
+      isFertilizerGood = Boolean(cat.isFertilizerGood);
+    } else {
+      const fallbackGid = Number(l.goodGroupId ?? l.GoodGroupId);
+      goodGroupId = Number.isFinite(fallbackGid) ? fallbackGid : null;
+      isBagGiveaway = Boolean(l.isBagGiveaway || goodGroupId === 1000);
+      isFertilizerGood = goodGroupId === 1003 || goodGroupId === 1004;
+    }
+    l._serverGoodGroupId = goodGroupId;
+    l._isBagGiveaway = isBagGiveaway;
+
+    if (isFertilizerGood) {
+      const actor = actorPerspective(req.user);
+      if (!hasPermission(req.user, 'so.giveaway-fertilizer') || !hasPermission(actor, 'so.giveaway-fertilizer')) {
+        throw Object.assign(
+          new Error('บทบาทของท่านไม่ได้รับสิทธิ์แถมสินค้าปุ๋ยสูตร/แม่ปุ๋ยในบิลขาย (สามารถกำหนดสิทธิ์ได้ที่เมนู บทบาทและสิทธิ์)'),
+          { status: 403, code: 'FERTILIZER_GIVEAWAY_FORBIDDEN' }
+        );
+      }
+    }
+  }
+}
 
 function validateCompartmentSplit(lines, splitSpecified) {
   const enforceSum = Boolean(splitSpecified);
@@ -812,7 +884,7 @@ async function getLines(soId, { isDraft = false } = {}) {
   const stubbed = isStubbedDb();
   if (!isDraft && !isString) {
     const collision = await readQuery(
-      `SELECT TOP 1 Id FROM wf.SalesOrder WITH (NOLOCK) WHERE Id=@soId AND Status='DRAFT'`,
+      `SELECT TOP 1 Id FROM wf.SalesOrder WHERE Id=@soId AND Status='DRAFT'`,
       { soId: { type: sql.Int, value: Number(idValue) } }
     );
     if (collision.recordset?.length) throw Object.assign(new Error('เลขภายในใบจองซ้ำกับบิลร่าง กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
@@ -1937,7 +2009,7 @@ function priceLevel(price, announced, limits) {
   if (p === announced) return 'EQUAL';
   const below = announced - p;
   if (below <= limits.standard) return 'BELOW_STANDARD';
-  return below <= limits.max ? 'YELLOW' : 'RED';
+  return below <= limits.max ? 'YELLOW' : 'EXEC_APPROVAL';
 }
 router.priceLevel = priceLevel;
 router.redactSoForRoleForTest = redactSoForRole;
@@ -1992,7 +2064,10 @@ router.post('/price-indicator', requireCapability('so.create'), async (req, res)
     }).catch(e => { if (req.user.identityMapping) throw e; return { blocked: false, violations: [] }; });
     const violatedIdx = new Set((floorEval.violations || []).map(v => v.lineIndex));
     violatedIdx.forEach(idx => {
-      if (out[idx]) out[idx].belowThreshold = true;
+      if (out[idx]) {
+        out[idx].belowThreshold = true;
+        if (out[idx].level === 'EXEC_APPROVAL') out[idx].level = 'RED';
+      }
     });
     (floorEval.missingCost || []).forEach(({ lineIndex }) => {
       if (out[lineIndex]) out[lineIndex].missingCost = true;
@@ -2270,7 +2345,7 @@ router.get('/:id', async (req, res) => {
         { id: { type: sql.VarChar(50), value: String(so.Id) }, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } }
       ),
       readQuery(
-        `SELECT TOP 1 * FROM wf.WeighTicket WITH (NOLOCK) WHERE SoId=@id AND CreatedAt >= @globalStartUtc ORDER BY Id DESC`,
+        `SELECT TOP 1 * FROM wf.WeighTicket WHERE SoId=@id AND CreatedAt >= @globalStartUtc ORDER BY Id DESC`,
         { id: { type: sql.NVarChar(50), value: String(so.Id) }, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } }
       ),
       getPendingQuoteForSo(so.Id),
@@ -2526,7 +2601,7 @@ router.get('/:id', async (req, res) => {
 
 // ── POST /api/so — Create DRAFT (Supports Single or Grouped Multi-Bill) ──
 // GET /api/so/giveaways/pending — list all pending giveaways
-router.get('/giveaways/pending', requireRole('MANAGER', 'ADMIN', 'C_LEVEL', 'APPROVER'), async (req, res) => {
+router.get('/giveaways/pending', requireSoManagerOrAbove, async (req, res) => {
   try {
     if (!(await hasGiveawayApprovalColumns())) return res.json([]);
     // R12 O-4: a manager on the org chart approves only the team's giveaways
@@ -2552,7 +2627,7 @@ router.get('/giveaways/pending', requireRole('MANAGER', 'ADMIN', 'C_LEVEL', 'APP
 });
 
 // PATCH /api/so/:id/giveaway-lines/:lineNum/approve — manager approval for giveaway line
-router.patch('/:id/giveaway-lines/:lineNum/approve', requireRole('MANAGER', 'ADMIN', 'C_LEVEL'), requireSoInScope, async (req, res) => {
+router.patch('/:id/giveaway-lines/:lineNum/approve', requireSoManagerOrAbove, requireSoInScope, async (req, res) => {
   try {
     if (!(await hasGiveawayApprovalColumns())) {
       return res.status(400).json({ message: 'ยังไม่ได้ apply migration สำหรับอนุมัติของแถมรายบรรทัด' });
@@ -2897,6 +2972,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
 
         // R6-1: Sanitize client-supplied lines by stripping private internal markers
         stripPrivateLineFields(lines);
+        await classifyAndAuthorizeGiveawayLines(req, txQueryFn(tx), lines);
         if (convertFromQuoteId) await assertQuoteConvertible(tx, req, convertFromQuoteId, custId);
 
         const promoResolved = resolvePromoZeroControlTicket({
@@ -3069,10 +3145,15 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         });
 
         // Record below-announced price approval requests
+        const createEscSettings = orderNeedsApproval ? await readApprovalEscalationSettings() : null;
+        const createExecPositions = createEscSettings?.executivePositions?.length
+          ? createEscSettings.executivePositions.join(',')
+          : 'EXEC-SALE,EXEC';
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
           const ev = lineEvaluations[i];
           if (ev && ev.requiresApproval) {
+            const tier = ev.approvalTier === 'EXECUTIVE' ? 'EXECUTIVE' : 'MANAGER';
             await createPriceApprovalRequest(tx, {
               soId,
               wfRef,
@@ -3090,6 +3171,9 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
               documentRevision: 1,
               requestedBy: req.user.sub,
               reasonText: ev.reason,
+              approvalTier: tier,
+              requiredPositions: tier === 'EXECUTIVE' ? createExecPositions : null,
+              missingCostFlag: Boolean(ev.missingCostFlag),
             });
           }
         }
@@ -3428,7 +3512,7 @@ async function checkUnlockedNativeEdit(tx, req, so, order, beforeLines, options 
     const ev = await evaluateLinePrice(l, order.custId, order.deliveryDate || null, {
       isPromoZeroControlTicketValidated: Boolean(options.isPromoZeroControlTicketValidated),
     });
-    if (ev.requiresApproval || ev.overMaxDiscount || ev.offPriceStep) {
+    if (ev.requiresApproval || ev.overMaxDiscount || ev.offPriceStep || ev.belowCostFloor) {
       const keepsPrice = prior.some(p => !p.IsGiveaway && String(p.GoodId) === String(l.goodId) && Number(p.PricePerTon) > 0
         && Number(l.pricePerTon) >= Number(p.PricePerTon)
         && (!(Number(ev.deviationPerTon) > 0) || Number(l.qtyTon) <= Number(p.QtyTon)));
@@ -3521,6 +3605,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         let { soPrefix, custId, custName, controlTicketNo, deliveryDate, requestedAt, isOwnTruck, noTruckRequired, pSling, remark, lines, rebateDiscountAmt, creditDays, truckRemark, billRemark, transpId } = order;
         const truckPlate = order.truckPlate || null;
         stripPrivateLineFields(lines);
+        await classifyAndAuthorizeGiveawayLines(req, txQueryFn(tx), lines);
         if (lines.length && lines.every(l => l.isGiveaway)) throw Object.assign(new Error('บิลต้องมีสินค้าขายอย่างน้อย 1 รายการ ของแถมอย่างเดียวออกใบสั่งจองไม่ได้'), { status: 400 });
         const promoResolved = resolvePromoZeroControlTicket({
           isPromoZeroControlTicket: order.isPromoZeroControlTicket,
@@ -3845,6 +3930,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
 
       // R6-1: Sanitize client-supplied lines by stripping private internal markers
       stripPrivateLineFields(lines);
+      await classifyAndAuthorizeGiveawayLines(req, txQueryFn(tx), lines);
 
       const promoResolved = resolvePromoZeroControlTicket({
         isPromoZeroControlTicket: order.isPromoZeroControlTicket,
@@ -4258,10 +4344,15 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         .query(`UPDATE wf.PriceApproval SET Status = 'SUPERSEDED', UpdatedAt = SYSUTCDATETIME() WHERE SoId = @soId AND Status IN ('PENDING', 'APPROVED') AND DocumentRevision < @newRev`);
 
       if (pricingChanged && orderNeedsApproval) {
+        const editEscSettings = await readApprovalEscalationSettings();
+        const editExecPositions = editEscSettings?.executivePositions?.length
+          ? editEscSettings.executivePositions.join(',')
+          : 'EXEC-SALE,EXEC';
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
           const ev = lineEvaluations[i];
           if (ev && ev.requiresApproval) {
+            const tier = ev.approvalTier === 'EXECUTIVE' ? 'EXECUTIVE' : 'MANAGER';
             await createPriceApprovalRequest(tx, {
               soId: so.Id,
               wfRef: newWfRef,
@@ -4279,6 +4370,9 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               documentRevision: newRev,
               requestedBy: req.user.sub,
               reasonText: ev.reason,
+              approvalTier: tier,
+              requiredPositions: tier === 'EXECUTIVE' ? editExecPositions : null,
+              missingCostFlag: Boolean(ev.missingCostFlag),
             });
           }
         }

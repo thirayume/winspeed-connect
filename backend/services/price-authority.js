@@ -1,6 +1,12 @@
 const crypto = require('crypto');
 const { sql, query, wfQuery, wfTransaction } = require('../db');
 const { getBangkokDateString } = require('./so-pickup-policy');
+const {
+  resolveAuthoritativeCost,
+  NEUTRAL_PRICE_THRESHOLD_CODE,
+  buildNeutralThresholdMessage,
+} = require('./cost-authority');
+const { readApprovalEscalationSettings } = require('./approval-authority');
 
 /**
  * Calculates a deterministic SHA-256 fingerprint for SO pricing lines.
@@ -108,9 +114,11 @@ async function resolveAuthoritativePrice({ custId, goodId, goodCode, asOfDate = 
 }
 
 /**
- * How far below the announced price a bill may go (owner, 18 Nov 2026): up to the standard limit
- * (REBATE_STANDARD_LIMIT_PER_TON, 200 baht/ton) needs no approval, up to the maximum (REBATE_MAX_LIMIT_PER_TON,
- * 300) needs a manager's approval, and beyond the maximum the bill cannot be saved. Both are App Settings.
+ * How far below the announced price a bill may go:
+ * - Up to the standard limit (REBATE_STANDARD_LIMIT_PER_TON, 200 baht/ton): no approval.
+ * - Beyond standard up to max (REBATE_MAX_LIMIT_PER_TON, 300 baht/ton): MANAGER approval.
+ * - Beyond max (> 300 baht/ton) down to daily Costlist floor: EXECUTIVE (EXEC-SALE+) approval.
+ * - Below daily Costlist floor: strictly blocked (422 PRICE_BELOW_MIN_THRESHOLD, neutral message).
  */
 async function readDiscountLimits() {
   const { getSettingValue } = require('./policy-contract');
@@ -125,7 +133,7 @@ async function readDiscountLimits() {
 const PRICE_STEP_PER_TON = 100;
 const stepOf = limits => Math.max(1, Math.trunc(Number(limits?.step) || PRICE_STEP_PER_TON));
 
-/** One error for a bill whose prices break the step or go below the announced price by more than the maximum. */
+/** One error for a bill whose prices break the step or sit below the confidential Costlist floor. */
 function priceRuleError(evaluations, limits) {
   const names = list => list.map(e => e.goodLabel).filter(Boolean).join(', ');
   const offStep = evaluations.filter(e => e && e.offPriceStep);
@@ -134,27 +142,43 @@ function priceRuleError(evaluations, limits) {
       `ปรับราคาขึ้นหรือลงจากราคาประกาศได้ทีละ ${stepOf(limits)} บาท/ตัน${names(offStep) ? ` (${names(offStep)})` : ''} กรุณาแก้ราคา`),
     { status: 400, code: 'PRICE_STEP_REQUIRED' });
   }
-  const overMax = evaluations.filter(e => e && e.overMaxDiscount);
-  if (!overMax.length) return null;
-  return Object.assign(new Error(
-    `ลดราคาเกินเพดาน ${Number(limits?.max ?? overMax[0].maxDiscountPerTon).toLocaleString()} บาท/ตัน บันทึกไม่ได้${names(overMax) ? ` (${names(overMax)})` : ''} กรุณาปรับราคาให้อยู่ในเพดาน`),
-  { status: 400, code: 'PRICE_DISCOUNT_OVER_MAX' });
+  const belowCost = evaluations.filter(e => e && e.belowCostFloor);
+  if (belowCost.length) {
+    const items = belowCost.map(e => ({
+      goodId: e.goodId || null,
+      goodCode: e.goodCode || null,
+      goodName: e.goodLabel || null,
+    }));
+    return Object.assign(
+      new Error(buildNeutralThresholdMessage(items)),
+      { status: 422, statusCode: 422, code: NEUTRAL_PRICE_THRESHOLD_CODE }
+    );
+  }
+  return null;
 }
 
 /**
- * Evaluates line price against authoritative announced price.
+ * Evaluates line price against authoritative announced price (and daily Costlist floor for > max discounts).
  * Rules:
- * - Giveaway lines are exempt from below-announced price approval.
- * - Below the announced price by no more than the standard limit -> no approval.
- * - Below by more than the standard limit, up to the maximum -> requiresApproval = true.
- * - Below by more than the maximum -> overMaxDiscount = true; the caller refuses to save it.
- * - Missing Announced Price -> requiresPriceApproval = true.
+ * - Giveaway / validated coupon / rebate ticket / promo-zero lines are exempt.
+ * - Below the announced price by no more than the standard limit (200) -> no approval.
+ * - Below by more than standard up to max (300) -> requiresApproval = true, approvalTier = 'MANAGER'.
+ * - Below by more than max (> 300):
+ *     * If daily Costlist exists and requestedPrice < costPrice -> belowCostFloor = true (hard block 422, neutral).
+ *     * If daily Costlist exists and requestedPrice >= costPrice -> requiresApproval = true, approvalTier = 'EXECUTIVE', missingCostFlag = false.
+ *     * If daily Costlist is missing -> allow save neutrally; requiresApproval = true, approvalTier = 'EXECUTIVE', missingCostFlag = true.
+ * - Missing Announced Price -> requiresApproval = true, approvalTier = 'MANAGER'.
  */
 async function evaluateLinePrice(line, custId, asOfDate = null, options = {}) {
   if (line.isGiveaway) {
     return {
       isGiveaway: true,
       requiresApproval: false,
+      approvalTier: null,
+      requiresExecutiveApproval: false,
+      overMaxDiscount: false,
+      belowCostFloor: false,
+      missingCostFlag: false,
       announcedPrice: 0,
       requestedPrice: 0,
       deviationPerTon: 0,
@@ -167,8 +191,12 @@ async function evaluateLinePrice(line, custId, asOfDate = null, options = {}) {
   // A Rebate ticket line (migration 258) is the ticket's goods at price 0. The caller passes this only after
   // rebate-ticket-lines.validateDraftTicketLines accepted the line in the same request.
   if (options.isRebateTicketValidated === true && line.isRebateTicket) {
-    return { isGiveaway: false, isRebateTicket: true, requiresApproval: false, announcedPrice: 0, requestedPrice: 0,
-      deviationPerTon: 0, totalDeviation: 0, reason: 'ตั๋ว Rebate ราคา 0 ไม่ต้องอนุมัติราคา' };
+    return {
+      isGiveaway: false, isRebateTicket: true, requiresApproval: false, approvalTier: null,
+      requiresExecutiveApproval: false, overMaxDiscount: false, belowCostFloor: false, missingCostFlag: false,
+      announcedPrice: 0, requestedPrice: 0, deviationPerTon: 0, totalDeviation: 0,
+      reason: 'ตั๋ว Rebate ราคา 0 ไม่ต้องอนุมัติราคา',
+    };
   }
   const isCouponValidated = Boolean(options.isCouponValidated === true);
   if (isCouponValidated) {
@@ -176,6 +204,11 @@ async function evaluateLinePrice(line, custId, asOfDate = null, options = {}) {
       isGiveaway: false,
       isCouponDrawn: true,
       requiresApproval: false,
+      approvalTier: null,
+      requiresExecutiveApproval: false,
+      overMaxDiscount: false,
+      belowCostFloor: false,
+      missingCostFlag: false,
       announcedPrice: 0,
       requestedPrice: 0,
       deviationPerTon: 0,
@@ -188,7 +221,11 @@ async function evaluateLinePrice(line, custId, asOfDate = null, options = {}) {
       isGiveaway: false,
       isPromoZeroControlTicket: true,
       requiresApproval: false,
+      approvalTier: null,
+      requiresExecutiveApproval: false,
       overMaxDiscount: false,
+      belowCostFloor: false,
+      missingCostFlag: false,
       offPriceStep: false,
       announcedPrice: 0,
       requestedPrice: 0,
@@ -212,6 +249,15 @@ async function evaluateLinePrice(line, custId, asOfDate = null, options = {}) {
       isGiveaway: false,
       hasAnnouncedPrice: false,
       requiresApproval: true,
+      approvalTier: 'MANAGER',
+      requiresExecutiveApproval: false,
+      overMaxDiscount: false,
+      offPriceStep: false,
+      belowCostFloor: false,
+      missingCostFlag: false,
+      goodId: line.goodId != null ? String(line.goodId) : null,
+      goodCode: line.goodCode || null,
+      goodLabel: line.goodName || line.goodCode || String(line.goodId || ''),
       announcedPrice: null,
       requestedPrice,
       deviationPerTon: 0,
@@ -223,17 +269,62 @@ async function evaluateLinePrice(line, custId, asOfDate = null, options = {}) {
   const deviationPerTon = auth.announcedPrice - requestedPrice;
   const isBelowAnnounced = deviationPerTon > 0;
   const limits = options.discountLimits || await readDiscountLimits();
-  const overMaxDiscount = isBelowAnnounced && deviationPerTon > limits.max;
+  const exceedsManagerMax = isBelowAnnounced && deviationPerTon > limits.max;
+  const requiresApproval = isBelowAnnounced && deviationPerTon > limits.standard;
   const offPriceStep = Math.round(deviationPerTon * 100) % (stepOf(limits) * 100) !== 0;
+
+  let approvalTier = null;
+  let requiresExecutiveApproval = false;
+  let belowCostFloor = false;
+  let missingCostFlag = false;
+
+  if (exceedsManagerMax) {
+    approvalTier = 'EXECUTIVE';
+    requiresExecutiveApproval = true;
+    const costResolver = typeof options.resolveCostFn === 'function'
+      ? options.resolveCostFn
+      : (typeof resolveAuthoritativeCost === 'function' ? resolveAuthoritativeCost : null);
+    if (costResolver) {
+      try {
+        const asOfStr = asOfDate instanceof Date ? asOfDate.toISOString().slice(0, 10) : (asOfDate ? String(asOfDate).slice(0, 10) : null);
+        const costInfo = await costResolver({
+          goodId: line.goodId,
+          goodCode: line.goodCode,
+          asOfDate: asOfStr,
+          ...(options.queryFn ? { queryFn: options.queryFn } : {}),
+        });
+        if (costInfo && costInfo.hasCost && Number(costInfo.costPrice) > 0) {
+          if (requestedPrice < Number(costInfo.costPrice)) {
+            belowCostFloor = true;
+          }
+          missingCostFlag = false;
+        } else {
+          missingCostFlag = true;
+        }
+      } catch {
+        missingCostFlag = true;
+      }
+    } else {
+      missingCostFlag = true;
+    }
+  } else if (requiresApproval) {
+    approvalTier = 'MANAGER';
+  }
 
   return {
     isGiveaway: false,
     hasAnnouncedPrice: true,
-    requiresApproval: isBelowAnnounced && deviationPerTon > limits.standard,
-    overMaxDiscount,
+    requiresApproval,
+    approvalTier,
+    requiresExecutiveApproval,
+    overMaxDiscount: false,
+    belowCostFloor,
+    missingCostFlag,
     offPriceStep,
     maxDiscountPerTon: limits.max,
     priceStepPerTon: stepOf(limits),
+    goodId: line.goodId != null ? String(line.goodId) : null,
+    goodCode: line.goodCode || null,
     goodLabel: line.goodName || line.goodCode || String(line.goodId || ''),
     announcedPrice: auth.announcedPrice,
     requestedPrice,
@@ -244,6 +335,36 @@ async function evaluateLinePrice(line, custId, asOfDate = null, options = {}) {
       ? `ราคาขาย ฿${requestedPrice.toLocaleString()} ต่ำกว่าราคาประกาศ ฿${auth.announcedPrice.toLocaleString()} (ส่วนต่าง ฿${deviationPerTon.toLocaleString()}/ตัน)`
       : null,
   };
+}
+
+const _priceApprovalTierColsConfirmedDbs = new Set();
+
+function priceApprovalTierCacheKey() {
+  const db = require('../db');
+  const stubbed = !String(db.wfQuery || '').includes('ownerPool') || typeof db.pools !== 'function' || String(db.pools).includes('route-harness');
+  if (stubbed) return null;
+  const target = typeof db.getTarget === 'function' ? db.getTarget() : 'default';
+  const dbName = typeof db.getDbName === 'function' ? (db.getDbName() || '') : '';
+  return `${target}:${dbName}`;
+}
+
+async function hasPriceApprovalTierColumns(tx) {
+  const cacheKey = priceApprovalTierCacheKey();
+  if (cacheKey && _priceApprovalTierColsConfirmedDbs.has(cacheKey)) return true;
+  try {
+    const r = await tx.request().query(`
+      SELECT CASE
+        WHEN COL_LENGTH('wf.PriceApproval', 'ApprovalTier') IS NOT NULL
+         AND COL_LENGTH('wf.PriceApproval', 'RequiredPositions') IS NOT NULL
+         AND COL_LENGTH('wf.PriceApproval', 'MissingCostFlag') IS NOT NULL
+        THEN 1 ELSE 0 END AS HasCols
+    `);
+    const ok = Number(r?.recordset?.[0]?.HasCols || 0) === 1;
+    if (ok && cacheKey) _priceApprovalTierColsConfirmedDbs.add(cacheKey);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -267,7 +388,24 @@ async function createPriceApprovalRequest(tx, {
   documentRevision = 1,
   requestedBy,
   reasonText = null,
+  approvalTier = 'MANAGER',
+  requiredPositions = null,
+  missingCostFlag = false,
 }) {
+  const normalizedTier = String(approvalTier || 'MANAGER').toUpperCase() === 'EXECUTIVE' ? 'EXECUTIVE' : 'MANAGER';
+  let resolvedPositions = normalizedTier === 'EXECUTIVE' ? (requiredPositions || null) : null;
+  if (normalizedTier === 'EXECUTIVE' && !resolvedPositions) {
+    try {
+      const esc = await readApprovalEscalationSettings();
+      if (Array.isArray(esc?.executivePositions) && esc.executivePositions.length) {
+        resolvedPositions = esc.executivePositions.join(',');
+      }
+    } catch {
+      resolvedPositions = 'EXEC-SALE,EXEC';
+    }
+  }
+
+  const hasTierCols = await hasPriceApprovalTierColumns(tx);
   const req = tx.request();
   req.input('soId', sql.Int, soId);
   req.input('wfRef', sql.NVarChar(30), wfRef || null);
@@ -289,12 +427,17 @@ async function createPriceApprovalRequest(tx, {
   req.input('rev', sql.Int, documentRevision);
   req.input('by', sql.Int, Number(requestedBy));
   req.input('reason', sql.NVarChar(500), reasonText || null);
+  if (hasTierCols) {
+    req.input('approvalTier', sql.VarChar(20), normalizedTier);
+    req.input('requiredPositions', sql.NVarChar(200), resolvedPositions);
+    req.input('missingCostFlag', sql.Bit, missingCostFlag ? 1 : 0);
+  }
 
   const res = await req.query(`
     INSERT INTO wf.PriceApproval (
       SoId, WfRef, DocuNo, CustId, CustName, GoodId, GoodCode, GoodName,
       QtyTon, AnnouncedPrice, RequestedPrice, PriceDeviationPerTon, TotalDeviationAmt,
-      PriceSource, DocumentRevision, Status, RequestedBy, ReasonText
+      PriceSource, DocumentRevision, Status, RequestedBy, ReasonText${hasTierCols ? ', ApprovalTier, RequiredPositions, MissingCostFlag' : ''}
     )
     OUTPUT inserted.Id
     VALUES (
@@ -302,7 +445,7 @@ async function createPriceApprovalRequest(tx, {
       COALESCE(@goodCode, (SELECT TOP 1 g.GoodCode FROM dbo.EMGood g WITH (NOLOCK) WHERE CAST(g.GoodID AS NVARCHAR(50)) = @goodId), @goodId),
       COALESCE(@goodName, (SELECT TOP 1 g.GoodName1 FROM dbo.EMGood g WITH (NOLOCK) WHERE CAST(g.GoodID AS NVARCHAR(50)) = @goodId)),
       @qtyTon, @announcedPrice, @requestedPrice, @devPerTon, @totalDev,
-      @source, @rev, 'PENDING', @by, @reason
+      @source, @rev, 'PENDING', @by, @reason${hasTierCols ? ', @approvalTier, @requiredPositions, @missingCostFlag' : ''}
     )
   `);
 

@@ -280,6 +280,7 @@ export type EMGood = {
   SetPrice?: number;
   GoodPrice?: number;
   GoodPrice1?: number;
+  IsBagGiveaway?: number | boolean;
 };
 
 export type EMGoodGroup = {

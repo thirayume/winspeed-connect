@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const h = require('./helpers/route-harness.cjs');
 
 const settings = { REBATE_STANDARD_LIMIT_PER_TON: '200', REBATE_MAX_LIMIT_PER_TON: '300' };
+const costByGood = { '1114': 18400 };
 h.installDbStub(({ text, inputs }) => {
   if (/FROM wf\.SystemSetting WHERE SettingKey = @k/.test(text)) return settings[inputs.k] ? [{ SettingValue: settings[inputs.k] }] : [];
   if (/FROM dbo\.EMCust/.test(text)) return [{ CustID: 1078 }];
@@ -13,22 +14,42 @@ h.installDbStub(({ text, inputs }) => {
     if (inputs.goodId === 1114) return [{ SetPriceID: 1, ListNo: 1, AnnouncedPrice: 19000, PriceSource: 'EMSetPrice' }];
     if (inputs.goodId === 1200) return [{ SetPriceID: 1, ListNo: 2, AnnouncedPrice: 17250, PriceSource: 'EMSetPrice' }];
   }
+  if (/FROM wf\.CostBookLine cbl/.test(text)) {
+    const cost = costByGood[String(inputs.goodId || '')];
+    return cost ? [{ CostBookId: 1, CostBookName: 'Dec', EffectiveMonth: '2026-12', EffectiveFrom: '2026-12-01', EffectiveTo: '2026-12-31', GoodId: String(inputs.goodId), GoodCode: `G-${inputs.goodId}`, GoodName: `สินค้า ${inputs.goodId}`, CostPrice: cost }] : [];
+  }
   return [];
 });
 const { evaluateLinePrice, priceRuleError, readDiscountLimits } = require('../services/price-authority');
 const { clearSettingCache } = require('../services/policy-contract');
 const line = (goodId, pricePerTon) => ({ goodId: String(goodId), goodName: `สินค้า ${goodId}`, pricePerTon, qtyTon: 1 });
 
-test('discount bands follow the App Settings limits', async () => {
+test('discount bands follow the App Settings limits and two-tier Costlist escalation', async () => {
   clearSettingCache?.();
   const at = async price => evaluateLinePrice(line(1114, price), '1078', '2026-12-01');
-  for (const [price, approval, overMax] of [[19100, false, false], [19000, false, false], [18900, false, false],
-    [18800, false, false], [18700, true, false], [18600, true, true], [18000, true, true]]) {
+  for (const [price, approval, tier, belowCost] of [
+    [19100, false, null, false],
+    [19000, false, null, false],
+    [18900, false, null, false],
+    [18800, false, null, false],
+    [18700, true, 'MANAGER', false],
+    [18600, true, 'EXECUTIVE', false],
+    [18400, true, 'EXECUTIVE', false],
+    [18000, true, 'EXECUTIVE', true],
+  ]) {
     const ev = await at(price);
     assert.equal(ev.requiresApproval, approval, `price ${price} approval`);
-    assert.equal(ev.overMaxDiscount, overMax, `price ${price} over max`);
+    assert.equal(ev.approvalTier, tier, `price ${price} tier`);
+    assert.equal(ev.overMaxDiscount, false, `price ${price} no longer hard-blocked on >300 alone`);
+    assert.equal(ev.belowCostFloor, belowCost, `price ${price} belowCostFloor`);
     assert.equal(ev.offPriceStep, false, `price ${price} step`);
   }
+  // Missing Costlist for >300 saves neutrally with EXECUTIVE tier + missingCostFlag = true
+  const missingCostEv = await evaluateLinePrice(line(1200, 16750), '1078', '2026-12-01');
+  assert.equal(missingCostEv.requiresApproval, true);
+  assert.equal(missingCostEv.approvalTier, 'EXECUTIVE');
+  assert.equal(missingCostEv.belowCostFloor, false);
+  assert.equal(missingCostEv.missingCostFlag, true);
 });
 
 test('steps of 100 count from the announced price, also when it is not a whole hundred', async () => {
@@ -38,17 +59,16 @@ test('steps of 100 count from the announced price, also when it is not a whole h
   assert.equal((await evaluateLinePrice(line(1200, 17000), '1078', '2026-12-01')).offPriceStep, true);
 });
 
-test('a bill with an off-step price or a discount beyond the ceiling is refused with a Thai message', async () => {
+test('a bill with an off-step price or below daily Costlist floor is refused with a neutral Thai message, while >300 above Costlist saves for EXECUTIVE approval', async () => {
   const limits = await readDiscountLimits();
   assert.deepEqual(limits, { standard: 200, max: 300, step: 100 });
-  const ok = await Promise.all([line(1114, 18800), line(1114, 18700)].map(l => evaluateLinePrice(l, '1078', '2026-12-01')));
+  const ok = await Promise.all([line(1114, 18800), line(1114, 18700), line(1114, 18500)].map(l => evaluateLinePrice(l, '1078', '2026-12-01')));
   assert.equal(priceRuleError(ok, limits), null);
-  const over = await evaluateLinePrice(line(1114, 18600), '1078', '2026-12-01');
-  const overErr = priceRuleError([over], limits);
-  assert.equal(overErr.code, 'PRICE_DISCOUNT_OVER_MAX');
-  assert.equal(overErr.status, 400);
-  assert.match(overErr.message, /ลดราคาเกินเพดาน 300 บาท\/ตัน บันทึกไม่ได้ \(สินค้า 1114\)/);
-  assert.doesNotMatch(overErr.message, /19,?000/, 'the announced price is not revealed');
+  const belowFloor = await evaluateLinePrice(line(1114, 18000), '1078', '2026-12-01');
+  const floorErr = priceRuleError([belowFloor], limits);
+  assert.equal(floorErr.code, 'PRICE_BELOW_MIN_THRESHOLD');
+  assert.equal(floorErr.status, 422);
+  assert.doesNotMatch(floorErr.message, /ราคาทุน|cost|18,?400|19,?000/i, 'cost and announced prices are never revealed');
   const step = priceRuleError([await evaluateLinePrice(line(1114, 18950), '1078', '2026-12-01')], limits);
   assert.equal(step.code, 'PRICE_STEP_REQUIRED');
   assert.match(step.message, /ทีละ 100 บาท\/ตัน/);

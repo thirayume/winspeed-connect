@@ -24,7 +24,7 @@ import type { NavItem, NavGroup } from './components/common/MobileDrawer';
 import { UnlockReviewModal } from './components/papertrail/UnlockReviewModal';
 import { fetchNativeCreditRequests } from './components/papertrail/NativeCreditRequests';
 import { canDo, hasFeature } from './utils/capabilities';
-import { canViewRebateAmounts } from './utils/permissions';
+import { canViewRebateAmounts, hasAnyRole, isManagerOrAbove } from './utils/permissions';
 import { appAlert } from './components/ui/AppAlert';
 import { useSocketEvents } from './hooks/useSocket';
 import packageJson from '../package.json';
@@ -232,13 +232,14 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
   const pendingApprovals = approvalTotal;
   const role = user?.role;
   const actorRole = user?.actorRole || role;
-  const canReviewUnlocks = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'].includes(role || '');
-  // same roles as GET /so/giveaways/pending — ACCOUNTING reviews unlocks but not giveaways, and a
-  // 403 there used to fail the unlock fetch too
-  const canApproveGiveaways = ['APPROVER', 'ADMIN', 'MANAGER', 'C_LEVEL'].includes(role || '');
-  const canViewEditApprovals = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'APPROVER', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'].includes(role || '');
-  const canApproveNativeCredit = canDo(user, 'credit.approve-native');
-  const canViewPendingRebatePricing = canDo(user, 'rebate.approve-over-limit') && canViewRebateAmounts(user);
+  const canApproveStrict = isManagerOrAbove(user);
+  const canReviewUnlocks = hasAnyRole(user, ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL']);
+  // Strict RBAC (Migration 322): giveaways, price, trip, credit queues are MANAGER / C_LEVEL / ADMIN only
+  const canApproveGiveaways = canApproveStrict;
+  const canViewEditApprovals = hasAnyRole(user, ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'APPROVER', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN']);
+  const canApprovePriceAndTrip = canApproveStrict;
+  const canApproveNativeCredit = canApproveStrict && canDo(user, 'credit.approve-native');
+  const canViewPendingRebatePricing = canApproveStrict && canDo(user, 'rebate.approve-over-limit') && canViewRebateAmounts(user);
   const operationalNativeV3 = hasFeature(user, 'native-documents-v3');
   const canOpenApprovalCenter = canReviewUnlocks || canApproveGiveaways || canViewEditApprovals || canApproveNativeCredit || canViewPendingRebatePricing;
   const canUseAccessAs = Boolean(actorRole && ACCESS_AS_ROLES.includes(actorRole));
@@ -275,8 +276,8 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
         canReviewUnlocks ? listUnlockRequests('PENDING', true) : Promise.resolve([]),
         canApproveGiveaways ? listPendingGiveaways(true) : Promise.resolve([]),
         canViewEditApprovals ? fetchEditRequests({ status: 'PENDING' }) : Promise.resolve({ data: [] }),
-        canViewEditApprovals ? fetchPriceApprovals({ status: 'PENDING' }) : Promise.resolve({ data: [] }),
-        canViewEditApprovals ? fetchTripApprovals({ status: 'PENDING' }) : Promise.resolve({ data: [] }),
+        canApprovePriceAndTrip ? fetchPriceApprovals({ status: 'PENDING' }) : Promise.resolve({ data: [] }),
+        canApprovePriceAndTrip ? fetchTripApprovals({ status: 'PENDING' }) : Promise.resolve({ data: [] }),
         canApproveNativeCredit ? fetchNativeCreditRequests(operationalNativeV3, true) : Promise.resolve([]),
         canViewPendingRebatePricing ? fetchPendingRebateBookingPricing() : Promise.resolve({ enabled: false, data: [] }),
       ]);
@@ -291,7 +292,7 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
       const cCnt = creditReqs.status === 'fulfilled' ? creditReqs.value.length : 0;
       setApprovalTotal(uList.length + gList.length + eCnt + pCnt + tCnt + rbCnt + cCnt);
     } catch (e) { console.error('Fetch approvals failed', e); }
-  }, [canOpenApprovalCenter, canReviewUnlocks, canApproveGiveaways, canViewEditApprovals, canApproveNativeCredit, canViewPendingRebatePricing, operationalNativeV3, setUnlockRequests, setPendingGiveaways]);
+  }, [canOpenApprovalCenter, canReviewUnlocks, canApproveGiveaways, canViewEditApprovals, canApprovePriceAndTrip, canApproveNativeCredit, canViewPendingRebatePricing, operationalNativeV3, setUnlockRequests, setPendingGiveaways]);
 
   useEffect(() => {
     void refreshApprovalCounts();

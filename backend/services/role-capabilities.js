@@ -76,7 +76,7 @@ const ACTIONS = Object.freeze({
   'so.approve-native': ['COUNTER_SALES', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'so.create-native-delivery': ['COUNTER_SALES', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'coupon.request116': ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
-  'credit.approve-native': ['ACCOUNTING', 'ADMIN'],
+  'credit.approve-native': ['MANAGER', 'C_LEVEL', 'ADMIN'],
   'coupon.manual116': ['WAREHOUSE', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'invoice.post-native': ['ACCOUNTING', 'ADMIN'],
   // W2: print WinSpeed documents (read-only) — 104 delivery order (pre-printed form), 116 slip and 107 delivery note
@@ -91,6 +91,8 @@ const ACTIONS = Object.freeze({
   'coupon.settle': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'giveaway.borrow': ['SALES', 'COUNTER_SALES', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'giveaway.budget': ['MANAGER', 'ADMIN'],
+  // Owner (Migration 322): toggle fertilizer giveaway tab on POS separately from bag giveaway tab
+  'so.giveaway-fertilizer': ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'ACCOUNTING', 'APPROVER', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'reports.manage': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'budget.plan.create': ['SALES','COUNTER_SALES','ACCOUNTING','MANAGER','C_LEVEL','ADMIN'],
   'budget.plan.review': ['MANAGER','ADMIN'],

@@ -4,15 +4,17 @@ const h=require('./helpers/route-harness.cjs');h.installDbStub(()=>[],{activeUse
 const calls=[];const service=require('../services/initial-delivery');
 service.initialDelivery=async command=>{calls.push(command);if(command.soid==='error')throw new Error('private password');return {operation:command.operation,shipmentReady:false};};
 let app;test.before(async()=>{app=await h.startApp([['/api/so','../../routes/so']]);});test.after(async()=>{await app.close();});
-test('credit list and approve routes admit ACCOUNTING and ADMIN; AI permission gives no credit permission',async()=>{
- // Owner, 21 Nov 2026: ADMIN is the highest role and holds every permission.
- assert.equal((await app.call('GET','/api/so/native-delivery/requests',{user:{sub:11,role:'ADMIN'}})).status,200);
- for(const role of ['SALES','COUNTER_SALES','MANAGER','C_LEVEL','WAREHOUSE','APPROVER']){
+test('credit list and approve routes admit MANAGER, C_LEVEL and ADMIN; ACCOUNTING and non-manager roles get no credit permission',async()=>{
+ // Owner (Migration 322): credit.approve-native is restricted to MANAGER, C_LEVEL, ADMIN (removed from ACCOUNTING).
+ for(const role of ['ADMIN','MANAGER','C_LEVEL']){
+  assert.equal((await app.call('GET','/api/so/native-delivery/requests',{user:{sub:11,role}})).status,200);
+ }
+ for(const role of ['SALES','COUNTER_SALES','ACCOUNTING','WAREHOUSE','APPROVER']){
   const before=calls.length,user={sub:11,role};
   assert.equal((await app.call('GET','/api/so/native-delivery/requests',{user})).status,403);
   assert.equal((await app.call('POST','/api/so/501/native-delivery/requests/key/approve',{user,body:{}})).status,403);assert.equal(calls.length,before);
  }
- const user={sub:11,role:'ACCOUNTING',actorSub:99,actorRole:'ADMIN'};
+ const user={sub:11,role:'MANAGER',actorSub:99,actorRole:'ADMIN'};
  assert.equal((await app.call('GET','/api/so/native-delivery/requests',{user})).status,200);assert.equal(calls.at(-1).operation,'list');
  assert.equal((await app.call('POST','/api/so/501/native-delivery/requests/key/approve',{user,body:{fingerprint:'fp',reason:'credit reason'}})).status,200);
  assert.equal(calls.at(-1).requestId,'key');assert.equal(calls.at(-1).user.actorSub,99);

@@ -367,18 +367,23 @@ test('route: full approval lifecycle — request -> block while pending -> rejec
   });
   assert.equal(salesApprove.status, 403);
 
-  // 4. Policy enforces RequiredRole (when policy = MANAGER, APPROVER is refused; MANAGER passes)
-  state.policyRole = 'MANAGER';
-  const lowRoleApprove = await app.call('PATCH', `/api/edit-requests/trip-approvals/${approvalId}/approve`, {
-    body: { note: 'approver try' },
+  // 4. Strict RBAC: standalone APPROVER (and ACCOUNTING) are always refused (403); MANAGER approves MANAGER-tier trips
+  state.policyRole = 'APPROVER';
+  const standaloneApproverRes = await app.call('PATCH', `/api/edit-requests/trip-approvals/${approvalId}/approve`, {
+    body: { note: 'standalone approver try' },
     user: approver,
   });
-  assert.equal(lowRoleApprove.status, 403);
+  assert.equal(standaloneApproverRes.status, 403);
 
-  state.policyRole = 'APPROVER';
+  const accountingRes = await app.call('PATCH', `/api/edit-requests/trip-approvals/${approvalId}/approve`, {
+    body: { note: 'accounting try' },
+    user: { sub: 12, role: 'ACCOUNTING' },
+  });
+  assert.equal(accountingRes.status, 403);
+
   const appRes = await app.call('PATCH', `/api/edit-requests/trip-approvals/${approvalId}/approve`, {
     body: { note: 'อนุมัติเส้นทางเดียวกัน' },
-    user: approver,
+    user: manager,
   });
   assert.equal(appRes.status, 200, JSON.stringify(appRes.body));
 

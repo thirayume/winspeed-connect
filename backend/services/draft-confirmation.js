@@ -7,7 +7,7 @@ const {resolveApprovalPolicy}=require('./approval');
 const {calculateConfirmationPickupDue,normalizeDateString,getBangkokDateString,diffBangkokCalendarDays}=require('./so-pickup-policy');
 const {advanceAppliedClaimAtConfirm}=require('./rebate-claim-apply');
 const {matchGiveawayItem,findMatchingQuota}=require('./giveaway-matcher');
-const {linePieces}=require('./giveaway-quota');
+const {linePieces,classifyGiveawayCatalogGood}=require('./giveaway-quota');
 const {captureBookingOrigin}=require('./initial-booking-ai');
 const {assertPricesAboveCost,assertPriceBookLinesSellable}=require('./cost-authority');
 const {hasRole,canConfirmWithoutCounterVerify}=require('./role-capabilities');
@@ -436,95 +436,14 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
     }
 
     // 2.7 Auto-deduct Giveaway Quota (FR-AutoDeduct, U-4, U-5)
-    const giveawayLines = lines.filter(l => l.IsGiveaway || l.isGiveaway);
-    const targetSalesUserId = so.SalesUserId || req.user.sub;
-    for (const gl of giveawayLines) {
-      let mapBrand = null;
-      let mapItem = null;
-      try {
-        const mapRows = (await confirmationQuery(`
-          SELECT Brand, ItemName FROM wf.GiveawayItemMapping 
-          WHERE GoodID = @g AND ISNUMERIC(Brand) = 0 AND ItemName NOT IN (N'รถเกษตร', N'ปุ๋ยเทพ')
-          ORDER BY Id ASC
-        `, { g: { type: sql.VarChar(50), value: String(gl.GoodId || gl.goodId) } })).recordset;
-        if (mapRows && mapRows.length > 0) {
-          mapBrand = mapRows[0].Brand;
-          mapItem = mapRows[0].ItemName;
-        }
-      } catch {}
-
-      const matched = matchGiveawayItem({
-        goodId: gl.GoodId || gl.goodId,
-        goodName: gl.GoodName || gl.goodName,
-        brand: mapBrand,
-        itemName: mapItem
-      });
-
-      let y = new Date().getFullYear();
-      if (y < 2500) y += 543;
-      let regRow = (await confirmationQuery(`SELECT TOP 1 Region, EmpId, EmpCode FROM wf.GiveawayBudget WHERE SalesUserId=@su AND PeriodYear=@y`, { su: { type: sql.Int, value: targetSalesUserId }, y: { type: sql.Int, value: y } })).recordset[0];
-      if (!regRow && req.user.sub) {
-        regRow = (await confirmationQuery(`SELECT TOP 1 Region, EmpId, EmpCode FROM wf.GiveawayBudget WHERE SalesUserId=@su AND PeriodYear=@y`, { su: { type: sql.Int, value: req.user.sub }, y: { type: sql.Int, value: y } })).recordset[0];
-      }
-      if (regRow) {
-        // U-4: เขียนชื่อตรา/รายการ/รหัสสินค้าตามบรรทัดงบจริงเพื่อให้ยอดเบิกตัดงบบรรทัดเดียวกับที่ตรวจโควต้า
-        const budgetRows = (await confirmationQuery(
-          `SELECT * FROM wf.GiveawayBudget WHERE Region=@rg AND PeriodYear=@y`,
-          { rg: { type: sql.NVarChar(60), value: regRow.Region }, y: { type: sql.Int, value: y } }
-        )).recordset || [];
-        const userSpecificRows = budgetRows.filter(r => Number(r.SalesUserId) === Number(targetSalesUserId));
-        const budgetPool = userSpecificRows.length > 0 ? [...userSpecificRows, ...budgetRows.filter(r => r.SalesUserId == null)] : budgetRows;
-        const budgetLine = findMatchingQuota({ goodId: gl.GoodId || gl.goodId, goodName: gl.GoodName || gl.goodName, brand: mapBrand, itemName: mapItem }, budgetPool);
-        if (budgetLine) { matched.brand = budgetLine.Brand; matched.itemName = budgetLine.ItemName; }
-        const pieceQty = linePieces(gl);
-        const goodIdVal = budgetLine?.GoodId ?? gl.GoodId ?? gl.goodId ?? null;
-        const goodCodeVal = budgetLine?.GoodCode ?? gl.GoodCode ?? gl.goodCode ?? null;
-        const goodNameVal = budgetLine?.GoodName ?? gl.GoodName ?? gl.goodName ?? null;
-        const hasWdGoodCol = Boolean((await confirmationQuery(
-          `SELECT COL_LENGTH('wf.GiveawayWithdrawal', 'GoodId') AS Len`
-        )).recordset?.[0]?.Len);
-        if (hasWdGoodCol) {
-          await confirmationQuery(`
-            INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, Brand, ItemName, GoodId, GoodCode, GoodName, Qty, CustId, SoId, Note, Source)
-            VALUES (@su, @ei, @ec, @rg, @y, @mo, @br, @it, @gid, @gc, @gn, @qy, @cu, @so, @nt, 'APP')
-          `, {
-            su: { type: sql.Int, value: targetSalesUserId },
-            ei: { type: sql.NVarChar(20), value: regRow.EmpId || null },
-            ec: { type: sql.NVarChar(20), value: regRow.EmpCode || null },
-            rg: { type: sql.NVarChar(60), value: regRow.Region },
-            y: { type: sql.Int, value: y },
-            mo: { type: sql.Int, value: new Date().getMonth() + 1 },
-            br: { type: sql.NVarChar(50), value: matched.brand },
-            it: { type: sql.NVarChar(100), value: matched.itemName },
-            gid: { type: sql.VarChar(50), value: goodIdVal != null ? String(goodIdVal) : null },
-            gc: { type: sql.NVarChar(50), value: goodCodeVal || null },
-            gn: { type: sql.NVarChar(200), value: goodNameVal || null },
-            qy: { type: sql.Decimal(12,2), value: pieceQty },
-            cu: { type: sql.NVarChar(20), value: so.CustId ? String(so.CustId) : null },
-            so: { type: sql.Int, value: Number(newSoid) },
-            nt: { type: sql.NVarChar(300), value: `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}` }
-          });
-        } else {
-          await confirmationQuery(`
-            INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, Brand, ItemName, Qty, CustId, SoId, Note, Source)
-            VALUES (@su, @ei, @ec, @rg, @y, @mo, @br, @it, @qy, @cu, @so, @nt, 'APP')
-          `, {
-            su: { type: sql.Int, value: targetSalesUserId },
-            ei: { type: sql.NVarChar(20), value: regRow.EmpId || null },
-            ec: { type: sql.NVarChar(20), value: regRow.EmpCode || null },
-            rg: { type: sql.NVarChar(60), value: regRow.Region },
-            y: { type: sql.Int, value: y },
-            mo: { type: sql.Int, value: new Date().getMonth() + 1 },
-            br: { type: sql.NVarChar(50), value: matched.brand },
-            it: { type: sql.NVarChar(100), value: matched.itemName },
-            qy: { type: sql.Decimal(12,2), value: pieceQty },
-            cu: { type: sql.NVarChar(20), value: so.CustId ? String(so.CustId) : null },
-            so: { type: sql.Int, value: Number(newSoid) },
-            nt: { type: sql.NVarChar(300), value: `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}` }
-          });
-        }
-      }
-    }
+    // GoodGroupID = 1000 ("กระสอบ (แถม)") is exempt from regional giveaway quota withdrawals.
+    await deductGiveawayWithdrawalsAtConfirm({
+      confirmationQuery,
+      lines,
+      so,
+      req,
+      newSoid,
+    });
 
     // 3. Audit log (บันทึกโดยใช้ newSoid)
     await audit(confirmationTx, newSoid, req.user.sub, 'CONFIRMED', 'DRAFT', 'CONFIRMED', null, req.ip);
@@ -708,4 +627,103 @@ async function consumeRebateAccrual(custId, newSoid, rebateDiscountAmt, queryFn 
 }
 
 
-module.exports={confirmDraft,lockConfirmationResource,allocateWorkflowRef,consumeRebateAccrual,advanceAppliedClaimAtConfirm,assertLegacyRebateAllowed,verifyApprovedLegacyClaim};
+async function deductGiveawayWithdrawalsAtConfirm({ confirmationQuery, lines = [], so = {}, req = {}, newSoid }) {
+  const giveawayLines = (lines || []).filter(l => l && (l.IsGiveaway || l.isGiveaway));
+  const targetSalesUserId = so.SalesUserId || req.user?.sub;
+  for (const gl of giveawayLines) {
+    const goodId = gl.GoodId || gl.goodId;
+    const cat = await classifyGiveawayCatalogGood(confirmationQuery, goodId);
+    if (cat.found && cat.isBagGiveaway) {
+      // GoodGroupID = 1000 ("กระสอบ (แถม)") never deducts regional giveaway quota.
+      continue;
+    }
+
+    let mapBrand = null;
+    let mapItem = null;
+    try {
+      const mapRows = (await confirmationQuery(`
+        SELECT Brand, ItemName FROM wf.GiveawayItemMapping
+        WHERE GoodID = @g AND ISNUMERIC(Brand) = 0 AND ItemName NOT IN (N'รถเกษตร', N'ปุ๋ยเทพ')
+        ORDER BY Id ASC
+      `, { g: { type: sql.VarChar(50), value: String(goodId) } })).recordset;
+      if (mapRows && mapRows.length > 0) {
+        mapBrand = mapRows[0].Brand;
+        mapItem = mapRows[0].ItemName;
+      }
+    } catch {}
+
+    const matched = matchGiveawayItem({
+      goodId,
+      goodName: gl.GoodName || gl.goodName,
+      brand: mapBrand,
+      itemName: mapItem,
+    });
+
+    let y = new Date().getFullYear();
+    if (y < 2500) y += 543;
+    let regRow = (await confirmationQuery(`SELECT TOP 1 Region, EmpId, EmpCode FROM wf.GiveawayBudget WHERE SalesUserId=@su AND PeriodYear=@y`, { su: { type: sql.Int, value: targetSalesUserId }, y: { type: sql.Int, value: y } })).recordset[0];
+    if (!regRow && req.user?.sub) {
+      regRow = (await confirmationQuery(`SELECT TOP 1 Region, EmpId, EmpCode FROM wf.GiveawayBudget WHERE SalesUserId=@su AND PeriodYear=@y`, { su: { type: sql.Int, value: req.user.sub }, y: { type: sql.Int, value: y } })).recordset[0];
+    }
+    if (regRow) {
+      // U-4: เขียนชื่อตรา/รายการ/รหัสสินค้าตามบรรทัดงบจริงเพื่อให้ยอดเบิกตัดงบบรรทัดเดียวกับที่ตรวจโควต้า
+      const budgetRows = (await confirmationQuery(
+        `SELECT * FROM wf.GiveawayBudget WHERE Region=@rg AND PeriodYear=@y`,
+        { rg: { type: sql.NVarChar(60), value: regRow.Region }, y: { type: sql.Int, value: y } }
+      )).recordset || [];
+      const userSpecificRows = budgetRows.filter(r => Number(r.SalesUserId) === Number(targetSalesUserId));
+      const budgetPool = userSpecificRows.length > 0 ? [...userSpecificRows, ...budgetRows.filter(r => r.SalesUserId == null)] : budgetRows;
+      const budgetLine = findMatchingQuota({ goodId, goodName: gl.GoodName || gl.goodName, brand: mapBrand, itemName: mapItem }, budgetPool);
+      if (budgetLine) { matched.brand = budgetLine.Brand; matched.itemName = budgetLine.ItemName; }
+      const pieceQty = linePieces(gl);
+      const goodIdVal = budgetLine?.GoodId ?? gl.GoodId ?? gl.goodId ?? null;
+      const goodCodeVal = budgetLine?.GoodCode ?? gl.GoodCode ?? gl.goodCode ?? null;
+      const goodNameVal = budgetLine?.GoodName ?? gl.GoodName ?? gl.goodName ?? null;
+      const hasWdGoodCol = Boolean((await confirmationQuery(
+        `SELECT COL_LENGTH('wf.GiveawayWithdrawal', 'GoodId') AS Len`
+      )).recordset?.[0]?.Len);
+      if (hasWdGoodCol) {
+        await confirmationQuery(`
+          INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, Brand, ItemName, GoodId, GoodCode, GoodName, Qty, CustId, SoId, Note, Source)
+          VALUES (@su, @ei, @ec, @rg, @y, @mo, @br, @it, @gid, @gc, @gn, @qy, @cu, @so, @nt, 'APP')
+        `, {
+          su: { type: sql.Int, value: targetSalesUserId },
+          ei: { type: sql.NVarChar(20), value: regRow.EmpId || null },
+          ec: { type: sql.NVarChar(20), value: regRow.EmpCode || null },
+          rg: { type: sql.NVarChar(60), value: regRow.Region },
+          y: { type: sql.Int, value: y },
+          mo: { type: sql.Int, value: new Date().getMonth() + 1 },
+          br: { type: sql.NVarChar(50), value: matched.brand },
+          it: { type: sql.NVarChar(100), value: matched.itemName },
+          gid: { type: sql.VarChar(50), value: goodIdVal != null ? String(goodIdVal) : null },
+          gc: { type: sql.NVarChar(50), value: goodCodeVal || null },
+          gn: { type: sql.NVarChar(200), value: goodNameVal || null },
+          qy: { type: sql.Decimal(12,2), value: pieceQty },
+          cu: { type: sql.NVarChar(20), value: so.CustId ? String(so.CustId) : null },
+          so: { type: sql.Int, value: Number(newSoid) },
+          nt: { type: sql.NVarChar(300), value: `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}` },
+        });
+      } else {
+        await confirmationQuery(`
+          INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, Brand, ItemName, Qty, CustId, SoId, Note, Source)
+          VALUES (@su, @ei, @ec, @rg, @y, @mo, @br, @it, @qy, @cu, @so, @nt, 'APP')
+        `, {
+          su: { type: sql.Int, value: targetSalesUserId },
+          ei: { type: sql.NVarChar(20), value: regRow.EmpId || null },
+          ec: { type: sql.NVarChar(20), value: regRow.EmpCode || null },
+          rg: { type: sql.NVarChar(60), value: regRow.Region },
+          y: { type: sql.Int, value: y },
+          mo: { type: sql.Int, value: new Date().getMonth() + 1 },
+          br: { type: sql.NVarChar(50), value: matched.brand },
+          it: { type: sql.NVarChar(100), value: matched.itemName },
+          qy: { type: sql.Decimal(12,2), value: pieceQty },
+          cu: { type: sql.NVarChar(20), value: so.CustId ? String(so.CustId) : null },
+          so: { type: sql.Int, value: Number(newSoid) },
+          nt: { type: sql.NVarChar(300), value: `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}` },
+        });
+      }
+    }
+  }
+}
+
+module.exports={confirmDraft,deductGiveawayWithdrawalsAtConfirm,lockConfirmationResource,allocateWorkflowRef,consumeRebateAccrual,advanceAppliedClaimAtConfirm,assertLegacyRebateAllowed,verifyApprovedLegacyClaim};

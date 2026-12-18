@@ -265,16 +265,31 @@ test('price-authority exempts ONLY server-validated promo zero control tickets a
   assert.equal(okEval.offPriceStep, false);
   assert.equal(priceRuleError([okEval], limits), null);
 
-  // Negative: untrusted/normal bill at price 0 (without server-validated flag) STILL hits PRICE_DISCOUNT_OVER_MAX
-  const badEval = await evaluateLinePrice(line, '1086', '2026-12-16', {
+  // Negative: untrusted/normal bill at price 0 (without server-validated flag) STILL requires EXECUTIVE approval
+  // and is blocked by the daily Costlist floor (422 PRICE_BELOW_MIN_THRESHOLD) when Costlist exists
+  const badEvalWithCost = await evaluateLinePrice(line, '1086', '2026-12-16', {
     isPromoZeroControlTicketValidated: false,
     discountLimits: limits,
+    resolveCostFn: async () => ({ hasCost: true, costPrice: 14500 }),
   });
-  assert.equal(badEval.overMaxDiscount, true);
-  const err = priceRuleError([badEval], limits);
+  assert.equal(badEvalWithCost.requiresApproval, true);
+  assert.equal(badEvalWithCost.approvalTier, 'EXECUTIVE');
+  assert.equal(badEvalWithCost.belowCostFloor, true);
+  const err = priceRuleError([badEvalWithCost], limits);
   assert.ok(err);
-  assert.equal(err.code, 'PRICE_DISCOUNT_OVER_MAX');
-  assert.match(err.message, /ลดราคาเกินเพดาน 300 บาท\/ตัน/);
+  assert.equal(err.code, 'PRICE_BELOW_MIN_THRESHOLD');
+  assert.equal(err.status, 422);
+  assert.doesNotMatch(err.message, /ราคาทุน|cost|14,?500/i);
+
+  // Without Costlist, unvalidated price 0 still flags EXECUTIVE + missingCostFlag (never auto-approved)
+  const badEvalMissingCost = await evaluateLinePrice(line, '1086', '2026-12-16', {
+    isPromoZeroControlTicketValidated: false,
+    discountLimits: limits,
+    resolveCostFn: async () => ({ hasCost: false, costPrice: null }),
+  });
+  assert.equal(badEvalMissingCost.requiresApproval, true);
+  assert.equal(badEvalMissingCost.approvalTier, 'EXECUTIVE');
+  assert.equal(badEvalMissingCost.missingCostFlag, true);
 });
 
 test('cost-authority exempts server-validated promo zero control tickets at price 0 and still blocks normal price 0 below cost', async () => {

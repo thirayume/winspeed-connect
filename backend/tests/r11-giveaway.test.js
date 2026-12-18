@@ -224,3 +224,53 @@ test('GIVEAWAY_ALLOW_NEGATIVE_QUOTA allows over-quota drafts when true and block
 
   state.allowNegativeQuota = null;
 });
+
+// ── Bag giveaway (GoodGroupID = 1000) exemption at confirm ──────────────────
+test('draft-confirmation skips GoodGroupID = 1000 bag giveaways when deducting wf.GiveawayWithdrawal, while still deducting GoodGroupID = 1005', async () => {
+  const { deductGiveawayWithdrawalsAtConfirm } = require('../services/draft-confirmation');
+  const inserted = [];
+  const confirmationQuery = async (text, inputs = {}) => {
+    if (/FROM dbo\.EMGood g WITH \(NOLOCK\)/.test(text) && /IsCatalogGiveaway/.test(text)) {
+      const gid = String(inputs.goodId?.value ?? inputs.goodId ?? '');
+      if (gid === '10001') {
+        return { recordset: [{ GoodID: '10001', GoodCode: 'BAG-1000', GoodName: 'กระสอบเปล่า (แถม)', GoodGroupID: 1000, GoodGroupName: 'ภาชนะบรรจุ', IsCatalogGiveaway: 0 }] };
+      }
+      if (gid === '20005') {
+        return { recordset: [{ GoodID: '20005', GoodCode: 'GW-1005', GoodName: 'เสื้อยืดแขนยาว รถเกษตร', GoodGroupID: 1005, GoodGroupName: 'ส่งเสริมการขาย', IsCatalogGiveaway: 1 }] };
+      }
+      return { recordset: [] };
+    }
+    if (/FROM wf\.GiveawayItemMapping/.test(text)) {
+      return { recordset: [{ Brand: 'รถเกษตร', ItemName: 'เสื้อยืดแขนยาว' }] };
+    }
+    if (/SELECT TOP 1 Region, EmpId, EmpCode FROM wf\.GiveawayBudget/.test(text)) {
+      return { recordset: [{ Region: 'ภาคกลาง', EmpId: '7034', EmpCode: 'E034' }] };
+    }
+    if (/SELECT \* FROM wf\.GiveawayBudget/.test(text)) {
+      return { recordset: [{ SalesUserId: 34, Region: 'ภาคกลาง', Brand: 'รถเกษตร', ItemName: 'เสื้อยืดแขนยาว', GoodId: '20005', GoodCode: 'GW-1005', GoodName: 'เสื้อยืดแขนยาว รถเกษตร' }] };
+    }
+    if (/COL_LENGTH\('wf\.GiveawayWithdrawal', 'GoodId'\)/.test(text)) {
+      return { recordset: [{ Len: 50 }] };
+    }
+    if (/INSERT INTO wf\.GiveawayWithdrawal/.test(text)) {
+      inserted.push({ goodId: inputs.gid?.value, qty: inputs.qy?.value, brand: inputs.br?.value, item: inputs.it?.value });
+      return { recordset: [], rowsAffected: [1] };
+    }
+    return { recordset: [] };
+  };
+
+  await deductGiveawayWithdrawalsAtConfirm({
+    confirmationQuery,
+    lines: [
+      { GoodId: '10001', GoodCode: 'BAG-1000', GoodName: 'กระสอบเปล่า (แถม)', QtyTon: 0, QtyBag: 25, IsGiveaway: 1 },
+      { GoodId: '20005', GoodCode: 'GW-1005', GoodName: 'เสื้อยืดแขนยาว รถเกษตร', QtyTon: 0, QtyBag: 3, IsGiveaway: 1 },
+    ],
+    so: { Id: 99, WfRef: 'I69-00099', CustId: '1078', SalesUserId: 34 },
+    req: { user: { sub: 34 } },
+    newSoid: 99001,
+  });
+
+  assert.equal(inserted.length, 1, 'only GoodGroupID=1005 giveaway deducts wf.GiveawayWithdrawal; GoodGroupID=1000 bag is skipped');
+  assert.equal(inserted[0].goodId, '20005');
+  assert.equal(inserted[0].qty, 3);
+});

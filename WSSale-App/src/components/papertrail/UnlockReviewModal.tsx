@@ -21,7 +21,7 @@ import {
   useHoldCapability, HoldCapabilityBanner, HoldScopeChip,
 } from '../common/HoldCapabilityBanner';
 import { canDo, hasFeature } from '../../utils/capabilities';
-import { canViewRebateAmounts } from '../../utils/permissions';
+import { canViewRebateAmounts, hasAnyRole, isManagerOrAbove } from '../../utils/permissions';
 import { RebateBookingApproval } from '../sales/RebateBookingApproval';
 import {
   NativeCreditRequestsPanel,
@@ -55,11 +55,25 @@ const STATUS_LABEL: Record<string, string> = {
   PENDING: 'รออนุมัติ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธ', CANCELLED: 'ถอนแล้ว', SUPERSEDED: 'แทนที่แล้ว',
 };
 
-const APPROVER_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'];
-const SELF_APPROVE_ROLES = ['MANAGER', 'C_LEVEL', 'ADMIN'];
+const STAGE_APPROVER_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'];
 const UNLOCK_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'];
-const GIVEAWAY_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'C_LEVEL'];
 const EDIT_REQUEST_ROLES = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'APPROVER', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'];
+
+function ApprovalTierBadge({ tier, requiredPositions }: { tier?: 'MANAGER' | 'EXECUTIVE'; requiredPositions?: string | null }) {
+  if (tier === 'EXECUTIVE') {
+    const posNote = requiredPositions ? ` (${requiredPositions})` : ' (EXEC-SALE+)';
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-orange-300 bg-orange-50 px-2 py-0.5 text-[11px] font-bold text-orange-800">
+        ระดับ กรรมการบริหารฝ่ายขาย{posNote}
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-bold text-blue-800">
+      ระดับ ผจก.
+    </span>
+  );
+}
 
 type TabKey = 'unlocks' | 'giveaways' | 'stage' | 'price' | 'trip' | 'credit';
 
@@ -75,8 +89,8 @@ function RequestCard({ r, onDone, cap }: { r: EditRequestRow; onDone: () => void
   const [note, setNote] = useState('');
   const [mode, setMode] = useState<null | 'approve' | 'reject'>(null);
 
-  const canApprove = APPROVER_ROLES.includes(String(user?.role || ''))
-    && (SELF_APPROVE_ROLES.includes(String(user?.role || '')) || Number(r.requestedBy) !== Number(user?.id));
+  const canApprove = hasAnyRole(user, STAGE_APPROVER_ROLES)
+    && (isManagerOrAbove(user) || Number(r.requestedBy) !== Number(user?.id));
   const isMine = Number(r.requestedBy) === Number(user?.id);
   const pending = r.status === 'PENDING';
 
@@ -192,7 +206,7 @@ function RequestCard({ r, onDone, cap }: { r: EditRequestRow; onDone: () => void
               )}
               {!canApprove && !isMine && (
                 <span className="text-[11px] text-gray-400">
-                  {APPROVER_ROLES.includes(String(user?.role || ''))
+                  {hasAnyRole(user, STAGE_APPROVER_ROLES)
                     ? 'อนุมัติคำขอของตัวเองไม่ได้'
                     : 'บทบาทของคุณไม่มีสิทธิ์อนุมัติ'}
                 </span>
@@ -243,8 +257,13 @@ function PriceApprovalCard({ pa, onDone }: { pa: PriceApprovalRow; onDone: () =>
   const [note, setNote] = useState('');
   const [mode, setMode] = useState<null | 'approve' | 'reject'>(null);
 
-  const canApprove = APPROVER_ROLES.includes(String(user?.role || ''))
-    && (SELF_APPROVE_ROLES.includes(String(user?.role || '')) || Number(pa.requestedBy) !== Number(user?.id));
+  const isMgrPlus = isManagerOrAbove(user);
+  const isExecTier = pa.approvalTier === 'EXECUTIVE';
+  const hasMissingCost = Boolean(pa.missingCostForApprover);
+  const hasBelowCost = Boolean(pa.belowCostForApprover);
+  const execBlocked = isExecTier && pa.canApprove === false;
+  const canApprove = isMgrPlus && pa.canApprove !== false && !hasMissingCost && !hasBelowCost;
+  const canReject = isMgrPlus && !execBlocked;
   const pending = pa.status === 'PENDING';
 
   const run = async (fn: () => Promise<unknown>) => {
@@ -260,6 +279,7 @@ function PriceApprovalCard({ pa, onDone }: { pa: PriceApprovalRow; onDone: () =>
         <span className="font-mono text-xs text-gray-400">#{pa.id}</span>
         <span className="font-bold text-sm text-[#0C447C]">{pa.wfRef || pa.soDocuNo || `SO #${pa.soId}`}</span>
         {pa.custName && <span className="text-xs text-gray-700 font-medium">ลูกค้า: {pa.custName}</span>}
+        <ApprovalTierBadge tier={pa.approvalTier} requiredPositions={pa.requiredPositions} />
         <span className={`rounded border px-2 py-0.5 text-[11px] font-bold ${STATUS_STYLE[pa.status] || ''}`}>
           {STATUS_LABEL[pa.status] || pa.status}
         </span>
@@ -303,28 +323,53 @@ function PriceApprovalCard({ pa, onDone }: { pa: PriceApprovalRow; onDone: () =>
         )}
       </div>
 
+      {pending && hasMissingCost && (
+        <div className="mt-2 flex items-start gap-1.5 rounded border border-red-300 bg-red-50 px-2.5 py-2 text-xs font-semibold text-red-800">
+          <AlertTriangle size={14} className="shrink-0 mt-0.5 text-red-600" />
+          <span>ยังไม่ได้กำหนดราคาทุน (Costlist) ณ วันที่เอกสาร — กรุณากำหนดราคาทุนก่อนอนุมัติ</span>
+        </div>
+      )}
+
+      {pending && !hasMissingCost && hasBelowCost && (
+        <div className="mt-2 flex items-start gap-1.5 rounded border border-red-300 bg-red-50 px-2.5 py-2 text-xs font-semibold text-red-800">
+          <AlertTriangle size={14} className="shrink-0 mt-0.5 text-red-600" />
+          <span>ราคาเสนอต่ำกว่าราคาทุน (Costlist) — ไม่สามารถอนุมัติได้</span>
+        </div>
+      )}
+
+      {pending && !hasMissingCost && !hasBelowCost && execBlocked && (
+        <div className="mt-2 flex items-start gap-1.5 rounded border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs font-semibold text-amber-900">
+          <AlertTriangle size={14} className="shrink-0 mt-0.5 text-amber-600" />
+          <span>{pa.blockReason || 'รายการนี้เกินเพดานผู้จัดการ — ต้องให้ผู้บริหาร (EXEC-SALE ขึ้นไป) เป็นผู้อนุมัติ'}</span>
+        </div>
+      )}
+
       {err && (
         <div className="mt-2 rounded border border-red-200 bg-red-50 p-2 text-xs text-red-700">{err}</div>
       )}
 
-      {pending && canApprove && (
+      {pending && (canApprove || canReject) && (
         <div className="mt-2 border-t border-gray-100 pt-2">
           {mode === null && (
             <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setMode('approve')}
-                className="flex items-center gap-1 rounded bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
-              >
-                <Check size={12} /> อนุมัติราคา
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('reject')}
-                className="flex items-center gap-1 rounded border border-red-300 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
-              >
-                <X size={12} /> ปฏิเสธ
-              </button>
+              {canApprove && (
+                <button
+                  type="button"
+                  onClick={() => setMode('approve')}
+                  className="flex items-center gap-1 rounded bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                >
+                  <Check size={12} /> อนุมัติราคา
+                </button>
+              )}
+              {canReject && (
+                <button
+                  type="button"
+                  onClick={() => setMode('reject')}
+                  className="flex items-center gap-1 rounded border border-red-300 bg-red-50 px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
+                >
+                  <X size={12} /> ปฏิเสธ
+                </button>
+              )}
             </div>
           )}
 
@@ -400,10 +445,10 @@ function TripApprovalCard({ ta, canApproveRole, onDone }: { ta: TripMultiCustApp
   const [note, setNote] = useState('');
   const [mode, setMode] = useState<null | 'approve' | 'reject'>(null);
 
-  const canApprove =
-    canApproveRole &&
-    APPROVER_ROLES.includes(String(user?.role || '')) &&
-    (SELF_APPROVE_ROLES.includes(String(user?.role || '')) || Number(ta.requestedBy) !== Number(user?.id));
+  const isMgrPlus = isManagerOrAbove(user);
+  const isExecTier = ta.approvalTier === 'EXECUTIVE';
+  const execBlocked = isExecTier && ta.canApprove === false;
+  const canApprove = canApproveRole && isMgrPlus && ta.canApprove !== false;
   const isMine = Number(ta.requestedBy) === Number(user?.id);
   const pending = ta.status === 'PENDING';
 
@@ -429,6 +474,7 @@ function TripApprovalCard({ ta, canApproveRole, onDone }: { ta: TripMultiCustApp
         <span className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-800">
           <Users size={11} /> ลูกค้า {ta.customerCount} ราย (เกณฑ์ ≥ {ta.minCustomersSetting})
         </span>
+        <ApprovalTierBadge tier={ta.approvalTier} requiredPositions={ta.requiredPositions} />
         <span className={`rounded border px-2 py-0.5 text-[11px] font-bold ${STATUS_STYLE[ta.status] || ''}`}>
           {STATUS_LABEL[ta.status] || ta.status}
         </span>
@@ -466,6 +512,13 @@ function TripApprovalCard({ ta, canApproveRole, onDone }: { ta: TripMultiCustApp
           </span>
         )}
       </div>
+
+      {pending && execBlocked && (
+        <div className="mt-2 flex items-start gap-1.5 rounded border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs font-semibold text-amber-900">
+          <AlertTriangle size={14} className="shrink-0 mt-0.5 text-amber-600" />
+          <span>{ta.blockReason || 'ทริปนี้เกินเพดานผู้จัดการ — ต้องให้ผู้บริหาร (EXEC-SALE ขึ้นไป) เป็นผู้อนุมัติ'}</span>
+        </div>
+      )}
 
       {err && (
         <div className="mt-2 rounded border border-red-200 bg-red-50 p-2 text-xs text-red-700">{err}</div>
@@ -586,23 +639,33 @@ export function UnlockReviewModal({
   initialTab?: TabKey;
 }) {
   const user = useAuthStore(s => s.user);
-  const role = String(user?.role || '');
+  const canSeeStrictManagerTabs = isManagerOrAbove(user);
 
-  const canSeeUnlocks = UNLOCK_ROLES.includes(role);
-  const canSeeGiveaways = GIVEAWAY_ROLES.includes(role);
-  const canSeeEditTabs = EDIT_REQUEST_ROLES.includes(role);
-  const canSeeNativeCredit = canDo(user, 'credit.approve-native');
-  const canSeeRebatePriceQueue = canDo(user, 'rebate.approve-over-limit') && canViewRebateAmounts(user);
+  const canSeeUnlocks = hasAnyRole(user, UNLOCK_ROLES);
+  const canSeeGiveaways = canSeeStrictManagerTabs;
+  const canSeeStageTab = hasAnyRole(user, EDIT_REQUEST_ROLES);
+  const canSeePriceTab = canSeeStrictManagerTabs;
+  const canSeeTripTab = canSeeStrictManagerTabs;
+  const canSeeNativeCredit = canSeeStrictManagerTabs && canDo(user, 'credit.approve-native');
+  const canSeeRebatePriceQueue = canSeeStrictManagerTabs && canDo(user, 'rebate.approve-over-limit') && canViewRebateAmounts(user);
   const operationalNativeV3 = hasFeature(user, 'native-documents-v3');
 
   const defaultTab: TabKey = useMemo(() => {
-    if (initialTab) return initialTab;
+    if (initialTab) {
+      if (initialTab === 'giveaways' && !canSeeGiveaways) return canSeeUnlocks ? 'unlocks' : 'stage';
+      if (initialTab === 'price' && !canSeePriceTab) return canSeeUnlocks ? 'unlocks' : 'stage';
+      if (initialTab === 'trip' && !canSeeTripTab) return canSeeUnlocks ? 'unlocks' : 'stage';
+      if (initialTab === 'credit' && !canSeeNativeCredit) return canSeeUnlocks ? 'unlocks' : 'stage';
+      return initialTab;
+    }
     if (canSeeUnlocks) return 'unlocks';
     if (canSeeGiveaways) return 'giveaways';
-    if (canSeeEditTabs) return 'stage';
+    if (canSeeStageTab) return 'stage';
+    if (canSeePriceTab) return 'price';
+    if (canSeeTripTab) return 'trip';
     if (canSeeNativeCredit) return 'credit';
     return 'stage';
-  }, [initialTab, canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, canSeeNativeCredit]);
+  }, [initialTab, canSeeUnlocks, canSeeGiveaways, canSeeStageTab, canSeePriceTab, canSeeTripTab, canSeeNativeCredit]);
 
   const [activeTab, setActiveTab] = useState<TabKey>(defaultTab);
   const didAutoSwitchRef = useRef(false);
@@ -635,13 +698,13 @@ export function UnlockReviewModal({
     const [u, g, r, p, t, c, rb] = await Promise.allSettled([
       canSeeUnlocks ? listUnlockRequests('PENDING', true) : Promise.resolve([]),
       canSeeGiveaways ? listPendingGiveaways(true) : Promise.resolve([]),
-      canSeeEditTabs
+      canSeeStageTab
         ? fetchEditRequests({ status: statusFilter || undefined, mine: onlyMine || undefined })
         : Promise.resolve({ data: [] as EditRequestRow[] }),
-      canSeeEditTabs
+      canSeePriceTab
         ? fetchPriceApprovals({ status: statusFilter || undefined, mine: onlyMine || undefined })
         : Promise.resolve({ data: [] as PriceApprovalRow[] }),
-      canSeeEditTabs
+      canSeeTripTab
         ? fetchTripApprovals({ status: statusFilter || undefined, mine: onlyMine || undefined })
         : Promise.resolve({ data: [] as TripMultiCustApprovalRow[], canApproveRole: true }),
       canSeeNativeCredit
@@ -676,15 +739,15 @@ export function UnlockReviewModal({
     }
     if (!initialTab && !didAutoSwitchRef.current) {
       didAutoSwitchRef.current = true;
-      const legacyPriceCount = canSeeEditTabs && p.status === 'fulfilled'
+      const legacyPriceCount = canSeePriceTab && p.status === 'fulfilled'
         ? (p.value.data || []).filter(x => x.status === 'PENDING').length
         : 0;
       const tabCounts: [TabKey, number][] = [
         ['unlocks', canSeeUnlocks && u.status === 'fulfilled' ? (u.value || []).length : 0],
         ['giveaways', canSeeGiveaways && g.status === 'fulfilled' ? (g.value || []).length : 0],
-        ['stage', canSeeEditTabs && r.status === 'fulfilled' ? (r.value.data || []).filter(x => x.status === 'PENDING').length : 0],
+        ['stage', canSeeStageTab && r.status === 'fulfilled' ? (r.value.data || []).filter(x => x.status === 'PENDING').length : 0],
         ['price', legacyPriceCount + (canSeeRebatePriceQueue ? rbPending : 0)],
-        ['trip', canSeeEditTabs && t.status === 'fulfilled' ? (t.value.data || []).filter(x => x.status === 'PENDING').length : 0],
+        ['trip', canSeeTripTab && t.status === 'fulfilled' ? (t.value.data || []).filter(x => x.status === 'PENDING').length : 0],
         ['credit', canSeeNativeCredit && c.status === 'fulfilled' ? (c.value || []).length : 0],
       ];
       setActiveTab(curr => {
@@ -694,7 +757,7 @@ export function UnlockReviewModal({
       });
     }
     setLoading(false);
-  }, [initialTab, canSeeUnlocks, canSeeGiveaways, canSeeEditTabs, canSeeNativeCredit, canSeeRebatePriceQueue, operationalNativeV3, statusFilter, onlyMine]);
+  }, [initialTab, canSeeUnlocks, canSeeGiveaways, canSeeStageTab, canSeePriceTab, canSeeTripTab, canSeeNativeCredit, canSeeRebatePriceQueue, operationalNativeV3, statusFilter, onlyMine]);
 
   useEffect(() => { reload(); }, [reload]);
 
@@ -793,33 +856,35 @@ export function UnlockReviewModal({
                   {giveaways.length > 0 && <span className="bg-red-500 text-white px-1.5 py-0.5 rounded-full text-[10px] leading-none">{giveaways.length}</span>}
                 </button>
               )}
-              {canSeeEditTabs && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('stage')}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 ${activeTab === 'stage' ? 'bg-white text-blue-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-                  >
-                    <PauseOctagon size={14} /> ขอแก้ไขขั้นตอน / Hold รถ
-                    {pendingCount > 0 && <span className="bg-amber-500 text-white px-1.5 py-0.5 rounded-full text-[10px] leading-none">{pendingCount}</span>}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('price')}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 ${activeTab === 'price' ? 'bg-white text-blue-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-                  >
-                    <ClipboardCheck size={14} /> ขออนุมัติราคาต่ำกว่าประกาศ
-                    {pricePendingCount > 0 && <span className="bg-amber-500 text-white px-1.5 py-0.5 rounded-full text-[10px] leading-none">{pricePendingCount}</span>}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('trip')}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 ${activeTab === 'trip' ? 'bg-white text-blue-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-                  >
-                    <Users size={14} /> อนุมัติทริปหลายลูกค้า
-                    {tripPendingCount > 0 && <span className="bg-amber-500 text-white px-1.5 py-0.5 rounded-full text-[10px] leading-none">{tripPendingCount}</span>}
-                  </button>
-                </>
+              {canSeeStageTab && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('stage')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 ${activeTab === 'stage' ? 'bg-white text-blue-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+                >
+                  <PauseOctagon size={14} /> ขอแก้ไขขั้นตอน / Hold รถ
+                  {pendingCount > 0 && <span className="bg-amber-500 text-white px-1.5 py-0.5 rounded-full text-[10px] leading-none">{pendingCount}</span>}
+                </button>
+              )}
+              {canSeePriceTab && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('price')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 ${activeTab === 'price' ? 'bg-white text-blue-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+                >
+                  <ClipboardCheck size={14} /> ขออนุมัติราคาต่ำกว่าประกาศ
+                  {pricePendingCount > 0 && <span className="bg-amber-500 text-white px-1.5 py-0.5 rounded-full text-[10px] leading-none">{pricePendingCount}</span>}
+                </button>
+              )}
+              {canSeeTripTab && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('trip')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors flex items-center gap-1.5 ${activeTab === 'trip' ? 'bg-white text-blue-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+                >
+                  <Users size={14} /> อนุมัติทริปหลายลูกค้า
+                  {tripPendingCount > 0 && <span className="bg-amber-500 text-white px-1.5 py-0.5 rounded-full text-[10px] leading-none">{tripPendingCount}</span>}
+                </button>
               )}
               {canSeeNativeCredit && (
                 <button

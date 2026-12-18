@@ -441,6 +441,41 @@ export const fetchGiveawayGoods = (salesUserId?: string, excludeSoId?: string) =
   return req<EMGood[]>(`/master/giveaway-goods${qs}`, { silent: true });
 };
 
+export const fetchBagGiveawayGoods = () => {
+  const target = dbTargetHeader()['X-DB-Target'] || '';
+  return cachedReq<EMGood[]>(`master:bag-giveaway-goods:${target}`, () => req<EMGood[]>('/master/bag-giveaway-goods', { silent: true }), 5 * 60_000);
+};
+
+export type PosTabSettingsResponse = {
+  giveawayTabLabel: string;
+  bagTabEnabled: boolean;
+  bagTabLabel: string;
+};
+
+export const DEFAULT_POS_TAB_SETTINGS: PosTabSettingsResponse = {
+  giveawayTabLabel: 'ของแถม',
+  bagTabEnabled: true,
+  bagTabLabel: 'กระสอบ (แถม)',
+};
+
+export const fetchPosTabSettings = async (): Promise<PosTabSettingsResponse> => {
+  try {
+    const target = dbTargetHeader()['X-DB-Target'] || '';
+    const res = await cachedReq<Partial<PosTabSettingsResponse>>(
+      `settings:pos-tabs:${target}`,
+      () => req<Partial<PosTabSettingsResponse>>('/settings/pos-tabs', { silent: true }),
+      5 * 60_000,
+    );
+    return {
+      giveawayTabLabel: String(res?.giveawayTabLabel || DEFAULT_POS_TAB_SETTINGS.giveawayTabLabel).trim() || DEFAULT_POS_TAB_SETTINGS.giveawayTabLabel,
+      bagTabEnabled: res?.bagTabEnabled !== false,
+      bagTabLabel: String(res?.bagTabLabel || DEFAULT_POS_TAB_SETTINGS.bagTabLabel).trim() || DEFAULT_POS_TAB_SETTINGS.bagTabLabel,
+    };
+  } catch {
+    return { ...DEFAULT_POS_TAB_SETTINGS };
+  }
+};
+
 export const updateGood = (id: string, patch: Partial<EMGood>) =>
   req<{ ok: boolean }>(`/master/goods/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
 
@@ -2108,7 +2143,7 @@ export const requestPriceBookSpecial = (id: number, data: { custId: string; cust
 export const approvePriceBookSpecial = (spId: number, approvedPrice: number) =>
   req<{ id: number; approvedPrice: number; winSpeedSynced?: boolean }>(`/pricebook/special/${spId}`, { method: 'PATCH', body: JSON.stringify({ approvedPrice }) });
 // price colour per bill line (owner 2026-10-09): RED / YELLOW below the announced price, GREEN above, no amounts
-export type PriceLevel = 'RED' | 'YELLOW' | 'GREEN' | 'EQUAL' | 'NONE' | 'SKIP' | 'BELOW_STANDARD' | 'OFF_STEP';
+export type PriceLevel = 'RED' | 'YELLOW' | 'EXEC_APPROVAL' | 'GREEN' | 'EQUAL' | 'NONE' | 'SKIP' | 'BELOW_STANDARD' | 'OFF_STEP';
 export const fetchPriceIndicator = (payload: { custId: string; deliveryDate?: string; rebateDiscountAmt?: number; isPromoZeroControlTicket?: boolean; soPrefix?: string; truckPlate?: string; lines: { key: string; goodId: string; goodCode?: string; pricePerTon: number; qtyTon?: number; isGiveaway?: boolean; isCouponDrawn?: boolean; isRebateTicket?: boolean; isControlTicketDrawn?: boolean }[] }) =>
   req<{ lines: { key: string; level: PriceLevel; belowThreshold?: boolean; missingCost?: boolean }[]; belowThreshold?: boolean; priceStep?: number }>('/so/price-indicator', { method: 'POST', body: JSON.stringify(payload) });
 export const fetchEffectivePrices = (priceBookId: number, custId?: string) =>
@@ -3538,6 +3573,10 @@ export type TripMultiCustApprovalRow = {
   pickupDueDate?: string | null;
   tripStatus?: string | null;
   currentTripRevision?: number | null;
+  approvalTier?: 'MANAGER' | 'EXECUTIVE';
+  requiredPositions?: string | null;
+  canApprove?: boolean;
+  blockReason?: string | null;
 };
 
 export type MultiCustTripApprovalSummary = {
@@ -3945,6 +3984,13 @@ export type PriceApprovalRow = {
   approvalNote: string | null;
   createdAt: string;
   updatedAt: string;
+  approvalTier?: 'MANAGER' | 'EXECUTIVE';
+  requiredPositions?: string | null;
+  missingCostFlag?: boolean;
+  missingCostForApprover?: boolean;
+  belowCostForApprover?: boolean;
+  canApprove?: boolean;
+  blockReason?: string | null;
 };
 
 export const fetchPriceApprovals = (params?: { status?: string; soId?: number | string; custId?: string; mine?: boolean }) => {

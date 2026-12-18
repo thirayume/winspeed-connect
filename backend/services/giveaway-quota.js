@@ -107,12 +107,16 @@ async function isNegativeQuotaAllowed(queryFn) {
 
 /**
  * Determine whether a product belongs to the giveaway catalog (GoodGroupID 1005 /
- * 'ส่งเสริมการขาย' / 'ของแถม', wf.GiveawayItemMapping, or wf.GiveawayGoodAlias).
- * Returns { found: false, isCatalogGiveaway: true } when dbo.EMGood is not present
- * (e.g., partial unit-test stubs that only mock giveaway tables) so existing tests stay unaffected.
+ * 'ส่งเสริมการขาย' / 'ของแถม', wf.GiveawayItemMapping, or wf.GiveawayGoodAlias),
+ * is a bag giveaway (GoodGroupID 1000 — exempt from regional quota & uncatalogued incidents),
+ * or is a regular fertilizer product (GoodGroupID 1003 / 1004).
+ * Returns { found: false, isCatalogGiveaway: true, isBagGiveaway: false, isFertilizerGood: false, goodGroupId: null, good: null }
+ * when dbo.EMGood is not present (e.g., partial unit-test stubs that only mock giveaway tables) so existing tests stay unaffected.
  */
 async function classifyGiveawayCatalogGood(queryFn, goodId) {
-  if (!goodId) return { found: false, isCatalogGiveaway: true, good: null };
+  if (!goodId) {
+    return { found: false, isCatalogGiveaway: true, isBagGiveaway: false, isFertilizerGood: false, goodGroupId: null, good: null };
+  }
   try {
     const r = await queryFn(`
       SELECT TOP 1
@@ -140,12 +144,27 @@ async function classifyGiveawayCatalogGood(queryFn, goodId) {
     `, { goodId: { type: sql.VarChar(50), value: String(goodId) } });
     const row = r?.recordset?.[0] || null;
     if (!row || row.IsCatalogGiveaway === undefined || row.IsCatalogGiveaway === null) {
-      return { found: false, isCatalogGiveaway: true, good: null };
+      return { found: false, isCatalogGiveaway: true, isBagGiveaway: false, isFertilizerGood: false, goodGroupId: null, good: null };
     }
-    return { found: true, isCatalogGiveaway: Number(row.IsCatalogGiveaway) === 1, good: row };
+    const goodGroupId = row.GoodGroupID != null ? Number(row.GoodGroupID) : null;
+    const isBagGiveaway = goodGroupId === 1000;
+    const isFertilizerGood = goodGroupId === 1003 || goodGroupId === 1004;
+    return {
+      found: true,
+      isCatalogGiveaway: Number(row.IsCatalogGiveaway) === 1,
+      isBagGiveaway,
+      isFertilizerGood,
+      goodGroupId,
+      good: row,
+    };
   } catch {
-    return { found: false, isCatalogGiveaway: true, good: null };
+    return { found: false, isCatalogGiveaway: true, isBagGiveaway: false, isFertilizerGood: false, goodGroupId: null, good: null };
   }
+}
+
+function isLineBagGiveaway(cat, line = {}) {
+  if (cat?.found) return Boolean(cat.isBagGiveaway);
+  return Boolean(line.isBagGiveaway || Number(line.goodGroupId ?? line.GoodGroupId) === 1000);
 }
 
 async function findUncataloguedGiveawayLines(queryFn, lines = []) {
@@ -154,6 +173,7 @@ async function findUncataloguedGiveawayLines(queryFn, lines = []) {
     const l = lines[idx];
     if (!Boolean(l.isGiveaway ?? l.IsGiveaway)) continue;
     const cat = await classifyGiveawayCatalogGood(queryFn, l.goodId ?? l.GoodId);
+    if (isLineBagGiveaway(cat, l)) continue;
     if (cat.found && !cat.isCatalogGiveaway) {
       uncataloguedLines.push({
         lineNum: idx + 1,
@@ -209,6 +229,10 @@ async function checkGiveawayQuota({ queryFn, salesUserId, lines = [], excludeSoI
   const uncataloguedLines = [];
   for (const { l, idx } of gwLines) {
     const cat = await classifyGiveawayCatalogGood(queryFn, l.goodId ?? l.GoodId);
+    if (isLineBagGiveaway(cat, l)) {
+      // GoodGroupID = 1000 ("กระสอบ (แถม)") is exempt from regional giveaway quota and uncatalogued incidents.
+      continue;
+    }
     if (cat.found && !cat.isCatalogGiveaway) {
       uncataloguedLines.push({
         lineNum: idx + 1,

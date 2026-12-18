@@ -1265,9 +1265,9 @@ router.get('/goods', async (req, res) => {
       extraFilter += ` AND g.GoodGroupID = @groupId`;
       inputs.groupId = { type: sql.Int, value: Number(groupId) };
     }
-    // ควบรวมของแถม: ไม่แสดงกลุ่มส่งเสริมการขาย (GoodGroupID=1005) ในหน้ารายการสินค้าทั่วไป (ให้ดูแลในแท็บของแถมแทน)
+    // ควบรวมของแถม: ไม่แสดงกลุ่มกระสอบ (GoodGroupID=1000) และกลุ่มส่งเสริมการขาย (GoodGroupID=1005) ในหน้ารายการสินค้าทั่วไป
     if (excludeGiveaways === 'true') {
-      extraFilter += ` AND ISNULL(g.GoodGroupID, 0) <> 1005`;
+      extraFilter += ` AND ISNULL(g.GoodGroupID, 0) NOT IN (1000, 1005)`;
     }
     const inactiveFilter = includeInactive === 'true'
       ? `AND ISNULL(g.GoodName1, N'') NOT LIKE N'%ไม่ใช้%' AND ISNULL(g.GoodName1, N'') NOT LIKE N'%ยกเลิก%'`
@@ -1350,7 +1350,10 @@ router.patch('/goods/:id', requireRole('ADMIN', 'C_LEVEL'), async (req, res) => 
     if (!isMasterId(id)) return res.status(404).json({ message: 'ไม่พบรหัสสินค้านี้' });
     if (body.GoodName !== undefined && !String(body.GoodName ?? '').trim()) return res.status(400).json({ message: 'ชื่อสินค้าต้องไม่ว่าง' });
     if (body.GoodCode !== undefined && !String(body.GoodCode ?? '').trim()) return res.status(400).json({ message: 'รหัสสินค้าต้องไม่ว่าง' });
-    res.json(await masterGoods.updateGood(req.user, id, body));
+    const out = await masterGoods.updateGood(req.user, id, body);
+    goodsCache.clear();
+    goodImageCache.clear();
+    res.json(out);
   } catch (e) { sendMasterError(res, e); }
 });
 
@@ -1365,6 +1368,8 @@ router.delete('/goods/:id', requireRole('ADMIN', 'C_LEVEL'), async (req, res) =>
         id: { type: sql.VarChar(20), value: id }
       });
     if (!affected(__rows)) return res.status(404).json({ message: 'ไม่พบรหัสสินค้านี้' });
+    goodsCache.clear();
+    goodImageCache.clear();
     res.json({ ok: true });
   } catch (e) { console.error(e); const m = masterWriteStatus(e); res.status(m.status).json({ message: m.message }); }
 });
@@ -1375,7 +1380,10 @@ router.patch('/goods/:id/status', requireRole('ADMIN', 'C_LEVEL'), async (req, r
     const id = req.params.id;
     if (!isMasterId(id)) return res.status(404).json({ message: 'ไม่พบรหัสสินค้านี้' });
     const statusVal = String(req.body?.inactive || 'I').toUpperCase() === 'A' ? 'A' : 'I';
-    res.json(await masterGoods.setStatus(req.user, id, statusVal));
+    const out = await masterGoods.setStatus(req.user, id, statusVal);
+    goodsCache.clear();
+    goodImageCache.clear();
+    res.json(out);
   } catch (e) { sendMasterError(res, e); }
 });
 
@@ -1387,7 +1395,10 @@ router.patch('/goods/:id/status', requireRole('ADMIN', 'C_LEVEL'), async (req, r
 router.delete('/goods/:id/permanent', requireRole('ADMIN', 'C_LEVEL'), async (req, res) => {
   try {
     if (!isMasterId(req.params.id)) return res.status(404).json({ message: 'ไม่พบรหัสสินค้านี้' });
-    res.json(await masterGoods.deleteGood(req.user, req.params.id));
+    const out = await masterGoods.deleteGood(req.user, req.params.id);
+    goodsCache.clear();
+    goodImageCache.clear();
+    res.json(out);
   } catch (e) { sendMasterError(res, e); }
 });
 
@@ -1428,6 +1439,51 @@ router.delete('/good-groups/:id', requireRole('ADMIN', 'C_LEVEL'), async (req, r
     if (!isMasterId(req.params.id)) return res.status(404).json({ message: 'ไม่พบกลุ่มสินค้านี้' });
     res.json(await masterGoods.deleteGroup(req.user, Number(req.params.id)));
   } catch (e) { sendMasterError(res, e); }
+});
+
+// GET /api/master/bag-giveaway-goods — กระสอบ (แถม) จาก WINSpeed GoodGroupID = 1000
+router.get('/bag-giveaway-goods', async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const inputs = q ? { q: { type: sql.NVarChar(100), value: q } } : {};
+    const searchSql = q
+      ? ` AND (g.GoodCode LIKE N'%' + @q + '%' OR g.GoodName1 LIKE N'%' + @q + '%')`
+      : '';
+    const loadBagGoods = () => query(`
+      SELECT g.GoodID,
+             g.GoodCode,
+             g.GoodName1 AS GoodName,
+             g.GoodGroupID,
+             COALESCE(gg.GoodGroupName, N'กระสอบ (แถม)') AS GoodGroupName,
+             RTRIM(ISNULL(u.GoodUnitName, N'ใบ')) AS UnitName,
+             ISNULL(gx.BagPerTon, 20) AS BagPerTon,
+             ISNULL(gx.WeightKgPerBag, 50.0) AS WeightKgPerBag,
+             CASE WHEN gx.ImageUrl LIKE N'data:%'
+                  THEN N'/api/master/goods/' + CAST(g.GoodID AS NVARCHAR(20)) + N'/image'
+                  ELSE gx.ImageUrl END AS ImageUrl,
+             CAST(1 AS BIT) AS IsBagGiveaway
+      FROM dbo.EMGood g WITH (NOLOCK)
+      LEFT JOIN wf.GoodExtra gx WITH (NOLOCK) ON gx.GoodId = g.GoodID
+      LEFT JOIN dbo.EMGoodGroup gg WITH (NOLOCK) ON g.GoodGroupID = gg.GoodGroupID
+      LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = g.MainGoodUnitID
+      WHERE g.GoodGroupID = 1000
+        AND ${activeGoodSql('g')}
+        ${searchSql}
+      ORDER BY g.GoodCode ASC
+    `, inputs);
+
+    if (!q && isMasterCacheEnabled()) {
+      const cacheKey = JSON.stringify([
+        'bag-giveaway-goods',
+        typeof db.getTarget === 'function' ? db.getTarget() : '',
+        typeof db.getDbName === 'function' ? (db.getDbName() || '') : '',
+      ]);
+      const rows = await goodsCache.get(cacheKey, loadBagGoods, { ttl: 30000, staleMs: 60000, force: req.query.bust === '1' });
+      return res.json(rows);
+    }
+    const rows = await loadBagGoods();
+    res.json(rows);
+  } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
 // GET /api/master/giveaway-goods — ของแถม (ดึงรายการที่ถูก Map หรือมี GoodGroupName='ของแถม' หรือรหัสของแถม)

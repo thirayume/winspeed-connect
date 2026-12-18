@@ -137,7 +137,7 @@ const dbStub = h.installDbStub(({ text, inputs }) => {
   if (/FROM wf\.SalesOrderLine l WITH \(NOLOCK\)/i.test(text)) { approvalDbCalls.push('giveaway'); return [{ Cnt: 3 }]; }
   if (/FROM wf\.EditRequest/i.test(text)) { approvalDbCalls.push('edit'); return [{ Cnt: 4 }]; }
   if (/FROM wf\.PriceApproval/i.test(text)) { approvalDbCalls.push('price'); return [{ Cnt: 1 }]; }
-  if (/FROM wf\.TripMultiCustApproval/i.test(text)) { approvalDbCalls.push('trip'); return [{ Cnt: 5 }]; }
+  if (/FROM wf\.TripMultiCustomerApproval/i.test(text)) { approvalDbCalls.push('trip'); return [{ Cnt: 5 }]; }
   if (/FROM wf\.NativeDocumentRequest/i.test(text)) { approvalDbCalls.push('credit'); return [{ Cnt: 2 }]; }
   return [];
 }, { activeUserIds: [1, 10, 20] });
@@ -245,7 +245,7 @@ test('GET /api/approvals/counts returns unified counts and skips unauthorized qu
       adminRes.body.nativeCreditRequests + adminRes.body.rebateBookingPricing,
     );
 
-    // 2) SALES -> must NOT query UnlockRequest, SalesOrderLine giveaways, or NativeDocumentRequest
+    // 2) SALES -> must NOT query UnlockRequest, giveaways, price, trip, or NativeDocumentRequest
     approvalDbCalls.length = 0;
     const salesRes = await callCounts({ sub: 20, role: 'SALES' });
     assert.equal(salesRes.status, 200);
@@ -253,11 +253,13 @@ test('GET /api/approvals/counts returns unified counts and skips unauthorized qu
     assert.equal(salesRes.body.pendingGiveaways, 0);
     assert.equal(salesRes.body.nativeCreditRequests, 0);
     assert.equal(salesRes.body.editRequests, 4);
-    assert.equal(salesRes.body.priceApprovals, 1);
-    assert.equal(salesRes.body.tripApprovals, 5);
-    assert.equal(salesRes.body.total, 10);
+    assert.equal(salesRes.body.priceApprovals, 0);
+    assert.equal(salesRes.body.tripApprovals, 0);
+    assert.equal(salesRes.body.total, 4);
     assert.equal(approvalDbCalls.includes('unlock'), false, 'SALES must not query wf.UnlockRequest');
     assert.equal(approvalDbCalls.includes('giveaway'), false, 'SALES must not query giveaway approvals');
+    assert.equal(approvalDbCalls.includes('price'), false, 'SALES must not query price approvals');
+    assert.equal(approvalDbCalls.includes('trip'), false, 'SALES must not query trip approvals');
     assert.equal(approvalDbCalls.includes('credit'), false, 'SALES must not query native credit requests');
 
     // 3) Socket broadcast invalidates /api/approvals/counts SWR cache immediately

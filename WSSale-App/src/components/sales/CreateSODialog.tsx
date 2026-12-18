@@ -12,7 +12,7 @@ import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock, Info, Users, Lock, GripVertical, ArrowUp, ArrowDown } from 'lucide-react';
-import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, getSalesAttributionPreview, type CustomerTopGood, type PriceBook, type SalesAttributionPreview } from '../../services/api';
+import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchBagGiveawayGoods, fetchPosTabSettings, DEFAULT_POS_TAB_SETTINGS, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, getSalesAttributionPreview, type CustomerTopGood, type PriceBook, type SalesAttributionPreview, type PosTabSettingsResponse } from '../../services/api';
 import type { EffectivePriceRow, AtpStockRow, PriceLevel } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { socketService } from '../../services/socket';
@@ -51,14 +51,23 @@ type DraftLine = SalesOrderLine & {
   isRebateTicket?: boolean;
   matchedGiveawayFromName?: string;
   originalGoodBeforeGiveaway?: { goodId: string; goodCode?: string; goodName: string };
+  isBagGiveaway?: boolean;
+  goodGroupId?: number | null;
+  unitName?: string | null;
 };
 type DraftBill = { id: string; soPrefix: SOPrefix; lines: DraftLine[]; remark: string; rebateDiscountAmt?: number; creditDays?: number; truckRemark?: string; billRemark?: string; isControlTicket?: boolean; isPromoZeroControlTicket?: boolean; pSling?: boolean; splitSpecified?: boolean; wfRef?: string; custId?: string; custCode?: string; custName?: string; custTypeId?: number | string | null; custTypeCode?: string | null; custTypeName?: string | null; defaultBillPrefix?: 'I' | 'K' | null; };
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
 const HISTORY_TAB = 'รายการที่เคยสั่งซื้อ';
 const GIVEAWAY_GROUP = 'ของแถม';
+const BAG_GIVEAWAY_GROUP = '__BAG_GIVEAWAY__';
 const ALL_GOODS_TAB = 'ทั้งหมด';
 const OTHER_GOODS_GROUP = 'อื่นๆ';
+
+function isBagGiveawayGood(good?: Partial<EMGood> | null): boolean {
+  if (!good) return false;
+  return good.GoodGroupName === BAG_GIVEAWAY_GROUP || Number(good.GoodGroupID) === 1000 || Boolean(good.IsBagGiveaway);
+}
 
 function goodListKey(good: EMGood) {
   return `${good.GoodID}::${good.GoodGroupName || OTHER_GOODS_GROUP}`;
@@ -66,9 +75,13 @@ function goodListKey(good: EMGood) {
 
 const CREDIT_CHECK_ERROR = 'ตรวจสอบวงเงินเครดิตและอายุหนี้ไม่สำเร็จ กรุณาลองอีกครั้งก่อนบันทึก ข้อมูลที่กรอกยังอยู่';
 
-function mergeGoods(normalGoods: EMGood[], giveawayGoods: EMGood[]) {
+function mergeGoods(normalGoods: EMGood[], giveawayGoods: EMGood[], bagGiveawayGoods: EMGood[] = []) {
   const merged = new Map<string, EMGood>();
-  [...normalGoods, ...giveawayGoods.map(g => ({ ...g, GoodGroupName: GIVEAWAY_GROUP }))].forEach(good => {
+  [
+    ...normalGoods,
+    ...giveawayGoods.map(g => ({ ...g, GoodGroupName: GIVEAWAY_GROUP })),
+    ...bagGiveawayGoods.map(g => ({ ...g, GoodGroupName: BAG_GIVEAWAY_GROUP, GoodGroupID: 1000, IsBagGiveaway: 1 })),
+  ].forEach(good => {
     const key = goodListKey(good);
     if (!merged.has(key)) merged.set(key, good);
   });
@@ -76,28 +89,41 @@ function mergeGoods(normalGoods: EMGood[], giveawayGoods: EMGood[]) {
 }
 
 async function loadSaleGoods(salesUserId?: string, excludeSoId?: string) {
-  const [regular, giveaway] = await Promise.allSettled([
-    fetchGoods({ forSale: true }), fetchGiveawayGoods(salesUserId, excludeSoId),
+  const [regular, giveaway, posTabsRes, bagGiveaway] = await Promise.allSettled([
+    fetchGoods({ forSale: true }),
+    fetchGiveawayGoods(salesUserId, excludeSoId),
+    fetchPosTabSettings(),
+    fetchBagGiveawayGoods(),
   ]);
+  const posTabs: PosTabSettingsResponse = posTabsRes.status === 'fulfilled'
+    ? posTabsRes.value
+    : { ...DEFAULT_POS_TAB_SETTINGS };
+  const bagItems = posTabs.bagTabEnabled && bagGiveaway.status === 'fulfilled'
+    ? bagGiveaway.value
+    : [];
   const unavailable = [regular.status === 'rejected' ? 'สินค้า' : '', giveaway.status === 'rejected' ? 'ของแถม' : ''].filter(Boolean);
   return {
-    goods: mergeGoods(regular.status === 'fulfilled' ? regular.value : [], giveaway.status === 'fulfilled' ? giveaway.value : []),
+    goods: mergeGoods(
+      regular.status === 'fulfilled' ? regular.value : [],
+      giveaway.status === 'fulfilled' ? giveaway.value : [],
+      bagItems
+    ),
+    posTabs,
     warning: unavailable.length ? `โหลด${unavailable.join('และ')}ไม่สำเร็จ กรุณาลองใหม่หรือติดต่อผู้ดูแล` : '',
   };
 }
 
-// owner 2026-10-09: a colour only, never an amount. Owner 18 Nov 2026: a small discount needs no approval, a larger
-// one needs a manager, beyond the ceiling the bill cannot be saved, and prices move in steps of 100 baht. The level
-// comes from the server, which saves the bill under the same rules (services/price-authority.js). The step is App
-// Setting PRICE_STEP_PER_TON (owner, 21 Nov 2026); 100 until the server has told the form.
+// owner 2026-10-09: a colour only, never an amount. Tiered discount: <=standard auto, <=max Manager, >max up to
+// daily cost floor Executive (EXEC-SALE+), below floor blocked with strictly neutral copy (never reveal costlist).
 const DEFAULT_PRICE_STEP = 100;
 function getPriceBand(level?: PriceLevel, priceStep: number = DEFAULT_PRICE_STEP) {
   switch (level) {
     case 'GREEN': return { shortLabel: 'สูงกว่าประกาศ', label: 'สูงกว่าราคาประกาศ', className: 'border-emerald-300 bg-emerald-50 text-emerald-700' };
     case 'EQUAL': return { shortLabel: 'ราคาประกาศ', label: 'เท่าราคาประกาศ', className: 'border-gray-300 bg-white text-gray-700' };
     case 'BELOW_STANDARD': return { shortLabel: 'ลดในเกณฑ์', label: 'ต่ำกว่าราคาประกาศ (ไม่ต้องขออนุมัติ)', className: 'border-sky-300 bg-sky-50 text-sky-800' };
-    case 'YELLOW': return { shortLabel: 'รออนุมัติราคา', label: 'ต่ำกว่าราคาประกาศเกินเกณฑ์ (ต้องขออนุมัติ)', className: 'border-yellow-300 bg-yellow-50 text-yellow-800' };
-    case 'RED': return { shortLabel: 'เกินเพดาน', label: 'ลดราคาเกินเพดาน (บันทึกไม่ได้)', className: 'border-red-300 bg-red-50 text-red-700' };
+    case 'YELLOW': return { shortLabel: 'รออนุมัติ ผจก.', label: 'ต่ำกว่าราคาประกาศเกินเกณฑ์มาตรฐาน (รออนุมัติ ผจก.)', className: 'border-yellow-300 bg-yellow-50 text-yellow-800' };
+    case 'EXEC_APPROVAL': return { shortLabel: 'รออนุมัติผู้บริหาร', label: 'ต่ำกว่าราคาประกาศเกินเพดาน ผจก. (รออนุมัติผู้บริหาร EXEC-SALE+)', className: 'border-orange-300 bg-orange-50 text-orange-800' };
+    case 'RED': return { shortLabel: 'ไม่อยู่ในเกณฑ์', label: 'ไม่อยู่ในเกณฑ์ที่บริษัทกำหนด (บันทึกไม่ได้)', className: 'border-red-300 bg-red-50 text-red-700' };
     case 'OFF_STEP': return { shortLabel: 'ผิดขั้นราคา', label: `ปรับราคาได้ทีละ ${priceStep.toLocaleString()} บาท (บันทึกไม่ได้)`, className: 'border-red-300 bg-red-50 text-red-700' };
     case 'NONE': return { shortLabel: 'ไม่มีราคาประกาศ', label: 'ไม่มีราคาประกาศ (ต้องขออนุมัติ)', className: 'border-gray-300 bg-gray-50 text-gray-600' };
     default: return { shortLabel: '', label: '', className: 'border-gray-200 bg-white text-gray-700' };
@@ -240,7 +266,9 @@ export function CreateSODialog({
   const [defaultRebatePricingMode, setDefaultRebatePricingMode] = useState<'POOL' | 'CASH'>('POOL');
   const userRole = currentUser?.role;
   const canSeeRebate = canViewRebateAmounts(currentUser);
+  const canGiveawayFertilizer = can('so.giveaway-fertilizer');
 
+  const [posTabs, setPosTabs] = useState<PosTabSettingsResponse>(DEFAULT_POS_TAB_SETTINGS);
   const [activeTab, setActiveTab] = useState('ทั้งหมด');
   const [goodSearch, setGoodSearch] = useState('');
   const [debouncedCustSearch, setDebouncedCustSearch] = useState('');
@@ -307,7 +335,11 @@ export function CreateSODialog({
     setGoods([]);
     setGoodsWarning('');
     loadSaleGoods(targetUserId, editId).then(result => {
-      if (!disposed) { setGoods(result.goods); setGoodsWarning(result.warning); }
+      if (!disposed) {
+        setGoods(result.goods);
+        setPosTabs(result.posTabs);
+        setGoodsWarning(result.warning);
+      }
     });
     // แยกจากรายการสินค้า: สต๊อกเป็นข้อมูลประกอบ ดึงไม่ได้ก็ต้องออกบิลได้
     fetchAtpStock(editId).then(r => setAtpStock(r.data || [])).catch(console.error);
@@ -921,15 +953,26 @@ export function CreateSODialog({
     () => goods.filter(g => g.GoodGroupName === GIVEAWAY_GROUP),
     [goods]
   );
+  const bagGiveawayGoods = useMemo(
+    () => goods.filter(g => g.GoodGroupName === BAG_GIVEAWAY_GROUP),
+    [goods]
+  );
 
   const categories: string[] = [
     HISTORY_TAB,
     ALL_GOODS_TAB,
     ...Array.from(new Set(goods.map(g => g.GoodGroupName).filter((c): c is string => Boolean(c))))
-      .filter(c => c !== GIVEAWAY_GROUP && c !== 'อื่นๆ' && c !== OTHER_GOODS_GROUP)
+      .filter(c => c !== GIVEAWAY_GROUP && c !== BAG_GIVEAWAY_GROUP && c !== 'อื่นๆ' && c !== OTHER_GOODS_GROUP)
       .sort(),
-    GIVEAWAY_GROUP
+    GIVEAWAY_GROUP,
+    ...(posTabs.bagTabEnabled ? [BAG_GIVEAWAY_GROUP] : []),
   ];
+
+  const getTabLabel = (cat: string) => {
+    if (cat === GIVEAWAY_GROUP) return posTabs.giveawayTabLabel || 'ของแถม';
+    if (cat === BAG_GIVEAWAY_GROUP) return posTabs.bagTabLabel || 'กระสอบ (แถม)';
+    return cat;
+  };
   const filteredGoods = goods.filter(g => {
     if (activeTab === HISTORY_TAB) {
       if (!topGoodIds.has(String(g.GoodID))) return false;
@@ -956,7 +999,8 @@ export function CreateSODialog({
 
   function doAddGoodDirect(good: EMGood) {
     if (!activeBill) return;
-    const isGiveaway = good.GoodGroupName === GIVEAWAY_GROUP;
+    const isBagGiveaway = isBagGiveawayGood(good);
+    const isGiveaway = good.GoodGroupName === GIVEAWAY_GROUP || isBagGiveaway;
     const best = getBestPrice(good.GoodID);
     const net = best.price || getNetPrice(good.GoodID, 1);
     const defaultPrice = isGiveaway ? 0 : net;
@@ -978,7 +1022,7 @@ export function CreateSODialog({
           lines: b.lines.map(l => {
             if (l.tempId !== existing.tempId) return l;
             if (isGiveaway) {
-              return { ...l, qtyTon: newQty, qtyBag: newQty, netPricePerTon: newNet, masterQty: 0, childQty: 0 };
+              return { ...l, qtyTon: newQty, qtyBag: newQty, netPricePerTon: 0, pricePerTon: 0, masterQty: 0, childQty: 0 };
             }
             const nextSplit = !b.splitSpecified || Number(l.childQty || 0) === 0
               ? { masterQty: round3(newQty), childQty: 0 }
@@ -1005,6 +1049,10 @@ export function CreateSODialog({
         pricePerTon: effectiveDefaultPrice,
         netPricePerTon: effectiveDefaultPrice,
         isGiveaway,
+        isBagGiveaway,
+        goodGroupId: isBagGiveaway ? 1000 : (good.GoodGroupID ?? null),
+        unitName: good.UnitName || (isBagGiveaway ? 'ใบ' : undefined),
+        giveawayApprovalStatus: isBagGiveaway ? null : undefined,
         isControlTicketDrawn: false,
         refControlTicketNo: undefined,
         masterQty: isGiveaway ? 0 : 1,
@@ -1054,15 +1102,11 @@ export function CreateSODialog({
     // Auto-collapse truck info on mobile when starting to add products
     if (window.innerWidth < 1024) setIsTruckInfoCollapsed(true);
     
-    const isGiveaway = good.GoodGroupName === GIVEAWAY_GROUP;
+    const isBagGiveaway = isBagGiveawayGood(good);
+    const isRegionalGiveaway = good.GoodGroupName === GIVEAWAY_GROUP;
 
-    // Giveaway Quota Check
-    if (isGiveaway) {
-      if (userRole === 'ACCOUNTING' || userRole === 'WAREHOUSE') {
-        setError('สิทธิ์การใช้งาน: บทบาท คลังสินค้า/บัญชี ไม่สามารถแจกของแถมได้');
-        return;
-      }
-
+    // Giveaway Quota Check (only for regional giveaway items, NEVER for bag giveaway items)
+    if (isRegionalGiveaway && !isBagGiveaway) {
       // R11 U-7/U-8: เซิร์ฟเวอร์ตรวจโควต้าทุกบทบาทตอนบันทึก หน้าจอจึงตรวจแบบเดียวกันก่อน
       const totalAdded = bills.reduce((sum, currB) =>
         sum + currB.lines.filter(l => l.goodId === good.GoodID && l.isGiveaway).reduce((s, l) => s + l.qtyTon, 0)
@@ -1263,8 +1307,13 @@ export function CreateSODialog({
     if (!line || line.isControlTicketDrawn || line.isRebateTicket) return;
 
     if (checked) {
-      if (userRole === 'ACCOUNTING' || userRole === 'WAREHOUSE') {
-        setError('สิทธิ์การใช้งาน: บทบาท คลังสินค้า/บัญชี ไม่สามารถแจกของแถมได้');
+      const isBagLine = Boolean(
+        line.isBagGiveaway ||
+        Number(line.goodGroupId) === 1000 ||
+        bagGiveawayGoods.some(g => String(g.GoodID) === String(line.goodId))
+      );
+      if (isBagLine) {
+        applyActiveLineUpdate(tempId, { isGiveaway: true, isBagGiveaway: true, giveawayApprovalStatus: null });
         return;
       }
       const matched = findGiveawayCatalogMatch(
@@ -1282,6 +1331,11 @@ export function CreateSODialog({
           return;
         }
         applySwapLineToGiveawayCatalog(tempId, matched);
+        return;
+      }
+      // Fertilizer-as-giveaway is governed strictly by capability `so.giveaway-fertilizer` (no hardcoded role blocks).
+      if (!canGiveawayFertilizer) {
+        setError('สิทธิ์การใช้งาน: บทบาทของคุณไม่มีสิทธิ์แถมสินค้าปุ๋ยสูตร/แม่ปุ๋ยในบิลขาย (so.giveaway-fertilizer)');
         return;
       }
       // Product does not exist in the giveaway catalog: allow as a concession and track server-side.
@@ -1834,7 +1888,7 @@ export function CreateSODialog({
           convertFromQuoteId,
           lines: (() => {
             let saleIdx = 0;
-            return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, ...l }) => {
+            return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, isBagGiveaway: _bg, goodGroupId: _gg, unitName: _un, ...l }) => {
               const currentSaleIdx = l.isGiveaway ? 0 : ++saleIdx;
               return {
                 ...l,
@@ -1856,8 +1910,12 @@ export function CreateSODialog({
         const res = await updateSO(editSoId, payload);
         setIsSaveCommitted(true);
         createdSoIds = [(res as any)?.id || editSoId];
+        const hasExecApproval = Object.values(priceLevels).includes('EXEC_APPROVAL') || (res as any)?.approvalTier === 'EXECUTIVE';
+        const approvalNotice = hasExecApproval
+          ? `⚠ มีรายการราคาที่ต้องขออนุมัติระดับผู้บริหาร (กรรมการบริหารฝ่ายขาย EXEC-SALE ขึ้นไป)\nกรุณารออนุมัติก่อน confirm`
+          : `⚠ มีรายการราคาที่ต้องอนุมัติ (ไม่พบราคาประกาศหรือราคาต่ำกว่าประกาศ)\nต้องการอนุมัติจาก ผจก. ก่อน confirm`;
         // both notices when both apply: a price awaiting the manager does not hide the voided WinSpeed approval
-        const notes = [res.needsApproval ? `⚠ มีรายการราคาที่ต้องอนุมัติ (ไม่พบราคาประกาศหรือราคาต่ำกว่าประกาศ)\nต้องการอนุมัติจาก ผจก. ก่อน confirm` : '✓ แก้ไขบิลสำเร็จ'];
+        const notes = [res.needsApproval ? approvalNotice : '✓ แก้ไขบิลสำเร็จ'];
         if (res.winspeedReapprovalRequired) notes.push(`มีการเปลี่ยนสินค้า/จำนวน/ราคา — ใบอนุมัติเดิมใน WinSpeed${res.voidedApproval && res.voidedApproval !== '-' ? ` (${res.voidedApproval})` : ''} ถูกยกเลิก ต้องอนุมัติใบสั่งจองใน WinSpeed ใหม่ก่อนส่งของ`);
         const serverWarnings = Array.isArray((res as any)?.warnings)
           ? (res as any).warnings.map((w: any) => typeof w === 'string' ? w : w?.message).filter(Boolean)
@@ -1902,7 +1960,7 @@ export function CreateSODialog({
             convertFromQuoteId,
             lines: (() => {
               let saleIdx = 0;
-              return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, ...l }) => {
+              return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, isBagGiveaway: _bg, goodGroupId: _gg, unitName: _un, ...l }) => {
                 const currentSaleIdx = l.isGiveaway ? 0 : ++saleIdx;
                 return {
                   ...l,
@@ -1951,9 +2009,13 @@ export function CreateSODialog({
         const serverWarnings = Array.isArray((res as any)?.warnings)
           ? (res as any).warnings.map((w: any) => typeof w === 'string' ? w : w?.message).filter(Boolean)
           : [];
+        const hasExecApproval = Object.values(priceLevels).includes('EXEC_APPROVAL') || (res as any)?.approvalTier === 'EXECUTIVE';
+        const approvalNotice = hasExecApproval
+          ? `⚠ มีรายการราคาที่ต้องขออนุมัติระดับผู้บริหาร (กรรมการบริหารฝ่ายขาย EXEC-SALE ขึ้นไป)\nกรุณารออนุมัติก่อน confirm`
+          : `⚠ มีรายการราคาที่ต้องอนุมัติ (ไม่พบราคาประกาศหรือราคาต่ำกว่าประกาศ)\nต้องการอนุมัติจาก ผจก. ก่อน confirm`;
         const notes = [
           res.needsApproval
-            ? `⚠ มีรายการราคาที่ต้องอนุมัติ (ไม่พบราคาประกาศหรือราคาต่ำกว่าประกาศ)\nต้องการอนุมัติจาก ผจก. ก่อน confirm`
+            ? approvalNotice
             : `✓ สร้างกลุ่มบิลสำเร็จ (จำนวน ${payload.length} บิล)`,
         ];
         if (serverWarnings.length > 0) {
@@ -2322,7 +2384,7 @@ export function CreateSODialog({
                         }`}
                       >
                         {cat === HISTORY_TAB && <Sparkles size={11} className={activeTab === cat ? 'text-amber-300' : 'text-[#0C447C]'} />}
-                        <span>{cat}</span>
+                        <span>{getTabLabel(cat)}</span>
                         {cat === HISTORY_TAB && customerTopGoods.length > 0 && (
                           <span className={`text-[9px] px-1 py-0.2 rounded-full font-black ${
                             activeTab === cat ? 'bg-white/20 text-white' : 'bg-blue-200 text-[#0C447C]'
@@ -2361,7 +2423,9 @@ export function CreateSODialog({
                     const bestP = getBestPrice(g.GoodID);
                     const net = bestP.price || pObj?.GoodPriceNet || 0;
                     const isExpired = pObj?.IsExpired === 1;
-                    const isGiveaway = g.GoodGroupName === GIVEAWAY_GROUP;
+                    const isRegionalGiveaway = g.GoodGroupName === GIVEAWAY_GROUP;
+                    const isBagGiveaway = g.GoodGroupName === BAG_GIVEAWAY_GROUP;
+                    const isGiveaway = isRegionalGiveaway || isBagGiveaway;
                     const inCart = activeBill?.lines.some(l => l.goodId === g.GoodID && l.isGiveaway === isGiveaway);
                     const suspended = isSuspended(g.GoodID);
                     const discontinuing = epObj?.LineStatus === 'DISCONTINUING';
@@ -2376,9 +2440,11 @@ export function CreateSODialog({
                             ? 'border-red-200 bg-red-50/70 opacity-60 cursor-not-allowed'
                             : inCart 
                             ? 'border-blue-300 bg-blue-50 shadow-2xs' 
-                            : isGiveaway && (g.RemainingQty || 0) <= 0
+                            : isRegionalGiveaway && (g.RemainingQty || 0) <= 0
                               ? 'border-red-200 bg-red-50 hover:border-red-300 hover:bg-red-100'
-                              : 'border-gray-100 bg-gray-50 hover:border-gray-200 hover:bg-white'
+                              : isBagGiveaway
+                                ? 'border-teal-200 bg-teal-50/50 hover:border-teal-300 hover:bg-teal-50'
+                                : 'border-gray-100 bg-gray-50 hover:border-gray-200 hover:bg-white'
                         }`}
                       >
                         {g.ImageUrl && (
@@ -2463,7 +2529,14 @@ export function CreateSODialog({
                                 <div className="text-[9px] text-gray-400 mt-0.5">{g.BagPerTon} กระสอบ/ตัน · {g.WeightKgPerBag}kg</div>
                               </div>
                             );
-                          })() : (
+                          })() : isBagGiveaway ? (
+                            <div>
+                              <div className="text-[11px] font-bold text-teal-700">
+                                แถมกระสอบ · ไม่หักโควต้า
+                              </div>
+                              <div className="text-[9px] text-gray-500 mt-0.5">หน่วยนับ: {g.UnitName || 'ใบ'} · ไม่ต้องขออนุมัติ</div>
+                            </div>
+                          ) : (
                             <div>
                               <div className={`text-[11px] font-bold ${(g.RemainingQty || 0) > 0 ? 'text-emerald-600' : 'text-red-500'}`}>
                                 โควต้าคงเหลือ: {(g.RemainingQty || 0).toLocaleString()} {g.UnitName || 'ชิ้น'}
@@ -2920,7 +2993,7 @@ export function CreateSODialog({
                         });
                       } else if (hasPriceNotice) {
                         alertDetails.push({
-                          type: level === 'RED' || level === 'OFF_STEP' ? 'danger' : level === 'YELLOW' || level === 'NONE' ? 'warn' : 'info',
+                          type: level === 'RED' || level === 'OFF_STEP' ? 'danger' : (level === 'YELLOW' || level === 'EXEC_APPROVAL' || level === 'NONE') ? 'warn' : 'info',
                           text: `สถานะราคา: ${priceBand.label}`,
                         });
                       }
@@ -2934,7 +3007,7 @@ export function CreateSODialog({
                       // Determine concise primary pill label + color
                       const primaryAlertLabel = isBelowThreshold
                         ? 'ราคาต่ำกว่าเกณฑ์'
-                        : (level === 'RED' || level === 'OFF_STEP' || level === 'YELLOW' || level === 'NONE')
+                        : (level === 'RED' || level === 'OFF_STEP' || level === 'YELLOW' || level === 'EXEC_APPROVAL' || level === 'NONE')
                           ? priceBand.shortLabel
                           : shortfall
                             ? `สต๊อกขาด ${shortfall.short}t`
@@ -2947,9 +3020,19 @@ export function CreateSODialog({
                       const gwCatalogMatch = l.isGiveaway
                         ? giveawayGoods.find(g => String(g.GoodID) === String(l.goodId))
                         : undefined;
-                      const isUncataloguedGiveaway = Boolean(l.isGiveaway && !gwCatalogMatch);
+                      const isBagGw = Boolean(
+                        l.isGiveaway && (
+                          l.isBagGiveaway ||
+                          Number(l.goodGroupId) === 1000 ||
+                          bagGiveawayGoods.some(g => String(g.GoodID) === String(l.goodId)) ||
+                          Number(good?.GoodGroupID) === 1000
+                        )
+                      );
+                      const isUncataloguedGiveaway = Boolean(l.isGiveaway && !gwCatalogMatch && !isBagGw);
                       const unitLabel = l.isGiveaway
-                        ? (gwCatalogMatch ? (gwCatalogMatch.UnitName || 'ชิ้น') : (good?.UnitName || 'ตัน'))
+                        ? (isBagGw
+                            ? (l.unitName || good?.UnitName || 'ใบ')
+                            : (gwCatalogMatch ? (gwCatalogMatch.UnitName || 'ชิ้น') : (good?.UnitName || 'ตัน')))
                         : 'ตัน';
 
                       return (
@@ -3035,7 +3118,11 @@ export function CreateSODialog({
                                 <ArrowDown size={12} />
                               </button>
                             </div>
-                            {l.isGiveaway ? (
+                            {isBagGw ? (
+                              <span className="px-1.5 py-0.5 rounded-full bg-teal-100 text-teal-800 border border-teal-200 text-[10px] font-black shrink-0 mt-0.5">
+                                แถมกระสอบ
+                              </span>
+                            ) : l.isGiveaway ? (
                               <span className="px-1.5 py-0.5 rounded-full bg-green-100 text-green-800 border border-green-200 text-[10px] font-black shrink-0 mt-0.5">
                                 แถม
                               </span>
@@ -3075,16 +3162,30 @@ export function CreateSODialog({
                         {(!l.isControlTicketDrawn && !l.isRebateTicket) || l.isControlTicketDrawn || l.isCouponDrawn || l.isRebateTicket || l.isGiveaway || alertDetails.length > 0 ? (
                           <div className="flex items-center gap-1.5 flex-wrap mt-1">
                             {!l.isControlTicketDrawn && !l.isRebateTicket && (
-                              <label className="inline-flex items-center gap-1 rounded border border-green-200 bg-green-50 px-1.5 py-0.5 text-[10px] font-bold text-green-700 cursor-pointer shrink-0">
-                                <input
-                                  type="checkbox"
-                                  checked={!!l.isGiveaway}
-                                  onChange={e => handleToggleLineGiveaway(l.tempId, e.target.checked)}
-                                  className="h-3 w-3 rounded border-green-300 text-green-600 focus:ring-green-500"
-                                />
-                                <span>ของแถม</span>
-                                {l.isGiveaway && <span className="text-amber-600">รออนุมัติ</span>}
-                              </label>
+                              isBagGw ? (
+                                <span className="inline-flex items-center gap-1 rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-bold text-teal-700 shrink-0">
+                                  <span>แถมกระสอบ · ไม่ต้องขออนุมัติ</span>
+                                </span>
+                              ) : (
+                                <label
+                                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-bold shrink-0 ${
+                                    !l.isGiveaway && !canGiveawayFertilizer
+                                      ? 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
+                                      : 'border-green-200 bg-green-50 text-green-700 cursor-pointer'
+                                  }`}
+                                  title={!l.isGiveaway && !canGiveawayFertilizer ? 'ไม่มีสิทธิ์แถมปุ๋ยสูตร/แม่ปุ๋ย (so.giveaway-fertilizer)' : undefined}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={!!l.isGiveaway}
+                                    disabled={!l.isGiveaway && !canGiveawayFertilizer}
+                                    onChange={e => handleToggleLineGiveaway(l.tempId, e.target.checked)}
+                                    className="h-3 w-3 rounded border-green-300 text-green-600 focus:ring-green-500 disabled:opacity-50"
+                                  />
+                                  <span>ของแถม</span>
+                                  {l.isGiveaway && <span className="text-amber-600">รออนุมัติ</span>}
+                                </label>
+                              )
                             )}
                             {l.isControlTicketDrawn && (
                               <span className="text-[9px] text-amber-700 font-bold bg-amber-100 px-1.5 py-0.5 rounded shrink-0">

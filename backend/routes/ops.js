@@ -11,6 +11,7 @@ const obs = require('../services/observability');
 const deviceAudit = require('../services/device-audit');
 const { requireAuth, requireRole, canViewRebateAmounts } = require('../middleware/auth');
 const { hasRole, hasPermission, featureEnabled } = require('../services/role-capabilities');
+const { isManagerOrAbove } = require('../services/approval-authority');
 const { getVisibleScope, scopeFilter } = require('../services/visible-scope');
 const { actorPerspective } = require('../services/business-identity');
 const { createReadCache, scopedReadKey } = require('../services/read-cache');
@@ -250,19 +251,24 @@ const approvalsRouter = express.Router();
 approvalsRouter.use(requireAuth);
 
 const UNLOCK_REVIEW_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'];
-const GIVEAWAY_APPROVE_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'C_LEVEL'];
 const EDIT_APPROVAL_VIEW_ROLES = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'APPROVER', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'];
 
 async function computeApprovalCounts(user) {
+  const managerPlus = isManagerOrAbove(user);
   const canReviewUnlocks = hasRoleAcrossPerspectives(user, ...UNLOCK_REVIEW_ROLES);
-  const canApproveGiveaways = hasRoleAcrossPerspectives(user, ...GIVEAWAY_APPROVE_ROLES);
+  const canApproveGiveaways = managerPlus;
   const canViewEditApprovals = hasRole(user, ...EDIT_APPROVAL_VIEW_ROLES);
-  const canApproveNativeCredit = hasPermission(user, 'credit.approve-native') && featureEnabled('native-documents-v3');
-  const canViewPendingRebatePricing = process.env.REBATE_POOL_103_ENABLED === 'true'
+  const canApprovePrices = managerPlus;
+  const canApproveTrips = managerPlus;
+  const canApproveNativeCredit = managerPlus
+    && hasPermission(user, 'credit.approve-native')
+    && featureEnabled('native-documents-v3');
+  const canViewPendingRebatePricing = managerPlus
+    && process.env.REBATE_POOL_103_ENABLED === 'true'
     && hasPermission(user, 'rebate.approve-over-limit')
     && canViewRebateAmounts(user);
 
-  if (!canReviewUnlocks && !canApproveGiveaways && !canViewEditApprovals && !canApproveNativeCredit && !canViewPendingRebatePricing) {
+  if (!canReviewUnlocks && !canApproveGiveaways && !canViewEditApprovals && !canApprovePrices && !canApproveTrips && !canApproveNativeCredit && !canViewPendingRebatePricing) {
     return {
       unlockRequests: 0,
       pendingGiveaways: 0,
@@ -345,7 +351,7 @@ async function computeApprovalCounts(user) {
   };
 
   const loadPriceApprovals = () => {
-    if (!canViewEditApprovals) return Promise.resolve(0);
+    if (!canApprovePrices) return Promise.resolve(0);
     const conds = ["pa.Status = 'PENDING'", 'pa.CreatedAt >= @globalStartUtc', 'so.CreatedAt >= @globalStartUtc'];
     const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } };
     for (const [current, suffix] of [[scope, 'eff'], [actorScope, 'act']]) {
@@ -364,7 +370,7 @@ async function computeApprovalCounts(user) {
   };
 
   const loadTripApprovals = () => {
-    if (!canViewEditApprovals) return Promise.resolve(0);
+    if (!canApproveTrips) return Promise.resolve(0);
     const conds = ["a.Status = 'PENDING'", 'a.CreatedAt >= @globalStartUtc'];
     const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } };
     for (const [current, suffix] of [[scope, 'eff'], [actorScope, 'act']]) {
@@ -378,7 +384,7 @@ async function computeApprovalCounts(user) {
     }
     return countScalar(`
       SELECT COUNT(*) AS Cnt
-      FROM wf.TripMultiCustApproval a WITH (NOLOCK)
+      FROM wf.TripMultiCustomerApproval a WITH (NOLOCK)
       LEFT JOIN wf.SalesTrip st WITH (NOLOCK) ON st.TripId = a.TripId
       WHERE ${conds.join(' AND ')}
     `, inputs);
@@ -466,12 +472,13 @@ approvalsRouter.get('/counts', async (req, res) => {
     const scope = await getVisibleScope(req.user);
     const actor = actorPerspective(req.user);
     const actorScope = actor === req.user ? scope : await getVisibleScope(actor);
+    const managerPlus = isManagerOrAbove(req.user);
     const roleMask = [
       hasRoleAcrossPerspectives(req.user, ...UNLOCK_REVIEW_ROLES) ? 1 : 0,
-      hasRoleAcrossPerspectives(req.user, ...GIVEAWAY_APPROVE_ROLES) ? 1 : 0,
+      managerPlus ? 1 : 0,
       hasRole(req.user, ...EDIT_APPROVAL_VIEW_ROLES) ? 1 : 0,
-      hasPermission(req.user, 'credit.approve-native') && featureEnabled('native-documents-v3') ? 1 : 0,
-      process.env.REBATE_POOL_103_ENABLED === 'true' && hasPermission(req.user, 'rebate.approve-over-limit') && canViewRebateAmounts(req.user) ? 1 : 0,
+      managerPlus && hasPermission(req.user, 'credit.approve-native') && featureEnabled('native-documents-v3') ? 1 : 0,
+      managerPlus && process.env.REBATE_POOL_103_ENABLED === 'true' && hasPermission(req.user, 'rebate.approve-over-limit') && canViewRebateAmounts(req.user) ? 1 : 0,
     ].join('');
     const key = `approvals:counts:${scopedReadKey(target, dbName, scope)}:${scopedReadKey(target, dbName, actorScope)}:${roleMask}`;
     const result = await approvalCountsCache.get(key, () => computeApprovalCounts(req.user), {

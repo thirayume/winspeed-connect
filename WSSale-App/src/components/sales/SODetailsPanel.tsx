@@ -12,7 +12,7 @@ import { SOCancelDeleteModal } from '../common/SOCancelDeleteModal';
 import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
 import { isDirectEditable103 } from '../../utils/doc103';
-import { canViewRebateAmounts } from '../../utils/permissions';
+import { canViewRebateAmounts, isManagerOrAbove } from '../../utils/permissions';
 import { formatThaiDate, formatThaiShortDateTime } from '../../utils/date';
 import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import {DocumentDate} from '../common/DocumentDate';
@@ -46,7 +46,7 @@ export function SODetailsPanel({
   const currentUser = useAuthStore(s => s.user);
   const can = useCan();
   const canSeeRebate = canViewRebateAmounts(currentUser);
-  const canApproveGiveaway = currentUser?.role === 'MANAGER' || currentUser?.role === 'ADMIN';
+  const canApproveGiveaway = isManagerOrAbove(currentUser);
   const [busy, setBusy] = useState(false);
   const [requestModalConfig, setRequestModalConfig] = useState<{ isOpen: boolean; type: 'EDIT' | 'CANCEL' }>({ isOpen: false, type: 'EDIT' });
   const [showCancelModal, setShowCancelModal] = useState(false);

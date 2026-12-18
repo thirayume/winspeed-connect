@@ -14,9 +14,10 @@ test('ADMIN holds every permission, whatever its profile lists; SEPARATION still
   }
   // the default lists name ADMIN too, so Role Management shows it
   for (const [action, roles] of Object.entries(ACTIONS)) assert.ok(roles.includes('ADMIN'), action);
-  // other roles keep their own lists
-  assert.equal(hasPermission({ role: 'MANAGER' }, 'credit.approve-native'), false);
-  assert.equal(hasPermission({ roles: ['ACCOUNTING'], permissions: [] }, 'credit.approve-native'), false);
+  // other roles keep their own lists (Migration 322: credit.approve-native moved from ACCOUNTING to MANAGER/C_LEVEL/ADMIN)
+  assert.equal(hasPermission({ role: 'ACCOUNTING' }, 'credit.approve-native'), false);
+  assert.equal(hasPermission({ role: 'MANAGER' }, 'credit.approve-native'), true);
+  assert.equal(hasPermission({ roles: ['MANAGER'], permissions: [] }, 'credit.approve-native'), false);
 });
 
 test('a route that names roles admits ADMIN; under Access As the person shown is checked with their own roles', () => {

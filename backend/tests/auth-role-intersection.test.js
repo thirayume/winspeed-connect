@@ -33,8 +33,10 @@ test('Access As capability requires the actor and effective user even without pr
     return { status, allowed };
   }
   const asAccounting = { isImpersonating: true, role: 'ACCOUNTING', roles: ['ACCOUNTING'], actorRole: 'ADMIN', actorRoles: ['ADMIN'] };
+  const asManager = { isImpersonating: true, role: 'MANAGER', roles: ['MANAGER'], actorRole: 'ADMIN', actorRoles: ['ADMIN'] };
   assert.equal(checkCapability(asAccounting, 'invoice.post-native').allowed, true);
-  assert.equal(checkCapability(asAccounting, 'credit.approve-native').allowed, true);
+  assert.equal(checkCapability(asAccounting, 'credit.approve-native').status, 403);
+  assert.equal(checkCapability(asManager, 'credit.approve-native').allowed, true);
   assert.equal(checkCapability({ ...asAccounting, actorRole: 'MANAGER', actorRoles: ['MANAGER'] }, 'invoice.post-native').status, 403);
   // Owner, 21 Nov 2026: an ADMIN actor holds every permission, even when its profile lists none.
   assert.equal(checkCapability({ ...asAccounting, actorPermissions: [] }, 'invoice.post-native').allowed, true);

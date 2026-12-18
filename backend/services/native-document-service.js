@@ -2,6 +2,7 @@
 const {sql,wfTransaction}=require('../db');
 const {businessIds}=require('./business-identity');
 const {roleRank}=require('./role-capabilities');
+const {isManagerOrAbove,isExecutiveApprover,readApprovalEscalationSettings}=require('./approval-authority');
 const {adminApprovesOwn,approvalIdentity}=require('./approval-identity');
 const target=require('./native-document-target');
 const source=require('./native-document-source');
@@ -25,15 +26,18 @@ function queryFor(tx){return async(text,inputs={})=>{
  const r=tx.request();for(const [key,{type,value}]of Object.entries(inputs))r.input(key,type,value);
  return r.query('SET ARITHABORT ON;SET ANSI_WARNINGS ON;SET ANSI_PADDING ON;SET CONCAT_NULL_YIELDS_NULL ON;SET NUMERIC_ROUNDABORT OFF;'+text);
 };}
-async function liveUser(q,effective,actor,primaryEffective=effective,primaryActor=actor){
- const users=(await q(`SELECT Id,Role,EmpId,IsActive,MustChangePassword FROM wf.AppUser WITH(UPDLOCK,HOLDLOCK) WHERE Id IN(@u,@a)`,
+async function liveUser(q,effective,actor,primaryEffective=effective,primaryActor=actor,userHints=null){
+ const users=(await q(`SELECT Id,Role,EmpId,IsActive,MustChangePassword,PositionCode FROM wf.AppUser WITH(UPDLOCK,HOLDLOCK) WHERE Id IN(@u,@a)`,
   {u:input(sql.Int,id(effective)),a:input(sql.Int,id(actor))})).recordset||[];
  const me=users.find(r=>Number(r.Id)===effective),real=users.find(r=>Number(r.Id)===actor);
  if(![me,real].every(r=>r&&r.IsActive&&!r.MustChangePassword))fail('ND_ACTOR_UNAVAILABLE',403);
  async function roles(n){return(await q(`SELECT DISTINCT p.BaseRole FROM wf.vUserRole u WITH(HOLDLOCK) JOIN wf.RoleProfile p WITH(HOLDLOCK) ON p.Code=u.RoleCode WHERE u.UserId=@u`,
   {u:input(sql.Int,n)})).recordset.map(r=>r.BaseRole);}
  const effectiveRoles=await roles(effective),actorRoles=effective===actor?effectiveRoles:await roles(actor);
+ const effectivePos=me.PositionCode??userHints?.positionCode??null;
+ const actorPos=real.PositionCode??userHints?.actorPositionCode??(effective===actor?effectivePos:null);
  const user={sub:primaryEffective,actorSub:primaryActor,role:me.Role,roles:effectiveRoles,actorRole:real.Role,actorRoles,isImpersonating:effective!==actor,
+  positionCode:effectivePos,actorPositionCode:actorPos,
   identityMapping:{primaryEffectiveUserId:primaryEffective,primaryActorUserId:primaryActor,businessEffectiveUserId:effective,businessActorUserId:actor}};
  if(effective!==actor&&(roleRank(real.Role)<roleRank(me.Role)||!await permission(q,actor,'access-as')))fail('ND_ACCESS_AS_FORBIDDEN',403);
  return {effective,actor,primaryEffective,primaryActor,user,empId:Number(me.EmpId)};
@@ -206,8 +210,41 @@ async function assertAiApprover(q,who,row){
  if((Number(row.SalesUserId)===who.effective||Number(row.EmpID)===who.empId)&&!adminApprovesOwn(approvalIdentity(who.user)))fail('ND_SELF_APPROVAL',403);
  await resolveConfiguredAiApprover(q);
 }
+async function resolveCreditOverLimitAmount(q,request){
+ if(request&&(request.OverLimitAmt!==undefined&&request.OverLimitAmt!==null||request.overLimitAmount!==undefined&&request.overLimitAmount!==null)){
+  const n=Number(request.OverLimitAmt??request.overLimitAmount);
+  if(Number.isFinite(n)&&n>=0)return n;
+ }
+ const soRow=(await q(`SELECT TOP 1 CustID AS custId, CONVERT(varchar(40), CONVERT(decimal(18,4), NetAmnt)) AS net
+  FROM dbo.SOHD WITH(UPDLOCK,HOLDLOCK) WHERE SOID=@soid AND DocuType=103`,
+  {soid:input(sql.Int,id(request.SourceId))})).recordset?.[0];
+ if(!soRow)return 0;
+ const credit=await source.creditSummary(q,soRow.custId,soRow.net);
+ const excess=Number(credit?.creditExcessAmount??0);
+ return Number.isFinite(excess)&&excess>0?excess:0;
+}
 async function approveAllowed(q,who,request){
- if(request.DocuType===104)return requirePermission(q,who,'credit.approve-native');
+ if(request.DocuType===104){
+  if(!isManagerOrAbove(who.user)){
+   throw Object.assign(Error('ND_ACTOR_FORBIDDEN'),{
+    code:'ND_ACTOR_FORBIDDEN',status:403,
+    publicMessage:'การอนุมัติเกินวงเงินเครดิตสงวนสิทธิ์เฉพาะ MANAGER, C_LEVEL หรือ ADMIN เท่านั้น',
+   });
+  }
+  await requirePermission(q,who,'credit.approve-native');
+  const esc=await readApprovalEscalationSettings(q);
+  if(esc.creditManagerMaxOverLimitAmt>0){
+   const overLimitAmt=await resolveCreditOverLimitAmount(q,request);
+   if(overLimitAmt>esc.creditManagerMaxOverLimitAmt&&!isExecutiveApprover(who.user,esc.executivePositions)){
+    const fmt=v=>Number(v).toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2});
+    throw Object.assign(Error('ND_CREDIT_EXECUTIVE_REQUIRED'),{
+     code:'ND_CREDIT_EXECUTIVE_REQUIRED',status:403,
+     publicMessage:`ยอดเกินวงเงินเครดิต (${fmt(overLimitAmt)} บาท) เกินสิทธิ์ผู้อนุมัติระดับผู้จัดการ (${fmt(esc.creditManagerMaxOverLimitAmt)} บาท) ต้องได้รับอนุมัติจากผู้บริหาร (${esc.executivePositions.join(', ')}) หรือ ADMIN`,
+    });
+   }
+  }
+  return;
+ }
  await requirePermission(q,who,'coupon.manual116');
  // Manual slips have no verified scale proof: the exact quantities, recipient
  // and vehicle require a separate manager decision (ADMIN may approve itself).
@@ -271,8 +308,14 @@ async function nativeDocument(args,options={}){
  if(operation!=='preview'&&!uuid(args.requestId))fail('ND_REQUEST_INVALID',400);
  return (options.transaction||wfTransaction)(async tx=>{
   const q=queryFor(tx),actualTarget=await target.assertTarget(q,env),ids=businessIds(user);
-  const who=await liveUser(q,ids.effective,ids.actor,Number(user.sub??user.id),Number(user.actorSub??user.actorId??user.sub??user.id));
+  const who=await liveUser(q,ids.effective,ids.actor,Number(user.sub??user.id),Number(user.actorSub??user.actorId??user.sub??user.id),user);
   if(operation!=='cancel'){
+   if(type===104&&['approve','reject'].includes(operation)&&!isManagerOrAbove(who.user)){
+    throw Object.assign(Error('ND_ACTOR_FORBIDDEN'),{
+     code:'ND_ACTOR_FORBIDDEN',status:403,
+     publicMessage:'การอนุมัติเกินวงเงินเครดิตสงวนสิทธิ์เฉพาะ MANAGER, C_LEVEL หรือ ADMIN เท่านั้น',
+    });
+   }
    const required=['approve','reject'].includes(operation)?(type===104?'credit.approve-native':'coupon.manual116')
     :(type===116&&operation==='apply'?'coupon.manual116':PERMISSIONS[type]);
    await requirePermission(q,who,required,type===116&&!['apply','approve','reject'].includes(operation)?'coupon.manual116':null);

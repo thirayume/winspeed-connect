@@ -5,8 +5,16 @@ const { sql, wfQuery } = require('../db');
 const { getSettingValue } = require('./policy-contract');
 const { resolveApprovalPolicy } = require('./approval');
 const { ROLE_RANK } = require('./role-capabilities');
+const { actorPerspective } = require('./business-identity');
+const {
+  MANAGER_PLUS_ROLES,
+  hasAnyRoleSingle,
+  isManagerOrAbove,
+  isExecutiveApprover,
+  readApprovalEscalationSettings,
+} = require('./approval-authority');
 
-const TRIP_APPROVER_ROLES = Object.freeze(['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL']);
+const TRIP_APPROVER_ROLES = MANAGER_PLUS_ROLES;
 
 function readField(row, pascal, camel) {
   if (!row) return undefined;
@@ -140,26 +148,72 @@ async function getMinCustomersThreshold() {
   return Number.isInteger(n) && n >= 2 ? Math.min(n, 50) : 2;
 }
 
-async function canUserApproveMultiCustTrip(user, totalAmount = null) {
-  if (!user || !user.role) {
-    return { allowed: false, requiredRole: 'APPROVER', reason: 'ไม่พบสิทธิ์ผู้ใช้งาน' };
-  }
-  const policy = await resolveApprovalPolicy('MULTI_CUST_TRIP', totalAmount);
-  const requiredRole = policy?.RequiredRole || 'APPROVER';
-  if (['ADMIN', 'C_LEVEL'].includes(user.role)) {
-    return { allowed: true, requiredRole };
-  }
-  const hasRank = ROLE_RANK[user.role] !== undefined && ROLE_RANK[requiredRole] !== undefined;
-  const rankOk = hasRank ? ROLE_RANK[user.role] >= ROLE_RANK[requiredRole] : user.role === requiredRole;
-  const roleOk = (TRIP_APPROVER_ROLES.includes(user.role) || user.role === requiredRole) && rankOk;
-  if (!roleOk) {
+async function canUserApproveMultiCustTrip(user, totalAmount = null, { customerCount = null } = {}) {
+  if (!user || (!user.role && !(Array.isArray(user.roles) && user.roles.length))) {
     return {
       allowed: false,
-      requiredRole,
-      reason: `ต้องให้ผู้มีอำนาจอนุมัติระดับ ${requiredRole} ขึ้นไปเป็นผู้พิจารณาอนุมัติทริปหลายลูกค้า`,
+      requiredRole: 'MANAGER',
+      approvalTier: 'MANAGER',
+      requiredPositions: null,
+      reason: 'ไม่พบสิทธิ์ผู้ใช้งาน',
     };
   }
-  return { allowed: true, requiredRole };
+  if (!isManagerOrAbove(user)) {
+    return {
+      allowed: false,
+      requiredRole: 'MANAGER',
+      approvalTier: 'MANAGER',
+      requiredPositions: null,
+      reason: 'ต้องให้ผู้มีอำนาจอนุมัติระดับผู้จัดการ (MANAGER) ขึ้นไปเป็นผู้พิจารณาอนุมัติทริปหลายลูกค้า',
+    };
+  }
+
+  const esc = await readApprovalEscalationSettings();
+  const maxMgrCust = Number(esc?.tripManagerMaxCustomers || 0);
+  const custCnt = Number(customerCount || 0);
+  if (maxMgrCust > 0 && custCnt > maxMgrCust) {
+    const reqPos = Array.isArray(esc?.executivePositions) && esc.executivePositions.length
+      ? esc.executivePositions.join(',')
+      : 'EXEC-SALE,EXEC';
+    if (!isExecutiveApprover(user, esc.executivePositions)) {
+      return {
+        allowed: false,
+        requiredRole: 'C_LEVEL',
+        approvalTier: 'EXECUTIVE',
+        requiredPositions: reqPos,
+        reason: `ทริปมีลูกค้า ${custCnt} ราย เกินเพดานผู้จัดการ (${maxMgrCust} ราย) ต้องได้รับอนุมัติจากกรรมการบริหาร (${reqPos}) ขึ้นไปเท่านั้น`,
+      };
+    }
+    return {
+      allowed: true,
+      requiredRole: 'C_LEVEL',
+      approvalTier: 'EXECUTIVE',
+      requiredPositions: reqPos,
+    };
+  }
+
+  const policy = await resolveApprovalPolicy('MULTI_CUST_TRIP', totalAmount);
+  const policyRole = String(policy?.RequiredRole || 'MANAGER').toUpperCase();
+  const effectiveRequiredRole = ['C_LEVEL', 'ADMIN'].includes(policyRole) ? policyRole : 'MANAGER';
+  if (effectiveRequiredRole === 'C_LEVEL' || effectiveRequiredRole === 'ADMIN') {
+    const actor = actorPerspective(user);
+    const allowedHigher = effectiveRequiredRole === 'ADMIN' ? ['ADMIN'] : ['C_LEVEL', 'ADMIN'];
+    if (!hasAnyRoleSingle(user, allowedHigher) || !hasAnyRoleSingle(actor, allowedHigher)) {
+      return {
+        allowed: false,
+        requiredRole: effectiveRequiredRole,
+        approvalTier: 'MANAGER',
+        requiredPositions: null,
+        reason: `ต้องให้ผู้มีอำนาจอนุมัติระดับ ${effectiveRequiredRole} ขึ้นไปเป็นผู้พิจารณาอนุมัติทริปหลายลูกค้า`,
+      };
+    }
+  }
+  return {
+    allowed: true,
+    requiredRole: effectiveRequiredRole,
+    approvalTier: 'MANAGER',
+    requiredPositions: null,
+  };
 }
 
 function buildMultiCustTripSummary({ members = [], approvalRows = [], minCustomers = 2 }) {

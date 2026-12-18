@@ -40,7 +40,14 @@ const {
   computeTripCustomerSnapshot,
   canUserApproveMultiCustTrip,
 } = require('../services/trip-multi-cust-approval');
-const { assertPricesAboveCost } = require('../services/cost-authority');
+const costAuthority = require('../services/cost-authority');
+const { readDiscountLimits } = require('../services/price-authority');
+const {
+  isManagerOrAbove,
+  isExecutiveApprover,
+  readApprovalEscalationSettings,
+  canApproveTier,
+} = require('../services/approval-authority');
 const { approvalIdentity, bothHaveRole, isSubmitter, adminApprovesOwn, managerApprovesOwn } = require('../services/approval-identity');
 const { businessIds } = require('../services/business-identity');
 const { currentActorId, hasColumn } = require('../services/request-context');
@@ -66,6 +73,29 @@ router.use(requireAuth);
 
 const APPROVER_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'];
 const REQUESTER_ROLES = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'ADMIN', 'MANAGER', 'C_LEVEL'];
+
+function requireManagerOrAbove(req, res, next) {
+  if (!isManagerOrAbove(req.user)) {
+    return res.status(403).json({ message: 'ต้องมีสิทธิ์ระดับผู้จัดการ (MANAGER) ขึ้นไปเท่านั้น' });
+  }
+  next();
+}
+
+function toIsoDateOnly(val) {
+  if (!val) return null;
+  if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString().slice(0, 10);
+  const s = String(val).trim();
+  return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : null;
+}
+
+function resolvePriceApprovalTier(row, maxManagerDiscount) {
+  const rawTier = String(row?.ApprovalTier ?? row?.approvalTier ?? '').trim().toUpperCase();
+  const dev = Number(row?.PriceDeviationPerTon ?? row?.priceDeviationPerTon);
+  if (rawTier === 'EXECUTIVE' || (Number.isFinite(dev) && dev > maxManagerDiscount)) {
+    return 'EXECUTIVE';
+  }
+  return 'MANAGER';
+}
 
 // Direct action URLs must not bypass the date boundary applied to the list.
 async function requireCurrentEditRequest(req, res, next) {
@@ -805,7 +835,7 @@ router.delete('/admin/reasons/:code', requireRole('ADMIN', 'C_LEVEL'), async (re
 // ═══════════════════════════════════════════════════════════════
 
 // GET /api/edit-requests/price-approvals
-router.get('/price-approvals', async (req, res) => {
+router.get('/price-approvals', requireManagerOrAbove, async (req, res) => {
   try {
     const { status, soId, custId, mine } = req.query;
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
@@ -840,7 +870,65 @@ router.get('/price-approvals', async (req, res) => {
       ORDER BY CASE WHEN pa.Status = 'PENDING' THEN 0 ELSE 1 END, pa.Id DESC
     `, inputs);
 
-    res.json({ data: camelizeRows(r.recordset || []) });
+    const discountLimits = await readDiscountLimits().catch(() => ({ standard: 200, max: 300, step: 100 }));
+    const escalationSettings = await readApprovalEscalationSettings();
+    const isExecViewer = isExecutiveApprover(req.user, escalationSettings.executivePositions);
+    const identity = approvalIdentity(req.user);
+    const rawRows = camelizeRows(r.recordset || []);
+    const enriched = [];
+
+    for (const pa of rawRows) {
+      const tier = resolvePriceApprovalTier(pa, discountLimits.max);
+      const requiredPositions = tier === 'EXECUTIVE'
+        ? (pa.requiredPositions || escalationSettings.executivePositions.join(','))
+        : null;
+      let isMissingCost = false;
+      let isBelowCost = false;
+      if (pa.status === 'PENDING' && tier === 'EXECUTIVE' && typeof costAuthority.resolveAuthoritativeCost === 'function') {
+        try {
+          const costInfo = await costAuthority.resolveAuthoritativeCost({
+            goodId: pa.goodId,
+            goodCode: pa.goodCode || null,
+            asOfDate: toIsoDateOnly(pa.deliveryDate || pa.createdAt),
+          });
+          isMissingCost = !costInfo || !costInfo.hasCost;
+          isBelowCost = Boolean(costInfo && costInfo.hasCost && Number(pa.requestedPrice) < Number(costInfo.costPrice));
+        } catch {
+          isMissingCost = true;
+        }
+      }
+
+      const selfBlocked = isSubmitter(identity, pa.requestedBy) && !managerApprovesOwn(identity);
+      const tierAllowed = canApproveTier(req.user, tier, escalationSettings.executivePositions);
+      let canApprove = false;
+      let blockReason = null;
+      if (pa.status === 'PENDING') {
+        if (selfBlocked) {
+          blockReason = 'ไม่อนุญาตให้อนุมัติคำขอของตัวเอง';
+        } else if (!tierAllowed) {
+          blockReason = 'ส่วนลดเกินเพดานผู้จัดการ ต้องอนุมัติโดย กรรมการบริหาร ฝ่ายขายและการตลาด (EXEC-SALE) ขึ้นไป';
+        } else if (tier === 'EXECUTIVE' && isMissingCost) {
+          blockReason = 'ยังไม่ได้กำหนดราคาทุน (Costlist) สำหรับสินค้านี้ ณ วันที่เอกสาร กรุณากำหนดราคาทุนก่อนอนุมัติ';
+        } else if (tier === 'EXECUTIVE' && isBelowCost) {
+          blockReason = 'ราคาเสนอต่ำกว่าราคาทุน (Costlist) ที่ประกาศไว้ ณ วันที่เอกสาร ไม่สามารถอนุมัติได้';
+        } else {
+          canApprove = true;
+        }
+      }
+
+      enriched.push({
+        ...pa,
+        approvalTier: tier,
+        requiredPositions,
+        missingCostFlag: isExecViewer ? Boolean(pa.missingCostFlag) : false,
+        missingCostForApprover: Boolean(tier === 'EXECUTIVE' && isExecViewer && isMissingCost),
+        belowCostForApprover: Boolean(tier === 'EXECUTIVE' && isExecViewer && isBelowCost),
+        canApprove,
+        blockReason,
+      });
+    }
+
+    res.json({ data: enriched });
   } catch (e) {
     console.error('[price-approvals/list]', e);
     res.status(500).json({ message: e.message });
@@ -848,7 +936,7 @@ router.get('/price-approvals', async (req, res) => {
 });
 
 // PATCH /api/edit-requests/price-approvals/:id/approve
-router.patch('/price-approvals/:id/approve', requireRole(...APPROVER_ROLES), requirePriceApprovalInScope, async (req, res) => {
+router.patch('/price-approvals/:id/approve', requireManagerOrAbove, requirePriceApprovalInScope, async (req, res) => {
   try {
     const { note } = req.body || {};
     const approvalId = Number(req.params.id);
@@ -858,6 +946,16 @@ router.patch('/price-approvals/:id/approve', requireRole(...APPROVER_ROLES), req
     })).recordset[0];
     if (!target) return res.status(404).json({ message: 'ไม่พบคำขออนุมัติราคานี้' });
     if (target.Status !== 'PENDING') return res.status(409).json({ message: `คำขอนี้อยู่ในสถานะ ${target.Status} แล้ว` });
+
+    const discountLimits = await readDiscountLimits().catch(() => ({ standard: 200, max: 300, step: 100 }));
+    const escalationSettings = await readApprovalEscalationSettings();
+    const tier = resolvePriceApprovalTier(target, discountLimits.max);
+    if (tier === 'EXECUTIVE' && !isExecutiveApprover(req.user, escalationSettings.executivePositions)) {
+      return res.status(403).json({
+        code: 'EXECUTIVE_APPROVAL_REQUIRED',
+        message: 'ส่วนลดเกินเพดานผู้จัดการ ต้องได้รับอนุมัติจากกรรมการบริหาร ฝ่ายขายและการตลาด (EXEC-SALE) ขึ้นไปเท่านั้น',
+      });
+    }
 
     const identity = approvalIdentity(req.user);
     if (isSubmitter(identity, target.RequestedBy) && !managerApprovesOwn(identity)) {
@@ -903,9 +1001,33 @@ router.patch('/price-approvals/:id/approve', requireRole(...APPROVER_ROLES), req
       const linesToCheck = soLines.length > 0
         ? soLines
         : [{ goodId: target.GoodId, goodName: target.GoodName, qtyTon: target.QtyTon, pricePerTon: target.RequestedPrice }];
-      await assertPricesAboveCost({
+
+      // Live fail-closed Costlist check for EXECUTIVE (>300 baht/ton) approvals
+      if (tier === 'EXECUTIVE' && typeof costAuthority.resolveAuthoritativeCost === 'function') {
+        const matchedLine = (soLinesRes.recordset || []).find(l => String(l.GoodId || '') === String(target.GoodId || ''));
+        const costInfo = await costAuthority.resolveAuthoritativeCost({
+          goodId: target.GoodId,
+          goodCode: target.GoodCode || matchedLine?.GoodCode || null,
+          asOfDate: toIsoDateOnly(soRow.DeliveryDate || target.CreatedAt),
+          queryFn: txQ,
+        });
+        if (!costInfo || !costInfo.hasCost) {
+          throw Object.assign(
+            new Error('ยังไม่ได้กำหนดราคาทุน (Costlist) สำหรับสินค้านี้ ณ วันที่เอกสาร กรุณากำหนดราคาทุนก่อนอนุมัติ'),
+            { status: 422, statusCode: 422, code: 'COSTLIST_MISSING_FOR_APPROVAL' }
+          );
+        }
+        if (Number(target.RequestedPrice) < Number(costInfo.costPrice)) {
+          throw Object.assign(
+            new Error('ราคาเสนอต่ำกว่าราคาทุน (Costlist) ที่ประกาศไว้ ณ วันที่เอกสาร ไม่สามารถอนุมัติได้'),
+            { status: 422, statusCode: 422, code: 'PRICE_BELOW_MIN_THRESHOLD' }
+          );
+        }
+      }
+
+      await costAuthority.assertPricesAboveCost({
         lines: linesToCheck,
-        asOfDate: soRow.DeliveryDate || null,
+        asOfDate: toIsoDateOnly(soRow.DeliveryDate),
         rebateDiscountAmt: Number(soRow.RebateDiscountAmt || 0),
         queryFn: txQ,
       });
@@ -960,7 +1082,7 @@ router.patch('/price-approvals/:id/approve', requireRole(...APPROVER_ROLES), req
 });
 
 // PATCH /api/edit-requests/price-approvals/:id/reject
-router.patch('/price-approvals/:id/reject', requireRole(...APPROVER_ROLES), requirePriceApprovalInScope, async (req, res) => {
+router.patch('/price-approvals/:id/reject', requireManagerOrAbove, requirePriceApprovalInScope, async (req, res) => {
   try {
     const { note } = req.body || {};
     if (!note || String(note).trim().length < 5) {
@@ -973,6 +1095,16 @@ router.patch('/price-approvals/:id/reject', requireRole(...APPROVER_ROLES), requ
     })).recordset[0];
     if (!target) return res.status(404).json({ message: 'ไม่พบคำขออนุมัติราคานี้' });
     if (target.Status !== 'PENDING') return res.status(409).json({ message: `คำขอนี้อยู่ในสถานะ ${target.Status} แล้ว` });
+
+    const discountLimits = await readDiscountLimits().catch(() => ({ standard: 200, max: 300, step: 100 }));
+    const escalationSettings = await readApprovalEscalationSettings();
+    const tier = resolvePriceApprovalTier(target, discountLimits.max);
+    if (tier === 'EXECUTIVE' && !isExecutiveApprover(req.user, escalationSettings.executivePositions)) {
+      return res.status(403).json({
+        code: 'EXECUTIVE_APPROVAL_REQUIRED',
+        message: 'ส่วนลดเกินเพดานผู้จัดการ ต้องได้รับอนุมัติจากกรรมการบริหาร ฝ่ายขายและการตลาด (EXEC-SALE) ขึ้นไปเท่านั้น',
+      });
+    }
 
     const identity = approvalIdentity(req.user);
     if (isSubmitter(identity, target.RequestedBy) && !managerApprovesOwn(identity)) {
@@ -1071,7 +1203,7 @@ async function requireTripApprovalInScope(req, res, next) {
 }
 
 // GET /api/edit-requests/trip-approvals
-router.get('/trip-approvals', async (req, res) => {
+router.get('/trip-approvals', requireManagerOrAbove, async (req, res) => {
   try {
     const { status, tripId, mine } = req.query;
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
@@ -1095,6 +1227,7 @@ router.get('/trip-approvals', async (req, res) => {
     }
 
     let rows = [];
+    const identity = approvalIdentity(req.user);
     try {
       const r = await wfQuery(`
         SELECT a.*,
@@ -1112,13 +1245,30 @@ router.get('/trip-approvals', async (req, res) => {
         ${where}
         ORDER BY CASE WHEN a.Status = 'PENDING' THEN 0 ELSE 1 END, a.Id DESC
       `, inputs);
-      rows = camelizeRows(r.recordset || []).map(row => {
+      const rawRows = camelizeRows(r.recordset || []);
+      for (const row of rawRows) {
         let customerIds = [];
         if (typeof row.customerIdsJson === 'string') {
           try { customerIds = JSON.parse(row.customerIdsJson); } catch { customerIds = []; }
         }
-        return { ...row, customerIds };
-      });
+        const customerCount = Number(row.customerCount || customerIds.length || 0);
+        const rowAuth = await canUserApproveMultiCustTrip(req.user, row.totalAmount ?? null, { customerCount });
+        const selfBlocked = isSubmitter(identity, row.requestedBy) && !managerApprovesOwn(identity);
+        const canApprove = row.status === 'PENDING' && Boolean(rowAuth.allowed) && !selfBlocked;
+        let blockReason = null;
+        if (row.status === 'PENDING') {
+          if (selfBlocked) blockReason = 'ไม่อนุญาตให้อนุมัติคำขอของตัวเอง';
+          else if (!rowAuth.allowed) blockReason = rowAuth.reason || 'ไม่มีสิทธิ์อนุมัติทริปหลายลูกค้า';
+        }
+        rows.push({
+          ...row,
+          customerIds,
+          approvalTier: rowAuth.approvalTier || 'MANAGER',
+          requiredPositions: rowAuth.requiredPositions || null,
+          canApprove,
+          blockReason,
+        });
+      }
     } catch (e) {
       if (!/Invalid object name/i.test(String(e.message || ''))) throw e;
     }
@@ -1136,7 +1286,7 @@ router.get('/trip-approvals', async (req, res) => {
 });
 
 // PATCH /api/edit-requests/trip-approvals/:id/approve
-router.patch('/trip-approvals/:id/approve', requireRole(...APPROVER_ROLES), requireTripApprovalInScope, async (req, res) => {
+router.patch('/trip-approvals/:id/approve', requireManagerOrAbove, requireTripApprovalInScope, async (req, res) => {
   try {
     const approvalId = Number(req.params.id);
     if (!Number.isInteger(approvalId) || approvalId <= 0) {
@@ -1151,9 +1301,16 @@ router.patch('/trip-approvals/:id/approve', requireRole(...APPROVER_ROLES), requ
     if (!target) return res.status(404).json({ message: 'ไม่พบคำขออนุมัติทริปนี้' });
     if (target.Status !== 'PENDING') return res.status(409).json({ message: `คำขอนี้อยู่ในสถานะ ${target.Status} แล้ว` });
 
-    const roleCheck = await canUserApproveMultiCustTrip(req.user, target.TotalAmount);
+    let parsedTargetCustCount = Number(target.CustomerCount || 0);
+    if (!parsedTargetCustCount && typeof target.CustomerIdsJson === 'string') {
+      try { parsedTargetCustCount = JSON.parse(target.CustomerIdsJson).length; } catch { parsedTargetCustCount = 0; }
+    }
+    const roleCheck = await canUserApproveMultiCustTrip(req.user, target.TotalAmount, { customerCount: parsedTargetCustCount });
     if (!roleCheck.allowed) {
-      return res.status(403).json({ message: roleCheck.reason || 'ไม่มีสิทธิ์อนุมัติทริปหลายลูกค้า' });
+      return res.status(403).json({
+        ...(roleCheck.approvalTier === 'EXECUTIVE' ? { code: 'EXECUTIVE_APPROVAL_REQUIRED' } : {}),
+        message: roleCheck.reason || 'ไม่มีสิทธิ์อนุมัติทริปหลายลูกค้า',
+      });
     }
     const identity = approvalIdentity(req.user);
     if (isSubmitter(identity, target.RequestedBy) && !managerApprovesOwn(identity)) {
@@ -1212,7 +1369,7 @@ router.patch('/trip-approvals/:id/approve', requireRole(...APPROVER_ROLES), requ
 });
 
 // PATCH /api/edit-requests/trip-approvals/:id/reject
-router.patch('/trip-approvals/:id/reject', requireRole(...APPROVER_ROLES), requireTripApprovalInScope, async (req, res) => {
+router.patch('/trip-approvals/:id/reject', requireManagerOrAbove, requireTripApprovalInScope, async (req, res) => {
   try {
     const approvalId = Number(req.params.id);
     if (!Number.isInteger(approvalId) || approvalId <= 0) {
@@ -1231,9 +1388,16 @@ router.patch('/trip-approvals/:id/reject', requireRole(...APPROVER_ROLES), requi
     if (!target) return res.status(404).json({ message: 'ไม่พบคำขออนุมัติทริปนี้' });
     if (target.Status !== 'PENDING') return res.status(409).json({ message: `คำขอนี้อยู่ในสถานะ ${target.Status} แล้ว` });
 
-    const roleCheck = await canUserApproveMultiCustTrip(req.user, target.TotalAmount);
+    let parsedTargetCustCount = Number(target.CustomerCount || 0);
+    if (!parsedTargetCustCount && typeof target.CustomerIdsJson === 'string') {
+      try { parsedTargetCustCount = JSON.parse(target.CustomerIdsJson).length; } catch { parsedTargetCustCount = 0; }
+    }
+    const roleCheck = await canUserApproveMultiCustTrip(req.user, target.TotalAmount, { customerCount: parsedTargetCustCount });
     if (!roleCheck.allowed) {
-      return res.status(403).json({ message: roleCheck.reason || 'ไม่มีสิทธิ์ปฏิเสธทริปหลายลูกค้า' });
+      return res.status(403).json({
+        ...(roleCheck.approvalTier === 'EXECUTIVE' ? { code: 'EXECUTIVE_APPROVAL_REQUIRED' } : {}),
+        message: roleCheck.reason || 'ไม่มีสิทธิ์ปฏิเสธทริปหลายลูกค้า',
+      });
     }
     const identity = approvalIdentity(req.user);
     if (isSubmitter(identity, target.RequestedBy) && !managerApprovesOwn(identity)) {

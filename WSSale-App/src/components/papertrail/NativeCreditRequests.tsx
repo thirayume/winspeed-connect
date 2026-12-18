@@ -2,7 +2,9 @@ import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, RefreshCw, ShieldCheck } from 'lucide-react';
 import { req } from '../../services/api';
+import { useAuthStore } from '../../store/auth-store';
 import { useCan, useFeature } from '../../utils/capabilities';
+import { isManagerOrAbove } from '../../utils/permissions';
 import { formatThaiDate } from '../../utils/date';
 import { formatMoney } from '../../utils/number';
 import { deliveryError } from '../sales/NativeDeliveryButton';
@@ -18,6 +20,10 @@ export type NativeCreditRequestRow = {
   amount: string;
   status?: string;
   requestedAt?: string;
+  approvalTier?: 'MANAGER' | 'EXECUTIVE';
+  requiredPositions?: string | null;
+  canApprove?: boolean;
+  blockReason?: string | null;
 };
 
 export function nativeCreditErrorMessage(e: unknown): string {
@@ -56,6 +62,8 @@ export function NativeCreditRequestsPanel({
   onReload: () => void | Promise<void>;
   onApproved: () => void | Promise<void>;
 }) {
+  const user = useAuthStore(s => s.user);
+  const isMgrPlus = isManagerOrAbove(user);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [selected, setSelected] = useState<NativeCreditRequestRow | null>(null);
@@ -163,6 +171,15 @@ export function NativeCreditRequestsPanel({
                 <div className="flex flex-wrap items-center gap-2 text-sm">
                   <span className="font-mono font-bold text-[#0C447C]">{row.docuNo}</span>
                   {row.aiNo && <span className="text-xs text-gray-500">· AI: {row.aiNo}</span>}
+                  {row.approvalTier === 'EXECUTIVE' ? (
+                    <span className="rounded border border-orange-300 bg-orange-50 px-1.5 py-0.5 text-[10px] font-bold text-orange-800">
+                      ระดับ กรรมการบริหารฝ่ายขาย{row.requiredPositions ? ` (${row.requiredPositions})` : ' (EXEC-SALE+)'}
+                    </span>
+                  ) : row.approvalTier === 'MANAGER' ? (
+                    <span className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-bold text-blue-800">
+                      ระดับ ผจก.
+                    </span>
+                  ) : null}
                   {row.requestedAt && (
                     <span className="text-xs text-gray-400">· {formatThaiDate(row.requestedAt, true)}</span>
                   )}
@@ -179,7 +196,25 @@ export function NativeCreditRequestsPanel({
       {selected && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm space-y-3">
           {operational && <NativeCreditSummary credit={credit} />}
-          <div className="font-bold text-gray-900">ยืนยันอนุมัติเกินวงเงิน: {selected.docuNo}</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold text-gray-900">ยืนยันอนุมัติเกินวงเงิน: {selected.docuNo}</span>
+            {selected.approvalTier === 'EXECUTIVE' && (
+              <span className="rounded border border-orange-300 bg-orange-50 px-2 py-0.5 text-[11px] font-bold text-orange-800">
+                ระดับ กรรมการบริหารฝ่ายขาย{selected.requiredPositions ? ` (${selected.requiredPositions})` : ' (EXEC-SALE+)'}
+              </span>
+            )}
+          </div>
+          {(!isMgrPlus || selected.canApprove === false) && (
+            <div className="flex items-start gap-1.5 rounded-lg border border-amber-300 bg-white px-3 py-2 text-xs font-semibold text-amber-900">
+              <AlertTriangle size={14} className="shrink-0 mt-0.5 text-amber-600" />
+              <span>
+                {selected.blockReason ||
+                  (!isMgrPlus
+                    ? 'บทบาทของคุณไม่มีสิทธิ์อนุมัติเกินวงเงิน (เฉพาะ MANAGER / C_LEVEL / ADMIN)'
+                    : 'รายการนี้เกินเพดานผู้จัดการ — ต้องให้ผู้บริหาร (EXEC-SALE ขึ้นไป) เป็นผู้อนุมัติ')}
+              </span>
+            </div>
+          )}
           <label className="block text-xs font-semibold text-gray-700">
             เหตุผลอนุมัติเกินวงเงิน (อย่างน้อย 5 ตัวอักษร)
             <textarea
@@ -187,14 +222,14 @@ export function NativeCreditRequestsPanel({
               onChange={e => setReason(e.target.value)}
               maxLength={300}
               rows={2}
-              disabled={busy}
-              className="mt-1 w-full rounded-lg border border-gray-300 bg-white p-2 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+              disabled={busy || !isMgrPlus || selected.canApprove === false}
+              className="mt-1 w-full rounded-lg border border-gray-300 bg-white p-2 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500 disabled:bg-gray-100"
             />
           </label>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={busy || reason.trim().length < 5}
+              disabled={busy || !isMgrPlus || selected.canApprove === false || reason.trim().length < 5}
               onClick={() => void approve()}
               className="rounded-lg bg-amber-800 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-900 disabled:opacity-50"
             >
@@ -228,6 +263,7 @@ export function NativeCreditRequests({
   asMenuItem?: boolean;
   onOpen?: () => void;
 }) {
+  const user = useAuthStore(s => s.user);
   const can = useCan();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -235,7 +271,7 @@ export function NativeCreditRequests({
   const operational = useFeature()('native-documents-v3');
   const [rows, setRows] = useState<NativeCreditRequestRow[]>([]);
 
-  if (!can('credit.approve-native')) return null;
+  if (!isManagerOrAbove(user) || !can('credit.approve-native')) return null;
 
   async function load() {
     onOpen?.();

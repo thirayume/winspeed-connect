@@ -161,13 +161,19 @@ test('SALES A cannot open SALES B\'s trip (404); the owner can', async () => {
   assert.notEqual(own.status, 404);
 });
 
-test('price approvals list is limited to the requester / bill owner scope', async () => {
+test('price approvals list denies non-MANAGER roles (403) and limits org-placed MANAGER to its team scope', async () => {
+  const denied = await app.call('GET', '/api/edit-requests/price-approvals', { user: { sub: 11, role: 'SALES' } });
+  assert.equal(denied.status, 403);
+  const deniedAcc = await app.call('GET', '/api/edit-requests/price-approvals', { user: { sub: 40, role: 'ACCOUNTING' } });
+  assert.equal(deniedAcc.status, 403);
   const before = db.calls.length;
-  await app.call('GET', '/api/edit-requests/price-approvals', { user: { sub: 11, role: 'SALES' } });
+  const ok = await app.call('GET', '/api/edit-requests/price-approvals', { user: { sub: 31, role: 'MANAGER' } });
+  assert.equal(ok.status, 200);
   const q = db.calls.slice(before).find(c => /FROM wf\.PriceApproval pa/.test(c.text));
-  assert.match(q.text, /pa\.RequestedBy IN \(@pr_effectiveU0\).*OR.*so\.SalesUserId IN \(@pb_effectiveU0\)/);
-  assert.equal(q.inputs.pr_effectiveU0, 11);
-  assert.equal(q.inputs.pb_effectiveU0, 11);
+  assert.ok(q, 'price approvals query executed for MANAGER');
+  assert.match(q.text, /pa\.RequestedBy IN \(@pr_effectiveU0.*OR.*so\.SalesUserId IN \(@pb_effectiveU0/);
+  const scopedIds = Object.entries(q.inputs).filter(([k]) => k.startsWith('pr_effectiveU')).map(([, v]) => Number(v)).sort((a, b) => a - b);
+  assert.deepEqual(scopedIds, [10, 11, 12, 13, 31]);
 });
 
 test('under Access As the scope follows the impersonated user', async () => {

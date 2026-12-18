@@ -4,6 +4,7 @@
  * settings.js — Admin system-level access & policy configuration endpoints.
  *
  * Mounted at `/api/settings` in `server.js`:
+ *  - GET /api/settings/pos-tabs         (any authenticated user — POS tab config)
  *  - GET /api/settings/costlist-access  (ADMIN only)
  *  - PUT /api/settings/costlist-access  (ADMIN only)
  */
@@ -11,12 +12,42 @@
 const router = require('express').Router();
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { businessIds } = require('../services/business-identity');
+const { getSettingValue } = require('../services/policy-contract');
 const {
   getCostlistAccessDirectory,
   saveCostlistAllowedPositions,
 } = require('../services/costlist-access');
 
 router.use(requireAuth);
+
+function isTestRuntime() {
+  return process.env.NODE_ENV === 'test'
+    || Boolean(process.env.NODE_TEST_CONTEXT)
+    || (Array.isArray(process.execArgv) && process.execArgv.includes('--test'));
+}
+
+// Public-to-authenticated POS tab configuration (accessible by all logged-in users)
+router.get('/pos-tabs', async (_req, res) => {
+  try {
+    const maxAgeMs = isTestRuntime() ? 0 : 30000;
+    const giveawayTabLabel = String(
+      await getSettingValue('POS_GIVEAWAY_TAB_LABEL', { maxAgeMs }).catch(() => 'ของแถม')
+    ).trim() || 'ของแถม';
+    const bagTabEnabledRaw = await getSettingValue('POS_BAG_TAB_ENABLED', { maxAgeMs }).catch(() => true);
+    const bagTabEnabled = bagTabEnabledRaw === true || String(bagTabEnabledRaw).toLowerCase() === 'true' || bagTabEnabledRaw === 1 || bagTabEnabledRaw === '1';
+    const bagTabLabel = String(
+      await getSettingValue('POS_BAG_TAB_LABEL', { maxAgeMs }).catch(() => 'กระสอบ (แถม)')
+    ).trim() || 'กระสอบ (แถม)';
+    res.json({ giveawayTabLabel, bagTabEnabled, bagTabLabel });
+  } catch (e) {
+    console.error('[settings/pos-tabs:get]', e);
+    res.json({
+      giveawayTabLabel: 'ของแถม',
+      bagTabEnabled: true,
+      bagTabLabel: 'กระสอบ (แถม)',
+    });
+  }
+});
 
 router.get('/costlist-access', requireRole('ADMIN'), async (_req, res) => {
   try {

@@ -82,6 +82,7 @@ const names: Record<string, string> = {
   "database.switch": "สลับฐานใน session",
   "database.set-system": "ตั้งฐานระบบ",
   "giveaway.borrow": "ขอเบิกของแถม",
+  "so.giveaway-fertilizer": "แถมสินค้าปุ๋ยสูตร/แม่ปุ๋ยในบิลขาย (กลุ่ม 7 & 9)",
   "edit-request.create": "ขอแก้ไขเอกสาร",
   "reports.manage": "จัดการแม่แบบและหัวกระดาษรายงาน",
   "budget.plan.create": "จัดทำและยื่นงบส่งเสริมการขายรายปี",
@@ -144,6 +145,7 @@ const PERMISSION_GROUPS: { title: string; keys: string[] }[] = [
   {
     title: "ของแถม & แผนงบประมาณ (Budget Plan)",
     keys: [
+      "so.giveaway-fertilizer",
       "giveaway.borrow",
       "giveaway.budget",
       "budget.plan.create",
