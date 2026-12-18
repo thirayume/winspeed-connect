@@ -524,16 +524,22 @@ export function ReportsPage() {
   const [budgetPlanId,setBudgetPlanId] = useState('');
   const [budgetBranches,setBudgetBranches]=useState<{PositionCode:string;PositionName:string}[]>([]);
   useEffect(()=>{let active=true;if(isBudgetReport)req<{data:{PositionCode:string;PositionName:string}[]}>('/budget/branches').then(r=>{if(active)setBudgetBranches(r.data||[]);}).catch(()=>{if(active)setBudgetBranches([]);});return()=>{active=false;};},[isBudgetReport]);
+  const loadedOptionsRef = useRef({ sales: false, customers: false, goods: false });
+  const reportAbortRef = useRef<AbortController | null>(null);
   const needsSalesOptions = isArAgingReport || isNetSalesReport || isUnbilled103Report || isRemainDeliveryReport || isProductProfitReport || active === 'ar-receipt-history' || active === 'daily-invoice';
   const needsCustomerOptions = isNetSalesReport || isUnbilled103Report || isRemainDeliveryReport || isFinanceReport || needsCustFilter || isProductProfitReport || active === 'daily-invoice';
   const needsGoodOptions = isNetSalesReport || isRemainDeliveryReport || isProductProfitReport || active === 'daily-invoice';
   useEffect(() => {
-    if (!needsSalesOptions && !needsCustomerOptions && !needsGoodOptions) return;
+    const fetchSalesNow = needsSalesOptions && !loadedOptionsRef.current.sales;
+    const fetchCustomersNow = needsCustomerOptions && !loadedOptionsRef.current.customers;
+    const fetchGoodsNow = needsGoodOptions && !loadedOptionsRef.current.goods;
+    if (!fetchSalesNow && !fetchCustomersNow && !fetchGoodsNow) return;
     let alive = true;
-    if (needsSalesOptions) {
+    if (fetchSalesNow) {
       fetchEmployees()
         .then(list => {
           if (!alive || !Array.isArray(list)) return;
+          loadedOptionsRef.current.sales = true;
           setFilterSalespeople(
             list
               .filter(e => e?.EmpName && e.IsActive !== 0)
@@ -547,10 +553,11 @@ export function ReportsPage() {
         })
         .catch(() => {});
     }
-    if (needsCustomerOptions) {
+    if (fetchCustomersNow) {
       fetchCustomers({ limit: 2000 })
         .then(list => {
           if (!alive || !Array.isArray(list)) return;
+          loadedOptionsRef.current.customers = true;
           setFilterCustomers(
             list
               .filter(isActiveCustomerOption)
@@ -564,10 +571,11 @@ export function ReportsPage() {
         })
         .catch(() => {});
     }
-    if (needsGoodOptions) {
+    if (fetchGoodsNow) {
       fetchGoods()
         .then(list => {
           if (!alive || !Array.isArray(list)) return;
+          loadedOptionsRef.current.goods = true;
           setFilterGoods(
             list
               .filter(isActiveGoodOption)
@@ -745,6 +753,9 @@ export function ReportsPage() {
 
   const load = useCallback(async (type: string, range?: Record<string, string>) => {
     if (!type) return;
+    reportAbortRef.current?.abort();
+    const controller = new AbortController();
+    reportAbortRef.current = controller;
     const reqId = ++activeReqIdRef.current;
     setLoading(true);
     setError(null);
@@ -753,7 +764,7 @@ export function ReportsPage() {
 
     try {
       const [res, tplRes] = await Promise.allSettled([
-        fetchReport(type, range),
+        fetchReport(type, range, { signal: controller.signal }),
         fetchReportTemplate(type),
       ]);
       if (activeReqIdRef.current === reqId) {
@@ -761,7 +772,7 @@ export function ReportsPage() {
           setData(res.value);
           setLoadedRequest(JSON.stringify([type,range || {}]));
           setError(null);
-        } else {
+        } else if ((res.reason as Error)?.name !== 'AbortError') {
           setError((res.reason as Error)?.message || 'โหลดรายงานไม่สำเร็จ');
           setData(null);
         }
@@ -774,6 +785,7 @@ export function ReportsPage() {
         }
       }
     } catch (e: unknown) {
+      if ((e as Error)?.name === 'AbortError') return;
       if (activeReqIdRef.current === reqId) {
         const msg = (e as Error)?.message || 'โหลดรายงานไม่สำเร็จ';
         setError(msg);
@@ -788,6 +800,7 @@ export function ReportsPage() {
 
   // Clear stale report data immediately whenever switching active report
   useEffect(() => {
+    reportAbortRef.current?.abort();
     setData(null);
     setError(null);
     setShowPdfModal(false);
@@ -797,6 +810,10 @@ export function ReportsPage() {
     const timer=setTimeout(()=>load(active,reportParams()),350);
     return ()=>clearTimeout(timer);
   }, [active, load, reportParams]);
+
+  useEffect(() => {
+    return () => { reportAbortRef.current?.abort(); };
+  }, []);
 
   async function doExport() {
     if (!active || exporting || loading) return;

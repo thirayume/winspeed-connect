@@ -129,10 +129,19 @@ function onpremTuple(env = process.env, operation = 'runtime', overrideDb = null
   return tuple;
 }
 
+function resolveOnpremPoolMax(env = process.env, operation = 'runtime', poolRole = 'owner', poolMaxOverride = null) {
+  if (Number.isInteger(poolMaxOverride) && poolMaxOverride > 0) return poolMaxOverride;
+  if (isMigratorOp(operation)) return 4;
+  const envKey = poolRole === 'reader' ? 'ONPREM_READER_POOL_MAX' : 'ONPREM_OWNER_POOL_MAX';
+  const defaultMax = poolRole === 'reader' ? 25 : 20;
+  const configured = Number(env?.[envKey]);
+  return Number.isInteger(configured) && configured > 0 && configured <= 100 ? configured : defaultMax;
+}
+
 /** mssql pool config: tedious on Linux (Docker), ODBC Driver 17 on Windows (testing from a workstation over VPN) */
-function onpremConnectionConfig(env = process.env, operation = 'runtime', isWindows = false, overrideDb = null) {
+function onpremConnectionConfig(env = process.env, operation = 'runtime', isWindows = false, overrideDb = null, poolRole = 'owner', poolMaxOverride = null) {
   const t = onpremTuple(env, operation, overrideDb);
-  const pool = { max: 10, min: 0, idleTimeoutMillis: 30000 };
+  const pool = { max: resolveOnpremPoolMax(env, operation, poolRole, poolMaxOverride), min: 0, idleTimeoutMillis: 30000 };
   if (isWindows) {
     const server = `tcp:${t.server}${t.instance ? `\\${t.instance}` : ''}${t.port ? `,${t.port}` : ''}`;
     return {

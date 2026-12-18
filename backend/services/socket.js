@@ -30,12 +30,30 @@ function getIo() {
   return io;
 }
 
+const APPROVAL_CACHE_EVENTS = new Set([
+  'so_updated',
+  'edit_request',
+  'price_approval',
+  'trip_multi_cust_approval',
+  'giveaway_updated',
+  'unlock_request',
+  'credit_updated',
+]);
+
 /**
  * Broadcast an event to all connected clients
  * @param {string} eventName 
  * @param {any} data 
  */
 function broadcast(eventName, data) {
+  if (APPROVAL_CACHE_EVENTS.has(eventName)) {
+    try {
+      const opsRoutes = require('../routes/ops');
+      if (typeof opsRoutes?.invalidateApprovalCountsCache === 'function') {
+        opsRoutes.invalidateApprovalCountsCache();
+      }
+    } catch { /* fail-safe if ops routes not loaded in isolated unit tests */ }
+  }
   if (io) {
     io.emit(eventName, data);
   }

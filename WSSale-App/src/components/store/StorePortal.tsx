@@ -11,7 +11,7 @@ import {
 import { useAuthStore } from '../../store/auth-store';
 import { useAppStore } from '../../store/app-store';
 import { useCan } from '../../utils/capabilities';
-import { useSocketEvent } from '../../hooks/useSocket';
+import { useSocketEvents } from '../../hooks/useSocket';
 import { VisualTruckLoader, type VisualTruckLoaderConfirmMeta } from './VisualTruckLoader';
 import { LoadingPlanPanel } from '../sales/SaleTripBoardPage';
 import { WeighingReportsPage } from '../reports/WeighingReportsPage';
@@ -195,6 +195,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
   const [loaded, setLoaded] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [workflowFilter, setWorkflowFilter] = useState<'ALL' | 'PENDING_APPROVAL' | 'CONFIRMED' | 'PICKING' | 'LOADED'>('ALL');
   const [rangeMode, setRangeMode] = useState<'30d' | 'all'>('30d');
   const [dateFrom, setDateFrom] = useState('');
@@ -205,9 +206,18 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
   const [planModalConfig, setPlanModalConfig] = useState<{ tripId: number | string; markLoaded?: boolean } | null>(null);
   const [expandedBookings, setExpandedBookings] = useState<Record<string, boolean>>({});
   const loadSeq = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 300);
+    return () => clearTimeout(t);
+  }, [search]);
 
   const loadData = useCallback(async () => {
     if (!canViewQueue || activeTab === 'WEIGHING') return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     const seq = ++loadSeq.current;
     setLoading(true);
     setErr(null);
@@ -216,18 +226,18 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
         fetchTripBoard({
           includeStandalone103: true,
           warehouseQueue: true,
-          search: search.trim() || undefined,
+          search: debouncedSearch.trim() || undefined,
           docDateFrom: rangeMode === '30d' ? bangkokDate(30) : undefined,
           dateFrom: activeTab === 'SCHEDULED' && dateFrom ? dateFrom : undefined,
           dateTo: activeTab === 'SCHEDULED' && dateTo ? dateTo : undefined,
-        }),
-        fetchEditRequests({ status: 'PENDING' }).catch(() => ({ data: [] as EditRequestRow[] })),
+        }, { signal: controller.signal }),
+        fetchEditRequests({ status: 'PENDING' }, { signal: controller.signal }).catch(() => ({ data: [] as EditRequestRow[] })),
       ]);
       if (seq !== loadSeq.current) return;
       setRows(boardRes.data || []);
       setPendingEditReqs(reqsRes.data || []);
     } catch (e: any) {
-      if (seq !== loadSeq.current) return;
+      if (e?.name === 'AbortError' || seq !== loadSeq.current) return;
       setRows([]);
       setErr(e?.message || 'โหลดคิวคลังสินค้าไม่สำเร็จ');
     }
@@ -235,16 +245,17 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
       setLoading(false);
       setLoaded(true);
     }
-  }, [canViewQueue, activeTab, search, rangeMode, dateFrom, dateTo]);
+  }, [canViewQueue, activeTab, debouncedSearch, rangeMode, dateFrom, dateTo]);
 
   useEffect(() => {
-    loadData();
-    return () => { loadSeq.current++; };
+    void loadData();
+    return () => {
+      loadSeq.current++;
+      abortRef.current?.abort();
+    };
   }, [loadData]);
 
-  useSocketEvent('so_updated', () => loadData());
-  useSocketEvent('edit_request', () => loadData());
-  useSocketEvent('trip_updated', () => loadData());
+  useSocketEvents(['so_updated', 'edit_request', 'trip_updated'], loadData);
 
   const editRequestsBySoid = useMemo(() => {
     const map: Record<string, EditRequestRow[]> = {};

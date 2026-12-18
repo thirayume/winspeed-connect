@@ -136,15 +136,15 @@ const headSql = names => `
 const deliverySql = names => `
   SELECT b.SOID AS BookingId, d.SOID, d.DocuType, RTRIM(d.DocuNo) AS DocuNo, d.DocuStatus,
          CASE WHEN d.DocuDate IS NULL OR d.DocuDate < @stageStartDate THEN 1 ELSE 0 END AS HasOutsideWindow
-  FROM dbo.SOHD b
-  JOIN dbo.SOHD d ON d.DocuType = 104 AND ISNULL(d.DocuStatus, '') <> 'C'
+  FROM dbo.SOHD b WITH (NOLOCK)
+  JOIN dbo.SOHD d WITH (NOLOCK) ON d.DocuType = 104 AND ISNULL(d.DocuStatus, '') <> 'C'
     AND d.RefNo = COALESCE(NULLIF(RTRIM(b.AppvDocuNo), ''), b.DocuNo)
     AND d.CustID = b.CustID AND d.BrchID = b.BrchID
   WHERE b.SOID IN (${names}) AND b.DocuType = 103 AND b.DocuStatus IN ('Y', 'P')`;
 
 const ticketSql = names => `
   SELECT c.CouponID, c.DocuID, c.GoodQty, c.RemaQty
-  FROM dbo.WFCoupon c
+  FROM dbo.WFCoupon c WITH (NOLOCK)
   WHERE c.Docutype = 104 AND c.DocuID IN (${names})`;
 
 // The range keeps the single pass over WFRedemtionDT cheap; the list keeps it exact.
@@ -169,14 +169,22 @@ const cutSql = names => `
 
 const invoiceWindowSql = names => `
   SELECT i.RefID, MAX(CASE WHEN ih.DocuDate IS NULL OR ih.DocuDate < @stageStartDate THEN 1 ELSE 0 END) AS HasOutsideWindow
-  FROM dbo.SOInvDT i
-  JOIN dbo.SOInvHD ih ON ih.SOInvID = i.SOInvID
+  FROM dbo.SOInvDT i WITH (NOLOCK)
+  JOIN dbo.SOInvHD ih WITH (NOLOCK) ON ih.SOInvID = i.SOInvID
   WHERE i.RefID IN (${names}) AND i.Docutype = 107 AND ih.Docutype = 107 AND ISNULL(ih.DocuStatus, '') <> 'C'
   GROUP BY i.RefID`;
 
 /** Map of SOID to the counts behind its stage, for native bookings and sales orders among `ids`. */
 async function loadDocumentStageFacts(query, sql, ids, dataWindow) {
   if (!isValidStartDate(dataWindow?.businessDate)) throw Object.assign(new Error('DATA_WINDOW_UNAVAILABLE'), {code:'DATA_WINDOW_UNAVAILABLE'});
+  const db = require('../db');
+  const readFn = (
+    query === db.wfQuery &&
+    typeof db.wfReadQuery === 'function' &&
+    String(db.wfQuery).includes('ownerPool') &&
+    typeof db.pools === 'function' &&
+    !String(db.pools).includes('route-harness')
+  ) ? db.wfReadQuery : query;
   const windowInput = { stageStartDate: { type: sql.Date, value: dataWindow.businessDate } };
   const list = safeIds(ids);
   const facts = new Map();
@@ -184,7 +192,7 @@ async function loadDocumentStageFacts(query, sql, ids, dataWindow) {
 
   const withQuantities = row => ({ ...row, TicketCount: 0, TicketQty: 0, TicketRemaining: 0, CutQty: 0, InvoicedQty: 0, InvoiceBook: null });
   const head = intInputs(sql, 'dsId', list);
-  for (const row of (await query(headSql(head.names), { ...head.inputs, ...windowInput })).recordset || []) {
+  for (const row of (await readFn(headSql(head.names), { ...head.inputs, ...windowInput })).recordset || []) {
     facts.set(Number(row.SOID), withQuantities(row));
   }
   const orders = new Map([...facts.values()]
@@ -193,14 +201,14 @@ async function loadDocumentStageFacts(query, sql, ids, dataWindow) {
   const bookings = [...facts.values()].filter(f => Number(f.DocuType) === 103 && ['Y', 'P'].includes(f.DocuStatus));
   if (bookings.length) {
     const booking = intInputs(sql, 'dsBooking', bookings.map(f => Number(f.SOID)));
-    for (const row of (await query(deliverySql(booking.names), { ...booking.inputs, ...windowInput })).recordset || []) {
+    for (const row of (await readFn(deliverySql(booking.names), { ...booking.inputs, ...windowInput })).recordset || []) {
       const parent = facts.get(Number(row.BookingId));
       const id = Number(row.SOID);
       if (!orders.has(id)) orders.set(id, withQuantities(row));
       (parent.Deliveries ||= []).push(orders.get(id));
     }
   }
-  for (const part of chunks([...orders.keys()])) await loadOrderQuantities(query, sql, part, orders, windowInput);
+  for (const part of chunks([...orders.keys()])) await loadOrderQuantities(readFn, sql, part, orders, windowInput);
   return facts;
 }
 

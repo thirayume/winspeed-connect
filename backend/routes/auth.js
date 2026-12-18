@@ -13,6 +13,8 @@ const { activeAppUserSql } = require('../services/active-master-filters');
 const { syncNewWinSpeedEmployees } = require('../services/employee-auto-sync');
 const deviceAudit = require('../services/device-audit');
 const { writeAuthAuditRow } = require('../middleware/apiAudit');
+const { invalidateSessionProfileCache } = require('../services/role-profiles');
+const { invalidateVisibleScopeCache } = require('../services/visible-scope');
 const safeUserAgent = (req) => (typeof req?.get === 'function' ? req.get('user-agent') : req?.headers?.['user-agent']) || null;
 
 /** best effort: the user is saved either way, and the code is given again on first use */
@@ -479,6 +481,7 @@ router.post('/logout', async (req, res) => {
       const actorId = Number(payload?.actorSub || payload?.sub);
       const effectiveId = Number(payload?.sub || actorId);
       if (Number.isInteger(actorId) && actorId > 0) {
+        invalidateSessionProfileCache(actorId);
         await writeAuthAuditRow({
           actorUserId: actorId,
           effectiveUserId: Number.isInteger(effectiveId) && effectiveId > 0 ? effectiveId : actorId,
@@ -1009,6 +1012,8 @@ router.put('/profile/password', requireAuth, async (req, res) => {
       ph: { type: sql.NVarChar(255), value: hash },
       oldHash: { type: sql.NVarChar(255), value: user.PasswordHash },
     }}));
+    invalidateSessionProfileCache(req.user.sub);
+    invalidateVisibleScopeCache(req.user.sub);
     // ต้องออก token ใหม่ ไม่งั้นผู้ใช้ยังถือ token ที่บอกว่า mustChangePassword=1
     // แล้วถูกบล็อกการเขียนต่อไปอีกจนกว่า token เดิมหมดอายุ ทั้งที่เปลี่ยนรหัสแล้ว
     const fresh = await onIdentityDatabase(() => loadAppUserById(req.user.sub));
@@ -1096,6 +1101,8 @@ router.post('/users', requireAuth, requireCapability('users.manage'), requireCap
     });
     // owner 2026-10-09: a salesperson or sales manager gets a rebate requester code automatically
     await giveRebateDocCode(result.recordset[0]?.Id);
+    invalidateSessionProfileCache(result.recordset[0]?.Id);
+    invalidateVisibleScopeCache();
     res.json(result.recordset[0]);
   } catch (e) {
     if (e.number === 2627) return res.status(409).json({ message: 'ชื่อผู้ใช้ซ้ำ' });
@@ -1120,6 +1127,10 @@ router.post('/users/sync-employees', requireAuth, requireCapability('users.manag
       actorId,
       includeGeneratedPasswords: true,
     });
+    if (result?.createdCount > 0 || result?.updatedCount > 0) {
+      invalidateSessionProfileCache();
+      invalidateVisibleScopeCache();
+    }
     res.json({ ok: true, ...result });
   } catch (e) {
     console.error('[employee-auto-sync] manual sync error:', e);
@@ -1345,6 +1356,8 @@ router.patch('/users/:id', requireAuth, requireCapability('users.manage'), async
     if (!__r.rowsAffected?.[0]) return res.status(404).json({ message: 'ไม่พบผู้ใช้นี้' });
     // disabling or re-enabling takes effect on the user's very next request
     clearAccountStatusCache(targetId);
+    invalidateSessionProfileCache(targetId);
+    invalidateVisibleScopeCache();
     if (codes || role !== undefined || isActive !== undefined) await giveRebateDocCode(targetId);
     res.json({ ok: true, id: targetId });
   } catch (e) {
@@ -1547,6 +1560,8 @@ router.post('/org-positions', requireAuth, mayManageOrganization, async (req, re
         ,RecordScope:recordScope
       }
     });
+    invalidateSessionProfileCache();
+    invalidateVisibleScopeCache();
   } catch (e) {
     console.error('[auth/org-positions POST]', e);
     res.status(e.status || 500).json({ message: 'เกิดข้อผิดพลาดในการสร้างตำแหน่ง' });
@@ -1622,6 +1637,8 @@ router.put('/org-positions/:code', requireAuth, mayManageOrganization, async (re
     }, user: req.user, action: 'POSITION_UPDATE', target: code, expected: current,
       detail: { before: current, after: { name, reportsTo, unit, tier, defaultRole, canApprove, isActive, note,recordScope } } });
 
+    invalidateSessionProfileCache();
+    invalidateVisibleScopeCache();
     res.json({
       ok: true,
       position: {
@@ -1677,6 +1694,8 @@ router.delete('/org-positions/:code', requireAuth, mayManageOrganization, async 
       code: { type: sql.VarChar(30), value: code }
     }, user: req.user, action: 'POSITION_DELETE', target: code, expected: existing.recordset[0], detail: existing.recordset[0] });
 
+    invalidateSessionProfileCache();
+    invalidateVisibleScopeCache();
     res.json({ ok: true, code });
   } catch (e) {
     console.error('[auth/org-positions DELETE]', e);
@@ -1822,6 +1841,8 @@ router.delete('/users/:id', requireAuth, requireCapability('users.manage'), asyn
     });
     if (!__r.rowsAffected[0]) return res.status(404).json({ message: 'ไม่พบรายการที่ระบุ' });
     clearAccountStatusCache(targetId);
+    invalidateSessionProfileCache(targetId);
+    invalidateVisibleScopeCache();
     res.json({ ok: true });
   } catch (e) { if(e.status)return res.status(e.status).json({message:e.message});console.error(e); res.status(500).json({ message: 'Server error' }); }
 });

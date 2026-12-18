@@ -116,21 +116,42 @@ async function enrichNativeOrdersWithBookingPlateAndWghd(
         WHERE r.RequestedDocuType = 104
           AND d.DocuDate >= @globalStartDate AND b.DocuDate >= @globalStartDate
           AND ISNULL(d.DocuStatus, '') <> 'C'
+      ),
+      WeighLinks AS (
+        SELECT l.RequestedSOID, l.RequestedDocuType, l.BookingSOID,
+               h.Id AS WeighId, h.Status AS WghdStatus,
+               RTRIM(ISNULL(h.CarNo, '')) AS WghdPlate,
+               RTRIM(ISNULL(h.MoveBill, '')) AS MoveBill,
+               CONVERT(varchar(19), COALESCE(h.DateOut, h.DateIn, h.DateReg), 120) AS WghdLastAt
+        FROM BookingLinks l
+        JOIN dbo.WGHD h WITH (NOLOCK)
+          ON h.WGType = 'SO'
+         AND h.SPID = l.BookingSOID
+         AND h.DateReg >= @globalStartDate
+
+        UNION ALL
+
+        SELECT l.RequestedSOID, l.RequestedDocuType, l.BookingSOID,
+               h.Id AS WeighId, h.Status AS WghdStatus,
+               RTRIM(ISNULL(h.CarNo, '')) AS WghdPlate,
+               RTRIM(ISNULL(h.MoveBill, '')) AS MoveBill,
+               CONVERT(varchar(19), COALESCE(h.DateOut, h.DateIn, h.DateReg), 120) AS WghdLastAt
+        FROM BookingLinks l
+        JOIN dbo.WGDT wd WITH (NOLOCK)
+          ON wd.SPID = l.BookingSOID
+        JOIN dbo.WGHD h WITH (NOLOCK)
+          ON h.Id = wd.WGHDId
+         AND h.WGType = 'SO'
+         AND h.DateReg >= @globalStartDate
       )
       SELECT l.RequestedSOID, l.RequestedDocuType, l.BookingSOID, l.BookingPlate,
-             h.Id AS WeighId, h.Status AS WghdStatus,
-             RTRIM(ISNULL(h.CarNo, '')) AS WghdPlate,
-             RTRIM(ISNULL(h.MoveBill, '')) AS MoveBill,
-             CONVERT(varchar(19), COALESCE(h.DateOut, h.DateIn, h.DateReg), 120) AS WghdLastAt
+             w.WeighId, w.WghdStatus, w.WghdPlate, w.MoveBill, w.WghdLastAt
       FROM BookingLinks l
-      LEFT JOIN dbo.WGHD h WITH (NOLOCK)
-        ON h.WGType = 'SO'
-       AND (
-         h.SPID = l.BookingSOID
-         OR EXISTS (SELECT 1 FROM dbo.WGDT wd WITH (NOLOCK) WHERE wd.WGHDId = h.Id AND wd.SPID = l.BookingSOID)
-       )
-       AND h.DateReg >= @globalStartDate
-      ORDER BY l.RequestedSOID, l.RequestedDocuType, h.Id DESC
+      LEFT JOIN WeighLinks w
+        ON w.RequestedSOID = l.RequestedSOID
+       AND w.RequestedDocuType = l.RequestedDocuType
+       AND w.BookingSOID = l.BookingSOID
+      ORDER BY l.RequestedSOID, l.RequestedDocuType, w.WeighId DESC
     `, inputs);
 
     const recordset = Array.isArray(result) ? result : (result?.recordset || []);

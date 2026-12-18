@@ -1,5 +1,55 @@
 "use strict";
-const { wfQuery, sql } = require("../db");
+const db = require("../db");
+const { wfQuery, sql } = db;
+const readQuery = (...args) => (typeof db.wfReadQuery === "function" ? db.wfReadQuery(...args) : db.wfQuery(...args));
+
+const SESSION_PROFILE_TTL_MS = 20 * 1000;
+const SESSION_PROFILE_CACHE_MAX = 500;
+const sessionProfileCache = new Map(); // key -> { expiresAt, fields }
+const profileSchemaCache = new Map();  // dbKey -> { hasAuthVersion, hasPositionCol, hasOrgPositionTable }
+
+function isTestRuntime() {
+  return process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT) || process.execArgv.includes("--test");
+}
+
+function isProfileCacheEnabled() {
+  return !isTestRuntime() || process.env.WF_ENABLE_PROFILE_CACHE_IN_TEST === "true";
+}
+
+function currentDbKey() {
+  const target = typeof db.getTarget === "function" ? db.getTarget() : "";
+  const dbName = typeof db.getDbName === "function" ? (db.getDbName() || "") : "";
+  return `${target}::${dbName}`;
+}
+
+function invalidateSessionProfileCache(userId = null) {
+  if (userId == null) {
+    sessionProfileCache.clear();
+    return;
+  }
+  const needle = `::u:${Number(userId)}::`;
+  for (const key of sessionProfileCache.keys()) {
+    if (key.includes(needle)) sessionProfileCache.delete(key);
+  }
+}
+
+async function resolveProfileSchema(dbKey) {
+  if (profileSchemaCache.has(dbKey)) return profileSchemaCache.get(dbKey);
+  const res = await readQuery(
+    `SELECT
+       COL_LENGTH('wf.AppUser','AuthVersion') AS HasAuthVersion,
+       COL_LENGTH('wf.AppUser','PositionCode') AS HasPositionCode,
+       OBJECT_ID('wf.OrgPosition','U') AS HasOrgPosition`
+  );
+  const row = res?.recordset?.[0] || {};
+  const caps = {
+    hasAuthVersion: row.HasAuthVersion != null,
+    hasPositionCol: row.HasPositionCode != null,
+    hasOrgPositionTable: row.HasOrgPosition != null,
+  };
+  if (caps.hasAuthVersion) profileSchemaCache.set(dbKey, caps);
+  return caps;
+}
 const {
   ROLES,
   ACTIONS,
@@ -78,26 +128,68 @@ async function resolveProfile(code) {
   return (await profiles()).find((p) => p.Code === code) || null;
 }
 async function sessionProfile(user, payload) {
-  const r = await wfQuery(
-    "IF COL_LENGTH('wf.AppUser','AuthVersion') IS NULL SELECT 1 AS PolicySchemaMissing " +
-    "ELSE IF COL_LENGTH('wf.AppUser','PositionCode') IS NOT NULL AND OBJECT_ID('wf.OrgPosition','U') IS NOT NULL " +
-      "EXEC sp_executesql N'SELECT au.Role,au.RoleCode,au.AuthVersion,au.MustChangePassword,au.IsActive,au.PositionCode,p.PositionName,p.Tier AS PositionTier,p.OrgUnit FROM wf.AppUser au LEFT JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = au.PositionCode WHERE au.Id=@id',N'@id int',@id=@id " +
-    "ELSE EXEC sp_executesql N'SELECT Role,RoleCode,AuthVersion,MustChangePassword,IsActive FROM wf.AppUser WHERE Id=@id',N'@id int',@id=@id",
-    { id: { type: sql.Int, value: Number(user.id) } },
-  );
+  const cacheEnabled = isProfileCacheEnabled();
+  const dbKey = currentDbKey();
+  const uid = Number(user.id);
+  const authVer = Number(payload?.authVersion || 0);
+  const cacheKey = `${dbKey}::u:${uid}::v:${authVer}`;
+
+  if (cacheEnabled) {
+    const hit = sessionProfileCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return {
+        ...user,
+        ...hit.fields,
+        roleCodes: [...hit.fields.roleCodes],
+        roles: [...hit.fields.roles],
+        permissions: [...hit.fields.permissions],
+      };
+    }
+    if (hit) sessionProfileCache.delete(cacheKey);
+  }
+
+  let r;
+  if (cacheEnabled) {
+    const schema = await resolveProfileSchema(dbKey);
+    if (!schema.hasAuthVersion) return user;
+    if (schema.hasPositionCol && schema.hasOrgPositionTable) {
+      r = await readQuery(
+        `SELECT au.Role, au.RoleCode, au.AuthVersion, au.MustChangePassword, au.IsActive,
+                au.PositionCode, p.PositionName, p.Tier AS PositionTier, p.OrgUnit
+         FROM wf.AppUser au WITH (NOLOCK)
+         LEFT JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = au.PositionCode
+         WHERE au.Id = @id`,
+        { id: { type: sql.Int, value: uid } },
+      );
+    } else {
+      r = await readQuery(
+        `SELECT Role, RoleCode, AuthVersion, MustChangePassword, IsActive FROM wf.AppUser WITH (NOLOCK) WHERE Id = @id`,
+        { id: { type: sql.Int, value: uid } },
+      );
+    }
+  } else {
+    r = await wfQuery(
+      "IF COL_LENGTH('wf.AppUser','AuthVersion') IS NULL SELECT 1 AS PolicySchemaMissing " +
+      "ELSE IF COL_LENGTH('wf.AppUser','PositionCode') IS NOT NULL AND OBJECT_ID('wf.OrgPosition','U') IS NOT NULL " +
+        "EXEC sp_executesql N'SELECT au.Role,au.RoleCode,au.AuthVersion,au.MustChangePassword,au.IsActive,au.PositionCode,p.PositionName,p.Tier AS PositionTier,p.OrgUnit FROM wf.AppUser au LEFT JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = au.PositionCode WHERE au.Id=@id',N'@id int',@id=@id " +
+      "ELSE EXEC sp_executesql N'SELECT Role,RoleCode,AuthVersion,MustChangePassword,IsActive FROM wf.AppUser WHERE Id=@id',N'@id int',@id=@id",
+      { id: { type: sql.Int, value: uid } },
+    );
+  }
   const row = r.recordset?.[0];
   if (row?.PolicySchemaMissing === 1) return user;
   const reject = (code, status) => {
     throw Object.assign(new Error(code), { status });
   };
   if (!row || !row.Role || !row.IsActive || row.Role === 'SEPARATION' || row.RoleCode === 'SEPARATION') reject("ACCOUNT_UNAVAILABLE", 401);
-  if (Number(payload.authVersion || 0) !== Number(row.AuthVersion || 0))
+  if (authVer !== Number(row.AuthVersion || 0))
     reject("SESSION_REVOKED", 401);
+  const qf = cacheEnabled ? readQuery : wfQuery;
   const assignments = (
-    await wfQuery(
+    await qf(
       `SELECT p.Code,p.BaseRole,g.PermissionCode FROM wf.vUserRole u
     JOIN wf.RoleProfile p ON p.Code=u.RoleCode LEFT JOIN wf.RolePermission g ON g.RoleCode=p.Code WHERE u.UserId=@id`,
-      { id: { type: sql.Int, value: Number(user.id) } },
+      { id: { type: sql.Int, value: uid } },
     )
   ).recordset;
   if (!assignments.length || assignments.some((p) => p.Code === 'SEPARATION')) reject("ROLE_UNAVAILABLE", 403);
@@ -105,8 +197,7 @@ async function sessionProfile(user, payload) {
   const hasPosName = Object.prototype.hasOwnProperty.call(row, 'PositionName');
   const hasPosTier = Object.prototype.hasOwnProperty.call(row, 'PositionTier');
   const hasOrgUnit = Object.prototype.hasOwnProperty.call(row, 'OrgUnit');
-  return {
-    ...user,
+  const fields = {
     role: row.Role,
     roleCode: row.RoleCode || row.Role,
     roleCodes: [...new Set(assignments.map((p) => p.Code))],
@@ -119,6 +210,25 @@ async function sessionProfile(user, payload) {
     positionTier: hasPosTier ? (row.PositionTier != null ? Number(row.PositionTier) : null) : (user.positionTier ?? null),
     orgUnit: hasOrgUnit ? (row.OrgUnit ? String(row.OrgUnit).trim() : null) : (user.orgUnit ?? null),
     mustChangePassword: Boolean(row.MustChangePassword),
+  };
+
+  if (cacheEnabled) {
+    if (sessionProfileCache.size >= SESSION_PROFILE_CACHE_MAX) {
+      const oldestKey = sessionProfileCache.keys().next().value;
+      if (oldestKey !== undefined) sessionProfileCache.delete(oldestKey);
+    }
+    sessionProfileCache.set(cacheKey, {
+      expiresAt: Date.now() + SESSION_PROFILE_TTL_MS,
+      fields,
+    });
+  }
+
+  return {
+    ...user,
+    ...fields,
+    roleCodes: [...fields.roleCodes],
+    roles: [...fields.roles],
+    permissions: [...fields.permissions],
   };
 }
 const MENU_PERMISSION = {
@@ -186,4 +296,6 @@ module.exports = {
   resolveProfile,
   sessionProfile,
   filteredCapabilities,
+  invalidateSessionProfileCache,
+  clearProfileSchemaCache: () => profileSchemaCache.clear(),
 };

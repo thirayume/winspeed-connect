@@ -1,5 +1,5 @@
 import { useCan } from '../../utils/capabilities';
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Plus, Search, RefreshCw, ChevronRight, Filter, ChevronLeft, Package, X, Truck, Download, BookOpen, FileText } from 'lucide-react';
 import { DocStageGuide } from './DocStageGuide';
 import { cn } from '../ui/Base';
@@ -166,10 +166,20 @@ export const SalesPortal = () => {
     return () => clearTimeout(t);
   }, [searchQuery]);
 
+  const loadSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const [customersLoaded, setCustomersLoaded] = useState(false);
+
   const loadData = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++loadSeqRef.current;
+
     setLoading(true);
     try {
       const effectiveDateFrom = dateFrom || (rangeMode === '30d' ? bangkokDate(30) : undefined);
+      const tripDateFrom = effectiveDateFrom || bangkokDate(60);
       const [res, boardRes] = await Promise.all([
         fetchSalesOrders({
           status: statusFilter || undefined,
@@ -182,11 +192,13 @@ export const SalesPortal = () => {
           page,
           limit,
           sortBy,sortDirection,
+          signal: controller.signal,
         }),
         // Trip membership is required to group orders safely. Do not silently
         // present an empty board when that request was denied or failed.
-        fetchTripBoard(),
+        fetchTripBoard({ docDateFrom: tripDateFrom }, { signal: controller.signal }),
       ]);
+      if (seq !== loadSeqRef.current) return;
 
       setPlateCounts(res.plateCounts ?? null);
 
@@ -207,6 +219,7 @@ export const SalesPortal = () => {
           console.warn('sales weighing link lookup skipped', weighingError);
         }
       }
+      if (seq !== loadSeqRef.current) return;
 
       const orderTripMap = new Map<string, { tripId: number; tripCode?: string }>();
       const nextTripMetaById: Record<number, TripMetaSummary> = {};
@@ -258,6 +271,7 @@ export const SalesPortal = () => {
       setTotalOrders(res.total || 0);
       setLoadError('');
     } catch (e) {
+      if ((e as Error)?.name === 'AbortError' || seq !== loadSeqRef.current) return;
       console.error('fetchSalesOrders failed', e);
       const error = e as {status?:number;data?:{code?:string}};
       setLoadError(error.status === 403
@@ -267,30 +281,44 @@ export const SalesPortal = () => {
           : error.data?.code === 'TRIP_HISTORY_OUTSIDE_DATA_WINDOW'
             ? 'มีข้อมูลเที่ยวรถเก่าหรือไม่ครบซึ่งอาจมีผลต่อสถานะ กรุณาติดต่อผู้ดูแลเพื่อตรวจสอบ'
           : 'โหลดรายการขายหรือเที่ยวรถไม่สำเร็จ กรุณาลองใหม่');
+    } finally {
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-    setLoading(false);
   }, [page, limit, debouncedSearch, statusFilter, hideCompleted107, rangeMode, dateFrom, dateTo, plateTab, sortBy, sortDirection, setUnlockRequests]);
 
-  useEffect(() => { loadData(); }, [loadData]);
+  useEffect(() => {
+    void loadData();
+    return () => { abortRef.current?.abort(); };
+  }, [loadData]);
 
   useEffect(() => {
-    fetchCustomers().then(custs => {
-      const map: Record<string, string> = {};
-      const codeMap: Record<string, string> = {};
-      custs.forEach(c => {
-        if (c.CustID) {
-          map[c.CustID] = c.CustName;
-          if (c.CustCode) codeMap[c.CustID] = c.CustCode;
-        }
+    let alive = true;
+    fetchCustomers()
+      .then(custs => {
+        if (!alive) return;
+        const map: Record<string, string> = {};
+        const codeMap: Record<string, string> = {};
+        custs.forEach(c => {
+          if (c.CustID) {
+            map[c.CustID] = c.CustName;
+            if (c.CustCode) codeMap[c.CustID] = c.CustCode;
+          }
+        });
+        setCustomersMap(map);
+        setCustCodeMap(codeMap);
+      })
+      .catch(console.error)
+      .finally(() => {
+        if (alive) setCustomersLoaded(true);
       });
-      setCustomersMap(map);
-      setCustCodeMap(codeMap);
-    }).catch(console.error);
+    return () => { alive = false; };
   }, []);
 
   const [attemptedCustIds] = useState(() => new Set<string>());
 
   useEffect(() => {
+    // Wait until the initial customer list resolves before looking up missing IDs (prevents N+1 storm on mount)
+    if (!customersLoaded) return;
     const missingIds = Array.from(new Set(
       orders.map(o => o.custId).filter(id => id && !customersMap[id] && !attemptedCustIds.has(id))
     ));
@@ -306,7 +334,7 @@ export const SalesPortal = () => {
         }).catch(console.error);
       });
     }
-  }, [orders, customersMap, attemptedCustIds]);
+  }, [customersLoaded, orders, customersMap, attemptedCustIds]);
 
   // Listen for real-time updates
   useSocketEvent('so_updated', () => {

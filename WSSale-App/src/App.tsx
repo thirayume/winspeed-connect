@@ -9,7 +9,7 @@ import { useCompanyStore } from './store/company-store';
 import {
   getMe, listAccessAsCandidates, listUnlockRequests, listPendingGiveaways,
   fetchEditRequests, fetchPriceApprovals, fetchTripApprovals, fetchPendingRebateBookingPricing,
-  startAccessAs, stopAccessAs,
+  fetchApprovalCounts, startAccessAs, stopAccessAs,
 } from './services/api';
 import type { AdminUser, UserRole } from './types';
 import LoginPage from './pages/LoginPage';
@@ -26,7 +26,7 @@ import { fetchNativeCreditRequests } from './components/papertrail/NativeCreditR
 import { canDo, hasFeature } from './utils/capabilities';
 import { canViewRebateAmounts } from './utils/permissions';
 import { appAlert } from './components/ui/AppAlert';
-import { useSocketEvent } from './hooks/useSocket';
+import { useSocketEvents } from './hooks/useSocket';
 import packageJson from '../package.json';
 
 export type PortalKey = 'budget-plan' | 'app-settings' | 'roles' | 'incidents' | 'dashboard' | 'sales' | 'trip-board' | 'voucher' | 'edit-requests' | 'quotation' | 'store' | 'stock' | 'papertrail' | 'rebate' | 'rebate-plan' | 'control-ticket' | 'accounting' | 'recon' | 'giveaway' | 'aging' | 'reports' | 'scale-reports' | 'policy' | 'ops' | 'admin' | 'org' | 'approvers' | 'master' | 'profile' | 'beneficiaries';
@@ -228,11 +228,8 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
   }, [fetchCompanyInfo]);
   const setUnlockRequests = useErpStore(s => s.setUnlockRequests);
   const setPendingGiveaways = useErpStore(s => s.setPendingGiveaways);
-  const pendingUnlocks = useErpStore(s => s.unlockRequests.length);
-  const pendingGiveaways = useErpStore(s => s.pendingGiveaways.length);
-  const [pendingEditApprovals, setPendingEditApprovals] = useState(0);
-  const [pendingCreditApprovals, setPendingCreditApprovals] = useState(0);
-  const pendingApprovals = pendingUnlocks + pendingGiveaways + pendingEditApprovals + pendingCreditApprovals;
+  const [approvalTotal, setApprovalTotal] = useState(0);
+  const pendingApprovals = approvalTotal;
   const role = user?.role;
   const actorRole = user?.actorRole || role;
   const canReviewUnlocks = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'].includes(role || '');
@@ -257,9 +254,21 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
     if (!canOpenApprovalCenter) {
       setUnlockRequests([]);
       setPendingGiveaways([]);
-      setPendingEditApprovals(0);
-      setPendingCreditApprovals(0);
+      setApprovalTotal(0);
       return;
+    }
+    try {
+      // Single lightweight silent endpoint (eliminates 7-API broadcast storm & GlobalLoader flash)
+      const counts = await fetchApprovalCounts();
+      setApprovalTotal(Number(counts?.total || 0));
+      return;
+    } catch (err) {
+      // Graceful fallback ONLY if backend does not yet expose GET /api/approvals/counts (HTTP 404)
+      const status = (err as { status?: number })?.status;
+      if (status !== 404) {
+        console.error('Fetch approval counts failed', err);
+        return;
+      }
     }
     try {
       const [unlocks, giveaways, editReqs, priceReqs, tripReqs, creditReqs, rebatePriceReqs] = await Promise.allSettled([
@@ -271,14 +280,16 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
         canApproveNativeCredit ? fetchNativeCreditRequests(operationalNativeV3, true) : Promise.resolve([]),
         canViewPendingRebatePricing ? fetchPendingRebateBookingPricing() : Promise.resolve({ enabled: false, data: [] }),
       ]);
-      setUnlockRequests(unlocks.status === 'fulfilled' ? unlocks.value : []);
-      setPendingGiveaways(giveaways.status === 'fulfilled' ? giveaways.value : []);
+      const uList = unlocks.status === 'fulfilled' ? unlocks.value : [];
+      const gList = giveaways.status === 'fulfilled' ? giveaways.value : [];
+      setUnlockRequests(uList);
+      setPendingGiveaways(gList);
       const eCnt = editReqs.status === 'fulfilled' ? (editReqs.value.data?.length || 0) : 0;
       const pCnt = priceReqs.status === 'fulfilled' ? (priceReqs.value.data?.length || 0) : 0;
       const tCnt = tripReqs.status === 'fulfilled' ? (tripReqs.value.data?.length || 0) : 0;
       const rbCnt = rebatePriceReqs.status === 'fulfilled' ? (rebatePriceReqs.value.data?.length || 0) : 0;
-      setPendingEditApprovals(eCnt + pCnt + tCnt + rbCnt);
-      setPendingCreditApprovals(creditReqs.status === 'fulfilled' ? creditReqs.value.length : 0);
+      const cCnt = creditReqs.status === 'fulfilled' ? creditReqs.value.length : 0;
+      setApprovalTotal(uList.length + gList.length + eCnt + pCnt + tCnt + rbCnt + cCnt);
     } catch (e) { console.error('Fetch approvals failed', e); }
   }, [canOpenApprovalCenter, canReviewUnlocks, canApproveGiveaways, canViewEditApprovals, canApproveNativeCredit, canViewPendingRebatePricing, operationalNativeV3, setUnlockRequests, setPendingGiveaways]);
 
@@ -286,10 +297,11 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
     void refreshApprovalCounts();
   }, [refreshApprovalCounts, orgBranch]);
 
-  useSocketEvent('so_updated', refreshApprovalCounts);
-  useSocketEvent('edit_request', refreshApprovalCounts);
-  useSocketEvent('price_approval', refreshApprovalCounts);
-  useSocketEvent('trip_multi_cust_approval', refreshApprovalCounts);
+  useSocketEvents(
+    ['so_updated', 'edit_request', 'price_approval', 'trip_multi_cust_approval'],
+    refreshApprovalCounts,
+    { minJitterMs: 1500, maxJitterMs: 4000 },
+  );
 
   useEffect(() => {
     if (activePortal === 'edit-requests') {

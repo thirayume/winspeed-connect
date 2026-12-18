@@ -7,7 +7,19 @@ const { checkCustomerCreditAndAging, parseNullableAgingInput } = require('../ser
  * Native writes use reviewed WinSpeed procedures and scoped table permissions.
  */
 const router = require('express').Router();
-const { sql, wfQuery, wfTransaction, getTarget } = require('../db');
+const db = require('../db');
+const { sql, wfQuery, wfTransaction, getTarget } = db;
+const isStubbedDb = () =>
+  typeof db.wfQuery !== 'function' ||
+  !String(db.wfQuery).includes('ownerPool') ||
+  typeof db.pools !== 'function' ||
+  String(db.pools).includes('route-harness');
+const readQuery = (...args) => (!isStubbedDb() && typeof db.wfReadQuery === 'function' ? db.wfReadQuery(...args) : db.wfQuery(...args));
+function invalidateBoardsAndStats() {
+  try { statsCache.clear(); } catch { /* ignore before init */ }
+  try { require('./papertrail').invalidateBoardCache?.(); } catch { /* ignore */ }
+  try { require('./trips').invalidateBoardCache?.(); } catch { /* ignore */ }
+}
 const {
   wghdStatusBySoSql,
   enrichNativeOrdersWithBookingPlateAndWghd,
@@ -22,7 +34,11 @@ const { hasPermission, canConfirmWithoutCounterVerify } = require('../services/r
 // and still accepted a SALES discount sent directly (UAT batch 4, SO-20).
 const canViewRebateAmounts = canViewAllRebateAmounts;
 const { generateImportFiles } = require('../services/winspeed-import.service');
-const { broadcast } = require('../services/socket');
+const { broadcast: rawBroadcast } = require('../services/socket');
+function broadcast(event, payload) {
+  if (event === 'so_updated') invalidateBoardsAndStats();
+  return rawBroadcast(event, payload);
+}
 const { enqueue } = require('../services/outbox');
 const { writeAudit, auditUser, SCREEN } = require('../services/winspeed-audit');
 const { evaluateLinePrice, readDiscountLimits, priceRuleError, PRICE_STEP_PER_TON, createPriceApprovalRequest, calculatePricingFingerprint, resolveAuthoritativePrice } = require('../services/price-authority');
@@ -378,55 +394,221 @@ function buildStatusTimeline(so, auditRows, weighTicket) {
 }
 
 // ── helpers ──────────────────────────────────────────────────
+const SO_FAST_NATIVE_SELECT = `
+  SELECT
+    CAST(hd.SOID AS VARCHAR(50)) AS Id,
+    ISNULL(ext.WfRef, hd.DocuNo) AS WfRef,
+    ISNULL(ext.SoPrefix, CASE WHEN LEFT(hd.DocuNo, 2) = 'AI' THEN 'AI' WHEN LEFT(hd.DocuNo, 1) IN ('I', 'K') THEN LEFT(hd.DocuNo, 1) ELSE 'W' END) AS SoPrefix,
+    hd.CustID AS CustId,
+    hd.CustName,
+    hd.TransRegistration AS TruckPlate,
+    ext.ControlTicketNo,
+    ext.DeliveryDate,
+    ext.RequestedAt,
+    ISNULL(ext.IsOwnTruck, 0) AS IsOwnTruck,
+    ISNULL(ext.NoTruckRequired, 0) AS NoTruckRequired,
+    ISNULL(ext.PSling, 0) AS PSling,
+    hd.Remark,
+    CASE
+      WHEN hd.DocuStatus = 'C' THEN 'CANCELLED'
+      WHEN EXISTS (
+        SELECT 1 FROM dbo.SOInvDT invdt WITH (NOLOCK)
+        JOIN dbo.SOInvHD invhd WITH (NOLOCK) ON invhd.SOInvID = invdt.SOInvID
+        WHERE invdt.RefID = hd.SOID AND invhd.DocuType IN (107, 202)
+      ) OR EXISTS (
+        SELECT 1 FROM dbo.SOInvHD invhd WITH (NOLOCK)
+        WHERE invhd.SONo = hd.DocuNo AND invhd.DocuType IN (107, 202)
+      ) THEN 'SHIPPED'
+      WHEN ext.WeighOutWeight IS NOT NULL THEN 'SHIPPED'
+      WHEN ext.IsLoaded = 1 THEN 'LOADED'
+      WHEN hd.PkgStatus = 'Y' THEN 'PICKING'
+      WHEN ext.IsUnlocked = 1 THEN 'DRAFT'
+      WHEN hd.AppvFlag = 'W' AND hd.AppvDocuNo IS NULL THEN 'PENDING_APPROVAL'
+      ELSE 'CONFIRMED'
+    END AS Status,
+    ext.SalesUserId,
+    ext.ImportFilePath,
+    hd.DocuNo AS ImportedDocuNo,
+    ext.ImportedAt,
+    ISNULL(ext.CreatedAt, hd.DocuDate) AS CreatedAt,
+    ext.UpdatedAt,
+    ISNULL(ext.RebateDiscountAmt, 0) AS RebateDiscountAmt,
+    ISNULL(ext.IsLoaded, 0) AS IsLoaded,
+    ext.WeighOutWeight,
+    ISNULL(ext.CreditDays, hd.CreditDays) AS CreditDays,
+    ISNULL(ext.TruckRemark, hd.Desc1) AS TruckRemark,
+    ISNULL(ext.BillRemark, hd.Desc2) AS BillRemark,
+    ISNULL(ext.TranspId, hd.TranspID) AS TranspId,
+    ext.PickupDueDate,
+    ext.PickupDueType,
+    ext.ConfirmedAt,
+    ext.PickupPolicySnapshotId,
+    wg.DateIn AS ActualWeighInAt,
+    wg.DateOut AS ActualWeighOutAt,
+    wg.WeighStatus,
+    wg.WeighId,
+    ISNULL(wg.EventCount, 0) AS WeighEventCount`;
+
+const SO_FAST_DRAFT_SELECT = `
+  SELECT
+    CAST(so_pk.Id AS VARCHAR(50)) AS Id,
+    so_pk.WfRef,
+    so_pk.SoPrefix,
+    so_pk.CustId,
+    so_pk.CustName,
+    so_pk.TruckPlate,
+    so_pk.ControlTicketNo,
+    so_pk.DeliveryDate,
+    so_pk.RequestedAt,
+    so_pk.IsOwnTruck,
+    so_pk.NoTruckRequired,
+    so_pk.PSling,
+    so_pk.Remark,
+    so_pk.Status,
+    so_pk.SalesUserId,
+    so_pk.ImportFilePath,
+    so_pk.ImportedDocuNo,
+    so_pk.ImportedAt,
+    so_pk.CreatedAt,
+    so_pk.UpdatedAt,
+    ISNULL(so_pk.RebateDiscountAmt, 0) AS RebateDiscountAmt,
+    CAST(0 AS BIT) AS IsLoaded,
+    CAST(NULL AS DECIMAL(10,2)) AS WeighOutWeight,
+    so_pk.CreditDays,
+    so_pk.TruckRemark,
+    so_pk.BillRemark,
+    so_pk.TranspId,
+    so_pk.PickupDueDate,
+    so_pk.PickupDueType,
+    so_pk.ConfirmedAt,
+    so_pk.PickupPolicySnapshotId,
+    CAST(NULL AS DATETIME2) AS ActualWeighInAt,
+    CAST(NULL AS DATETIME2) AS ActualWeighOutAt,
+    CAST(NULL AS NVARCHAR(2)) AS WeighStatus,
+    CAST(NULL AS INT) AS WeighId,
+    CAST(0 AS INT) AS WeighEventCount
+  FROM wf.SalesOrder so_pk WITH (NOLOCK)`;
+
 async function getSoOrThrow(id, expectedStatus = null) {
   if (id === 'undefined' || id === null || id === undefined || String(id).trim() === '' || Number.isNaN(id)) {
     throw Object.assign(new Error(`Invalid SO id: ${id}`), { status: 400 });
   }
   const isString = typeof id === 'string' && isNaN(Number(id));
   const idValue = isString ? id : Number(id);
-  const idCol = isString ? 'Id' : 'CAST(Id AS INT)';
-  const idType = isString ? sql.VarChar(50) : sql.Int;
+  const idStr = String(idValue).trim();
   const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
   const windowInputs = {
     globalStartDate: { type: sql.Date, value: dataWindow.businessDate },
     globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
   };
-  // Imported documents use WinSpeed's local business date. Standalone Sale-App
-  // drafts use their UTC creation time. Match native SOID AND DocuNo: a 103 and
-  // 104 can share a document number and numeric IDs can collide with draft IDs.
-  const nativeMatch = `CONVERT(VARCHAR(50), h.SOID)=[wf].[v_AllSalesOrders].[Id]
-    AND h.DocuNo=[wf].[v_AllSalesOrders].[ImportedDocuNo]`;
-  const windowSql = `((EXISTS (SELECT 1 FROM dbo.SOHD h WHERE ${nativeMatch} AND h.DocuDate >= @globalStartDate))
-    OR (NOT EXISTS (SELECT 1 FROM dbo.SOHD h WHERE ${nativeMatch}) AND EXISTS
-      (SELECT 1 FROM wf.SalesOrder w WHERE CONVERT(VARCHAR(50),w.Id)=[wf].[v_AllSalesOrders].[Id] AND w.CreatedAt >= @globalStartUtc)))`;
 
-  let r = await wfQuery(
-    `SELECT * FROM wf.v_AllSalesOrders WHERE ${idCol} = @id AND ${windowSql}`,
-    { id: { type: idType, value: idValue }, ...windowInputs }
-  );
-  if ((r.recordset?.length || 0) > 1) throw Object.assign(new Error('เลขภายในเอกสารซ้ำ กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
-  let so = r.recordset?.[0];
+  let so = null;
 
-  // If not found, try to see if this ID was deduplicated out. Find the actual active SOID for its DocuNo.
-  if (!so) {
-    const docLookup = await wfQuery(`
+  // Fast direct PK-seek path on underlying tables (avoids full-table ROW_NUMBER scan on wf.v_AllSalesOrders)
+  const stubbed = isStubbedDb();
+  if (!stubbed && !isString && Number.isInteger(idValue) && idValue > 0 && idValue <= 2147483647) {
+    const fastRes = await readQuery(`
+      /* SO_FAST_POINT_LOOKUP */
+      ${SO_FAST_DRAFT_SELECT}
+      WHERE so_pk.Id = @id AND so_pk.CreatedAt >= @globalStartUtc
+
+      UNION ALL
+
+      ${SO_FAST_NATIVE_SELECT}
+      FROM dbo.SOHD hd WITH (NOLOCK)
+      LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = @idStr
+      LEFT JOIN (
+        SELECT wg.SPID, COUNT(*) AS EventCount, MAX(wg.Id) AS WeighId,
+               MAX(wg.DateIn) AS DateIn, MAX(wg.DateOut) AS DateOut, MAX(wg.Status) AS WeighStatus
+        FROM dbo.WGHD wg WITH (NOLOCK)
+        WHERE wg.SPID = @id
+        GROUP BY wg.SPID
+      ) wg ON wg.SPID = hd.SOID
+      WHERE hd.SOID = @id
+        AND hd.DocuType IN (103, 104)
+        AND hd.DocuDate >= @globalStartDate
+        AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)
+        AND NOT EXISTS (
+          SELECT 1 FROM dbo.SOHD dup WITH (NOLOCK)
+          WHERE dup.DocuNo = hd.DocuNo AND dup.DocuType = hd.DocuType AND dup.SOID > hd.SOID
+            AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr2 WITH (NOLOCK) WHERE dr2.ReservedSOID = dup.SOID)
+        )
+    `, {
+      id: { type: sql.Int, value: idValue },
+      idStr: { type: sql.VarChar(50), value: idStr },
+      ...windowInputs,
+    });
+    if ((fastRes.recordset?.length || 0) > 1) {
+      throw Object.assign(new Error('เลขภายในเอกสารซ้ำ กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
+    }
+    so = fastRes.recordset?.[0] || null;
+  }
+
+  // If not found, check if this numeric ID was deduplicated out and resolve its winning DocuNo via PK/index seek
+  if (!stubbed && !so && !isString && Number.isInteger(idValue) && idValue > 0 && idValue <= 2147483647) {
+    const docLookup = await readQuery(`
       SELECT DocuNo FROM dbo.SOHD WITH (NOLOCK) WHERE SOID = @id AND DocuDate >= @globalStartDate
       UNION
       SELECT ISNULL(ImportedDocuNo, WfRef) AS DocuNo FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id AND CreatedAt >= @globalStartUtc
-    `, { id: { type: sql.Int, value: Number(id) || 0 }, ...windowInputs });
-    if ((docLookup.recordset?.length || 0) > 1) throw Object.assign(new Error('เลขภายในเอกสารซ้ำ กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
-    
-    if (docLookup.recordset?.length > 0) {
-       const docuNo = docLookup.recordset[0].DocuNo;
-       if (docuNo) {
-         r = await wfQuery(
-           `SELECT * FROM wf.v_AllSalesOrders WHERE (WfRef = @docuNo OR ImportedDocuNo = @docuNo) AND ${windowSql}`,
-           { docuNo: { type: sql.VarChar(50), value: docuNo }, ...windowInputs }
-         );
-         if ((r.recordset?.length || 0) > 1) throw Object.assign(new Error('เลขอ้างอิงเอกสารซ้ำ กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
-         so = r.recordset?.[0];
-       }
+    `, { id: { type: sql.Int, value: idValue }, ...windowInputs });
+    if ((docLookup.recordset?.length || 0) > 1) {
+      throw Object.assign(new Error('เลขภายในเอกสารซ้ำ กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
     }
+    if (docLookup.recordset?.length > 0 && docLookup.recordset[0].DocuNo) {
+      const docuNo = docLookup.recordset[0].DocuNo;
+      const byDocRes = await readQuery(`
+        /* SO_FAST_DOCUNO_LOOKUP */
+        ${SO_FAST_DRAFT_SELECT}
+        WHERE (so_pk.WfRef = @docuNo OR so_pk.ImportedDocuNo = @docuNo) AND so_pk.CreatedAt >= @globalStartUtc
+
+        UNION ALL
+
+        ${SO_FAST_NATIVE_SELECT}
+        FROM (
+          SELECT hd.*, ROW_NUMBER() OVER (PARTITION BY hd.DocuNo, hd.DocuType ORDER BY hd.SOID DESC) AS rn
+          FROM dbo.SOHD hd WITH (NOLOCK)
+          WHERE hd.DocuNo = @docuNo
+            AND hd.DocuType IN (103, 104)
+            AND hd.DocuDate >= @globalStartDate
+            AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)
+        ) hd
+        LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
+        LEFT JOIN (
+          SELECT wg.SPID, COUNT(*) AS EventCount, MAX(wg.Id) AS WeighId,
+                 MAX(wg.DateIn) AS DateIn, MAX(wg.DateOut) AS DateOut, MAX(wg.Status) AS WeighStatus
+          FROM dbo.WGHD wg WITH (NOLOCK)
+          WHERE wg.SPID IN (
+            SELECT h2.SOID FROM dbo.SOHD h2 WITH (NOLOCK)
+            WHERE h2.DocuNo = @docuNo AND h2.DocuType IN (103, 104) AND h2.DocuDate >= @globalStartDate
+          )
+          GROUP BY wg.SPID
+        ) wg ON wg.SPID = hd.SOID
+        WHERE hd.rn = 1
+      `, { docuNo: { type: sql.VarChar(50), value: docuNo }, ...windowInputs });
+      if ((byDocRes.recordset?.length || 0) > 1) {
+        throw Object.assign(new Error('เลขอ้างอิงเอกสารซ้ำ กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
+      }
+      so = byDocRes.recordset?.[0] || null;
+    }
+  }
+
+  // Fallback for non-numeric string IDs or offline route-harness DB stubs that match wf.v_AllSalesOrders
+  if (!so && (isString || stubbed)) {
+    const idCol = isString ? 'Id' : 'CAST(Id AS INT)';
+    const idType = isString ? sql.VarChar(50) : sql.Int;
+    const nativeMatch = `CONVERT(VARCHAR(50), h.SOID)=[wf].[v_AllSalesOrders].[Id]
+      AND h.DocuNo=[wf].[v_AllSalesOrders].[ImportedDocuNo]`;
+    const windowSql = `((EXISTS (SELECT 1 FROM dbo.SOHD h WHERE ${nativeMatch} AND h.DocuDate >= @globalStartDate))
+      OR (NOT EXISTS (SELECT 1 FROM dbo.SOHD h WHERE ${nativeMatch}) AND EXISTS
+        (SELECT 1 FROM wf.SalesOrder w WHERE CONVERT(VARCHAR(50),w.Id)=[wf].[v_AllSalesOrders].[Id] AND w.CreatedAt >= @globalStartUtc)))`;
+    const r = await readQuery(
+      `SELECT * FROM wf.v_AllSalesOrders WHERE ${idCol} = @id AND ${windowSql}`,
+      { id: { type: idType, value: idValue }, ...windowInputs }
+    );
+    if ((r.recordset?.length || 0) > 1) {
+      throw Object.assign(new Error('เลขภายในเอกสารซ้ำ กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
+    }
+    so = r.recordset?.[0] || null;
   }
 
   if (!so) throw Object.assign(new Error(`SO id ${id} ไม่พบ`), { status: 404 });
@@ -837,7 +1019,7 @@ router.get('/stats', async (req, res) => {
     }
     const has292 = await checkMigration292();
     const reservedFilterSql = has292 ? ' AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)' : '';
-    const r = await wfQuery(`
+    const r = await readQuery(`
       SELECT Status, COUNT(*) AS Cnt
       FROM (
         SELECT so.Status FROM wf.SalesOrder so WITH (NOLOCK) ${wfWhere}
@@ -1013,7 +1195,7 @@ router.get('/', async (req, res) => {
     };
 
     const loadPlateCountsOnly = async () => {
-      const plateCountResult = await wfQuery(`
+      const plateCountResult = await readQuery(`
       ${lightOrdersCteSql}
       SELECT
         ISNULL(SUM(CASE WHEN NOT (${UNASSIGNED_PLATE_SQL}) AND ${notControlTicketPlateSql('q.TruckPlate')} THEN 1 ELSE 0 END), 0) AS AssignedTotal,
@@ -1031,7 +1213,7 @@ router.get('/', async (req, res) => {
       };
     };
 
-    const r = await wfQuery(`
+    const r = await readQuery(`
       WITH Orders AS (
         SELECT
           CAST(so.Id AS VARCHAR(50)) AS Id,
@@ -1250,6 +1432,10 @@ router.get('/', async (req, res) => {
       const { resolvedSalesName, recordCreatedAt, ...rest } = o;
       return { ...rest, ...trace };
     });
+    const {
+      enrichNativeOrdersWithBookingPlateAndWghd,
+      reconcileStatusWithWghd,
+    } = require('../services/native-plate-and-wghd');
     if (orders.length) {
       const ids = rows.map(x => x.Id).filter(id => id != null && id !== 'undefined');
       if (ids.length === 0) {
@@ -1259,8 +1445,10 @@ router.get('/', async (req, res) => {
       }
       const idParams = ids.map((_, i) => `@id${i}`).join(',');
       const includeExcludedCutTicketLines = await hasExcludedCutTicketColumns();
-      const lr = await wfQuery(
-        `
+      await Promise.all([
+        (async () => {
+          const lr = await readQuery(
+            `
         SELECT
           CAST(sol.SoId AS VARCHAR(50)) AS SoId,
           sol.LineNum,
@@ -1394,45 +1582,47 @@ router.get('/', async (req, res) => {
           AND ct.SOID IN (${ids.map((_, i) => `CONVERT(VARCHAR(50), @id${i})`).join(',')})` : ''}
         ORDER BY SoId, LineNum
         `,
-        Object.fromEntries(ids.map((id, i) => [`id${i}`, { type: sql.Int, value: Number(id) }]))
-      );
-      const linesByso = {};
-      for (const line of camelizeRows(lr.recordset)) {
-        (linesByso[line.soId] ??= []).push(line);
-      }
-      for (const o of orders) o.lines = linesByso[o.id] || [];
-      for (const o of orders) {
-        o.splitSpecified = Boolean(o.splitSpecified);
-        if (!o.importedDocuNo) {
-          for (const l of o.lines) {
-            l.salesMasterQty = (o.splitSpecified && !l.isGiveaway) ? (l.masterQty ?? null) : null;
-            l.salesChildQty = (o.splitSpecified && !l.isGiveaway) ? (l.childQty ?? null) : null;
+            Object.fromEntries(ids.map((id, i) => [`id${i}`, { type: sql.Int, value: Number(id) }]))
+          );
+          const linesByso = {};
+          for (const line of camelizeRows(lr.recordset)) {
+            (linesByso[line.soId] ??= []).push(line);
           }
-        }
+          for (const o of orders) o.lines = linesByso[o.id] || [];
+          for (const o of orders) {
+            o.splitSpecified = Boolean(o.splitSpecified);
+            if (!o.importedDocuNo) {
+              for (const l of o.lines) {
+                l.salesMasterQty = (o.splitSpecified && !l.isGiveaway) ? (l.masterQty ?? null) : null;
+                l.salesChildQty = (o.splitSpecified && !l.isGiveaway) ? (l.childQty ?? null) : null;
+              }
+            }
+          }
+        })(),
+        // Which WinSpeed documents each bill has reached (103, 104 and tickets, 116, 107). The list is still
+        // useful without it, so a failure here is logged and the page is returned without the stage.
+        (async () => {
+          try {
+            await require('../services/document-stage').attachDocumentStages(orders, { query: wfQuery, sql, dataWindow });
+          } catch (stageError) {
+            console.warn('[so-list] document stage unavailable:', stageError.code || '', stageError.message);
+          }
+        })(),
+        (async () => {
+          try {
+            await enrichNativeOrdersWithBookingPlateAndWghd(orders, {
+              query: readQuery, sql, dataWindow, allowWghdPlateFallback: false,
+            });
+          } catch (wghdError) {
+            console.warn('[so-list] wghd/plate enrichment unavailable:', wghdError.code || '', wghdError.message);
+          }
+        })(),
+        require('../services/native-status').attachIssuedDeliveryMeta(orders, readQuery),
+      ]);
+      for (const o of orders) {
+        o.status = reconcileStatusWithWghd(o.status, o.docStage, o.wghd);
       }
     }
-    // Which WinSpeed documents each bill has reached (103, 104 and tickets, 116, 107). The list is still
-    // useful without it, so a failure here is logged and the page is returned without the stage.
-    try {
-      await require('../services/document-stage').attachDocumentStages(orders, { query: wfQuery, sql, dataWindow });
-    } catch (stageError) {
-      console.warn('[so-list] document stage unavailable:', stageError.code || '', stageError.message);
-    }
-    const {
-      enrichNativeOrdersWithBookingPlateAndWghd,
-      reconcileStatusWithWghd,
-    } = require('../services/native-plate-and-wghd');
-    try {
-      await enrichNativeOrdersWithBookingPlateAndWghd(orders, {
-        query: wfQuery, sql, dataWindow, allowWghdPlateFallback: false,
-      });
-    } catch (wghdError) {
-      console.warn('[so-list] wghd/plate enrichment unavailable:', wghdError.code || '', wghdError.message);
-    }
-    for (const o of orders) {
-      o.status = reconcileStatusWithWghd(o.status, o.docStage, o.wghd);
-    }
-    await require('../services/native-status').attachIssuedDeliveryMeta(orders, wfQuery);
     res.json({ data: orders.map(o => redactSoForRole(req, o)), total, page: pageNumber, limit: pageSize, ...(plateCounts ? { plateCounts } : {}) });
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });

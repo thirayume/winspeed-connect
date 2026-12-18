@@ -21,6 +21,8 @@ const app = express();
 const proxyHops = require('./services/trust-proxy').trustProxyHops(process.env.TRUST_PROXY);
 if (proxyHops) app.set('trust proxy', proxyHops);
 const server = http.createServer(app);
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 const { initSocket } = require('./services/socket');
 const { startPolling } = require('./services/polling');
 
@@ -120,6 +122,33 @@ const deviceAudit = require('./services/device-audit');
 deviceAudit.startFlushWorker();
 app.use(deviceAudit.deviceContextMiddleware);
 app.use(require('./middleware/apiAudit')());
+const APPROVAL_MUTATION_PREFIXES = [
+  '/api/so',
+  '/api/edit-requests',
+  '/api/price-approvals',
+  '/api/trips',
+  '/api/giveaway',
+  '/api/unlock',
+  '/api/credit',
+  '/api/native-documents',
+  '/api/rebate',
+];
+app.use((req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const p = req.path || '';
+    if (APPROVAL_MUTATION_PREFIXES.some(prefix => p === prefix || p.startsWith(`${prefix}/`))) {
+      res.on('finish', () => {
+        if (res.statusCode < 400) {
+          try {
+            const ops = require('./routes/ops');
+            if (typeof ops.invalidateApprovalCountsCache === 'function') ops.invalidateApprovalCountsCache();
+          } catch { /* ignore */ }
+        }
+      });
+    }
+  }
+  next();
+});
 
 // ── Global Param Validator ────────────────────────────────────
 app.use((req, res, next) => {
@@ -160,7 +189,9 @@ app.use('/api/v1/external', require('./routes/external-v1'));
 // เอกสารชั่งเข้า/ชั่งออก อ่านจาก WINSpeed (WGHD/WGDT) — แหล่งเดียวตั้งแต่ 04/09/2569
 app.use('/api/weighing', require('./routes/weighing'));
 app.use('/api/recon', require('./routes/recon'));
-app.use('/api/ops', require('./routes/ops'));
+const opsRoutes = require('./routes/ops');
+app.use('/api/ops', opsRoutes);
+app.use('/api/approvals', opsRoutes.approvalsRouter);
 app.use('/api/policy', require('./routes/policy'));
 app.use('/api/settings', require('./routes/settings'));
 app.use('/api/pricebook', require('./routes/pricebook'));

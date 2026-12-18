@@ -1,5 +1,25 @@
 'use strict';
-const {sql,query,wfQuery}=require('../db');
+const db = require('../db');
+const { sql, query, wfQuery } = db;
+const readQuery = (...args) => (typeof db.wfReadQuery === 'function' ? db.wfReadQuery(...args) : db.wfQuery(...args));
+const reservationSchemaCache = new Map();
+
+async function getReservationSchema(qf) {
+  const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT) || process.execArgv.includes('--test');
+  const cacheEnabled = !isTest;
+  const cacheKey = `${typeof db.getTarget === 'function' ? db.getTarget() : ''}::${typeof db.getDbName === 'function' ? (db.getDbName() || '') : ''}`;
+  if (cacheEnabled && reservationSchemaCache.has(cacheKey)) {
+    return reservationSchemaCache.get(cacheKey);
+  }
+  const res = await qf("SELECT COL_LENGTH('wf.CouponReservation','ConsumedQty') AS ConsumedQtyColumn, OBJECT_ID('wf.CouponReservationSettlement','U') AS SettlementTable");
+  const row = res.recordset?.[0] || {};
+  const result = {
+    hasConsumedQty: row.ConsumedQtyColumn != null,
+    hasSettlement: row.ConsumedQtyColumn != null && row.SettlementTable != null,
+  };
+  if (cacheEnabled && result.hasSettlement) reservationSchemaCache.set(cacheKey, result);
+  return result;
+}
 const {getVisibleScope,scopeFilter}=require('./visible-scope');
 const {actorPerspective}=require('./business-identity');
 const {customerVisible}=require('./secondary-customer-scope');
@@ -16,7 +36,7 @@ async function readControlTickets(user,params={}) {
     const limit = Math.min(maxLimit, Math.max(1, parseInt(pageSize, 10) || defaultLimit));
     const offset = (pageNum - 1) * limit;
 
-    const expiryPolicy=await require('./coupon-expiry-policy').readCouponExpirySettings(wfQuery);
+    const expiryPolicy=await require('./coupon-expiry-policy').readCouponExpirySettings(readQuery);
     const {getBangkokDateString}=require('./so-pickup-policy');
     const inputs = {ticketLifeDays:{type:sql.Int,value:expiryPolicy.lifeDays},ticketWarningDays:{type:sql.Int,value:expiryPolicy.warningDays},ticketToday:{type:sql.Date,value:getBangkokDateString()}};
     const expirySql='COALESCE(ov.ExpiryDate, ticketExpiry.ExpiryDate, DATEADD(day,@ticketLifeDays,CONVERT(date,h104.DocuDate)))';
@@ -43,19 +63,18 @@ async function readControlTickets(user,params={}) {
     inputs.ctDataStartUtc = { type: sql.DateTime2, value: ctWindow.utcInstant };
     Object.assign(inputs, ctScope.inputs, ctPending.inputs, ctDraft.inputs);
 
-    const settlementSource=await require('./coupon-recovery-readiness').assertRecoveryReadiness(wfQuery);
+    const settlementSource=await require('./coupon-recovery-readiness').assertRecoveryReadiness(readQuery);
 
     // Migration 139 records partial settlement separately. The source coupon's
     // native balance has already fallen, so only its still-unconsumed reservation
     // belongs in the held balance. For a database without the column, keep the
     // conservative legacy calculation rather than inventing settled quantities.
-    const reservationSchema = await wfQuery("SELECT COL_LENGTH('wf.CouponReservation','ConsumedQty') AS ConsumedQtyColumn, OBJECT_ID('wf.CouponReservationSettlement','U') AS SettlementTable");
-    const schemaRow = reservationSchema.recordset?.[0];
-    const hasSettlement = schemaRow?.ConsumedQtyColumn != null && schemaRow?.SettlementTable != null;
-    if (!hasSettlement) await require('./coupon-settlement-read-hold').assertLegacySettlementSchema(wfQuery);
+    const schemaInfo = await getReservationSchema(readQuery);
+    const hasSettlement = schemaInfo.hasSettlement;
+    if (!hasSettlement) await require('./coupon-settlement-read-hold').assertLegacySettlementSchema(readQuery);
     const { resolveHoldPolicy, heldReservationExpirySql } = require('./coupon-authorization-hold');
-    const authHolds = await resolveHoldPolicy(wfQuery);
-    const remainingReservationSql = reservationSchema.recordset?.[0]?.ConsumedQtyColumn != null
+    const authHolds = await resolveHoldPolicy(readQuery);
+    const remainingReservationSql = schemaInfo.hasConsumedQty
       ? 'CASE WHEN cr.ReservedQty >= ISNULL(cr.ConsumedQty,0) AND ISNULL(cr.ConsumedQty,0) >= 0 THEN cr.ReservedQty - ISNULL(cr.ConsumedQty,0) ELSE cr.ReservedQty END'
       : 'cr.ReservedQty';
 
@@ -112,7 +131,7 @@ async function readControlTickets(user,params={}) {
         ov.StrictOverrideFlag,
         ov.ReasonCode,
         ov.ReasonText
-      FROM dbo.WFCoupon c
+      FROM dbo.WFCoupon c WITH (NOLOCK)
       JOIN dbo.SOHD h104 WITH (NOLOCK) ON h104.SOID = c.DocuID AND h104.DocuType = 104
       LEFT JOIN dbo.SODT d104 WITH (NOLOCK) ON d104.SOID = c.DocuID AND d104.ListNo = c.RefListno
       LEFT JOIN dbo.SOHD h103 WITH (NOLOCK) ON h103.SOID = d104.RefSOID AND h103.DocuType = 103
@@ -120,7 +139,7 @@ async function readControlTickets(user,params={}) {
       LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = c.GoodUnitID
       LEFT JOIN (
         SELECT cr.CouponId, SUM(${remainingReservationSql}) AS TotalReserved
-        FROM wf.CouponReservation cr
+        FROM wf.CouponReservation cr WITH (NOLOCK)
         WHERE cr.Status = 'RESERVED' AND ${heldReservationExpirySql('cr',authHolds)}
         GROUP BY cr.CouponId
       ) res ON res.CouponId = c.CouponID
@@ -329,7 +348,7 @@ async function readControlTickets(user,params={}) {
     // This is a read-side check, not an atomic reservation authorization.
     if (hasSettlement) {
       const ids = rawRows.filter(r => r.CouponID != null).map(r => r.CouponID);
-      const conflicts = await require('./coupon-settlement-read-hold').findSettlementSourceConflicts(wfQuery, ids, settlementSource);
+      const conflicts = await require('./coupon-settlement-read-hold').findSettlementSourceConflicts(readQuery, ids, settlementSource);
       if (conflicts.size) throw Object.assign(new Error('พบตั๋วที่ต้องตรวจใบขนก่อนแสดงยอด กรุณาติดต่อผู้ดูแล'),
         { code: 'COUPON_SETTLEMENT_SOURCE_CHANGED', status: 409 });
     }

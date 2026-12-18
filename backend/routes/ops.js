@@ -2,15 +2,26 @@
  * ops.js — FR-030 Ops dashboard (ADMIN)
  * status / recent errors / test alert · อ่าน wf.ErrorLog + in-memory telemetry
  */
-const router = require('express').Router();
-const { sql, query, wfQuery } = require('../db');
+const express = require('express');
+const router = express.Router();
+const db = require('../db');
+const { sql, query, wfQuery } = db;
+const readQuery = (...args) => (typeof db.wfReadQuery === 'function' ? db.wfReadQuery(...args) : db.wfQuery(...args));
 const obs = require('../services/observability');
 const deviceAudit = require('../services/device-audit');
-const { requireAuth, requireRole } = require('../middleware/auth');
-const { hasRole } = require('../services/role-capabilities');
+const { requireAuth, requireRole, canViewRebateAmounts } = require('../middleware/auth');
+const { hasRole, hasPermission, featureEnabled } = require('../services/role-capabilities');
+const { getVisibleScope, scopeFilter } = require('../services/visible-scope');
+const { actorPerspective } = require('../services/business-identity');
+const { createReadCache, scopedReadKey } = require('../services/read-cache');
 const { readGlobalDataWindow } = require('../services/global-data-window-store');
 const { isValidStartDate } = require('../services/data-window');
 const { getBangkokDateString } = require('../services/so-pickup-policy');
+
+const approvalCountsCache = createReadCache(256);
+function invalidateApprovalCountsCache() {
+  approvalCountsCache.clear();
+}
 
 function hasRoleAcrossPerspectives(user, ...roles) {
   if (!user) return false;
@@ -233,4 +244,247 @@ router.put('/devices/:deviceId', requireRole('ADMIN'), async (req, res) => {
   }
 });
 
+// ── Unified Approval Center Badge Counts (GET /api/approvals/counts) ──
+// Collapses 7 concurrent shell badge APIs into 1 SWR-cached parallel readerPool query.
+const approvalsRouter = express.Router();
+approvalsRouter.use(requireAuth);
+
+const UNLOCK_REVIEW_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL'];
+const GIVEAWAY_APPROVE_ROLES = ['APPROVER', 'ADMIN', 'MANAGER', 'C_LEVEL'];
+const EDIT_APPROVAL_VIEW_ROLES = ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'APPROVER', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'];
+
+async function computeApprovalCounts(user) {
+  const canReviewUnlocks = hasRoleAcrossPerspectives(user, ...UNLOCK_REVIEW_ROLES);
+  const canApproveGiveaways = hasRoleAcrossPerspectives(user, ...GIVEAWAY_APPROVE_ROLES);
+  const canViewEditApprovals = hasRole(user, ...EDIT_APPROVAL_VIEW_ROLES);
+  const canApproveNativeCredit = hasPermission(user, 'credit.approve-native') && featureEnabled('native-documents-v3');
+  const canViewPendingRebatePricing = process.env.REBATE_POOL_103_ENABLED === 'true'
+    && hasPermission(user, 'rebate.approve-over-limit')
+    && canViewRebateAmounts(user);
+
+  if (!canReviewUnlocks && !canApproveGiveaways && !canViewEditApprovals && !canApproveNativeCredit && !canViewPendingRebatePricing) {
+    return {
+      unlockRequests: 0,
+      pendingGiveaways: 0,
+      editRequests: 0,
+      priceApprovals: 0,
+      tripApprovals: 0,
+      nativeCreditRequests: 0,
+      rebateBookingPricing: 0,
+      total: 0,
+    };
+  }
+
+  let dataWindow;
+  try {
+    dataWindow = await readGlobalDataWindow();
+  } catch {
+    throw Object.assign(new Error('DATA_WINDOW_UNAVAILABLE'), { status: 503, code: 'DATA_WINDOW_UNAVAILABLE' });
+  }
+
+  const scope = await getVisibleScope(user);
+  const actor = actorPerspective(user);
+  const actorScope = actor === user ? scope : await getVisibleScope(actor);
+
+  const countScalar = async (sqlText, inputs) => {
+    try {
+      const r = await readQuery(sqlText, inputs);
+      return Number(r?.recordset?.[0]?.Cnt || 0);
+    } catch {
+      return 0;
+    }
+  };
+
+  const loadUnlocks = () => {
+    if (!canReviewUnlocks) return Promise.resolve(0);
+    const conds = ["r.Status = 'PENDING'", 'r.RequestedAt >= @globalStartUtc'];
+    const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } };
+    if (!scope.all) {
+      const f = scopeFilter(scope, { userCol: 'r.RequesterId', prefix: 'ur' });
+      conds.push(f.sql);
+      Object.assign(inputs, f.inputs);
+    }
+    if (actor !== user && !actorScope.all) {
+      const f = scopeFilter(actorScope, { userCol: 'r.RequesterId', prefix: 'aur' });
+      conds.push(f.sql);
+      Object.assign(inputs, f.inputs);
+    }
+    return countScalar(`SELECT COUNT(*) AS Cnt FROM wf.UnlockRequest r WITH (NOLOCK) WHERE ${conds.join(' AND ')}`, inputs);
+  };
+
+  const loadGiveaways = () => {
+    if (!canApproveGiveaways) return Promise.resolve(0);
+    const sf = scopeFilter(scope, { userCol: 's.SalesUserId', prefix: 'gp' });
+    return countScalar(`
+      SELECT COUNT(*) AS Cnt
+      FROM wf.SalesOrderLine l WITH (NOLOCK)
+      INNER JOIN wf.SalesOrder s WITH (NOLOCK) ON s.Id = l.SoId
+      WHERE l.IsGiveaway = 1
+        AND ISNULL(l.GiveawayApprovalStatus, 'PENDING') = 'PENDING'
+        AND s.Status = 'DRAFT'
+        AND s.CreatedAt >= @globalStartUtc
+        AND ${sf.sql}
+    `, { ...sf.inputs, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } });
+  };
+
+  const loadEditRequests = () => {
+    if (!canViewEditApprovals) return Promise.resolve(0);
+    const conds = ["r.Status = 'PENDING'", 'r.RequestedAt >= @globalStartUtc'];
+    const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } };
+    let joinSohd = '';
+    if (!scope.all) {
+      joinSohd = `
+        LEFT JOIN dbo.SOHD s WITH (NOLOCK) ON s.SOID = CASE
+          WHEN r.SOID IS NOT NULL AND LTRIM(RTRIM(r.SOID)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(r.SOID))) BETWEEN 1 AND 9
+          THEN CAST(LTRIM(RTRIM(r.SOID)) AS INT) END AND s.DocuType IN (103, 104)`;
+      const f = scopeFilter(scope, { userCol: 'r.RequestedBy', empCol: 's.EmpID', prefix: 'er' });
+      conds.push(f.sql);
+      Object.assign(inputs, f.inputs);
+    }
+    return countScalar(`SELECT COUNT(*) AS Cnt FROM wf.EditRequest r WITH (NOLOCK) ${joinSohd} WHERE ${conds.join(' AND ')}`, inputs);
+  };
+
+  const loadPriceApprovals = () => {
+    if (!canViewEditApprovals) return Promise.resolve(0);
+    const conds = ["pa.Status = 'PENDING'", 'pa.CreatedAt >= @globalStartUtc', 'so.CreatedAt >= @globalStartUtc'];
+    const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } };
+    for (const [current, suffix] of [[scope, 'eff'], [actorScope, 'act']]) {
+      if (current.all) continue;
+      const byReq = scopeFilter(current, { userCol: 'pa.RequestedBy', prefix: `pr_${suffix}` });
+      const byBill = scopeFilter(current, { userCol: 'so.SalesUserId', prefix: `pb_${suffix}` });
+      conds.push(`(${byReq.sql} OR ${byBill.sql})`);
+      Object.assign(inputs, byReq.inputs, byBill.inputs);
+    }
+    return countScalar(`
+      SELECT COUNT(*) AS Cnt
+      FROM wf.PriceApproval pa WITH (NOLOCK)
+      INNER JOIN wf.SalesOrder so WITH (NOLOCK) ON so.Id = pa.SoId
+      WHERE ${conds.join(' AND ')}
+    `, inputs);
+  };
+
+  const loadTripApprovals = () => {
+    if (!canViewEditApprovals) return Promise.resolve(0);
+    const conds = ["a.Status = 'PENDING'", 'a.CreatedAt >= @globalStartUtc'];
+    const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } };
+    for (const [current, suffix] of [[scope, 'eff'], [actorScope, 'act']]) {
+      if (current.all) continue;
+      const byReq = scopeFilter(current, { userCol: 'a.RequestedBy', prefix: `tar_${suffix}` });
+      const byCreator = scopeFilter(current, { userCol: 'st.CreatedBy', prefix: `tac_${suffix}` });
+      const byMember = scopeFilter(current, { userCol: 'm.SalesUserId', prefix: `tam_${suffix}` });
+      conds.push(`(${byReq.sql} OR ${byCreator.sql} OR EXISTS (SELECT 1 FROM wf.v_TripMember m WITH (NOLOCK) WHERE m.TripId = a.TripId AND ${byMember.sql}))`);
+      conds.push(`NOT EXISTS (SELECT 1 FROM wf.v_TripMember m WITH (NOLOCK) WHERE m.TripId = a.TripId AND CASE WHEN ${byMember.sql} THEN 0 ELSE 1 END = 1)`);
+      Object.assign(inputs, byReq.inputs, byCreator.inputs, byMember.inputs);
+    }
+    return countScalar(`
+      SELECT COUNT(*) AS Cnt
+      FROM wf.TripMultiCustApproval a WITH (NOLOCK)
+      LEFT JOIN wf.SalesTrip st WITH (NOLOCK) ON st.TripId = a.TripId
+      WHERE ${conds.join(' AND ')}
+    `, inputs);
+  };
+
+  const loadNativeCreditRequests = () => {
+    if (!canApproveNativeCredit) return Promise.resolve(0);
+    const conds = [
+      'r.DocuType = 104',
+      "r.SourceKind = 'SO'",
+      "r.Status = 'PENDING'",
+      'r.ExpiresAtUtc > GETUTCDATE()',
+      'h.DocuDate >= @globalStartDate',
+    ];
+    const inputs = { globalStartDate: { type: sql.Date, value: dataWindow.businessDate } };
+    if (!scope.all) {
+      const f = scopeFilter(scope, { userCol: 'e.SalesUserId', empCol: 'h.EmpID', prefix: 'nc' });
+      conds.push(f.sql);
+      Object.assign(inputs, f.inputs);
+    }
+    return countScalar(`
+      SELECT COUNT(*) AS Cnt
+      FROM wf.NativeDocumentRequest r WITH (NOLOCK)
+      INNER JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = r.SourceId AND h.DocuType = 103
+      LEFT JOIN wf.SalesOrderExt e WITH (NOLOCK) ON e.SOID = CONVERT(VARCHAR(50), h.SOID)
+      WHERE ${conds.join(' AND ')}
+    `, inputs);
+  };
+
+  const loadRebatePricing = async () => {
+    if (!canViewPendingRebatePricing) return 0;
+    try {
+      const { defaultRebateQuery } = require('../services/rebate-sql');
+      const { listPendingBookingPricing } = require('../services/rebate-booking-approval');
+      const rows = await listPendingBookingPricing(defaultRebateQuery, {
+        user,
+        windowStartUtc: dataWindow.utcInstant,
+      });
+      return Array.isArray(rows) ? rows.length : 0;
+    } catch {
+      return 0;
+    }
+  };
+
+  const [
+    unlockRequests,
+    pendingGiveaways,
+    editRequests,
+    priceApprovals,
+    tripApprovals,
+    nativeCreditRequests,
+    rebateBookingPricing,
+  ] = await Promise.all([
+    loadUnlocks(),
+    loadGiveaways(),
+    loadEditRequests(),
+    loadPriceApprovals(),
+    loadTripApprovals(),
+    loadNativeCreditRequests(),
+    loadRebatePricing(),
+  ]);
+
+  const total = unlockRequests + pendingGiveaways + editRequests + priceApprovals + tripApprovals + nativeCreditRequests + rebateBookingPricing;
+  return {
+    unlockRequests,
+    pendingGiveaways,
+    editRequests,
+    priceApprovals,
+    tripApprovals,
+    nativeCreditRequests,
+    rebateBookingPricing,
+    total,
+  };
+}
+
+approvalsRouter.get('/counts', async (req, res) => {
+  try {
+    const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT) || process.execArgv.includes('--test');
+    const useCache = !isTest || process.env.WF_ENABLE_APPROVAL_CACHE_IN_TEST === 'true';
+    if (!useCache) {
+      return res.json(await computeApprovalCounts(req.user));
+    }
+    const target = typeof db.getTarget === 'function' ? db.getTarget() : '';
+    const dbName = typeof db.getDbName === 'function' ? (db.getDbName() || '') : '';
+    const scope = await getVisibleScope(req.user);
+    const actor = actorPerspective(req.user);
+    const actorScope = actor === req.user ? scope : await getVisibleScope(actor);
+    const roleMask = [
+      hasRoleAcrossPerspectives(req.user, ...UNLOCK_REVIEW_ROLES) ? 1 : 0,
+      hasRoleAcrossPerspectives(req.user, ...GIVEAWAY_APPROVE_ROLES) ? 1 : 0,
+      hasRole(req.user, ...EDIT_APPROVAL_VIEW_ROLES) ? 1 : 0,
+      hasPermission(req.user, 'credit.approve-native') && featureEnabled('native-documents-v3') ? 1 : 0,
+      process.env.REBATE_POOL_103_ENABLED === 'true' && hasPermission(req.user, 'rebate.approve-over-limit') && canViewRebateAmounts(req.user) ? 1 : 0,
+    ].join('');
+    const key = `approvals:counts:${scopedReadKey(target, dbName, scope)}:${scopedReadKey(target, dbName, actorScope)}:${roleMask}`;
+    const result = await approvalCountsCache.get(key, () => computeApprovalCounts(req.user), {
+      ttl: 10000,
+      staleMs: 20000,
+      force: req.query.refresh === '1',
+    });
+    res.json(result);
+  } catch (e) {
+    res.status(e.status || 500).json({ code: e.code, message: e.message || 'ไม่สามารถโหลดจำนวนรายการรออนุมัติได้' });
+  }
+});
+
 module.exports = router;
+module.exports.approvalsRouter = approvalsRouter;
+module.exports.invalidateApprovalCountsCache = invalidateApprovalCountsCache;

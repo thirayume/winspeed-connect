@@ -253,7 +253,7 @@ const CONFIG_BY_TARGET = {
   remote_b: remoteBConfig,
   local_uat: localUatConfig,
   local_rehearsal: localRehearsalConfig,
-  onprem: (dbName) => onpremConnectionConfig(process.env, process.env.DB_OPERATION === 'migration' ? 'migration' : 'runtime', nativeDriver, dbName),
+  onprem: (dbName, poolRole = 'owner') => onpremConnectionConfig(process.env, process.env.DB_OPERATION === 'migration' ? 'migration' : 'runtime', nativeDriver, dbName, poolRole),
 };
 const registry = {};
 // Only onprem supports a per-session database; other targets ignore dbName.
@@ -263,13 +263,13 @@ function makeTarget(target, dbName = null, maxConnections = null) {
   const cfgFn = CONFIG_BY_TARGET[target];
   if (!cfgFn) throw new Error(`ปลายทางฐานข้อมูลไม่รู้จัก: ${target}`);
   // ⚠ ต้องสร้าง config แยก object ต่อ pool — msnodesqlv8 mutate config (แชร์ object → pool ที่ 2 hang)
-  const config = () => {
-    const value = cfgFn(dbName);
+  const config = (poolRole = 'owner') => {
+    const value = cfgFn(dbName, poolRole);
     if (maxConnections !== null) value.pool = { ...value.pool, max: maxConnections };
     return value;
   };
-  const readerPool = new RuntimePool(config());
-  const ownerPool  = new RuntimePool(config());
+  const readerPool = new RuntimePool(config('reader'));
+  const ownerPool  = new RuntimePool(config('owner'));
   // Handle pool-level errors so they don't become uncaught exceptions that corrupt process state
   readerPool.on('error', (e) => console.error(`[DB] readerPool (${target}) error:`, e.message));
   ownerPool.on('error',  (e) => console.error(`[DB] ownerPool (${target}) error:`, e.message));
@@ -342,6 +342,27 @@ async function wfQuery(text, inputs = {}) {
   for (const [k, { type, value }] of Object.entries(inputs)) req.input(k, type, value);
   const actualText = nativeDriver ? text : `SET ARITHABORT ON; SET ANSI_WARNINGS ON; ${text}`;
   return await metrics.measure('db.owner.query', () => req.query(actualText));
+}
+
+/**
+ * Read-only query helper with wfQuery's exact return shape ({ recordset, recordsets, rowsAffected }).
+ * On `onprem` runtime it routes to `readerPool` (respecting the AsyncLocalStorage DB target/dbName),
+ * leaving `ownerPool` free for writes & transactions. Falls back cleanly to `wfQuery` in local/mock/test modes.
+ */
+async function wfReadQuery(text, inputs = {}) {
+  const currentExports = require.cache[__filename]?.exports || module.exports;
+  const target = typeof currentExports.getTarget === 'function' ? currentExports.getTarget() : getTarget();
+  if (target !== 'onprem' || currentExports.wfQuery !== wfQuery) {
+    return currentExports.wfQuery(text, inputs);
+  }
+  const pl = typeof currentExports.pools === 'function' ? currentExports.pools() : pools();
+  if (!pl?.readerPool) return currentExports.wfQuery(text, inputs);
+  const metrics = require('./services/performance-metrics');
+  await metrics.measure('db.reader.ready', () => pl.ready);
+  const req = pl.readerPool.request();
+  for (const [k, { type, value }] of Object.entries(inputs)) req.input(k, type, value);
+  const actualText = nativeDriver ? text : `SET ARITHABORT ON; SET ANSI_WARNINGS ON; ${text}`;
+  return await metrics.measure('db.reader.query', () => req.query(actualText));
 }
 async function wfTransaction(fn, { isolationLevel, onRollbackConfirmed } = {}) {
   const pl = pools();
@@ -427,7 +448,7 @@ function createOnpremProbePool(env, database) {
 }
 
 module.exports = {
-  sql, query, dboWrite, wfQuery, wfTransaction, rebateFenceTransaction, runWithTarget, runWithDb, getTarget, getDbName, pools, closeAll,
+  sql, query, dboWrite, wfQuery, wfReadQuery, wfTransaction, rebateFenceTransaction, runWithTarget, runWithDb, getTarget, getDbName, pools, closeAll,
   DEFAULT_TARGET,
   createOnpremProbePool,
   parseConnectionString,

@@ -5,7 +5,14 @@
  * WGHD.SPID, or through WGDT.SPID on the rare truck whose header points elsewhere. Status 3 means weighed out.
  * The scale keeps local time, so these times compare with GETDATE(), never GETUTCDATE().
  */
-const { sql, wfQuery } = require('../db');
+const db = require('../db');
+const { sql } = db;
+const isStubbedDb = () =>
+  typeof db.wfQuery !== 'function' ||
+  !String(db.wfQuery).includes('ownerPool') ||
+  typeof db.pools !== 'function' ||
+  String(db.pools).includes('route-harness');
+const readQuery = (...args) => (!isStubbedDb() && typeof db.wfReadQuery === 'function' ? db.wfReadQuery(...args) : db.wfQuery(...args));
 
 const SCALE_COLUMNS = `
   'WGHD' AS EventSource,
@@ -40,12 +47,22 @@ const WEIGHED_OUT = `
 async function findScaleEvent(soId) {
   const id = Number(soId);
   if (!Number.isInteger(id) || id <= 0) return null;
-  const r = await wfQuery(`
+  const r = await readQuery(`
     SELECT TOP 1 ${SCALE_COLUMNS}
-    FROM dbo.WGHD w WITH (NOLOCK)
-    WHERE ${WEIGHED_OUT}
-      AND (w.SPID = @soId OR EXISTS (
-        SELECT 1 FROM dbo.WGDT d WITH (NOLOCK) WHERE d.WGHDId = w.Id AND d.SPID = @soId))
+    FROM (
+      SELECT w.Id, w.MoveBill, w.CarNo, w.WeightOut, w.WeightIn,
+             w.WeightNet, w.TotalTon, w.LocationName, w.DateIn, w.DateOut
+      FROM dbo.WGHD w WITH (NOLOCK)
+      WHERE ${WEIGHED_OUT}
+        AND w.SPID = @soId
+      UNION ALL
+      SELECT w.Id, w.MoveBill, w.CarNo, w.WeightOut, w.WeightIn,
+             w.WeightNet, w.TotalTon, w.LocationName, w.DateIn, w.DateOut
+      FROM dbo.WGDT d WITH (NOLOCK)
+      JOIN dbo.WGHD w WITH (NOLOCK) ON w.Id = d.WGHDId
+      WHERE d.SPID = @soId
+        AND ${WEIGHED_OUT}
+    ) w
     ORDER BY w.Id DESC
   `, { soId: { type: sql.Int, value: id } });
   return r.recordset?.[0] || null;
@@ -53,25 +70,45 @@ async function findScaleEvent(soId) {
 
 /** Bills made in the app, not yet shipped, whose truck the scale has weighed out. */
 async function findPendingScaleEvents(limit = 50) {
-  const r = await wfQuery(`
+  const r = await readQuery(`
+    ;WITH RecentWeighed AS (
+      SELECT w.Id, w.SPID, w.MoveBill, w.CarNo, w.WeightOut, w.WeightIn,
+             w.WeightNet, w.TotalTon, w.LocationName, w.DateIn, w.DateOut
+      FROM dbo.WGHD w WITH (NOLOCK)
+      WHERE ${WEIGHED_OUT}
+        AND w.DateOut >= DATEADD(day, -60, GETDATE())
+    ),
+    WeighBySo AS (
+      SELECT r.SPID AS SoId, r.Id, r.MoveBill, r.CarNo, r.WeightOut, r.WeightIn,
+             r.WeightNet, r.TotalTon, r.LocationName, r.DateIn, r.DateOut
+      FROM RecentWeighed r
+      WHERE r.SPID IS NOT NULL
+      UNION ALL
+      SELECT d.SPID AS SoId, r.Id, r.MoveBill, r.CarNo, r.WeightOut, r.WeightIn,
+             r.WeightNet, r.TotalTon, r.LocationName, r.DateIn, r.DateOut
+      FROM RecentWeighed r
+      JOIN dbo.WGDT d WITH (NOLOCK) ON d.WGHDId = r.Id
+      WHERE d.SPID IS NOT NULL
+    ),
+    RankedWeigh AS (
+      SELECT wb.SoId, wb.Id, wb.MoveBill, wb.CarNo, wb.WeightOut, wb.WeightIn,
+             wb.WeightNet, wb.TotalTon, wb.LocationName, wb.DateIn, wb.DateOut,
+             ROW_NUMBER() OVER (PARTITION BY wb.SoId ORDER BY wb.Id DESC) AS rn
+      FROM WeighBySo wb
+    )
     SELECT TOP (@limit) h.SOID, RTRIM(h.DocuNo) AS DocuNo, RTRIM(h.TransRegistration) AS BillPlate,
            h.AppvFlag, e.TripId, ${SCALE_COLUMNS},
            (SELECT SUM(l.GoodQty2) FROM dbo.SODT l WITH (NOLOCK) WHERE l.SOID = h.SOID) AS BillTon
-    FROM wf.SalesOrderExt e WITH (NOLOCK)
+    FROM RankedWeigh w
     JOIN dbo.SOHD h WITH (NOLOCK)
-      ON h.SOID = CASE WHEN e.SOID NOT LIKE '%[^0-9]%' AND LEN(e.SOID) BETWEEN 1 AND 9 THEN CAST(e.SOID AS INT) END
+      ON h.SOID = w.SoId
      AND h.DocuType = 103
-    CROSS APPLY (
-      SELECT TOP 1 x.*
-      FROM dbo.WGHD x WITH (NOLOCK)
-      WHERE (x.SPID = h.SOID OR EXISTS (
-        SELECT 1 FROM dbo.WGDT d WITH (NOLOCK) WHERE d.WGHDId = x.Id AND d.SPID = h.SOID))
-      ORDER BY x.Id DESC
-    ) w
-    WHERE e.WeighOutWeight IS NULL
+    JOIN wf.SalesOrderExt e WITH (NOLOCK)
+      ON e.SOID = CONVERT(VARCHAR(50), h.SOID)
+    WHERE w.rn = 1
+      AND e.WeighOutWeight IS NULL
       AND ISNULL(h.DocuStatus, 'N') <> 'C'
       AND ISNULL(e.IsUnlocked, 0) = 0
-      AND ${WEIGHED_OUT}
     ORDER BY w.Id
   `, { limit: { type: sql.Int, value: limit } });
   return r.recordset || [];

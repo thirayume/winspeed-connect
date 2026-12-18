@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef, useCallback } from 'react';
 import { LayoutDashboard, RefreshCw, Package, Clock, TrendingUp, AlertTriangle, Truck, Database, Search, X, Calendar, FileSpreadsheet, ExternalLink } from 'lucide-react';
 import { fetchSoStats, fetchAgingOrders, fetchRebateSummary, fetchSalesOrders } from '../../services/api';
 import { AgingDetailModal } from './AgingDetailModal';
@@ -40,25 +40,43 @@ export function DashboardPage() {
   const [searchTotal, setSearchTotal] = useState(0);
   const [searchLoading, setSearchLoading] = useState(false);
 
-  async function load(bustCache = false) {
+  const loadSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const load = useCallback(async (bustCache = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++loadSeqRef.current;
+
     setLoading(true);
     // The open-order list can take about 20 seconds when its cache is cold, so it must not hold the rest of the page
-    const agingDone = fetchAgingOrders(bustCache).then(a => { setAging(a as AgingRow[]); setAgingState('ready'); })
-      .catch(e => { console.error(e); setAgingState('error'); });
-    const statsDone = fetchSoStats(bustCache).then(s => { setStats(s); setStatsState('ready'); })
-      .catch(e => { console.error(e); setStatsState('error'); });
-    const rebateDone = canSeeRebate ? fetchRebateSummary().then(r => { setRebate(r as RebateSummary[]); setRebateState('ready'); })
-      .catch(e => { console.error(e); setRebateState('error'); }) : Promise.resolve();
+    const agingDone = fetchAgingOrders(bustCache, { signal: controller.signal })
+      .then(a => { if (seq === loadSeqRef.current) { setAging(a as AgingRow[]); setAgingState('ready'); } })
+      .catch(e => { if ((e as Error)?.name !== 'AbortError' && seq === loadSeqRef.current) { console.error(e); setAgingState('error'); } });
+    const statsDone = fetchSoStats(bustCache, { signal: controller.signal })
+      .then(s => { if (seq === loadSeqRef.current) { setStats(s); setStatsState('ready'); } })
+      .catch(e => { if ((e as Error)?.name !== 'AbortError' && seq === loadSeqRef.current) { console.error(e); setStatsState('error'); } });
+    const rebateDone = canSeeRebate
+      ? fetchRebateSummary({ signal: controller.signal })
+          .then(r => { if (seq === loadSeqRef.current) { setRebate(r as RebateSummary[]); setRebateState('ready'); } })
+          .catch(e => { if ((e as Error)?.name !== 'AbortError' && seq === loadSeqRef.current) { console.error(e); setRebateState('error'); } })
+      : Promise.resolve();
     await Promise.all([agingDone, statsDone, rebateDone]);
-    setLoading(false);
-  }
-  useEffect(() => { load(); }, []);
+    if (seq === loadSeqRef.current) setLoading(false);
+  }, [canSeeRebate]);
 
-  // Listen for real-time updates from Backend Polling
-  useSocketEvent('so_updated', () => {
-    console.log('[Socket] so_updated event received. Refreshing Dashboard...');
-    return load();
-  });
+  useEffect(() => {
+    void load();
+    return () => { abortRef.current?.abort(); };
+  }, [load]);
+
+  // Listen for real-time updates from Backend Polling (wider jitter to avoid hammering heavy endpoints)
+  useSocketEvent(
+    'so_updated',
+    () => load(),
+    { minJitterMs: 2000, maxJitterMs: 4500 },
+  );
 
   const warnAgingBillCount = useMemo(
     () => new Set(aging.filter(a => a.DaysOpen > 30).map(a => `${String(a.SoId)}-${a.WfRef || ''}`)).size,

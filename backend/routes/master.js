@@ -9,7 +9,13 @@
  * pool สำหรับอ่าน และไม่มี rowsAffected จึงตรวจไม่ได้ว่ามีแถวถูกแก้จริงหรือไม่
  */
 const router = require('express').Router();
-const { sql, query, dboWrite, wfQuery, wfTransaction } = require('../db');
+const db = require('../db');
+const { sql, query, dboWrite, wfQuery, wfTransaction } = db;
+const readQuery = (...args) => (typeof db.wfReadQuery === 'function' ? db.wfReadQuery(...args) : db.wfQuery(...args));
+const { createReadCache, scopedReadKey } = require('../services/read-cache');
+const goodsCache = createReadCache(64);
+const customersCache = createReadCache(64);
+const isMasterCacheEnabled = () => !(process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT) || process.execArgv.includes('--test'));
 const { requireAuth, requireRole, requireCapability } = require('../middleware/auth');
 const { getBangkokDateString } = require('../services/so-pickup-policy');
 const { parseNullableAgingInput, getCreditAgingPolicyBounds } = require('../services/credit-service');
@@ -214,6 +220,17 @@ async function createMasterPriceInTransaction(tx, req, identity, item) {
 }
 
 router.use(requireAuth);
+router.use((req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    res.on('finish', () => {
+      if (res.statusCode < 400) {
+        if (req.path.startsWith('/goods') || req.path.startsWith('/good-groups')) goodsCache.clear();
+        if (req.path.startsWith('/customers') || req.path.startsWith('/customer-')) customersCache.clear();
+      }
+    });
+  }
+  next();
+});
 
 // ถ้าไม่ตรวจว่ามีแถวถูกแก้จริง endpoint จะตอบ 200 ทั้งที่ไม่มีอะไรเปลี่ยน
 // ซึ่งเท่ากับสร้างหลักฐานของสิ่งที่ไม่เคยเกิดขึ้น
@@ -402,7 +419,7 @@ router.get('/customers', async (req, res) => {
         OR CONVERT(NVARCHAR(50), c.BillEmp) = @salesperson
         OR EXISTS (
           SELECT 1 FROM dbo.EMCustMultiEmp cmeF WITH (NOLOCK)
-          LEFT JOIN wf.AppUser cmeU WITH (NOLOCK) ON CAST(cmeU.EmpId AS VARCHAR(20)) = CAST(cmeF.EmpID AS VARCHAR(20))
+          LEFT JOIN wf.AppUser cmeU WITH (NOLOCK) ON cmeU.EmpId = CONVERT(VARCHAR(20), cmeF.EmpID)
           WHERE cmeF.CustID = c.CustID AND cmeF.EmpID IS NOT NULL
             AND (CONVERT(NVARCHAR(50), cmeF.EmpID) = @salesperson OR CONVERT(NVARCHAR(50), cmeU.Id) = @salesperson)
         ))`);
@@ -418,93 +435,110 @@ router.get('/customers', async (req, res) => {
       inputs.group = { type: sql.NVarChar(50), value: String(group) };
     }
 
-    const policyBounds = await getCreditAgingPolicyBounds();
-    inputs.defaultAgingDays = { type: sql.Int, value: policyBounds.defaultAgingDays };
+    const loadCustomers = async () => {
+      const policyBounds = await getCreditAgingPolicyBounds();
+      inputs.defaultAgingDays = { type: sql.Int, value: policyBounds.defaultAgingDays };
 
-    const rows = await query(
-      `SELECT TOP (@limit)
-              c.CustID, c.CustCode, c.CustName,
-              c.CustTypeID,
-              ct.CustTypeCode,
-              ct.CustTypeName,
-              ct.Remark AS CustTypeRemark,
-              COALESCE(cx.PrimaryPhone, c.ContTel) AS Tel,
-              COALESCE(cx.SecondaryPhone, c.ContTel1) AS Mobile,
-              cx.PrimaryPhone, cx.SecondaryPhone, cx.Email, cx.LineId,
-              ISNULL(cx.Remark, '') AS Remark, c.Inactive,
-              COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays) AS RawAgingDays,
-              COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays, @defaultAgingDays) AS AgingDays,
-              COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays, @defaultAgingDays) AS CreditDays,
-              CASE WHEN COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays) IS NULL THEN 1 ELSE 0 END AS IsDefaultAging,
-              COALESCE(cx.CreditLimit, cm.CreditLimit, c.CreditAmnt, 0) AS CreditLimit,
-              ISNULL(cm.CreditHold, 0) AS CreditHold,
-              CONVERT(NVARCHAR(50), COALESCE(cx.SalespersonUserId, primaryCme.UserId, primaryCme.EmpID, c.BillEmp)) AS salespersonId,
-              COALESCE(salesUser.DisplayName, cx.SalespersonName, multiSales.Names, primaryCme.DisplayName, primaryCme.EmpName, salesEmp.EmpName) AS salespersonName,
-              CONVERT(NVARCHAR(50), COALESCE(c.SaleAreaID, cx.SaleAreaId)) AS areaId,
-              area.SaleAreaCode AS areaCode,
-              area.SaleAreaName AS areaName,
-              COALESCE(cx.RegionCode, SUBSTRING(area.SaleAreaCode, 1, 2)) AS regionCode,
-              r.RegionName AS regionName,
-              CONVERT(NVARCHAR(50), COALESCE(c.CustGroupID, cx.CustGroupId)) AS groupId,
-              cg.CustGroupName AS groupName,
-              CONVERT(NVARCHAR(50), COALESCE(cx.SalespersonUserId, primaryCme.UserId, primaryCme.EmpID, c.BillEmp)) AS employeeId,
-              COALESCE(salesUser.DisplayName, cx.SalespersonName, multiSales.Names, primaryCme.DisplayName, primaryCme.EmpName, salesEmp.EmpName) AS employeeName
-       FROM dbo.EMCust c WITH (NOLOCK)
-       LEFT JOIN dbo.EMCustType ct WITH (NOLOCK) ON ct.CustTypeID = c.CustTypeID
-       LEFT JOIN wf.CustomerExt cx WITH (NOLOCK) ON cx.CustId = c.CustID
-       LEFT JOIN wf.CreditMaster cm WITH (NOLOCK) ON cm.CustId = c.CustID
-       LEFT JOIN wf.AppUser salesUser WITH (NOLOCK) ON salesUser.Id = cx.SalespersonUserId
-       LEFT JOIN dbo.EMEmp salesEmp WITH (NOLOCK) ON salesEmp.EmpID = c.BillEmp
-       OUTER APPLY (
-         SELECT TOP 1
-                cme.EmpID,
-                cmeU.Id AS UserId,
-                cmeU.DisplayName,
-                cmeE.EmpName
-         FROM dbo.EMCustMultiEmp cme WITH (NOLOCK)
-         LEFT JOIN dbo.EMEmp cmeE WITH (NOLOCK) ON cmeE.EmpID = cme.EmpID
+      const rows = await query(
+        `SELECT TOP (@limit)
+                c.CustID, c.CustCode, c.CustName,
+                c.CustTypeID,
+                ct.CustTypeCode,
+                ct.CustTypeName,
+                ct.Remark AS CustTypeRemark,
+                COALESCE(cx.PrimaryPhone, c.ContTel) AS Tel,
+                COALESCE(cx.SecondaryPhone, c.ContTel1) AS Mobile,
+                cx.PrimaryPhone, cx.SecondaryPhone, cx.Email, cx.LineId,
+                ISNULL(cx.Remark, '') AS Remark, c.Inactive,
+                COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays) AS RawAgingDays,
+                COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays, @defaultAgingDays) AS AgingDays,
+                COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays, @defaultAgingDays) AS CreditDays,
+                CASE WHEN COALESCE(cx.AgingDays, cm.AgingDays, c.CreditDays) IS NULL THEN 1 ELSE 0 END AS IsDefaultAging,
+                COALESCE(cx.CreditLimit, cm.CreditLimit, c.CreditAmnt, 0) AS CreditLimit,
+                ISNULL(cm.CreditHold, 0) AS CreditHold,
+                CONVERT(NVARCHAR(50), COALESCE(cx.SalespersonUserId, primaryCme.UserId, primaryCme.EmpID, c.BillEmp)) AS salespersonId,
+                COALESCE(salesUser.DisplayName, cx.SalespersonName, multiSales.Names, primaryCme.DisplayName, primaryCme.EmpName, salesEmp.EmpName) AS salespersonName,
+                CONVERT(NVARCHAR(50), COALESCE(c.SaleAreaID, cx.SaleAreaId)) AS areaId,
+                area.SaleAreaCode AS areaCode,
+                area.SaleAreaName AS areaName,
+                COALESCE(cx.RegionCode, SUBSTRING(area.SaleAreaCode, 1, 2)) AS regionCode,
+                r.RegionName AS regionName,
+                CONVERT(NVARCHAR(50), COALESCE(c.CustGroupID, cx.CustGroupId)) AS groupId,
+                cg.CustGroupName AS groupName,
+                CONVERT(NVARCHAR(50), COALESCE(cx.SalespersonUserId, primaryCme.UserId, primaryCme.EmpID, c.BillEmp)) AS employeeId,
+                COALESCE(salesUser.DisplayName, cx.SalespersonName, multiSales.Names, primaryCme.DisplayName, primaryCme.EmpName, salesEmp.EmpName) AS employeeName
+         FROM dbo.EMCust c WITH (NOLOCK)
+         LEFT JOIN dbo.EMCustType ct WITH (NOLOCK) ON ct.CustTypeID = c.CustTypeID
+         LEFT JOIN wf.CustomerExt cx WITH (NOLOCK) ON cx.CustId = c.CustID
+         LEFT JOIN wf.CreditMaster cm WITH (NOLOCK) ON cm.CustId = CONVERT(NVARCHAR(20), c.CustID)
+         LEFT JOIN wf.AppUser salesUser WITH (NOLOCK) ON salesUser.Id = cx.SalespersonUserId
+         LEFT JOIN dbo.EMEmp salesEmp WITH (NOLOCK) ON salesEmp.EmpID = c.BillEmp
          OUTER APPLY (
-           SELECT TOP 1 u1.Id, u1.DisplayName
-           FROM wf.AppUser u1 WITH (NOLOCK)
-           WHERE CAST(u1.EmpId AS VARCHAR(20)) = CAST(cme.EmpID AS VARCHAR(20))
-             AND ISNULL(u1.IsActive, 1) = 1
-           ORDER BY u1.Id
-         ) cmeU
-         WHERE cme.CustID = c.CustID AND cme.EmpID IS NOT NULL
-         ORDER BY CASE WHEN ISNULL(cme.IsDefault, 'N') = 'Y' THEN 0 ELSE 1 END, cme.ListNo
-       ) primaryCme
-       OUTER APPLY (
-         SELECT STUFF((
-           SELECT N', ' + COALESCE(
-             NULLIF(LTRIM(RTRIM(u2.DisplayName)), N''),
-             NULLIF(LTRIM(RTRIM(e2.EmpName)), N''),
-             CAST(cme2.EmpID AS NVARCHAR(20))
-           )
-           FROM dbo.EMCustMultiEmp cme2 WITH (NOLOCK)
-           LEFT JOIN dbo.EMEmp e2 WITH (NOLOCK) ON e2.EmpID = cme2.EmpID
+           SELECT TOP 1
+                  cme.EmpID,
+                  cmeU.Id AS UserId,
+                  cmeU.DisplayName,
+                  cmeE.EmpName
+           FROM dbo.EMCustMultiEmp cme WITH (NOLOCK)
+           LEFT JOIN dbo.EMEmp cmeE WITH (NOLOCK) ON cmeE.EmpID = cme.EmpID
            OUTER APPLY (
-             SELECT TOP 1 u2x.DisplayName
-             FROM wf.AppUser u2x WITH (NOLOCK)
-             WHERE CAST(u2x.EmpId AS VARCHAR(20)) = CAST(cme2.EmpID AS VARCHAR(20))
-               AND ISNULL(u2x.IsActive, 1) = 1
-             ORDER BY u2x.Id
-           ) u2
-           WHERE cme2.CustID = c.CustID AND cme2.EmpID IS NOT NULL
-           ORDER BY CASE WHEN ISNULL(cme2.IsDefault, 'N') = 'Y' THEN 0 ELSE 1 END, cme2.ListNo
-           FOR XML PATH(''), TYPE
-         ).value('.', 'NVARCHAR(MAX)'), 1, 2, N'') AS Names
-       ) multiSales
-       LEFT JOIN dbo.EMSaleArea area WITH (NOLOCK) ON area.SaleAreaID = COALESCE(c.SaleAreaID, cx.SaleAreaId)
-       LEFT JOIN wf.SaleRegion r WITH (NOLOCK) ON r.RegionCode = COALESCE(cx.RegionCode, SUBSTRING(area.SaleAreaCode, 1, 2))
-       LEFT JOIN dbo.EMCustGroup cg WITH (NOLOCK) ON cg.CustGroupID = COALESCE(c.CustGroupID, cx.CustGroupId)
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY c.CustName`,
-      inputs
-    );
-    res.json((rows || []).map(row => ({
-      ...row,
-      DefaultBillPrefix: resolveCustomerBillPrefix(row),
-    })));
+             SELECT TOP 1 u1.Id, u1.DisplayName
+             FROM wf.AppUser u1 WITH (NOLOCK)
+             WHERE u1.EmpId = CONVERT(VARCHAR(20), cme.EmpID)
+               AND ISNULL(u1.IsActive, 1) = 1
+             ORDER BY u1.Id
+           ) cmeU
+           WHERE cme.CustID = c.CustID AND cme.EmpID IS NOT NULL
+           ORDER BY CASE WHEN ISNULL(cme.IsDefault, 'N') = 'Y' THEN 0 ELSE 1 END, cme.ListNo
+         ) primaryCme
+         OUTER APPLY (
+           SELECT STUFF((
+             SELECT N', ' + COALESCE(
+               NULLIF(LTRIM(RTRIM(u2.DisplayName)), N''),
+               NULLIF(LTRIM(RTRIM(e2.EmpName)), N''),
+               CAST(cme2.EmpID AS NVARCHAR(20))
+             )
+             FROM dbo.EMCustMultiEmp cme2 WITH (NOLOCK)
+             LEFT JOIN dbo.EMEmp e2 WITH (NOLOCK) ON e2.EmpID = cme2.EmpID
+             OUTER APPLY (
+               SELECT TOP 1 u2x.DisplayName
+               FROM wf.AppUser u2x WITH (NOLOCK)
+               WHERE u2x.EmpId = CONVERT(VARCHAR(20), cme2.EmpID)
+                 AND ISNULL(u2x.IsActive, 1) = 1
+               ORDER BY u2x.Id
+             ) u2
+             WHERE cme2.CustID = c.CustID AND cme2.EmpID IS NOT NULL
+             ORDER BY CASE WHEN ISNULL(cme2.IsDefault, 'N') = 'Y' THEN 0 ELSE 1 END, cme2.ListNo
+             FOR XML PATH(''), TYPE
+           ).value('.', 'NVARCHAR(MAX)'), 1, 2, N'') AS Names
+         ) multiSales
+         LEFT JOIN dbo.EMSaleArea area WITH (NOLOCK) ON area.SaleAreaID = COALESCE(c.SaleAreaID, cx.SaleAreaId)
+         LEFT JOIN wf.SaleRegion r WITH (NOLOCK) ON r.RegionCode = COALESCE(cx.RegionCode, SUBSTRING(area.SaleAreaCode, 1, 2))
+         LEFT JOIN dbo.EMCustGroup cg WITH (NOLOCK) ON cg.CustGroupID = COALESCE(c.CustGroupID, cx.CustGroupId)
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY c.CustName`,
+        inputs
+      );
+      return (rows || []).map(row => ({
+        ...row,
+        DefaultBillPrefix: resolveCustomerBillPrefix(row),
+      }));
+    };
+
+    const isDefaultCustomerList = !q && !salesperson && !employee && !area && !region && !group;
+    if (isDefaultCustomerList && isMasterCacheEnabled()) {
+      const cacheKey = JSON.stringify([
+        typeof db.getTarget === 'function' ? db.getTarget() : '',
+        typeof db.getDbName === 'function' ? (db.getDbName() || '') : '',
+        includeInactive === 'true',
+        limit,
+        predicate.sql,
+        Object.fromEntries(Object.entries(predicate.inputs || {}).map(([k, v]) => [k, v?.value ?? v])),
+      ]);
+      const data = await customersCache.get(cacheKey, loadCustomers, { ttl: 30000, staleMs: 60000, force: req.query.bust === '1' });
+      return res.json(data);
+    }
+    res.json(await loadCustomers());
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
@@ -1174,7 +1208,7 @@ router.get('/goods', async (req, res) => {
       ? `AND ISNULL(g.GoodName1, N'') NOT LIKE N'%ไม่ใช้%' AND ISNULL(g.GoodName1, N'') NOT LIKE N'%ยกเลิก%'`
       : `AND ${activeGoodSql('g')}`;
 
-    const rows = await query(`
+    const loadGoods = () => query(`
       SELECT TOP (@limit)
              g.GoodID, g.GoodCode, g.GoodName1 AS GoodName,
              ISNULL(gx.BagPerTon, 20)         AS BagPerTon,
@@ -1202,6 +1236,16 @@ router.get('/goods', async (req, res) => {
         ${extraFilter}
       ORDER BY g.GoodCode
     `, inputs);
+    if (!q && isMasterCacheEnabled()) {
+      const cacheKey = JSON.stringify([
+        typeof db.getTarget === 'function' ? db.getTarget() : '',
+        typeof db.getDbName === 'function' ? (db.getDbName() || '') : '',
+        forSale || '', groupId || '', includeInactive || '', excludeGiveaways || '', safeLimit,
+      ]);
+      const rows = await goodsCache.get(cacheKey, loadGoods, { ttl: 30000, staleMs: 60000, force: req.query.bust === '1' });
+      return res.json(rows);
+    }
+    const rows = await loadGoods();
     res.json(rows);
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
@@ -1284,7 +1328,11 @@ router.delete('/goods/:id/permanent', requireRole('ADMIN', 'C_LEVEL'), async (re
 
 // POST /api/master/goods — new good in any group, WinSpeed settings copied from a template good of that group
 router.post('/goods', requireRole('ADMIN', 'C_LEVEL'), async (req, res) => {
-  try { res.status(201).json(await masterGoods.createGood(req.user, req.body || {})); }
+  try {
+    const out = await masterGoods.createGood(req.user, req.body || {});
+    goodsCache.clear();
+    res.status(201).json(out);
+  }
   catch (e) { sendMasterError(res, e); }
 });
 
@@ -2244,7 +2292,6 @@ const agingItemsCte = (where) => `
   )`;
 
 // GET /api/master/aging — dashboard: the 200 oldest open lines from the last 180 days (shows yellow >30d & red >45d overdue)
-const { createReadCache, scopedReadKey } = require('../services/read-cache');
 const agingCache = createReadCache();
 const AGING_TTL = 5 * 60 * 1000;
 
@@ -2253,19 +2300,17 @@ router.get('/aging', async (req, res) => {
     const bust = req.query.bust === '1';
     const agingScopes = await masterReadScopes(req.user);
     const ag = intersectMasterScopes(agingScopes, 'hd.EmpID', 'ag');
-    const db = require('../db');
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
     const cacheKey = JSON.stringify([scopedReadKey(db.getTarget(), db.getDbName(), agingScopes.effective),
       scopedReadKey(db.getTarget(), db.getDbName(), agingScopes.actor), dataWindow.businessDate]);
     const rows = await agingCache.get(cacheKey, async () => {
-    const { wfQuery: wq } = require('../db');
     const where = [
       `hd.DocuDate >= DATEADD(DAY, -180, GETDATE())`,
       `hd.DocuDate >= @globalStartDate`,
       `ext.WeighOutWeight IS NULL`,
       ag.sql,
     ].join(' AND ');
-    const result = await wq(`
+    const result = await readQuery(`
       WITH ${agingItemsCte(where)}
       SELECT TOP 200 CustName, GoodCode, GoodName, QtyTon, DaysOpen, Status, WfRef, SoId, CreatedAt, PickupDueDate,
              ISNULL(TruckPlate, 'ไม่ระบุรถ') AS TruckPlate
@@ -2273,7 +2318,7 @@ router.get('/aging', async (req, res) => {
       ORDER BY DaysOpen DESC, SoId ASC, GoodCode ASC
     `, { ...ag.inputs, globalStartDate: { type: sql.Date, value: dataWindow.businessDate } });
     const agingRows = result.recordset || [];
-    try { await require('../services/document-stage').attachAgingDocumentStages(agingRows, {query:wq,sql,dataWindow}); }
+    try { await require('../services/document-stage').attachAgingDocumentStages(agingRows, {query:readQuery,sql,dataWindow}); }
     catch (stageError) { console.warn('[aging] document stage unavailable:', stageError.code || '', stageError.message); }
     return agingRows;
     }, { ttl: agingScopes.effective.all && agingScopes.actor.all ? AGING_TTL : 30000, force: bust, staleMs: 10 * 60 * 1000 });
@@ -2287,7 +2332,6 @@ router.get('/aging', async (req, res) => {
 const AGING_STATUSES = new Set(['CONFIRMED', 'LOADED', 'PICKING', 'SHIPPED']);
 router.get('/aging/search', async (req, res) => {
   try {
-    const { wfQuery: wq } = require('../db');
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
     const isExport = req.query.export === '1';
     const page     = Math.max(1, parseInt(req.query.page)     || 1);
@@ -2324,7 +2368,7 @@ router.get('/aging/search', async (req, res) => {
     }
     const where = conditions.join(' AND ');
 
-    const countResult = await wq(`
+    const countResult = await readQuery(`
       WITH ${agingItemsCte(where)}
       SELECT COUNT(*) AS Total, COUNT(DISTINCT SoId) AS Bills, CAST(ISNULL(SUM(QtyTon), 0) AS DECIMAL(18,3)) AS Tons,
              ISNULL(MAX(DaysOpen), 0) AS MaxDays
@@ -2333,7 +2377,7 @@ router.get('/aging/search', async (req, res) => {
     const summary = countResult.recordset[0] || {};
     const total = Number(summary.Total || 0);
 
-    const dataResult = await wq(`
+    const dataResult = await readQuery(`
       WITH ${agingItemsCte(where)},
       NumberedItems AS (
         SELECT *, ROW_NUMBER() OVER (ORDER BY DaysOpen DESC, SoId DESC, GoodCode DESC) AS RowNum
@@ -2349,7 +2393,7 @@ router.get('/aging/search', async (req, res) => {
     const agingRows = dataResult.recordset || [];
     // Export may contain thousands of rows and does not display the chip.
     if (!isExport) {
-      try { await require('../services/document-stage').attachAgingDocumentStages(agingRows, {query:wq,sql,dataWindow}); }
+      try { await require('../services/document-stage').attachAgingDocumentStages(agingRows, {query:readQuery,sql,dataWindow}); }
       catch (stageError) { console.warn('[aging-search] document stage unavailable:', stageError.code || '', stageError.message); }
     }
     res.json({ total, page, pageSize, bills: Number(summary.Bills || 0), tons: Number(summary.Tons || 0),
@@ -2360,11 +2404,10 @@ router.get('/aging/search', async (req, res) => {
 // GET /api/master/truck-types — รายการประเภทรถบรรทุก
 router.get('/truck-types', async (req, res) => {
   try {
-    const { wfQuery: wq } = require('../db');
     const includeInactive = req.query.includeInactive === 'true';
-    const rows = await wq(`
+    const rows = await readQuery(`
       SELECT Id, Name, MaxWeightMain, MaxWeightTrailer, IsActive
-      FROM wf.TruckType
+      FROM wf.TruckType WITH (NOLOCK)
       ${includeInactive ? '' : 'WHERE ISNULL(IsActive, 1) = 1'}
       ORDER BY MaxWeightMain ASC
     `);

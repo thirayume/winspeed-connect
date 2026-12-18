@@ -19,6 +19,9 @@
 | 3 | `03-log-backup.cmd` | ไม่ต้องใช้ (ใช้เฉพาะทางเลือก B) | สำรอง log ของ PROD เก็บ 3 วัน |
 | 4 | `05-run-maintenance.cmd` → `04-nightly-maintenance.sql` | ทุกคืน 02:00 | จัดเรียง index ที่แตกกระจาย และปรับสถิติ (บน laptop ใช้ราว 100 วินาทีต่อฐาน) |
 | 5 | `06-proposed-winspeed-indexes.sql` | เจ้าของอนุมัติ 18 พ.ย. 2569 รันแล้ว | เพิ่ม index 4 ตัวบนตาราง WinSpeed (ไม่แก้คอลัมน์) ถอดได้ด้วย `07-drop-proposed-winspeed-indexes.sql` |
+| 6 | `08-proposed-winspeed-indexes-v2.sql` | รันได้ทุกฐาน (`-d dbwins_worldfert9_uat` / `dbwins_worldfert9` / `dbwins_worldfert2`) | เพิ่ม non-clustered `IX_wf_*` index ชุดที่ 2 อีก 8 ตัวบนตาราง WinSpeed (`SOHD`, `SOInvHD`, `ICStockDetail`, `SODT`, `WGHD`, `WGDT`) ไม่แก้คอลัมน์/trigger/proc ถอดได้ด้วย `09-drop-proposed-winspeed-indexes-v2.sql` |
+| 7 | `09-drop-proposed-winspeed-indexes-v2.sql` | เฉพาะเมื่อต้องการถอดชุด v2 | ลบเฉพาะ `IX_wf_*` index 8 ตัวของสคริปต์ `08` (ไม่แตะชุด `06` หรือวัตถุของ WinSpeed) |
+| 8 | `10-instance-tuning-sql2008.sql` | ครั้งเดียว ทำได้ระหว่างใช้งาน (zero-downtime) | เปิด `optimize for ad hoc workloads = 1` ลดการใช้ plan cache บน SQL Express และตั้งค่าขยายไฟล์ `tempdb` แบบคงที่ (`templog` 64 MB / `tempdev` 128 MB) |
 
 ตั้ง Task Scheduler: "Run whether user is logged on or not", บัญชี Windows ที่เป็น sysadmin ของ SQL Server, ไม่ชนกับงานสำรองเดิม 21:00 และการ refresh UAT
 

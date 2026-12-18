@@ -14,7 +14,9 @@ const {
   parseProfile,
   profiles,
   resolveProfile,
+  invalidateSessionProfileCache,
 } = require("../services/role-profiles");
+const { invalidateVisibleScopeCache } = require("../services/visible-scope");
 router.use(requireAuth, (req, res, next) => {
   if (req.user.isImpersonating)
     return res
@@ -186,6 +188,8 @@ router.put(
           { actor: params.actor, code: p.code, detail: JSON.stringify(p) },
         );
       });
+      invalidateSessionProfileCache();
+      invalidateVisibleScopeCache();
       res.json({ ok: true });
     } catch (e) {
       fail(res, e);
@@ -317,7 +321,11 @@ router.post(
         }
         await assertAdministrator(tx);
       });
-      ids.forEach(clearAccountStatusCache);
+      ids.forEach((id) => {
+        clearAccountStatusCache(id);
+        invalidateSessionProfileCache(id);
+      });
+      invalidateVisibleScopeCache();
       const warnings = [];
       if (action === "role" || (action === "status" && isActive))
         for (const id of ids) {
@@ -457,6 +465,8 @@ router.delete(
           },
         );
       });
+      invalidateSessionProfileCache();
+      invalidateVisibleScopeCache();
       res.json({ ok: true });
     } catch (e) {
       fail(res, e);

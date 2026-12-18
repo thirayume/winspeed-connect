@@ -20,6 +20,7 @@ import { dbTargetHeader } from '../store/db-mode';
 import { bangkokDate } from '../utils/date';
 import {useOrgScopeStore} from '../store/org-scope-store';
 import { deviceHeaders, getOrCreateDeviceId, type DeviceMetaPayload } from '../utils/deviceIdentity';
+import { shouldInvalidateMasterCache } from '../utils/perfClientGuard';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
 
@@ -69,13 +70,14 @@ export async function req<T>(path: string, init: ApiOptions = {}): Promise<T> {
     ? JSON.stringify([path, [...headers.entries()].sort(), readGeneration, timeoutMs, options.cache, options.credentials])
     : null;
   if (key && pendingReads.has(key)) return structuredClone(await pendingReads.get(key)) as T;
-  if (!isRead) { readGeneration++; masterCache.clear(); }
+  const shouldClearMaster = !isRead && shouldInvalidateMasterCache(path);
+  if (!isRead) { readGeneration++; if (shouldClearMaster) masterCache.clear(); }
   const pending = performRequest<T>(path, { ...options, headers }, silent, timeoutMs ?? (isRead ? 60000 : 120000), requestToken);
   if (key) pendingReads.set(key, pending);
   try { return structuredClone(await pending); }
   finally {
     if (key && pendingReads.get(key) === pending) pendingReads.delete(key);
-    if (!isRead) { readGeneration++; masterCache.clear(); }
+    if (!isRead) { readGeneration++; if (shouldClearMaster) masterCache.clear(); }
   }
 }
 
@@ -192,7 +194,8 @@ export type DatabaseInfo = {
   canSetSystem: boolean;
   selectionBlocked?: boolean;
 };
-export const getDatabases = () => req<DatabaseInfo>('/auth/databases', { silent: true });
+export const getDatabases = () =>
+  cachedReq<DatabaseInfo>('databases', () => req<DatabaseInfo>('/auth/databases', { silent: true }));
 export type DatabaseConnectionProfile = {
   server:string; port:number; database:string; username:string; expectedServerName:string;
   versionPrefix:string; encrypt:boolean; legacyTls:boolean; tdsVersion:string; passwordSet?:boolean;
@@ -261,7 +264,10 @@ export interface SyncEmployeesResult {
 export const syncWinSpeedEmployees = () =>
   req<SyncEmployeesResult>('/auth/users/sync-employees', { method: 'POST' });
 
-export const fetchEmployees = async () => (await req<Employee[]>('/master/employees')).map(e=>({...e,EmpID:String(e.EmpID)}));
+export const fetchEmployees = async () =>
+  cachedReq<Employee[]>('employees', async () =>
+    (await req<Employee[]>('/master/employees', { silent: true })).map(e => ({ ...e, EmpID: String(e.EmpID) }))
+  );
 
 // ── ผังตำแหน่ง (wf.OrgPosition) — จากผังองค์กร 2568 ────────────
 export type OrgPosition = {
@@ -349,6 +355,10 @@ export const fetchCustomers = (params?: string | {
   const qs = new URLSearchParams(
     Object.fromEntries(Object.entries(queryParams).filter(([, v]) => v !== undefined && v !== '').map(([k, v]) => [k, String(v)]))
   ).toString();
+  const isUnfilteredReferenceRead = !queryParams.q && !queryParams.salesperson && !queryParams.area && !queryParams.group && !queryParams.employee;
+  if (isUnfilteredReferenceRead) {
+    return cachedReq<EMCust[]>(`customers:${qs}`, () => req<EMCust[]>(`/master/customers${qs ? `?${qs}` : ''}`, { silent: true }));
+  }
   return req<EMCust[]>(`/master/customers${qs ? `?${qs}` : ''}`);
 };
 
@@ -374,7 +384,7 @@ export const fetchCustomerCreditStatus = (custId: string, amount: number = 0) =>
   req<CustomerCreditStatus>(`/credit/${encodeURIComponent(custId)}/status?amount=${encodeURIComponent(amount)}`);
 
 export const fetchCompanyInfo = () =>
-  req<CompanyInfo>('/auth/company');
+  cachedReq<CompanyInfo>('company-info', () => req<CompanyInfo>('/auth/company', { silent: true }));
 
 export const fetchCustomerRequests = () =>
   req<CustomerRequest[]>('/master/customer-requests');
@@ -489,7 +499,8 @@ export const fetchControlTickets = (
     pageSize?: number;
     paginated?: boolean;
   },
-  includeCompleted?: boolean
+  includeCompleted?: boolean,
+  init?: RequestInit,
 ) => {
   const qs = new URLSearchParams();
   if (typeof params === 'object' && params !== null) {
@@ -506,7 +517,7 @@ export const fetchControlTickets = (
     if (includeCompleted) qs.set('includeCompleted', 'true');
   }
   const str = qs.toString();
-  return req<any>(`/master/control-tickets${str ? `?${str}` : ''}`);
+  return req<any>(`/master/control-tickets${str ? `?${str}` : ''}`, init);
 };
 
 export const fetchControlTicketDraws = (docuNo: string, params?: { exactId?: number; entityType?: string }) => {
@@ -576,8 +587,15 @@ export const fetchTruckHistory = (plate: string) =>
   req<TruckHistoryItem[]>(`/master/trucks/${encodeURIComponent(plate)}/history`);
 
 export const fetchTruckTypes = (params?: { includeInactive?: boolean }) =>
-  req<import('../types').TruckType[]>(`/master/truck-types${params?.includeInactive ? '?includeInactive=true' : ''}`);
-export const fetchTruckPlateProfiles = () => req<import('../types').TruckPlateProfile[]>('/master/truck-plate-profiles');
+  cachedReq<import('../types').TruckType[]>(
+    `truck-types:${params?.includeInactive ? 'all' : 'active'}`,
+    () => req<import('../types').TruckType[]>(`/master/truck-types${params?.includeInactive ? '?includeInactive=true' : ''}`, { silent: true }),
+  );
+export const fetchTruckPlateProfiles = () =>
+  cachedReq<import('../types').TruckPlateProfile[]>(
+    'truck-plate-profiles',
+    () => req<import('../types').TruckPlateProfile[]>('/master/truck-plate-profiles', { silent: true }),
+  );
 export const upsertTruckPlateProfile = (truckPlate: string, truckTypeId: string) =>
   req<import('../types').TruckPlateProfile>('/master/truck-plate-profiles', {
     method: 'PUT',
@@ -592,7 +610,8 @@ export const fetchInvoices = (params?: { custId?: string; dateFrom?: string; dat
   return req<unknown[]>(`/master/invoices${qs ? `?${qs}` : ''}`);
 };
 
-export const fetchAgingOrders = (bust = false) => req<AgingRow[]>(`/master/aging${bust ? '?bust=1' : ''}`, { silent: true });
+export const fetchAgingOrders = (bust = false, init?: RequestInit) =>
+  req<AgingRow[]>(`/master/aging${bust ? '?bust=1' : ''}`, { ...init, silent: true });
 
 export const searchAgingOrders = (params: {
   q?: string; status?: string; page?: number; pageSize?: number; dateFrom?: string; dateTo?: string; minDays?: number; all?: boolean; export?: boolean;
@@ -615,13 +634,13 @@ export const fetchSalesOrders = (params?: {
   sortBy?:'docuDate'|'docuNo'|'docuType'|'status'|'deliveryDate';sortDirection?:'asc'|'desc';
   status?: string; custId?: string; search?: string; dateFrom?: string; dateTo?: string;
   plateFilter?: 'assigned' | 'unassigned' | 'ticket' | 'all'; includePlateCounts?: 1; hideHandedOff?: 1;
-  page?: number; limit?: number; silent?: boolean;
+  page?: number; limit?: number; silent?: boolean; signal?: AbortSignal;
 }) => {
-  const { silent, ...queryParams } = params || {};
+  const { silent, signal, ...queryParams } = params || {};
   const qs = new URLSearchParams(
     Object.fromEntries(Object.entries(queryParams).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]))
   ).toString();
-  return req<PaginatedResult<SalesOrder> & { plateCounts?: { assigned: number; unassigned: number; ticket: number } }>(`/so${qs ? `?${qs}` : ''}`, { silent });
+  return req<PaginatedResult<SalesOrder> & { plateCounts?: { assigned: number; unassigned: number; ticket: number } }>(`/so${qs ? `?${qs}` : ''}`, { silent, signal });
 };
 
 export const fetchSalesOrder = (id: number | string) => req<SalesOrder>(`/so/${id}`);
@@ -666,8 +685,8 @@ export const getSalesAttributionPreview = (
   return req<SalesAttributionPreview>(`/so/sales-attribution-preview?${sp.toString()}`, { silent: true });
 };
 
-export const fetchSoStats = (bust = false) =>
-  req<{ byStatus: Record<string, number>; total: number }>(`/so/stats${bust ? '?bust=1' : ''}`);
+export const fetchSoStats = (bust = false, init?: RequestInit) =>
+  req<{ byStatus: Record<string, number>; total: number }>(`/so/stats${bust ? '?bust=1' : ''}`, init);
 
 export const getRebateBalance = (custId: string) =>
   req<{ availableRebate: number; source?: 'legacy' | 'shipment' }>(`/so/rebate-balance/${custId}`, { silent: true });
@@ -1001,7 +1020,7 @@ export const deleteSaleRegion = (code: string) =>
 export const removeUserRegion = (userId: number, regionCode: string) =>
   req<{ ok: boolean }>(`/rebate/user-regions/${userId}/${encodeURIComponent(regionCode)}`, { method: 'DELETE' });
 
-export const fetchRebateSummary = () => req<RebateSummary[]>('/rebate/summary');
+export const fetchRebateSummary = (init?: RequestInit) => req<RebateSummary[]>('/rebate/summary', init);
 
 // ── Rebate Plan (FR-008/009) ──────────────────────────────────
 export const fetchRebatePlans = (status?: string) =>
@@ -3034,15 +3053,29 @@ export const fetchAdminReportAudit = (limit = 100) =>
   req<ReportAuditEventItem[]>(`/admin/reports/audit?limit=${limit}`);
 
 
+export interface ApprovalCountsResponse {
+  unlockRequests: number;
+  pendingGiveaways: number;
+  editRequests: number;
+  priceApprovals: number;
+  tripApprovals: number;
+  nativeCreditRequests: number;
+  rebateBookingPricing: number;
+  total: number;
+}
+
+export const fetchApprovalCounts = (init?: RequestInit) =>
+  req<ApprovalCountsResponse>('/approvals/counts', { ...init, silent: true });
+
 // ── Paper Trail ───────────────────────────────────────────────
-export const fetchPaperBoard = (params?: { pickupFrom?: string; pickupTo?: string; docDateFrom?: string; fresh?: boolean }) => {
+export const fetchPaperBoard = (params?: { pickupFrom?: string; pickupTo?: string; docDateFrom?: string; fresh?: boolean }, init?: RequestInit) => {
   const q = new URLSearchParams();
   if (params?.pickupFrom) q.set('pickupFrom', params.pickupFrom);
   if (params?.pickupTo) q.set('pickupTo', params.pickupTo);
   if (params?.docDateFrom) q.set('docDateFrom', params.docDateFrom);
   if (params?.fresh) q.set('fresh', '1');
   const qs = q.toString();
-  return req<PaperBoard>(`/papertrail/board${qs ? `?${qs}` : ''}`);
+  return req<PaperBoard>(`/papertrail/board${qs ? `?${qs}` : ''}`, init);
 };
 
 // Paper Trail v2 — เอกสาร 4 สี + QR + scan
@@ -3548,7 +3581,10 @@ export const fetchIncident = (id: number) => req<IncidentDetail>(`/incidents/${i
 export const ackIncident = (id: number, note: string) =>
   req<{ id: number; status: string }>(`/incidents/${id}/ack`, { method: 'PATCH', body: JSON.stringify({ note }) });
 
-export const fetchTripBoard = (params?: { status?: string; search?: string; dateFrom?: string; dateTo?: string; docDateFrom?: string; includeStandalone103?: boolean; warehouseQueue?: boolean }) => {
+export const fetchTripBoard = (
+  params?: { status?: string; search?: string; dateFrom?: string; dateTo?: string; docDateFrom?: string; includeStandalone103?: boolean; warehouseQueue?: boolean },
+  init?: RequestInit,
+) => {
   const q = new URLSearchParams();
   if (params?.status) q.set('status', params.status);
   if (params?.search) q.set('search', params.search);
@@ -3558,7 +3594,7 @@ export const fetchTripBoard = (params?: { status?: string; search?: string; date
   if (params?.includeStandalone103) q.set('includeStandalone103', '1');
   if (params?.warehouseQueue) q.set('warehouseQueue', '1');
   const qs = q.toString();
-  return req<{ data: TripBoardRow[] }>(`/trips/board${qs ? `?${qs}` : ''}`);
+  return req<{ data: TripBoardRow[] }>(`/trips/board${qs ? `?${qs}` : ''}`, init);
 };
 
 export type LoadingPlanRow = TripLine & {
@@ -3763,14 +3799,17 @@ export const fetchEditReasons = (stage?: EditStage | string) =>
 export const fetchEditStage = (soid: string | number) =>
   req<EditStageInfo>(`/edit-requests/stage/${soid}`);
 
-export const fetchEditRequests = (params?: { status?: string; soid?: string; tripId?: number | string; mine?: boolean }) => {
+export const fetchEditRequests = (
+  params?: { status?: string; soid?: string; tripId?: number | string; mine?: boolean },
+  init?: RequestInit,
+) => {
   const q = new URLSearchParams();
   if (params?.status) q.set('status', params.status);
   if (params?.soid) q.set('soid', String(params.soid));
   if (params?.tripId) q.set('tripId', String(params.tripId));
   if (params?.mine) q.set('mine', '1');
   const qs = q.toString();
-  return req<{ data: EditRequestRow[] }>(`/edit-requests${qs ? `?${qs}` : ''}`);
+  return req<{ data: EditRequestRow[] }>(`/edit-requests${qs ? `?${qs}` : ''}`, init);
 };
 
 export const createEditRequest = (body: {

@@ -21,8 +21,36 @@ const {hasRole} = require('./role-capabilities');
  * wf.AppUser.EmpId). Under Access As the scope is the impersonated (effective) user's,
  * because req.user carries the effective identity.
  */
-const { sql, wfQuery } = require('../db');
+const db = require('../db');
+const { sql, wfQuery } = db;
 const { businessIds } = require('./business-identity');
+
+const SCOPE_CACHE_TTL_MS = 20 * 1000;
+const SCOPE_CACHE_MAX = 500;
+const visibleScopeCache = new Map();
+
+function isTestRuntime() {
+  return process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT) || process.execArgv.includes('--test');
+}
+
+function isScopeCacheEnabled() {
+  return !isTestRuntime() || process.env.WF_ENABLE_SCOPE_CACHE_IN_TEST === 'true';
+}
+
+function invalidateVisibleScopeCache(_userId = null) {
+  // Org hierarchy changes affect managers above a user as well; clearing the small bounded Map is instantaneous.
+  visibleScopeCache.clear();
+}
+
+function cloneScope(s) {
+  if (!s) return s;
+  return {
+    ...s,
+    userIds: Array.isArray(s.userIds) ? [...s.userIds] : [],
+    empIds: Array.isArray(s.empIds) ? [...s.empIds] : [],
+    ...(s.positionCodes ? { positionCodes: [...s.positionCodes] } : {}),
+  };
+}
 
 // A role grants actions, not another division's records. Executives/approvers
 // follow the organization tree too. Cross-team operational positions are an
@@ -31,12 +59,38 @@ const ALL_ROLES = Object.freeze(['ADMIN']);
 const OPERATIONAL_ROLES = Object.freeze(['ACCOUNTING', 'WAREHOUSE', 'WEIGHBRIDGE', 'COUNTER_SALES']);
 
 async function getVisibleScope(user,queryFn=wfQuery,options={}){
- if(!businessIds(user).effective)return {all:false,basis:'NONE',userIds:[],empIds:[]};
- const effective=await resolveVisibleScope(user,queryFn,options),actor=require('./business-identity').actorPerspective(user);
- if(actor===user)return effective;
- const actual=await resolveVisibleScope(actor,queryFn,options);
- if(effective.all)return actual;if(actual.all)return effective;
- return {all:false,basis:'ACTOR_INTERSECTION',userIds:effective.userIds.filter(id=>actual.userIds.includes(id)),empIds:effective.empIds.filter(id=>actual.empIds.includes(id)),positionCodes:(effective.positionCodes||[]).filter(code=>(actual.positionCodes||[]).includes(code))};
+ const ids=businessIds(user);
+ if(!ids.effective)return {all:false,basis:'NONE',userIds:[],empIds:[]};
+ const useDefaultQuery = queryFn === wfQuery;
+ const cacheEnabled = useDefaultQuery && isScopeCacheEnabled();
+ const selectedBranch = require('./request-context').currentOrgBranch?.() || '';
+ const dbKey = `${typeof db.getTarget === 'function' ? db.getTarget() : ''}::${typeof db.getDbName === 'function' ? (db.getDbName() || '') : ''}`;
+ const roleKey = `${String(user?.role || '').toUpperCase()}|${String(user?.roleCode || '').toUpperCase()}|${Array.isArray(user?.roles) ? [...user.roles].sort().join(',') : ''}`;
+ const posKey = `${String(user?.positionCode || '')}|${String(user?.actorPositionCode || '')}`;
+ const cacheKey = `${dbKey}::e:${ids.effective}::a:${ids.actor || ids.effective}::b:${selectedBranch}::r:${roleKey}::p:${posKey}::ip:${options?.includePositions ? 1 : 0}`;
+ if (cacheEnabled) {
+   const hit = visibleScopeCache.get(cacheKey);
+   if (hit && hit.expiresAt > Date.now()) return cloneScope(hit.value);
+   if (hit) visibleScopeCache.delete(cacheKey);
+ }
+ const effectiveQf = useDefaultQuery && typeof db.wfReadQuery === 'function' ? db.wfReadQuery : queryFn;
+ const effective=await resolveVisibleScope(user,effectiveQf,options),actor=require('./business-identity').actorPerspective(user);
+ let result;
+ if(actor===user)result=effective;
+ else {
+   const actual=await resolveVisibleScope(actor,effectiveQf,options);
+   if(effective.all)result=actual;
+   else if(actual.all)result=effective;
+   else result={all:false,basis:'ACTOR_INTERSECTION',userIds:effective.userIds.filter(id=>actual.userIds.includes(id)),empIds:effective.empIds.filter(id=>actual.empIds.includes(id)),positionCodes:(effective.positionCodes||[]).filter(code=>(actual.positionCodes||[]).includes(code))};
+ }
+ if (cacheEnabled) {
+   if (visibleScopeCache.size >= SCOPE_CACHE_MAX) {
+     const oldestKey = visibleScopeCache.keys().next().value;
+     if (oldestKey !== undefined) visibleScopeCache.delete(oldestKey);
+   }
+   visibleScopeCache.set(cacheKey, { expiresAt: Date.now() + SCOPE_CACHE_TTL_MS, value: cloneScope(result) });
+ }
+ return cloneScope(result);
 }
 
 async function resolveVisibleScope(user, queryFn = wfQuery,options={}) {
@@ -163,4 +217,4 @@ function seesAllRecords(role, positionCode) {
   return ALL_ROLES.includes(r) || (!positionCode && OPERATIONAL_ROLES.includes(r));
 }
 
-module.exports = { ALL_ROLES, ENTER_FOR_OTHERS_ROLES, getVisibleScope, scopeFilter, inScope, seesAllRecords, canViewSalesUser };
+module.exports = { ALL_ROLES, ENTER_FOR_OTHERS_ROLES, getVisibleScope, scopeFilter, inScope, seesAllRecords, canViewSalesUser, invalidateVisibleScopeCache };

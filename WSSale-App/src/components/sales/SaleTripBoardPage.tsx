@@ -20,7 +20,7 @@ import {
 import { useAuthStore } from '../../store/auth-store';
 import { useAppStore } from '../../store/app-store';
 import { useCan } from '../../utils/capabilities';
-import { useSocketEvent } from '../../hooks/useSocket';
+import { useSocketEvents } from '../../hooks/useSocket';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { formatMoney } from '../../utils/number';
@@ -543,39 +543,54 @@ export function SaleTripBoardPage() {
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [q, setQ] = useState('');
+  const [debouncedQ, setDebouncedQ] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [phaseFilter, setPhaseFilter] = useState('');
   const loadSequence = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
   const cap = useHoldCapability();
 
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQ(q), 300);
+    return () => clearTimeout(t);
+  }, [q]);
+
   const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     const requestSequence = ++loadSequence.current;
     setLoading(true); setErr(null);
     try {
       const r = await fetchTripBoard({
         status: statusFilter || undefined,
-        search: q.trim() || undefined,
+        search: debouncedQ.trim() || undefined,
         dateFrom: dateFrom || undefined,
         dateTo: dateTo || undefined,
         includeStandalone103: true,
-      });
+      }, { signal: controller.signal });
       if (requestSequence !== loadSequence.current) return;
       setRows(r.data || []);
     } catch (e: any) {
-      if (requestSequence !== loadSequence.current) return;
+      if (e?.name === 'AbortError' || requestSequence !== loadSequence.current) return;
       // A denied or failed cross-database read must not leave the prior
       // database's trip cards visible under the newly selected database.
       setRows([]);
       setErr(e?.message || 'โหลดกระดานไม่สำเร็จ');
     }
     if (requestSequence === loadSequence.current) setLoading(false);
-  }, [q, statusFilter, dateFrom, dateTo]);
+  }, [debouncedQ, statusFilter, dateFrom, dateTo]);
 
-  useEffect(() => { load(); return () => { loadSequence.current++; }; }, [load]);
-  useSocketEvent('so_updated', load);
-  useSocketEvent('trip_updated', load);
+  useEffect(() => {
+    void load();
+    return () => {
+      loadSequence.current++;
+      abortRef.current?.abort();
+    };
+  }, [load]);
+  useSocketEvents(['so_updated', 'trip_updated'], load);
 
   const setQuickRange = (daysAhead: number | null) => {
     if (daysAhead === null) {

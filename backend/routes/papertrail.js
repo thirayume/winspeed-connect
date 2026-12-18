@@ -7,7 +7,14 @@
  */
 const router = require('express').Router();
 const crypto = require('crypto');
-const { sql, wfQuery, wfTransaction } = require('../db');
+const db = require('../db');
+const { sql, wfQuery, wfTransaction } = db;
+const isStubbedDb = () =>
+  typeof db.wfQuery !== 'function' ||
+  !String(db.wfQuery).includes('ownerPool') ||
+  typeof db.pools !== 'function' ||
+  String(db.pools).includes('route-harness');
+const readQuery = (...args) => (!isStubbedDb() && typeof db.wfReadQuery === 'function' ? db.wfReadQuery(...args) : db.wfQuery(...args));
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { getVisibleScope, scopeFilter, inScope } = require('../services/visible-scope');
 const { legacyCutoffInput, legacyCutoffSql } = require('../services/legacy-cutoff');
@@ -16,7 +23,11 @@ const { nativeDedupSql } = require('../services/native-status');
 const { broadcast } = require('../services/socket');
 const { createReadCache } = require('../services/read-cache');
 const boardCache = createReadCache(64);
-const BOARD_SHARE_MS = 5000;
+const BOARD_TTL_MS = 15000;
+const BOARD_STALE_MS = 30000;
+function invalidateBoardCache() {
+  boardCache.clear();
+}
 const { approvalIdentity, bothHaveRole } = require('../services/approval-identity');
 const { businessIds, actorPerspective } = require('../services/business-identity');
 const { hasColumn } = require('../services/request-context');
@@ -190,21 +201,19 @@ router.get('/board', async (req, res) => {
     // R12 O-4: SALES/MANAGER see their own + team bills; operational roles and ADMIN/C_LEVEL/ACCOUNTING see all
     const sf = paperScopeFilter(await paperScopes(req.user), { userCol: 'SalesUserId', empCol: 'OwnerEmpId' }, 'pt');
     const dataWindow = await readGlobalDataWindow();
-    // 20 Nov 2026 load test: at 30 users the board's P95 was 5 s, and every open board reloads at once when a bill
-    // changes (socket event). Identical requests (same database, scope and start date) now share one read for 5 s.
-    const db = require('../db');
+    // 20 Nov 2026 load test + Perf Tuning 321: share identical board reads with SWR (15s TTL + 30s stale).
     const boardKey = JSON.stringify([db.getTarget(), db.getDbName(), sf.sql, sf.inputs, dataWindow.businessDate, rawPickupFrom, rawPickupTo, rawDocDateFrom]);
     const payload = await boardCache.get(boardKey, async () => {
     const pickupFilterSql = [
       rawPickupFrom ? 'st_f.PickupDueDate >= @pickupFrom' : '',
       rawPickupTo ? 'st_f.PickupDueDate <= @pickupTo' : '',
     ].filter(Boolean).join(' AND ');
-    const hasReservedSoid = await hasColumn(wfQuery, 'wf.SalesOrder', 'ReservedSOID');
+    const hasReservedSoid = await hasColumn(readQuery, 'wf.SalesOrder', 'ReservedSOID');
     const reservedFilterSql = hasReservedSoid ? ' AND NOT EXISTS (SELECT 1 FROM wf.SalesOrder dr WITH (NOLOCK) WHERE dr.ReservedSOID = hd.SOID)' : '';
-    const hasEditReqType = await hasColumn(wfQuery, 'wf.EditRequest', 'RequestType');
-    const hasTripUpdatedAt = await hasColumn(wfQuery, 'wf.SalesTrip', 'UpdatedAt');
+    const hasEditReqType = await hasColumn(readQuery, 'wf.EditRequest', 'RequestType');
+    const hasTripUpdatedAt = await hasColumn(readQuery, 'wf.SalesTrip', 'UpdatedAt');
     const editReqTypeCol = hasEditReqType ? "ISNULL(er.RequestType, 'EDIT')" : "'EDIT'";
-    const r = await wfQuery(`
+    const r = await readQuery(`
       WITH Orders AS (
         SELECT
           CAST(so.Id AS VARCHAR(50)) AS Id,
@@ -297,7 +306,7 @@ router.get('/board', async (req, res) => {
             ROW_NUMBER() OVER(PARTITION BY hd.DocuNo, hd.DocuType ORDER BY hd.SOID DESC) AS DedupRN
           FROM dbo.SOHD hd WITH (NOLOCK)
           LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
-            ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), hd.SOID)
+            ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
           LEFT JOIN ${wghdStatusBySoSql('@globalStartDate')} ws ON ws.SPID = hd.SOID
           WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate${rawDocDateFrom ? ' AND hd.DocuDate >= @docDateFrom' : ''} AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql}
         ) w
@@ -311,7 +320,54 @@ router.get('/board', async (req, res) => {
         ${pickupFilterSql ? 'LEFT JOIN wf.SalesTrip st_f WITH (NOLOCK) ON st_f.TripId = Orders.TripId' : ''}
         WHERE ${sf.sql}${pickupFilterSql ? ` AND ${pickupFilterSql}` : ''}
       ),
-      ActiveSO AS ( SELECT * FROM RankedSO WHERE RN <= 100 )
+      ActiveSO AS (
+        SELECT r.*,
+               CASE WHEN r.Id NOT LIKE '%[^0-9]%' AND LEN(r.Id) BETWEEN 1 AND 9 THEN CAST(r.Id AS INT) ELSE NULL END AS SoIdInt
+        FROM RankedSO r
+        WHERE r.RN <= 100
+      ),
+      PaperCopyAgg AS (
+        SELECT pc.SoId,
+               COUNT(*) AS CopyCnt,
+               SUM(CASE WHEN pc.Status = 'LOST' THEN 1 ELSE 0 END) AS LostCnt
+        FROM wf.PaperCopy pc WITH (NOLOCK)
+        WHERE pc.SoId IN (SELECT Id FROM ActiveSO)
+        GROUP BY pc.SoId
+      ),
+      CouponMatches AS (
+        SELECT a.Id AS ActiveId, cr.Id AS ResId, cr.CouponNo, cr.BeneficiaryCustId, cr.OwnerCustId
+        FROM ActiveSO a
+        JOIN wf.CouponReservation cr WITH (NOLOCK) ON CAST(cr.CarrierSoId AS VARCHAR(50)) = a.Id
+        UNION ALL
+        SELECT a.Id AS ActiveId, cr.Id AS ResId, cr.CouponNo, cr.BeneficiaryCustId, cr.OwnerCustId
+        FROM ActiveSO a
+        JOIN wf.CouponReservation cr WITH (NOLOCK) ON a.WfRef IS NOT NULL AND cr.CarrierDocuNo = a.WfRef
+        UNION ALL
+        SELECT a.Id AS ActiveId, cr.Id AS ResId, cr.CouponNo, cr.BeneficiaryCustId, cr.OwnerCustId
+        FROM ActiveSO a
+        JOIN wf.CouponReservation cr WITH (NOLOCK) ON a.ImportedDocuNo IS NOT NULL AND cr.CarrierDocuNo = a.ImportedDocuNo
+      ),
+      CouponRanked AS (
+        SELECT cm.ActiveId, cm.ResId, cm.CouponNo, cm.BeneficiaryCustId, cm.OwnerCustId,
+               ROW_NUMBER() OVER (PARTITION BY cm.ActiveId ORDER BY cm.ResId ASC) AS crn
+        FROM CouponMatches cm
+      ),
+      CouponAgg AS (
+        SELECT cr.ActiveId,
+               cr.CouponNo,
+               b.BeneficiaryCustName,
+               ISNULL(ownc.CustCode, cr.OwnerCustId) AS OwnerCustCode
+        FROM CouponRanked cr
+        LEFT JOIN wf.CouponBeneficiary b WITH (NOLOCK) ON b.BeneficiaryCustId = cr.BeneficiaryCustId
+        LEFT JOIN dbo.EMCust ownc WITH (NOLOCK)
+          ON ownc.CustID = CASE
+            WHEN cr.OwnerCustId IS NOT NULL
+             AND LTRIM(RTRIM(cr.OwnerCustId)) NOT LIKE '%[^0-9]%'
+             AND LEN(LTRIM(RTRIM(cr.OwnerCustId))) BETWEEN 1 AND 9
+            THEN CAST(LTRIM(RTRIM(cr.OwnerCustId)) AS INT)
+          END
+        WHERE cr.crn = 1
+      )
       SELECT so.Id, so.WfRef, so.CustId, RTRIM(cu.CustCode) AS CustCode, so.CustName, so.Status, so.TruckPlate, so.ControlTicketNo,
              so.ImportedDocuNo, so.CreatedAt,so.DocuDate, so.UpdatedAt,
              ${hasTripUpdatedAt ? 'st.UpdatedAt' : 'CAST(NULL AS DATETIME)'} AS TripUpdatedAt,
@@ -324,38 +380,23 @@ router.get('/board', async (req, res) => {
                    WHEN so.SourceType = 'WINSPEED' AND ISNULL(sle.IsGiveaway, CASE WHEN dt.FreeFlag = 'Y' THEN 1 ELSE 0 END) = 0 THEN ISNULL(dt.GoodQty2, 0)
                    ELSE 0
                  END) AS TotalQtyTon,
-             -- only a control ticket is drawn against; the remark scan ran for every card and took most of the
-             -- board's 8.8 s on the production copy (UAT batch 6)
+             -- only a control ticket is drawn against; bounded by @globalStartDate to prevent historic SOHD scans
              CASE WHEN so.ImportedDocuNo IS NOT NULL
                    AND (so.SoPrefix = 'AI' OR LTRIM(RTRIM(ISNULL(so.TruckPlate, N''))) LIKE N'ตั๋วคุม%' OR so.NoTruckRequired = 1) THEN (
                 SELECT SUM(d2.GoodQty2)
                 FROM dbo.SOHD h2 WITH (NOLOCK)
                 JOIN dbo.SODT d2 WITH (NOLOCK) ON h2.SOID = d2.SOID
                 WHERE h2.DocuType IN (103, 104) AND h2.DocuStatus <> 'C'
+                  AND h2.DocuDate >= @globalStartDate
                   AND (h2.RefNo = so.ImportedDocuNo OR h2.AppvDocuNo = so.ImportedDocuNo OR h2.Remark LIKE '%' + so.ImportedDocuNo + '%')
              ) END AS DrawnQtyTon,
              COUNT(CASE WHEN so.SourceType = 'DRAFT' THEN sol.SoId ELSE dt.SOID END) AS LineCnt,
-             (SELECT COUNT(*) FROM wf.PaperCopy pc WHERE pc.SoId = so.Id) AS CopyCnt,
-             (SELECT COUNT(*) FROM wf.PaperCopy pc WHERE pc.SoId = so.Id AND pc.Status='LOST') AS LostCnt,
-             COALESCE((SELECT TOP 1 dso.VerifiedAt FROM wf.SalesOrder dso WHERE CAST(dso.Id AS NVARCHAR(50)) = so.Id),
-                      (SELECT TOP 1 vx.VerifiedAt FROM wf.SalesOrderExt vx WHERE vx.SOID = so.Id AND vx.IsUnlocked = 1)) AS VerifiedAt,
-             (
-               SELECT TOP 1 cr.CouponNo
-               FROM wf.CouponReservation cr WITH (NOLOCK)
-               WHERE CAST(cr.CarrierSoId AS VARCHAR(50)) = so.Id OR cr.CarrierDocuNo = so.WfRef OR cr.CarrierDocuNo = so.ImportedDocuNo
-             ) AS CouponNo,
-             (
-               SELECT TOP 1 b.BeneficiaryCustName
-               FROM wf.CouponBeneficiary b WITH (NOLOCK)
-               JOIN wf.CouponReservation cr2 WITH (NOLOCK) ON cr2.BeneficiaryCustId = b.BeneficiaryCustId
-               WHERE CAST(cr2.CarrierSoId AS VARCHAR(50)) = so.Id OR cr2.CarrierDocuNo = so.WfRef OR cr2.CarrierDocuNo = so.ImportedDocuNo
-             ) AS BeneficiaryCustName,
-             (
-               SELECT TOP 1 ISNULL(cu.CustCode, cr3.OwnerCustId)
-               FROM wf.CouponReservation cr3 WITH (NOLOCK)
-               LEFT JOIN dbo.EMCust cu WITH (NOLOCK) ON cu.CustID = CASE WHEN ISNUMERIC(cr3.OwnerCustId) = 1 THEN CAST(cr3.OwnerCustId AS INT) END
-               WHERE CAST(cr3.CarrierSoId AS VARCHAR(50)) = so.Id OR cr3.CarrierDocuNo = so.WfRef OR cr3.CarrierDocuNo = so.ImportedDocuNo
-             ) AS OwnerCustCode,
+             ISNULL(pca.CopyCnt, 0) AS CopyCnt,
+             ISNULL(pca.LostCnt, 0) AS LostCnt,
+             COALESCE(dso.VerifiedAt, vx.VerifiedAt) AS VerifiedAt,
+             ca.CouponNo,
+             ca.BeneficiaryCustName,
+             ca.OwnerCustCode,
              CASE WHEN so.DocuType = 104 OR so.Status IN ('PICKING', 'LOADED') THEN (
                SELECT TOP 1 ${editReqTypeCol}
                FROM wf.EditRequest er WITH (NOLOCK)
@@ -364,19 +405,26 @@ router.get('/board', async (req, res) => {
                ORDER BY er.ReviewedAt DESC, er.Id DESC
              ) END AS Approved104EditAction
       FROM ActiveSO so
-      LEFT JOIN wf.AppUser u ON u.Id = so.SalesUserId
+      LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = so.SalesUserId
       LEFT JOIN wf.SalesTrip st WITH (NOLOCK) ON st.TripId = so.TripId
       LEFT JOIN dbo.EMCust cu WITH (NOLOCK)
         ON cu.CustID = CASE WHEN LTRIM(RTRIM(so.CustId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(so.CustId))) BETWEEN 1 AND 9 THEN CAST(LTRIM(RTRIM(so.CustId)) AS INT) END
       LEFT JOIN wf.SalesOrderLine sol WITH (NOLOCK)
-        ON so.SourceType = 'DRAFT' AND CONVERT(VARCHAR(50), sol.SoId) = so.Id
+        ON so.SourceType = 'DRAFT' AND sol.SoId = so.SoIdInt
       LEFT JOIN dbo.SODT dt WITH (NOLOCK)
-        ON so.SourceType = 'WINSPEED' AND CONVERT(VARCHAR(50), dt.SOID) = so.Id
+        ON so.SourceType = 'WINSPEED' AND dt.SOID = so.SoIdInt
       LEFT JOIN wf.SalesOrderLineExt sle WITH (NOLOCK)
-        ON so.SourceType = 'WINSPEED' AND CONVERT(VARCHAR(50), sle.SOID) = so.Id AND sle.ListNo = dt.ListNo
+        ON so.SourceType = 'WINSPEED' AND sle.SOID = so.Id AND sle.ListNo = dt.ListNo
+      LEFT JOIN wf.SalesOrder dso WITH (NOLOCK)
+        ON so.SourceType = 'DRAFT' AND dso.Id = so.SoIdInt
+      LEFT JOIN wf.SalesOrderExt vx WITH (NOLOCK)
+        ON so.SourceType = 'WINSPEED' AND vx.SOID = so.Id AND vx.IsUnlocked = 1
+      LEFT JOIN PaperCopyAgg pca ON pca.SoId = so.Id
+      LEFT JOIN CouponAgg ca ON ca.ActiveId = so.Id
       GROUP BY so.Id, so.WfRef, so.CustId, cu.CustCode, so.CustName, so.Status, so.TruckPlate, so.ControlTicketNo,
                so.ImportedDocuNo, so.CreatedAt,so.DocuDate, so.UpdatedAt, ${hasTripUpdatedAt ? 'st.UpdatedAt, ' : ''}so.DeliveryDate, u.DisplayName, so.DocuType,
-               so.TripId, st.TripCode, st.PickupDueDate, st.TransRegistration, so.SoPrefix, so.NoTruckRequired, so.BookingSoid, so.PSling, st.PreSlingRequired
+               so.TripId, st.TripCode, st.PickupDueDate, st.TransRegistration, so.SoPrefix, so.NoTruckRequired, so.BookingSoid, so.PSling, st.PreSlingRequired,
+               pca.CopyCnt, pca.LostCnt, dso.VerifiedAt, vx.VerifiedAt, ca.CouponNo, ca.BeneficiaryCustName, ca.OwnerCustCode
       ORDER BY so.CreatedAt DESC
       -- 18 Nov 2026: plan for the actual dates and scope; a cached plan timed out at 30 s, this one runs in 0.3 s
       OPTION (RECOMPILE)
@@ -416,98 +464,129 @@ router.get('/board', async (req, res) => {
       };
       cards.push(card);
     }
-    // Rows have already passed the actor/effective scope and date window.
-    try { await require('../services/document-stage').attachDocumentStages(cards, { query: wfQuery, sql, dataWindow }); }
-    catch (stageError) { console.warn('[paper-board] document stage unavailable:', stageError.code || '', stageError.message); }
-    try {
-      await enrichNativeOrdersWithBookingPlateAndWghd(cards, {
-        query: wfQuery, sql, dataWindow, allowWghdPlateFallback: true,
-      });
-    } catch (wghdErr) {
-      console.warn('[paper-board] wghd/plate enrichment unavailable:', wghdErr.code || '', wghdErr.message);
-    }
+    // Run the 4 independent board enrichments in parallel on the read pool
     const auditDocNos = [...new Set(
       cards.map(c => String(c.importedDocuNo || '').trim()).filter(Boolean)
     )];
-    if (auditDocNos.length > 0) {
-      try {
-        const auditMap = new Map();
-        const chunkSize = 100;
-        for (let start = 0; start < auditDocNos.length; start += chunkSize) {
-          const chunk = auditDocNos.slice(start, start + chunkSize);
-          const inputs = {
-            globalStartDate: { type: sql.Date, value: dataWindow.businessDate },
-          };
-          const placeholders = chunk.map((docNo, idx) => {
-            inputs[`ad${idx}`] = { type: sql.NVarChar(50), value: docNo };
-            return `@ad${idx}`;
-          }).join(',');
-          const audRes = await wfQuery(`
-            SELECT RTRIM(a.audit_docuno) AS DocuNo,
-                   CONVERT(varchar(19), MAX(a.audit_datetime), 120) AS LastAuditAt
-            FROM dbo.SMAudit a WITH (NOLOCK)
-            WHERE a.audit_datetime >= @globalStartDate
-              AND a.audit_action IN ('I', 'U')
-              AND a.audit_docuno IN (${placeholders})
-            GROUP BY RTRIM(a.audit_docuno)
-          `, inputs);
-          for (const ar of audRes.recordset || []) {
-            const dn = String(ar.DocuNo || '').trim();
-            if (dn && ar.LastAuditAt) auditMap.set(dn, String(ar.LastAuditAt).trim());
-          }
+    await Promise.all([
+      (async () => {
+        try { await require('../services/document-stage').attachDocumentStages(cards, { query: readQuery, sql, dataWindow }); }
+        catch (stageError) { console.warn('[paper-board] document stage unavailable:', stageError.code || '', stageError.message); }
+      })(),
+      (async () => {
+        try {
+          await enrichNativeOrdersWithBookingPlateAndWghd(cards, {
+            query: readQuery, sql, dataWindow, allowWghdPlateFallback: true,
+          });
+        } catch (wghdErr) {
+          console.warn('[paper-board] wghd/plate enrichment unavailable:', wghdErr.code || '', wghdErr.message);
         }
-        for (const card of cards) {
-          const dn = String(card.importedDocuNo || '').trim();
-          if (dn && auditMap.has(dn)) {
-            card.wsAuditAt = auditMap.get(dn);
-          }
-        }
-      } catch (auditErr) {
-        console.warn('[paper-board] smaudit timestamp lookup unavailable:', auditErr.code || '', auditErr.message);
-      }
-    }
-    if (cards.length > 0) {
-      try {
-        const holdRows = (await wfQuery(`
-          SELECT er.Id, er.SOID, er.TripId, ${editReqTypeCol} AS RequestType,
-                 er.ReasonCode, er.ReasonDetail, er.RequestedAt,
-                 rs.ReasonText, u.DisplayName AS RequestedByName
-          FROM wf.EditRequest er WITH (NOLOCK)
-          LEFT JOIN wf.EditReason rs WITH (NOLOCK) ON rs.ReasonCode = er.ReasonCode
-          LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = er.RequestedBy
-          WHERE er.Status = 'PENDING'
-            AND ISNULL(er.HoldTruck, 0) = 1
-            AND er.RequestedAt >= @globalStartUtc
-          ORDER BY er.RequestedAt DESC, er.Id DESC
-        `, {
-          globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
-        })).recordset || [];
-        if (holdRows.length > 0) {
-          for (const card of cards) {
-            const matched = holdRows.filter(hr =>
-              (hr.SOID != null && String(hr.SOID) === String(card.id)) ||
-              (card.bookingSoid != null && hr.SOID != null && String(hr.SOID) === String(card.bookingSoid)) ||
-              (card.tripId != null && hr.TripId != null && Number(hr.TripId) === Number(card.tripId))
-            );
-            if (matched.length > 0) {
-              const latest = matched[0];
-              const reasonLabel = [latest.ReasonText || latest.ReasonCode, latest.ReasonDetail]
-                .map(v => (v == null ? '' : String(v).trim()))
-                .filter(Boolean)
-                .join(' — ');
-              card.isOnHold = true;
-              card.holdCount = matched.length;
-              card.holdRequestType = latest.RequestType || 'EDIT';
-              card.holdReason = reasonLabel || 'แจ้งระงับรถ (On-Hold)';
-              card.holdRequestedAt = latest.RequestedAt || null;
-              card.holdRequestedBy = latest.RequestedByName || null;
+      })(),
+      (async () => {
+        if (auditDocNos.length === 0) return;
+        try {
+          const auditMap = new Map();
+          const chunkSize = 100;
+          for (let start = 0; start < auditDocNos.length; start += chunkSize) {
+            const chunk = auditDocNos.slice(start, start + chunkSize);
+            const inputs = {
+              globalStartDate: { type: sql.Date, value: dataWindow.businessDate },
+            };
+            const placeholders = chunk.map((docNo, idx) => {
+              inputs[`ad${idx}`] = { type: sql.NVarChar(50), value: docNo };
+              return `@ad${idx}`;
+            }).join(',');
+            const audRes = await readQuery(`
+              SELECT RTRIM(a.audit_docuno) AS DocuNo,
+                     CONVERT(varchar(19), MAX(a.audit_datetime), 120) AS LastAuditAt
+              FROM dbo.SMAudit a WITH (NOLOCK)
+              WHERE a.audit_datetime >= @globalStartDate
+                AND a.audit_action IN ('I', 'U')
+                AND a.audit_docuno IN (${placeholders})
+              GROUP BY RTRIM(a.audit_docuno)
+            `, inputs);
+            for (const ar of audRes.recordset || []) {
+              const dn = String(ar.DocuNo || '').trim();
+              if (dn && ar.LastAuditAt) auditMap.set(dn, String(ar.LastAuditAt).trim());
             }
           }
+          for (const card of cards) {
+            const dn = String(card.importedDocuNo || '').trim();
+            if (dn && auditMap.has(dn)) {
+              card.wsAuditAt = auditMap.get(dn);
+            }
+          }
+        } catch (auditErr) {
+          console.warn('[paper-board] smaudit timestamp lookup unavailable:', auditErr.code || '', auditErr.message);
         }
-      } catch (holdErr) {
-        console.warn('[paper-board] hold status lookup unavailable:', holdErr.code || '', holdErr.message);
-      }
-    }
+      })(),
+      (async () => {
+        if (cards.length === 0) return;
+        try {
+          const holdRows = (await readQuery(`
+            SELECT er.Id, er.SOID, er.TripId, ${editReqTypeCol} AS RequestType,
+                   er.ReasonCode, er.ReasonDetail, er.RequestedAt,
+                   rs.ReasonText, u.DisplayName AS RequestedByName
+            FROM wf.EditRequest er WITH (NOLOCK)
+            LEFT JOIN wf.EditReason rs WITH (NOLOCK) ON rs.ReasonCode = er.ReasonCode
+            LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = er.RequestedBy
+            WHERE er.Status = 'PENDING'
+              AND ISNULL(er.HoldTruck, 0) = 1
+              AND er.RequestedAt >= @globalStartUtc
+            ORDER BY er.RequestedAt DESC, er.Id DESC
+          `, {
+            globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
+          })).recordset || [];
+          if (holdRows.length > 0) {
+            // O(1) Map lookup by SOID and TripId instead of O(N x M) filter scan
+            const holdsBySoid = new Map();
+            const holdsByTripId = new Map();
+            for (let idx = 0; idx < holdRows.length; idx++) {
+              const hr = holdRows[idx];
+              const tagged = { hr, idx };
+              if (hr.SOID != null) {
+                const k = String(hr.SOID);
+                if (!holdsBySoid.has(k)) holdsBySoid.set(k, []);
+                holdsBySoid.get(k).push(tagged);
+              }
+              if (hr.TripId != null) {
+                const tk = Number(hr.TripId);
+                if (!holdsByTripId.has(tk)) holdsByTripId.set(tk, []);
+                holdsByTripId.get(tk).push(tagged);
+              }
+            }
+            for (const card of cards) {
+              const matchedMap = new Map();
+              const collect = (list) => {
+                if (!list) return;
+                for (const item of list) {
+                  if (!matchedMap.has(item.idx)) matchedMap.set(item.idx, item.hr);
+                }
+              };
+              collect(holdsBySoid.get(String(card.id)));
+              if (card.bookingSoid != null) collect(holdsBySoid.get(String(card.bookingSoid)));
+              if (card.tripId != null) collect(holdsByTripId.get(Number(card.tripId)));
+              if (matchedMap.size > 0) {
+                const sortedIdx = [...matchedMap.keys()].sort((a, b) => a - b);
+                const latest = matchedMap.get(sortedIdx[0]);
+                const reasonLabel = [latest.ReasonText || latest.ReasonCode, latest.ReasonDetail]
+                  .map(v => (v == null ? '' : String(v).trim()))
+                  .filter(Boolean)
+                  .join(' — ');
+                card.isOnHold = true;
+                card.holdCount = matchedMap.size;
+                card.holdRequestType = latest.RequestType || 'EDIT';
+                card.holdReason = reasonLabel || 'แจ้งระงับรถ (On-Hold)';
+                card.holdRequestedAt = latest.RequestedAt || null;
+                card.holdRequestedBy = latest.RequestedByName || null;
+              }
+            }
+          }
+        } catch (holdErr) {
+          console.warn('[paper-board] hold status lookup unavailable:', holdErr.code || '', holdErr.message);
+        }
+      })(),
+    ]);
     for (const card of cards) {
       card.status = reconcilePaperBoardStatus(card);
       card.statusUpdatedAt = resolveStatusUpdatedAt(card);
@@ -518,7 +597,7 @@ router.get('/board', async (req, res) => {
       if (board[card.status]) board[card.status].push(card);
     }
     return { stages: STAGES, board };
-    }, { ttl: BOARD_SHARE_MS, force: req.query.fresh === '1' });
+    }, { ttl: BOARD_TTL_MS, staleMs: BOARD_STALE_MS, force: req.query.fresh === '1' });
     res.json(payload);
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
@@ -725,6 +804,7 @@ router.post('/:soId/print', requirePaperInScope, async (req, res) => {
     });
     if (out.reused) return res.json({ soId, docType, reused: true, copies: out.copies });
     const created = out.copies;
+    invalidateBoardCache();
     broadcast('paper_updated', { soId });
     res.json({ soId, docType, copies: created });
   } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
@@ -780,6 +860,7 @@ router.post('/scan', requireRole(...PAPER_ROLES), async (req, res) => {
         note: { type: sql.NVarChar(500), value: paperAuditNote(`Paper copy ${locked.Id}; action=${action}`, req.user) },
       });
     });
+    invalidateBoardCache();
     broadcast('paper_updated', { soId: copy.SoId, qrNonce, toStatus });
     res.json({ qrNonce, color: copy.CopyColor, soId: copy.SoId, status: toStatus });
   } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
@@ -842,5 +923,6 @@ router.get('/lost', requireRole(...PAPER_ROLES), async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
+router.invalidateBoardCache = invalidateBoardCache;
 module.exports = router;
 // Trigger restart

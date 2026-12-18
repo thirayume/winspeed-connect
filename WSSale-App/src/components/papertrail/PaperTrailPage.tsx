@@ -18,6 +18,7 @@ import { EditRequestModal } from '../sales/EditRequestModal';
 import { TripSummaryModal } from '../sales/TripSummaryModal';
 import { SOCancelDeleteModal } from '../common/SOCancelDeleteModal';
 import { useSocketEvent } from '../../hooks/useSocket';
+import { shouldSkipSocketReload } from '../../utils/perfClientGuard';
 import { QuickShipModal } from '../sales/QuickShipModal';
 import { NativeAiApprovalButton } from '../sales/NativeAiApprovalButton';
 import { NativeDeliveryButton } from '../sales/NativeDeliveryButton';
@@ -121,20 +122,65 @@ export function PaperTrailPage() {
   const [viewingTrip, setViewingTrip] = useState<any>(null);
   const [openingTripKey, setOpeningTripKey] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const lastLocalReloadAtRef = useRef(0);
+  const lostLoadedOnceRef = useRef(false);
+
+  const loadLostPapers = useCallback(async () => {
+    if (!canUsePaperOps) return;
+    try {
+      const lost = await fetchLostPapers();
+      setLostPapers(Array.isArray(lost) ? lost : []);
+    } catch {
+      // Keep previous count on transient failure
+    }
+  }, [canUsePaperOps]);
+
+  const runLoad = useCallback(async (fromSocket: boolean) => {
+    if (fromSocket && shouldSkipSocketReload(lastLocalReloadAtRef.current, Date.now(), 2000)) {
+      return;
+    }
+    if (!fromSocket) {
+      lastLocalReloadAtRef.current = Date.now();
+    }
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
     setLoading(true);
     try {
-      const [board, lost] = await Promise.all([
-        fetchPaperBoard({ docDateFrom: rangeMode === '30d' ? bangkokDate(30) : undefined }),
-        canUsePaperOps ? fetchLostPapers().catch(() => []) : Promise.resolve([]),
-      ]);
+      const board = await fetchPaperBoard(
+        { docDateFrom: rangeMode === '30d' ? bangkokDate(30) : undefined },
+        { signal: controller.signal },
+      );
+      if (reqId !== reqIdRef.current) return;
       setData(board);
-      setLostPapers(Array.isArray(lost) ? lost : []);
-    } catch (e) { console.error(e); }
-    setLoading(false);
-  }, [canUsePaperOps, rangeMode]);
-  useEffect(() => { load(); }, [load]);
-  useSocketEvent('so_updated', load);
+    } catch (e) {
+      if ((e as Error)?.name === 'AbortError' || reqId !== reqIdRef.current) return;
+      console.error(e);
+    } finally {
+      if (reqId === reqIdRef.current) setLoading(false);
+    }
+  }, [rangeMode]);
+
+  const load = useCallback(() => runLoad(false), [runLoad]);
+
+  useEffect(() => {
+    void load();
+    return () => { abortRef.current?.abort(); };
+  }, [load]);
+
+  useEffect(() => {
+    if (!canUsePaperOps) return;
+    if (!lostLoadedOnceRef.current || showLostModal) {
+      lostLoadedOnceRef.current = true;
+      void loadLostPapers();
+    }
+  }, [canUsePaperOps, showLostModal, loadLostPapers]);
+
+  useSocketEvent('so_updated', () => runLoad(true));
 
   async function doVerify(card: PaperCard) {
     setBusyId(String(card.id));

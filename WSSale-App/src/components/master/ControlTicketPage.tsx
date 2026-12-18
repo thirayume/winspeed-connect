@@ -26,7 +26,9 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const loadRequest = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
   const [q, setQ] = useState('');
+  const [debouncedQ, setDebouncedQ] = useState('');
   const [tab, setTab] = useState<'ACTIVE' | 'RESERVED_FULL' | 'HISTORY' | 'PENDING' | 'ALERTS' | 'UNKNOWN' | 'CUSTOMERS'>(initialHierarchy&&allowHierarchy?'CUSTOMERS':warningsOnly?'ALERTS':'ACTIVE');
   const [expiryFilter,setExpiryFilter]=useState('ALL');
   const [expiryPolicy,setExpiryPolicy]=useState({lifeDays:90,warningDays:30});
@@ -74,30 +76,49 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
     error: null,
   });
 
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQ(q), 300);
+    return () => clearTimeout(t);
+  }, [q]);
+
+  const loadConflictCount = useCallback(async () => {
+    if (warningsOnly) return;
+    try {
+      const conflictResp = await fetchControlTickets({ tab: 'UNKNOWN', page: 1, pageSize: 1, paginated: true });
+      if (conflictResp && typeof conflictResp.total === 'number') {
+        setConflictCount(conflictResp.total);
+      } else if (Array.isArray(conflictResp)) {
+        setConflictCount(conflictResp.length);
+      }
+    } catch {
+      // Non-fatal badge fetch
+    }
+  }, [warningsOnly]);
+
+  useEffect(() => {
+    void loadConflictCount();
+  }, [loadConflictCount]);
+
   const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     const request = ++loadRequest.current;
     if(tab==='CUSTOMERS'){setLoading(false);return;}
     setLoading(true);
     setLoadError('');
     try {
-      const [ticketResp, conflictResp] = await Promise.all([
-        fetchControlTickets({
-          tab,
-          expiry:tab==='ALERTS'?expiryFilter:undefined,
-          q: q.trim() || undefined,
-          page,
-          pageSize,
-          paginated: true,
-        }),
-        !warningsOnly
-          ? fetchControlTickets({ tab: 'UNKNOWN', page: 1, pageSize: 1, paginated: true }).catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      const ticketResp = await fetchControlTickets({
+        tab,
+        expiry:tab==='ALERTS'?expiryFilter:undefined,
+        q: debouncedQ.trim() || undefined,
+        page,
+        pageSize,
+        paginated: true,
+      }, undefined, { signal: controller.signal });
       if (request !== loadRequest.current) return;
-      if (conflictResp && typeof conflictResp.total === 'number') {
-        setConflictCount(conflictResp.total);
-      } else if (Array.isArray(conflictResp)) {
-        setConflictCount(conflictResp.length);
+      if (tab === 'UNKNOWN' && ticketResp && typeof ticketResp.total === 'number') {
+        setConflictCount(ticketResp.total);
       }
       if (ticketResp && ticketResp.data) {
         setTickets(ticketResp.data);
@@ -111,7 +132,7 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
       }
 
     } catch (e) {
-      if (request !== loadRequest.current) return;
+      if ((e as Error)?.name === 'AbortError' || request !== loadRequest.current) return;
       const code = (e as { data?: { code?: string } })?.data?.code;
       setTickets([]);
       setTotalCount(0);
@@ -122,10 +143,14 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
     } finally {
       if (request === loadRequest.current) setLoading(false);
     }
-  }, [tab, q, page, pageSize,expiryFilter,warningsOnly]);
+  }, [tab, debouncedQ, page, pageSize, expiryFilter]);
 
   useEffect(() => {
-    load();
+    void load();
+    return () => {
+      loadRequest.current++;
+      abortRef.current?.abort();
+    };
   }, [load]);
 
   async function open(t: any) {

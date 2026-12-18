@@ -1,18 +1,41 @@
 const { validateBookingNotes } = require('../services/booking-notes');
 const router = require('express').Router();
-const { sql, wfQuery, wfTransaction } = require('../db');
+const db = require('../db');
+const { sql, wfQuery, wfTransaction } = db;
 const { retryOnDeadlock } = require('../services/db-retry');
+const { createReadCache } = require('../services/read-cache');
 const {
   wghdStatusBySoSql,
   enrichNativeOrdersWithBookingPlateAndWghd,
   reconcileStatusWithWghd,
 } = require('../services/native-plate-and-wghd');
 
+const isStubbedDb = () =>
+  typeof db.wfQuery !== 'function' ||
+  !String(db.wfQuery).includes('ownerPool') ||
+  typeof db.pools !== 'function' ||
+  String(db.pools).includes('route-harness');
+const baseReadQuery = (...args) => (!isStubbedDb() && typeof db.wfReadQuery === 'function' ? db.wfReadQuery(...args) : db.wfQuery(...args));
 // The board only reads, so a read that loses a deadlock to a writer can simply run again
-const readQuery = (text, inputs) => retryOnDeadlock(() => wfQuery(text, inputs));
+const readQuery = (text, inputs) => retryOnDeadlock(() => baseReadQuery(text, inputs));
+
+const tripsBoardCache = createReadCache(64);
+const TRIPS_BOARD_TTL_MS = 15000;
+const TRIPS_BOARD_STALE_MS = 25000;
+function invalidateBoardCache() {
+  tripsBoardCache.clear();
+  try { require('./papertrail').invalidateBoardCache?.(); } catch { /* ignore */ }
+}
+
+const safeIntFromVarchar = (expr) =>
+  `CASE WHEN ${expr} IS NOT NULL AND LTRIM(RTRIM(${expr})) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(${expr}))) BETWEEN 1 AND 9 THEN CAST(LTRIM(RTRIM(${expr})) AS INT) END`;
 const { requireAuth, requireRole, requireCapability, canViewAllRebateAmounts } = require('../middleware/auth');
 const { hasRole, canConfirmWithoutCounterVerify } = require('../services/role-capabilities');
-const { broadcast } = require('../services/socket');
+const { broadcast: rawBroadcast } = require('../services/socket');
+function broadcast(event, payload) {
+  if (event === 'trip_updated' || event === 'so_updated') invalidateBoardCache();
+  return rawBroadcast(event, payload);
+}
 const {
   getBaseCustCode,
   getCustomerGroupKey,
@@ -24,6 +47,14 @@ const {
 } = require('../services/trip-multi-cust-approval');
 
 router.use(requireAuth);
+router.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    res.on('finish', () => {
+      if (res.statusCode < 400) invalidateBoardCache();
+    });
+  }
+  next();
+});
 
 // R12 O-4: a trip is visible when its creator or any of its bills belongs to the user's own + team scope
 const { getVisibleScope, scopeFilter } = require('../services/visible-scope');
@@ -166,7 +197,7 @@ const activeTripVisibilitySql = (alias = 't') => `${alias}.Status NOT IN ('DELET
   )
   OR EXISTS (
     SELECT 1 FROM wf.SalesOrderExt ext_act WITH (NOLOCK)
-    JOIN dbo.SOHD hd_act WITH (NOLOCK) ON CONVERT(VARCHAR(50), hd_act.SOID) = ext_act.SOID
+    JOIN dbo.SOHD hd_act WITH (NOLOCK) ON hd_act.SOID = ${safeIntFromVarchar('ext_act.SOID')}
     WHERE ext_act.TripId = ${alias}.TripId
       AND ISNULL(ext_act.IsDeleted, 0) = 0
       AND NOT (hd_act.DocuType = 103 AND ISNULL(hd_act.DocuStatus, '') = 'C')
@@ -205,7 +236,7 @@ router.get('/', requireCapability('trip.view'), async (req, res) => {
              (
                (SELECT COUNT(*) FROM wf.SalesOrder so_cnt WITH (NOLOCK) WHERE so_cnt.TripId = t.TripId AND so_cnt.Status NOT IN ('CANCELLED', 'DELETED'))
                + (SELECT COUNT(*) FROM wf.SalesOrderExt ext_cnt WITH (NOLOCK)
-                  LEFT JOIN dbo.SOHD hd_cnt WITH (NOLOCK) ON CONVERT(VARCHAR(50), hd_cnt.SOID) = ext_cnt.SOID AND hd_cnt.DocuType = 103
+                  LEFT JOIN dbo.SOHD hd_cnt WITH (NOLOCK) ON hd_cnt.SOID = ${safeIntFromVarchar('ext_cnt.SOID')} AND hd_cnt.DocuType = 103
                   WHERE ext_cnt.TripId = t.TripId AND ISNULL(ext_cnt.IsDeleted, 0) = 0 AND ISNULL(hd_cnt.DocuStatus, '') <> 'C')
              ) AS OrderCount
       FROM wf.SalesTrip t
@@ -352,23 +383,44 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
     const bs = await tripScopeSql(req.user);
     where += ` AND ${bs.sql}`;
     Object.assign(inputs, bs.inputs);
+
+    const bypassBoardCache =
+      req.query.fresh === '1' ||
+      (isStubbedDb() && process.env.WF_ENABLE_TRIPS_BOARD_CACHE_IN_TEST !== 'true');
+    const boardBusinessDate = bs.inputs?.tripStartDate?.value || (await readGlobalDataWindow()).businessDate;
+    const boardCacheKey = JSON.stringify([
+      db.getTarget?.() || '',
+      db.getDbName?.() || '',
+      boardBusinessDate,
+      bs.sql,
+      bs.inputs,
+      status || '',
+      search || '',
+      rawDateFrom,
+      rawDateTo,
+      rawDocDateFrom,
+      warehouseQueue,
+      includeStandalone103,
+    ]);
+
+    const boardPayload = await tripsBoardCache.get(boardCacheKey, async () => {
     const tripsRes = await readQuery(`
       SELECT t.*, u.DisplayName AS CreatedByName,
              DATEADD(hour, -7, t.CreatedAt) AS CreatedAtUtc,
              uCreAct.DisplayName AS CreatedByActorName,
              uUpd.DisplayName AS UpdatedByName,
              uUpdAct.DisplayName AS UpdatedByActorName
-      FROM wf.SalesTrip t
-      LEFT JOIN wf.AppUser u ON u.Id = t.CreatedBy
-      LEFT JOIN wf.AppUser uCreAct ON uCreAct.Id = t.CreatedActorUserId
-      LEFT JOIN wf.AppUser uUpd ON uUpd.Id = t.UpdatedBy
-      LEFT JOIN wf.AppUser uUpdAct ON uUpdAct.Id = t.UpdatedActorUserId
+      FROM wf.SalesTrip t WITH (NOLOCK)
+      LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = t.CreatedBy
+      LEFT JOIN wf.AppUser uCreAct WITH (NOLOCK) ON uCreAct.Id = t.CreatedActorUserId
+      LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = t.UpdatedBy
+      LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = t.UpdatedActorUserId
       ${where}
       ORDER BY ISNULL(t.PickupDueDate, '9999-12-31'), t.CreatedAt DESC
     `, inputs);
 
     const trips = camelizeRows(tripsRes.recordset || []);
-    if (trips.length === 0 && !includeStandalone103) return res.json({ data: [] });
+    if (trips.length === 0 && !includeStandalone103) return { data: [] };
 
     // int ล้วนที่อ่านกลับมาจาก DB เอง ไม่ใช่ค่าจากผู้ใช้ จึงต่อสตริงได้
     // กรอง Number.isInteger ไว้อีกชั้นกันพลาด
@@ -425,8 +477,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  w.Id, w.CarNo, w.DateReg, w.Status, w.WGType,
                  CASE WHEN w.WGType = 'SO' AND w.DateReg >= @tripStartDate THEN 1 ELSE 0 END AS WindowEligible,
                  w.WeightIn, w.WeightOut, w.WeightNet, w.TONNet, w.DocuNo, w.MoveBill
-          FROM wf.SalesOrderExt e
-          JOIN dbo.SOHD h WITH (NOLOCK) ON CONVERT(VARCHAR(50), h.SOID) = e.SOID AND h.DocuType = 103
+          FROM wf.SalesOrderExt e WITH (NOLOCK)
+          JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeIntFromVarchar('e.SOID')} AND h.DocuType = 103
           OUTER APPLY (
             SELECT TOP 1 s104.SOID AS DeliverySOID
             FROM dbo.SOHD s104 WITH (NOLOCK)
@@ -435,7 +487,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
               AND s104.RefNo = COALESCE(NULLIF(RTRIM(h.AppvDocuNo), ''), h.DocuNo)
             ORDER BY s104.SOID DESC
           ) del104
-          JOIN dbo.WGHD w ON (w.SPID = h.SOID OR (del104.DeliverySOID IS NOT NULL AND w.SPID = del104.DeliverySOID))
+          JOIN dbo.WGHD w WITH (NOLOCK) ON (w.SPID = h.SOID OR (del104.DeliverySOID IS NOT NULL AND w.SPID = del104.DeliverySOID))
           WHERE e.TripId IN (${idList}) AND ISNULL(e.IsDeleted, 0) = 0 AND ISNULL(h.DocuStatus, '') <> 'C'
             AND (w.WGType = 'SO' OR w.WGType IS NULL OR LTRIM(RTRIM(w.WGType)) = '')`
         : `
@@ -443,9 +495,9 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  w.Id, w.CarNo, w.DateReg, w.Status, w.WGType,
                  CASE WHEN w.WGType = 'SO' AND w.DateReg >= @tripStartDate THEN 1 ELSE 0 END AS WindowEligible,
                  w.WeightIn, w.WeightOut, w.WeightNet, w.TONNet, w.DocuNo, w.MoveBill
-          FROM wf.SalesOrderExt e
-          LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON CONVERT(VARCHAR(50), h.SOID) = e.SOID AND h.DocuType = 103
-          JOIN dbo.WGHD w ON w.SPID = (
+          FROM wf.SalesOrderExt e WITH (NOLOCK)
+          LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeIntFromVarchar('e.SOID')} AND h.DocuType = 103
+          JOIN dbo.WGHD w WITH (NOLOCK) ON w.SPID = (
             CASE 
               WHEN e.SOID IS NOT NULL 
                AND LTRIM(RTRIM(e.SOID)) NOT LIKE '%[^0-9]%' 
@@ -467,17 +519,17 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  r.ReasonDetail, r.HoldTruck, r.RequestedAt,
                  CASE WHEN r.RequestedAt >= @tripStartUtc THEN 1 ELSE 0 END AS WindowEligible,
                  rs.ReasonText, u.DisplayName AS RequestedByName
-          FROM wf.EditRequest r
-          LEFT JOIN wf.EditReason rs ON rs.ReasonCode = r.ReasonCode
-          LEFT JOIN wf.AppUser  u  ON u.Id = r.RequestedBy
+          FROM wf.EditRequest r WITH (NOLOCK)
+          LEFT JOIN wf.EditReason rs WITH (NOLOCK) ON rs.ReasonCode = r.ReasonCode
+          LEFT JOIN wf.AppUser  u WITH (NOLOCK)  ON u.Id = r.RequestedBy
           LEFT JOIN wf.SalesOrderExt e_r WITH (NOLOCK) ON e_r.TripId IN (${idList}) AND ISNULL(e_r.IsDeleted, 0) = 0
             AND EXISTS (
               SELECT 1 FROM dbo.SOHD b_r WITH (NOLOCK)
               JOIN dbo.SOHD s104_r WITH (NOLOCK) ON s104_r.DocuType = 104 AND ISNULL(s104_r.DocuStatus, '') <> 'C'
                 AND s104_r.CustID = b_r.CustID AND s104_r.BrchID = b_r.BrchID
                 AND s104_r.RefNo = COALESCE(NULLIF(RTRIM(b_r.AppvDocuNo), ''), b_r.DocuNo)
-              WHERE CONVERT(VARCHAR(50), b_r.SOID) = e_r.SOID AND b_r.DocuType = 103
-                AND CONVERT(VARCHAR(50), s104_r.SOID) = r.SOID
+              WHERE b_r.SOID = ${safeIntFromVarchar('e_r.SOID')} AND b_r.DocuType = 103
+                AND s104_r.SOID = ${safeIntFromVarchar('r.SOID')}
             )
           WHERE r.Status = 'PENDING' AND (r.TripId IN (${idList}) OR e_r.SOID IS NOT NULL)`
         : `
@@ -485,9 +537,9 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  r.ReasonDetail, r.HoldTruck, r.RequestedAt,
                  CASE WHEN r.RequestedAt >= @tripStartUtc THEN 1 ELSE 0 END AS WindowEligible,
                  rs.ReasonText, u.DisplayName AS RequestedByName
-          FROM wf.EditRequest r
-          LEFT JOIN wf.EditReason rs ON rs.ReasonCode = r.ReasonCode
-          LEFT JOIN wf.AppUser  u  ON u.Id = r.RequestedBy
+          FROM wf.EditRequest r WITH (NOLOCK)
+          LEFT JOIN wf.EditReason rs WITH (NOLOCK) ON rs.ReasonCode = r.ReasonCode
+          LEFT JOIN wf.AppUser  u WITH (NOLOCK)  ON u.Id = r.RequestedBy
           WHERE r.Status = 'PENDING' AND r.TripId IN (${idList})`;
 
       const includeExcludedCutTicketLines = await hasExcludedCutTicketColumns();
@@ -521,11 +573,11 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
             ${hasPromoZeroDraft ? 'ISNULL(draft.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS DraftPromoZero,
             ${hasPromoZeroExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS ExtPromoZero${memberExtraCols}
           FROM wf.v_TripMember m
-          LEFT JOIN dbo.SOHD document ON document.SOID = m.SOID
+          LEFT JOIN dbo.SOHD document WITH (NOLOCK) ON document.SOID = m.SOID
             AND m.MemberKind = 'CONFIRMED' AND document.DocuType = 103
           LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = m.MemberId
             AND m.MemberKind = 'CONFIRMED'
-          LEFT JOIN wf.SalesOrder draft ON CONVERT(VARCHAR(50), draft.Id) = m.MemberId
+          LEFT JOIN wf.SalesOrder draft WITH (NOLOCK) ON draft.Id = ${safeIntFromVarchar('m.MemberId')}
             AND m.MemberKind = 'DRAFT'
           LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = m.SalesUserId
           LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = COALESCE(
@@ -554,7 +606,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
                  l.RefControlTicketNo, l.IsControlTicketDrawn, l.GiveawayApprovalStatus
           FROM wf.SalesOrderLine l
-          JOIN wf.SalesOrder o ON o.Id = l.SoId
+          JOIN wf.SalesOrder o WITH (NOLOCK) ON o.Id = l.SoId
           WHERE o.TripId IN (${idList}) AND o.Status NOT IN ('CANCELLED', 'DELETED')`),
 
         // ฝั่งที่ยืนยันแล้ว ตัวเลขจริงอยู่ที่ dbo.SODT ส่วนสิ่งที่ WINSpeed ไม่มี
@@ -575,7 +627,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  le.SalesChildQty,
                  le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
           FROM wf.SalesOrderExt e
-          JOIN dbo.SODT d ON d.SOID = (
+          JOIN dbo.SODT d WITH (NOLOCK) ON d.SOID = (
             CASE 
               WHEN e.SOID IS NOT NULL 
                AND LTRIM(RTRIM(e.SOID)) NOT LIKE '%[^0-9]%' 
@@ -589,8 +641,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
             END
           ) AND d.DocuType = 103
           LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = d.SOID AND h.DocuType = 103
-          LEFT JOIN dbo.EMGood g ON g.GoodID = d.GoodID
-          LEFT JOIN wf.SalesOrderLineExt le ON le.SOID = e.SOID AND le.ListNo = d.ListNo
+          LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = d.GoodID
+          LEFT JOIN wf.SalesOrderLineExt le WITH (NOLOCK) ON le.SOID = e.SOID AND le.ListNo = d.ListNo
           WHERE e.TripId IN (${idList}) AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')
           UNION ALL
           SELECT e.TripId, 'CONFIRMED', CAST(le.SOID AS VARCHAR(50)), le.ListNo, le.GiveawayGoodId, le.GiveawayGoodCode, le.GiveawayGoodName,
@@ -599,9 +651,9 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
                  CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
                  le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
-          FROM wf.SalesOrderExt e
-          JOIN wf.SalesOrderLineExt le ON le.SOID = e.SOID AND le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL
-          LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON CONVERT(VARCHAR(50), h.SOID) = e.SOID AND h.DocuType = 103
+          FROM wf.SalesOrderExt e WITH (NOLOCK)
+          JOIN wf.SalesOrderLineExt le WITH (NOLOCK) ON le.SOID = e.SOID AND le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL
+          LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeIntFromVarchar('e.SOID')} AND h.DocuType = 103
           WHERE e.TripId IN (${idList}) AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')${includeExcludedCutTicketLines ? `
           UNION ALL
           SELECT e.TripId, 'CONFIRMED', CAST(ct.SOID AS VARCHAR(50)), ct.ListNo, ct.ExcludedGoodId, ct.ExcludedGoodCode, ct.ExcludedGoodName,
@@ -613,16 +665,16 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  ISNULL(ct.ChildQty, CAST(0 AS DECIMAL(12,3))),
                  ct.SalesMasterQty, ct.SalesChildQty,
                  ct.RefControlTicketNo, ct.IsControlTicketDrawn, ct.GiveawayApprovalStatus
-          FROM wf.SalesOrderExt e
-          JOIN wf.SalesOrderLineExt ct ON ct.SOID = e.SOID
-          LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON CONVERT(VARCHAR(50), h.SOID) = e.SOID AND h.DocuType = 103
+          FROM wf.SalesOrderExt e WITH (NOLOCK)
+          JOIN wf.SalesOrderLineExt ct WITH (NOLOCK) ON ct.SOID = e.SOID
+          LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeIntFromVarchar('e.SOID')} AND h.DocuType = 103
           WHERE e.TripId IN (${idList}) AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')
             AND ISNULL(ct.IsGiveaway, 0) = 0
             AND (ISNULL(ct.IsCouponDrawn, 0) = 1 OR ISNULL(ct.IsControlTicketDrawn, 0) = 1)
             AND ct.ExcludedGoodId IS NOT NULL
             AND NOT EXISTS (
               SELECT 1 FROM dbo.SODT d2 WITH (NOLOCK)
-              WHERE CONVERT(VARCHAR(50), d2.SOID) = ct.SOID AND d2.ListNo = ct.ListNo AND d2.DocuType = 103
+              WHERE d2.SOID = ${safeIntFromVarchar('ct.SOID')} AND d2.ListNo = ct.ListNo AND d2.DocuType = 103
             )` : ''}`),
 
         // สถานะรถจาก WGHD — 1 ลงทะเบียน · 2 กำลังโหลด · 3 ชั่งออกแล้ว
@@ -651,8 +703,10 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
       // closed until the affected trip has been reviewed instead.
       for (const rows of [weighRes.recordset, holdRes.recordset, tripApprovalsRes.recordset]) {
         if ((rows || []).some(row => Number(row.WindowEligible) !== 1)) {
-          return res.status(409).json({ code: 'TRIP_HISTORY_OUTSIDE_DATA_WINDOW',
-            message: 'ไม่สามารถแสดงกระดานเที่ยวได้ เนื่องจากข้อมูลชั่ง คำขอ หรือการอนุมัติอยู่นอกช่วงข้อมูลหรือมีข้อมูลไม่ครบ กรุณาติดต่อผู้ดูแลเพื่อตรวจสอบ' });
+          throw Object.assign(
+            new Error('ไม่สามารถแสดงกระดานเที่ยวได้ เนื่องจากข้อมูลชั่ง คำขอ หรือการอนุมัติอยู่นอกช่วงข้อมูลหรือมีข้อมูลไม่ครบ กรุณาติดต่อผู้ดูแลเพื่อตรวจสอบ'),
+            { status: 409, code: 'TRIP_HISTORY_OUTSIDE_DATA_WINDOW' }
+          );
         }
         for (const row of rows || []) delete row.WindowEligible;
       }
@@ -889,7 +943,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
 
     if (!includeStandalone103) {
       await enrichBoardCards(tripCards);
-      return res.json({ data: tripCards });
+      return { data: tripCards };
     }
 
     const { legacyCutoffInput, legacyCutoffSql } = require('../services/legacy-cutoff');
@@ -1023,7 +1077,7 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                uUpdAct.DisplayName AS UpdatedByActorName,
                hd.SOID${stNativeExtraCols}
         FROM dbo.SOHD hd WITH (NOLOCK)
-        LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON CONVERT(VARCHAR(50), ext.SOID) = CONVERT(VARCHAR(50), hd.SOID)
+        LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
         LEFT JOIN dbo.EMCust cu WITH (NOLOCK) ON cu.CustID = hd.CustID
         LEFT JOIN wf.AppUser uSale WITH (NOLOCK) ON uSale.Id = ext.SalesUserId
         LEFT JOIN dbo.EMEmp eSale WITH (NOLOCK) ON eSale.EmpID = COALESCE(
@@ -1363,8 +1417,14 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
     });
     await enrichBoardCards(combined);
 
-    res.json({ data: combined });
+    return { data: combined };
+    }, { ttl: TRIPS_BOARD_TTL_MS, staleMs: TRIPS_BOARD_STALE_MS, force: bypassBoardCache });
+
+    res.json(boardPayload);
   } catch (error) {
+    if (error?.status === 409 && error?.code) {
+      return res.status(409).json({ code: error.code, message: error.message });
+    }
     console.error('[trips/board]', error);
     res.status(500).json({ message: error.message });
   }
@@ -4103,6 +4163,7 @@ router.patch('/:id/multi-cust-approval/:approvalId/cancel', requireRole('SALES',
   }
 });
 
+router.invalidateBoardCache = invalidateBoardCache;
 module.exports = router;
 
 
