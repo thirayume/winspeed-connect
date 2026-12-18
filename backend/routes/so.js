@@ -17,6 +17,7 @@ const isStubbedDb = () =>
 const readQuery = (...args) => (!isStubbedDb() && typeof db.wfReadQuery === 'function' ? db.wfReadQuery(...args) : db.wfQuery(...args));
 function invalidateBoardsAndStats() {
   try { statsCache.clear(); } catch { /* ignore before init */ }
+  try { soListCache.clear(); } catch { /* ignore before init */ }
   try { require('./papertrail').invalidateBoardCache?.(); } catch { /* ignore */ }
   try { require('./trips').invalidateBoardCache?.(); } catch { /* ignore */ }
 }
@@ -73,6 +74,14 @@ async function checkMigration141() {
 }
 
 router.use(requireAuth);
+router.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    res.on('finish', () => {
+      if (res.statusCode < 400) invalidateBoardsAndStats();
+    });
+  }
+  next();
+});
 
 function invoiceAction(operation){return async(req,res)=>{
  try{
@@ -272,7 +281,7 @@ async function getPendingQuoteForSo(soId) {
   const sourceSoId = quoteSourceSoId(soId);
   if (!sourceSoId) return null;
   const { utcInstant } = await require('../services/global-data-window-store').readGlobalDataWindow();
-  const r = await wfQuery(`
+  const r = await readQuery(`
     SELECT TOP 1 q.Id, q.QuoteNo, q.Status, q.Remark, q.ValidUntil,
       CASE WHEN q.CreatedAt >= @globalStartUtc THEN 1 ELSE 0 END AS InDataWindow
     FROM wf.QuotationSourceSO src WITH (NOLOCK)
@@ -800,38 +809,158 @@ async function getLines(soId, { isDraft = false } = {}) {
   // The union view does not distinguish draft IDs from WinSpeed SOIDs.
   // Read draft rows from their own table; otherwise a numeric collision can
   // mix two orders' lines and bind pricing to the wrong sale.
+  const stubbed = isStubbedDb();
   if (!isDraft && !isString) {
-    const collision = await wfQuery(
-      `SELECT TOP 1 Id FROM wf.SalesOrder WHERE Id=@soId AND Status='DRAFT'`,
+    const collision = await readQuery(
+      `SELECT TOP 1 Id FROM wf.SalesOrder WITH (NOLOCK) WHERE Id=@soId AND Status='DRAFT'`,
       { soId: { type: sql.Int, value: Number(idValue) } }
     );
     if (collision.recordset?.length) throw Object.assign(new Error('เลขภายในใบจองซ้ำกับบิลร่าง กรุณาให้ผู้ดูแลตรวจสอบ'), { status: 409, code: 'SO_SOURCE_ID_COLLISION' });
   }
-  let r = isDraft ? await wfQuery(
-    `SELECT sol.*, au.DisplayName AS GiveawayApprovedByName FROM wf.SalesOrderLine sol
-     LEFT JOIN wf.AppUser au ON au.Id=sol.GiveawayApprovedBy WHERE sol.SoId=@soId ORDER BY sol.LineNum`,
-    { soId: { type: sql.Int, value: Number(idValue) } }
-  ) : await wfQuery(
-    `SELECT * FROM wf.v_AllSalesOrderLines WHERE ${idCol} = @soId ORDER BY LineNum`,
-    { soId: { type: idType, value: idValue } }
-  );
+  let r;
+  if (isDraft) {
+    r = await readQuery(
+      `SELECT sol.*, au.DisplayName AS GiveawayApprovedByName FROM wf.SalesOrderLine sol WITH (NOLOCK)
+       LEFT JOIN wf.AppUser au WITH (NOLOCK) ON au.Id=sol.GiveawayApprovedBy WHERE sol.SoId=@soId ORDER BY sol.LineNum`,
+      { soId: { type: sql.Int, value: Number(idValue) } }
+    );
+  } else if (!stubbed && !isString && Number.isInteger(idValue) && idValue > 0 && idValue <= 2147483647) {
+    // Direct PK-seek fast path avoiding CAST(SoId AS INT) full scan of dbo.SODT in wf.v_AllSalesOrderLines
+    const includeExcluded = await hasExcludedCutTicketColumns();
+    r = await readQuery(`
+      /* SO_FAST_NATIVE_LINES */
+      SELECT
+        @soIdStr AS SoId,
+        dt.ListNo AS LineNum,
+        dt.GoodID AS GoodId,
+        g.GoodCode,
+        COALESCE(dt.GoodName, g.GoodName1) AS GoodName,
+        dt.GoodQty2 AS QtyTon,
+        CAST(dt.GoodQty2 * 20 AS INT) AS QtyBag,
+        dt.GoodPrice2 AS PricePerTon,
+        ISNULL(ext.NetPricePerTon, dt.GoodPrice2) AS NetPricePerTon,
+        ISNULL(ext.IsGiveaway, CASE WHEN dt.FreeFlag = 'Y' THEN 1 ELSE 0 END) AS IsGiveaway,
+        ISNULL(ext.RebateBooked, 0) AS RebateBooked,
+        ext.RefControlTicketNo,
+        ISNULL(ext.IsControlTicketDrawn, 0) AS IsControlTicketDrawn,
+        ext.LoadSequence,
+        ext.GiveawayApprovalStatus,
+        ext.GiveawayApprovedBy,
+        ext.GiveawayApprovedAt,
+        ext.GiveawayApprovalNote,
+        au.DisplayName AS GiveawayApprovedByName,
+        hd.DocuDate AS CreatedAt,
+        ISNULL(ext.MasterQty, dt.MasterQty) AS MasterQty,
+        ISNULL(ext.ChildQty, dt.ChildQty) AS ChildQty,
+        ISNULL(ext.IsCouponDrawn, 0) AS IsCouponDrawn,
+        ext.CouponReservationId,
+        ext.RefCouponDocuNo
+      FROM dbo.SODT dt WITH (NOLOCK)
+      JOIN dbo.SOHD hd WITH (NOLOCK) ON hd.SOID = dt.SOID
+      JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = dt.GoodID
+      LEFT JOIN wf.SalesOrderLineExt ext WITH (NOLOCK) ON ext.SOID = @soIdStr AND ext.ListNo = dt.ListNo
+      LEFT JOIN wf.AppUser au WITH (NOLOCK) ON au.Id = ext.GiveawayApprovedBy
+      WHERE dt.SOID = @soId
+
+      UNION ALL
+
+      SELECT
+        CAST(ext.SOID AS VARCHAR(50)) AS SoId,
+        ext.ListNo AS LineNum,
+        ext.GiveawayGoodId AS GoodId,
+        ext.GiveawayGoodCode AS GoodCode,
+        ext.GiveawayGoodName AS GoodName,
+        CAST(0 AS DECIMAL(12,3)) AS QtyTon,
+        ext.GiveawayPieces AS QtyBag,
+        CAST(0 AS DECIMAL(12,2)) AS PricePerTon,
+        CAST(0 AS DECIMAL(12,2)) AS NetPricePerTon,
+        ext.IsGiveaway,
+        ISNULL(ext.RebateBooked, 0) AS RebateBooked,
+        ext.RefControlTicketNo,
+        ISNULL(ext.IsControlTicketDrawn, 0) AS IsControlTicketDrawn,
+        ext.LoadSequence,
+        ext.GiveawayApprovalStatus,
+        ext.GiveawayApprovedBy,
+        ext.GiveawayApprovedAt,
+        ext.GiveawayApprovalNote,
+        au.DisplayName AS GiveawayApprovedByName,
+        ext.GiveawayApprovedAt AS CreatedAt,
+        CAST(0 AS DECIMAL(12,3)) AS MasterQty,
+        CAST(0 AS DECIMAL(12,3)) AS ChildQty,
+        CAST(0 AS BIT) AS IsCouponDrawn,
+        CAST(NULL AS INT) AS CouponReservationId,
+        CAST(NULL AS VARCHAR(50)) AS RefCouponDocuNo
+      FROM wf.SalesOrderLineExt ext WITH (NOLOCK)
+      LEFT JOIN wf.AppUser au WITH (NOLOCK) ON au.Id = ext.GiveawayApprovedBy
+      WHERE ext.SOID = @soIdStr AND ext.IsGiveaway = 1 AND ext.GiveawayGoodId IS NOT NULL${includeExcluded ? `
+
+      UNION ALL
+
+      SELECT
+        CAST(ext.SOID AS VARCHAR(50)) AS SoId,
+        ext.ListNo AS LineNum,
+        ext.ExcludedGoodId AS GoodId,
+        ext.ExcludedGoodCode AS GoodCode,
+        ext.ExcludedGoodName AS GoodName,
+        ISNULL(ext.ExcludedQtyTon, CAST(0 AS DECIMAL(12,3))) AS QtyTon,
+        ISNULL(ext.ExcludedQtyBag, CAST(ISNULL(ext.ExcludedQtyTon, 0) * 20 AS INT)) AS QtyBag,
+        CAST(0 AS DECIMAL(12,2)) AS PricePerTon,
+        ISNULL(ext.NetPricePerTon, CAST(0 AS DECIMAL(12,2))) AS NetPricePerTon,
+        CAST(0 AS BIT) AS IsGiveaway,
+        ISNULL(ext.RebateBooked, 0) AS RebateBooked,
+        ext.RefControlTicketNo,
+        ISNULL(ext.IsControlTicketDrawn, 0) AS IsControlTicketDrawn,
+        ext.LoadSequence,
+        ext.GiveawayApprovalStatus,
+        ext.GiveawayApprovedBy,
+        ext.GiveawayApprovedAt,
+        ext.GiveawayApprovalNote,
+        au.DisplayName AS GiveawayApprovedByName,
+        hd.DocuDate AS CreatedAt,
+        ISNULL(ext.MasterQty, ISNULL(ext.ExcludedQtyTon, CAST(0 AS DECIMAL(12,3)))) AS MasterQty,
+        ISNULL(ext.ChildQty, CAST(0 AS DECIMAL(12,3))) AS ChildQty,
+        ISNULL(ext.IsCouponDrawn, 0) AS IsCouponDrawn,
+        ext.CouponReservationId,
+        ext.RefCouponDocuNo
+      FROM wf.SalesOrderLineExt ext WITH (NOLOCK)
+      LEFT JOIN dbo.SOHD hd WITH (NOLOCK) ON hd.SOID = @soId
+      LEFT JOIN wf.AppUser au WITH (NOLOCK) ON au.Id = ext.GiveawayApprovedBy
+      WHERE ext.SOID = @soIdStr
+        AND ISNULL(ext.IsGiveaway, 0) = 0
+        AND (ISNULL(ext.IsCouponDrawn, 0) = 1 OR ISNULL(ext.IsControlTicketDrawn, 0) = 1)
+        AND ext.ExcludedGoodId IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM dbo.SODT dt WITH (NOLOCK)
+          WHERE dt.SOID = @soId AND dt.ListNo = ext.ListNo
+        )` : ''}
+      ORDER BY LineNum
+    `, {
+      soId: { type: sql.Int, value: idValue },
+      soIdStr: { type: sql.VarChar(50), value: String(idValue) },
+    });
+  } else {
+    r = await readQuery(
+      `SELECT * FROM wf.v_AllSalesOrderLines WHERE ${idCol} = @soId ORDER BY LineNum`,
+      { soId: { type: idType, value: idValue } }
+    );
+  }
   if (isDraft && (!r.recordset || r.recordset.length === 0)) {
     const numId = Number(idValue);
     if (!isNaN(numId)) {
-      r = await wfQuery(
+      r = await readQuery(
         `SELECT CAST(SoId AS VARCHAR(50)) AS SoId, LineNum, GoodId, GoodCode, GoodName, QtyTon, QtyBag, PricePerTon, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, CouponReservationId, RefCouponDocuNo, IsCouponDrawn, MasterQty, ChildQty, LoadSequence
-         FROM wf.SalesOrderLine WHERE SoId = @soId ORDER BY LineNum`,
+         FROM wf.SalesOrderLine WITH (NOLOCK) WHERE SoId = @soId ORDER BY LineNum`,
         { soId: { type: sql.Int, value: numId } }
       );
     }
   }
 
-  // Enrich with Coupon and Beneficiary fields from wf.SalesOrderLine (draft) or wf.SalesOrderLineExt + wf.CouponReservation (confirmed)
+  // Enrich with Coupon/Beneficiary fields and (for native bills) Rebate ticket states in parallel
   if (r.recordset && r.recordset.length > 0) {
     if (isDraft) {
       const numId = Number(idValue);
       if (!isNaN(numId)) {
-        const couponLines = (await wfQuery(`
+        const couponLines = (await readQuery(`
           SELECT
             cl.LineNum, cl.CouponReservationId,
             COALESCE(NULLIF(LTRIM(RTRIM(c.CouponNo)), ''), NULLIF(LTRIM(RTRIM(cr.CouponNo)), ''), cl.RefCouponDocuNo) AS RefCouponDocuNo,
@@ -871,8 +1000,11 @@ async function getLines(soId, { isDraft = false } = {}) {
           }
         }
       }
-    } else if (await hasExcludedCutTicketColumns()) {
-      const couponLines = (await wfQuery(`
+    } else {
+      const [couponLines, tickets] = await Promise.all([
+        (async () => {
+          if (!(await hasExcludedCutTicketColumns())) return [];
+          return (await readQuery(`
         SELECT
           ext.ListNo AS LineNum,
           COALESCE(ext.CouponReservationId, cr2.Id) AS CouponReservationId,
@@ -899,6 +1031,20 @@ async function getLines(soId, { isDraft = false } = {}) {
         WHERE ext.SOID = @soIdStr
           AND (ISNULL(ext.IsCouponDrawn, 0) = 1 OR ext.CouponReservationId IS NOT NULL OR cr2.Id IS NOT NULL)
       `, { soIdStr: { type: sql.VarChar(50), value: String(idValue) } }).catch(() => ({ recordset: [] }))).recordset || [];
+        })(),
+        (async () => {
+          if (!Number.isSafeInteger(Number(idValue))) return [];
+          try {
+            return (await readQuery(`SELECT r.BookingLineNo, ISNULL(st.Status, 'FINAL') AS TicketState
+              FROM wf.RebateTicketRedemptionReceipt r WITH (NOLOCK)
+              LEFT JOIN wf.RebateTicketReceiptState st WITH (NOLOCK) ON st.ReceiptId = r.Id
+              WHERE r.BookingSOID = @soid`, { soid: { type: sql.Int, value: Number(idValue) } })).recordset || [];
+          } catch (e) {
+            if (!/Invalid object name/i.test(String(e?.message))) throw e;
+            return [];
+          }
+        })(),
+      ]);
 
       if (couponLines.length > 0) {
         const cMap = new Map(couponLines.map(cl => [Number(cl.LineNum), cl]));
@@ -918,22 +1064,14 @@ async function getLines(soId, { isDraft = false } = {}) {
           }
         }
       }
-    }
-  }
-
-  // Owner, 22 Nov 2026: an issued bill shows which price-0 lines are Rebate ticket lines and how far the cut went.
-  if (!isDraft && r.recordset && r.recordset.length > 0 && Number.isSafeInteger(Number(idValue))) {
-    try {
-      const tickets = (await wfQuery(`SELECT r.BookingLineNo, ISNULL(st.Status, 'FINAL') AS TicketState
-        FROM wf.RebateTicketRedemptionReceipt r WITH (NOLOCK)
-        LEFT JOIN wf.RebateTicketReceiptState st WITH (NOLOCK) ON st.ReceiptId = r.Id
-        WHERE r.BookingSOID = @soid`, { soid: { type: sql.Int, value: Number(idValue) } })).recordset || [];
-      const states = new Map(tickets.map(t => [Number(t.BookingLineNo), t.TicketState]));
-      for (const line of r.recordset) {
-        const state = states.get(Number(line.LineNum));
-        if (state && state !== 'RELEASED') { line.IsRebateTicket = true; line.RebateTicketState = state; }
+      if (tickets.length > 0) {
+        const states = new Map(tickets.map(t => [Number(t.BookingLineNo), t.TicketState]));
+        for (const line of r.recordset) {
+          const state = states.get(Number(line.LineNum));
+          if (state && state !== 'RELEASED') { line.IsRebateTicket = true; line.RebateTicketState = state; }
+        }
       }
-    } catch (e) { if (!/Invalid object name/i.test(String(e?.message))) throw e; }
+    }
   }
   return r.recordset || [];
 }
@@ -974,6 +1112,11 @@ async function audit(tx, soId, userId, action, fromStatus, toStatus, note, ipAdd
 // Cache 5 นาที เพื่อลด load จาก 107k rows scan บน dbo.SOHD
 const { createReadCache, scopedReadKey } = require('../services/read-cache');
 const statsCache = createReadCache();
+const soListCache = createReadCache(64);
+const SO_LIST_TTL_MS = 10000;
+const SO_LIST_STALE_MS = 20000;
+const approverHolderCache = createReadCache(16);
+const APPROVER_HOLDER_TTL_MS = 60000;
 const STATS_TTL = 5 * 60 * 1000;
 // After expiry the dashboard gets the last counts at once while one background read refreshes them.
 const DASHBOARD_STALE_MS = 10 * 60 * 1000;
@@ -1080,14 +1223,38 @@ router.get('/', async (req, res) => {
       Object.assign(inputs, f.inputs);
     }
     const actor = actorPerspective(req.user);
-    if (actor !== req.user) {
-      const actorScope = await getVisibleScope(actor);
-      if (!actorScope.all) {
-        const f = scopeFilter(actorScope, { userCol: 'q.SalesUserId', empCol: 'q.OwnerEmpId', prefix: 'actorSc' });
-        baseConditions.push(f.sql);
-        Object.assign(inputs, f.inputs);
-      }
+    const actorScope = actor === req.user ? scope : await getVisibleScope(actor);
+    if (actor !== req.user && !actorScope.all) {
+      const f = scopeFilter(actorScope, { userCol: 'q.SalesUserId', empCol: 'q.OwnerEmpId', prefix: 'actorSc' });
+      baseConditions.push(f.sql);
+      Object.assign(inputs, f.inputs);
     }
+    const wantPlateCounts = String(includePlateCounts || '') === '1';
+    const shouldHideHandedOff = String(hideHandedOff || '') === '1'
+      && !['SHIPPED', 'IMPORTED'].includes(String(status || '').toUpperCase());
+    const bypassListCache =
+      Boolean(search) ||
+      req.query.fresh === '1' ||
+      isStubbedDb() ||
+      (process.env.NODE_ENV === 'test' && process.env.WF_ENABLE_SO_LIST_CACHE_IN_TEST !== 'true');
+    const soListCacheKey = JSON.stringify([
+      db.getTarget?.() || '',
+      db.getDbName?.() || '',
+      scopedReadKey(db.getTarget?.() || '', db.getDbName?.() || '', scope),
+      scopedReadKey(db.getTarget?.() || '', db.getDbName?.() || '', actorScope),
+      dataWindow.businessDate,
+      status || '',
+      custId || '',
+      dateFrom || '',
+      dateTo || '',
+      plateFilter || '',
+      wantPlateCounts,
+      shouldHideHandedOff,
+      Number(page) || 1,
+      Number(limit) || 50,
+      documentOrder.key || '',
+    ]);
+    const listResult = await soListCache.get(soListCacheKey, async () => {
     const plateCondition = plateFilter === 'assigned'
       ? `(NOT (${UNASSIGNED_PLATE_SQL}) AND ${notControlTicketPlateSql('q.TruckPlate')})`
       : plateFilter === 'unassigned'
@@ -1098,9 +1265,6 @@ router.get('/', async (req, res) => {
     const baseWhere = baseConditions.length ? `WHERE ${baseConditions.join(' AND ')}` : '';
     const allConditions = plateCondition ? [...baseConditions, plateCondition] : baseConditions;
     const where = allConditions.length ? `WHERE ${allConditions.join(' AND ')}` : '';
-    const wantPlateCounts = String(includePlateCounts || '') === '1';
-    const shouldHideHandedOff = String(hideHandedOff || '') === '1'
-      && !['SHIPPED', 'IMPORTED'].includes(String(status || '').toUpperCase());
     const unassignedHdPlateSql = UNASSIGNED_PLATE_SQL.replace(/q\.TruckPlate/g, 'hd.TransRegistration');
     const nativeHandoffJoinSql = shouldHideHandedOff
       ? `\n        LEFT JOIN ${wghdStatusBySoSql('@globalStartDate')} ws ON ws.SPID = hd.SOID`
@@ -1440,8 +1604,7 @@ router.get('/', async (req, res) => {
       const ids = rows.map(x => x.Id).filter(id => id != null && id !== 'undefined');
       if (ids.length === 0) {
         for (const o of orders) o.lines = [];
-        res.json({ data: orders.map(o => redactSoForRole(req, o)), total, page: pageNumber, limit: pageSize, ...(plateCounts ? { plateCounts } : {}) });
-        return;
+        return { orders, total, page: pageNumber, limit: pageSize, ...(plateCounts ? { plateCounts } : {}) };
       }
       const idParams = ids.map((_, i) => `@id${i}`).join(',');
       const includeExcludedCutTicketLines = await hasExcludedCutTicketColumns();
@@ -1623,7 +1786,10 @@ router.get('/', async (req, res) => {
         o.status = reconcileStatusWithWghd(o.status, o.docStage, o.wghd);
       }
     }
-    res.json({ data: orders.map(o => redactSoForRole(req, o)), total, page: pageNumber, limit: pageSize, ...(plateCounts ? { plateCounts } : {}) });
+    return { orders, total, page: pageNumber, limit: pageSize, ...(plateCounts ? { plateCounts } : {}) };
+    }, { ttl: SO_LIST_TTL_MS, staleMs: SO_LIST_STALE_MS, force: bypassListCache });
+    const orders = listResult.orders;
+    res.json({ data: orders.map(o => redactSoForRole(req, o)), total: listResult.total, page: listResult.page, limit: listResult.limit, ...(listResult.plateCounts ? { plateCounts: listResult.plateCounts } : {}) });
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
@@ -2024,73 +2190,126 @@ router.get('/:id', async (req, res) => {
     const so = await getSoOrThrow(req.params.id);
     if (!(await soVisibleTo(req.user, so))) return res.status(404).json({ message: `SO id ${req.params.id} ไม่พบ` });
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
-    const lines = await getLines(so.Id, { isDraft: !so.ImportedDocuNo });
-    let hdrMeta = null;
-    if (!so.ImportedDocuNo) {
-      const [hasPromoZeroDraft, hasAttrDraft] = await Promise.all([
-        hasColumn(wfQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket'),
-        hasAttributionColumns(wfQuery, 'wf.SalesOrder'),
-      ]);
-      hdrMeta = (await wfQuery(
-        `SELECT TOP 1 so.TripId, so.SplitSpecified,
-                ${hasPromoZeroDraft ? 'ISNULL(so.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
-                ${hasAttrDraft ? 'so.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'} AS CustomerPrimaryEmpId,
-                ${hasAttrDraft ? 'so.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'} AS CustomerPrimarySalesUserId,
-                ${hasAttrDraft ? "COALESCE(NULLIF(LTRIM(RTRIM(uPrim.DisplayName)), N''), NULLIF(LTRIM(RTRIM(ePrim.EmpName)), N''))" : 'CAST(NULL AS NVARCHAR(200))'} AS CustomerPrimarySalesName,
-                ${hasAttrDraft ? 'so.ResolvedEmpId' : 'CAST(NULL AS INT)'} AS ResolvedEmpId,
-                ${hasAttrDraft ? 'so.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'} AS EmpIdSource,
-                so.EnteredByUserId, so.EnteredActorUserId,
-                so.UpdatedBy, so.UpdatedActorUserId,
-                so.CreatedAt AS RecordCreatedAt, so.UpdatedAt AS RecordUpdatedAt,
-                uEnt.DisplayName AS CreatedByName,
-                uEntAct.DisplayName AS CreatedByActorName,
-                uUpd.DisplayName AS UpdatedByName,
-                uUpdAct.DisplayName AS UpdatedByActorName
-         FROM wf.SalesOrder so WITH (NOLOCK)
-         LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = so.EnteredByUserId
-         LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = so.EnteredActorUserId
-         LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = so.UpdatedBy
-         LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = so.UpdatedActorUserId
-         ${hasAttrDraft ? 'LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = so.CustomerPrimarySalesUserId LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = so.CustomerPrimaryEmpId' : ''}
-         WHERE so.Id = @id`,
-        { id: { type: sql.Int, value: Number(so.Id) } },
-      ).catch(() => wfQuery(
-        `SELECT TOP 1 TripId, SplitSpecified, EnteredByUserId, CreatedAt AS RecordCreatedAt, UpdatedAt AS RecordUpdatedAt FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
-        { id: { type: sql.Int, value: Number(so.Id) } },
-      )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
-    } else {
-      const [hasPromoZeroExt, hasAttrExt] = await Promise.all([
-        hasColumn(wfQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
-        hasAttributionColumns(wfQuery, 'wf.SalesOrderExt'),
-      ]);
-      hdrMeta = (await wfQuery(
-        `SELECT TOP 1 ext.TripId, ext.SplitSpecified,
-                ${hasPromoZeroExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
-                ${hasAttrExt ? 'ext.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'} AS CustomerPrimaryEmpId,
-                ${hasAttrExt ? 'ext.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'} AS CustomerPrimarySalesUserId,
-                ${hasAttrExt ? "COALESCE(NULLIF(LTRIM(RTRIM(uPrim.DisplayName)), N''), NULLIF(LTRIM(RTRIM(ePrim.EmpName)), N''))" : 'CAST(NULL AS NVARCHAR(200))'} AS CustomerPrimarySalesName,
-                ${hasAttrExt ? 'ext.ResolvedEmpId' : 'CAST(NULL AS INT)'} AS ResolvedEmpId,
-                ${hasAttrExt ? 'ext.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'} AS EmpIdSource,
-                ext.EnteredByUserId, ext.EnteredActorUserId,
-                ext.UpdatedBy, ext.UpdatedActorUserId,
-                ext.CreatedAt AS RecordCreatedAt, ext.UpdatedAt AS RecordUpdatedAt,
-                uEnt.DisplayName AS CreatedByName,
-                uEntAct.DisplayName AS CreatedByActorName,
-                uUpd.DisplayName AS UpdatedByName,
-                uUpdAct.DisplayName AS UpdatedByActorName
-         FROM wf.SalesOrderExt ext WITH (NOLOCK)
-         LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = ext.EnteredByUserId
-         LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = ext.EnteredActorUserId
-         LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = ext.UpdatedBy
-         LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = ext.UpdatedActorUserId
-         ${hasAttrExt ? 'LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = ext.CustomerPrimarySalesUserId LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = ext.CustomerPrimaryEmpId' : ''}
-         WHERE ext.SOID = @id`,
-        { id: { type: sql.VarChar(50), value: String(so.Id) } },
-      ).catch(() => wfQuery(
-        `SELECT TOP 1 TripId, SplitSpecified, EnteredByUserId, CreatedAt AS RecordCreatedAt, UpdatedAt AS RecordUpdatedAt FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @id`,
-        { id: { type: sql.VarChar(50), value: String(so.Id) } },
-      )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
-    }
+
+    // Wave A: execute all independent read-only detail queries in parallel on readerPool
+    const [lines, hdrMeta, auditR, weighR, pendingQuote, party, salesSplitRows] = await Promise.all([
+      getLines(so.Id, { isDraft: !so.ImportedDocuNo }),
+      (async () => {
+        if (!so.ImportedDocuNo) {
+          const [hasPromoZeroDraft, hasAttrDraft] = await Promise.all([
+            hasColumn(readQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket'),
+            hasAttributionColumns(readQuery, 'wf.SalesOrder'),
+          ]);
+          return (await readQuery(
+            `SELECT TOP 1 so.TripId, so.SplitSpecified,
+                    ${hasPromoZeroDraft ? 'ISNULL(so.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+                    ${hasAttrDraft ? 'so.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'} AS CustomerPrimaryEmpId,
+                    ${hasAttrDraft ? 'so.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'} AS CustomerPrimarySalesUserId,
+                    ${hasAttrDraft ? "COALESCE(NULLIF(LTRIM(RTRIM(uPrim.DisplayName)), N''), NULLIF(LTRIM(RTRIM(ePrim.EmpName)), N''))" : 'CAST(NULL AS NVARCHAR(200))'} AS CustomerPrimarySalesName,
+                    ${hasAttrDraft ? 'so.ResolvedEmpId' : 'CAST(NULL AS INT)'} AS ResolvedEmpId,
+                    ${hasAttrDraft ? 'so.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'} AS EmpIdSource,
+                    so.EnteredByUserId, so.EnteredActorUserId,
+                    so.UpdatedBy, so.UpdatedActorUserId,
+                    so.CreatedAt AS RecordCreatedAt, so.UpdatedAt AS RecordUpdatedAt,
+                    uEnt.DisplayName AS CreatedByName,
+                    uEntAct.DisplayName AS CreatedByActorName,
+                    uUpd.DisplayName AS UpdatedByName,
+                    uUpdAct.DisplayName AS UpdatedByActorName
+             FROM wf.SalesOrder so WITH (NOLOCK)
+             LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = so.EnteredByUserId
+             LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = so.EnteredActorUserId
+             LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = so.UpdatedBy
+             LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = so.UpdatedActorUserId
+             ${hasAttrDraft ? 'LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = so.CustomerPrimarySalesUserId LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = so.CustomerPrimaryEmpId' : ''}
+             WHERE so.Id = @id`,
+            { id: { type: sql.Int, value: Number(so.Id) } },
+          ).catch(() => readQuery(
+            `SELECT TOP 1 TripId, SplitSpecified, EnteredByUserId, CreatedAt AS RecordCreatedAt, UpdatedAt AS RecordUpdatedAt FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
+            { id: { type: sql.Int, value: Number(so.Id) } },
+          )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+        }
+        const [hasPromoZeroExt, hasAttrExt] = await Promise.all([
+          hasColumn(readQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
+          hasAttributionColumns(readQuery, 'wf.SalesOrderExt'),
+        ]);
+        return (await readQuery(
+          `SELECT TOP 1 ext.TripId, ext.SplitSpecified,
+                  ${hasPromoZeroExt ? 'ISNULL(ext.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+                  ${hasAttrExt ? 'ext.CustomerPrimaryEmpId' : 'CAST(NULL AS INT)'} AS CustomerPrimaryEmpId,
+                  ${hasAttrExt ? 'ext.CustomerPrimarySalesUserId' : 'CAST(NULL AS INT)'} AS CustomerPrimarySalesUserId,
+                  ${hasAttrExt ? "COALESCE(NULLIF(LTRIM(RTRIM(uPrim.DisplayName)), N''), NULLIF(LTRIM(RTRIM(ePrim.EmpName)), N''))" : 'CAST(NULL AS NVARCHAR(200))'} AS CustomerPrimarySalesName,
+                  ${hasAttrExt ? 'ext.ResolvedEmpId' : 'CAST(NULL AS INT)'} AS ResolvedEmpId,
+                  ${hasAttrExt ? 'ext.EmpIdSource' : 'CAST(NULL AS NVARCHAR(40))'} AS EmpIdSource,
+                  ext.EnteredByUserId, ext.EnteredActorUserId,
+                  ext.UpdatedBy, ext.UpdatedActorUserId,
+                  ext.CreatedAt AS RecordCreatedAt, ext.UpdatedAt AS RecordUpdatedAt,
+                  uEnt.DisplayName AS CreatedByName,
+                  uEntAct.DisplayName AS CreatedByActorName,
+                  uUpd.DisplayName AS UpdatedByName,
+                  uUpdAct.DisplayName AS UpdatedByActorName
+           FROM wf.SalesOrderExt ext WITH (NOLOCK)
+           LEFT JOIN wf.AppUser uEnt WITH (NOLOCK) ON uEnt.Id = ext.EnteredByUserId
+           LEFT JOIN wf.AppUser uEntAct WITH (NOLOCK) ON uEntAct.Id = ext.EnteredActorUserId
+           LEFT JOIN wf.AppUser uUpd WITH (NOLOCK) ON uUpd.Id = ext.UpdatedBy
+           LEFT JOIN wf.AppUser uUpdAct WITH (NOLOCK) ON uUpdAct.Id = ext.UpdatedActorUserId
+           ${hasAttrExt ? 'LEFT JOIN wf.AppUser uPrim WITH (NOLOCK) ON uPrim.Id = ext.CustomerPrimarySalesUserId LEFT JOIN dbo.EMEmp ePrim WITH (NOLOCK) ON ePrim.EmpID = ext.CustomerPrimaryEmpId' : ''}
+           WHERE ext.SOID = @id`,
+          { id: { type: sql.VarChar(50), value: String(so.Id) } },
+        ).catch(() => readQuery(
+          `SELECT TOP 1 TripId, SplitSpecified, EnteredByUserId, CreatedAt AS RecordCreatedAt, UpdatedAt AS RecordUpdatedAt FROM wf.SalesOrderExt WITH (NOLOCK) WHERE SOID = @id`,
+          { id: { type: sql.VarChar(50), value: String(so.Id) } },
+        )).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
+      })(),
+      readQuery(
+        `SELECT a.*, u.DisplayName, uAct.DisplayName AS ActorDisplayName
+         FROM wf.SalesOrderAudit a WITH (NOLOCK)
+         JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = a.UserId
+         LEFT JOIN wf.AppUser uAct WITH (NOLOCK) ON uAct.Id = a.ActorUserId
+         WHERE a.SoId = @id AND a.CreatedAt >= @globalStartUtc
+         ORDER BY a.CreatedAt DESC`,
+        { id: { type: sql.VarChar(50), value: String(so.Id) }, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } }
+      ),
+      readQuery(
+        `SELECT TOP 1 * FROM wf.WeighTicket WITH (NOLOCK) WHERE SoId=@id AND CreatedAt >= @globalStartUtc ORDER BY Id DESC`,
+        { id: { type: sql.NVarChar(50), value: String(so.Id) }, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } }
+      ),
+      getPendingQuoteForSo(so.Id),
+      // printed documents name the bill's salesperson and the customer's own address: the A4 booking showed the
+      // person printing as salesperson, the tax id as address and phone, or the company's own address (UAT RPT-06)
+      (async () => (await readQuery(`
+        SELECT COALESCE(
+                 (SELECT TOP 1 DisplayName FROM wf.AppUser WITH (NOLOCK) WHERE Id = @uid),
+                 (SELECT TOP 1 NULLIF(LTRIM(RTRIM(es.EmpName)), N'') FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp es WITH (NOLOCK) ON es.EmpID = h.EmpID WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104))
+               ) AS SalesName,
+               COALESCE(
+                 (SELECT TOP 1 RTRIM(es.EmpCode) FROM wf.AppUser u WITH (NOLOCK) JOIN dbo.EMEmp es WITH (NOLOCK) ON LTRIM(RTRIM(ISNULL(u.EmpId, N''))) = CONVERT(nvarchar(20), es.EmpID) WHERE u.Id = @uid),
+                 (SELECT TOP 1 RTRIM(es.EmpCode) FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp es WITH (NOLOCK) ON es.EmpID = h.EmpID WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104))
+               ) AS SalesEmpCode,
+               (SELECT CONVERT(varchar(10),DocuDate,23) FROM dbo.SOHD WITH (NOLOCK) WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS NativeDocuDate,
+               (SELECT DocuType FROM dbo.SOHD WITH (NOLOCK) WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS NativeDocuType,
+               (SELECT TOP 1 Appvid FROM dbo.SOHD WITH (NOLOCK) WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS AppvEmpId,
+               (SELECT TOP 1 RTRIM(ae.EmpCode) FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp ae WITH (NOLOCK) ON ae.EmpID = h.Appvid WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104)) AS ApproverEmpCode,
+               (SELECT TOP 1 LTRIM(RTRIM(ISNULL(ae.EmpName, N''))) FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp ae WITH (NOLOCK) ON ae.EmpID = h.Appvid WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104)) AS ApproverName,
+               (SELECT TOP 1 CONVERT(varchar(10), AppvDate, 23) FROM dbo.SOHD WITH (NOLOCK) WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS AppvDate,
+               RTRIM(c.CustCode) AS CustCode,
+               c.CustAddr1, c.CustAddr2, c.Amphur, c.Province, c.PostCode, c.ContTel, c.ContTel1,
+               c.BillState, c.BillDay, c.BillDate, c.BillWeek,
+               LTRIM(RTRIM(CASE ISNULL(c.CustBillName,'') WHEN '' THEN ISNULL(NULLIF(RTRIM(c.CustTitle),'')+' ','')+ISNULL(c.CustName,'') ELSE c.CustBillName END)) AS CustDocName
+        FROM (SELECT 1 AS x) one
+        LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustID = @cid`, {
+        uid: { type: sql.Int, value: so.SalesUserId ? Number(so.SalesUserId) : null },
+        native:{type:sql.Int,value:so.ImportedDocuNo&&/^\d+$/.test(String(so.Id))&&Number(so.Id)<=2147483647?Number(so.Id):null},
+        nativeNo:{type:sql.NVarChar(50),value:so.ImportedDocuNo||null},
+        cid: { type: sql.Int, value: /^\d+$/.test(String(so.CustId || '')) ? Number(so.CustId) : null },
+      })).recordset?.[0] || {})(),
+      so.ImportedDocuNo
+        ? readQuery(
+            `SELECT ListNo, SalesMasterQty, SalesChildQty FROM wf.SalesOrderLineExt WITH (NOLOCK) WHERE SOID = @id`,
+            { id: { type: sql.VarChar(50), value: String(so.Id) } },
+          ).then(r => r.recordset || []).catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
     const splitSpecified = Boolean(so.SplitSpecified ?? hdrMeta?.SplitSpecified ?? false);
     const isPromoZeroControlTicket = Boolean(so.IsPromoZeroControlTicket ?? hdrMeta?.IsPromoZeroControlTicket ?? false);
     const resolvedTripId = so.TripId ?? hdrMeta?.TripId ?? null;
@@ -2101,88 +2320,86 @@ router.get('/:id', async (req, res) => {
         l.SalesChildQty = (splitSpecified && !l.IsGiveaway) ? (l.ChildQty ?? null) : null;
       }
     } else if (lines.length > 0) {
-      const salesSplitRows = (await wfQuery(
-        `SELECT ListNo, SalesMasterQty, SalesChildQty FROM wf.SalesOrderLineExt WITH (NOLOCK) WHERE SOID = @id`,
-        { id: { type: sql.VarChar(50), value: String(so.Id) } },
-      ).catch(() => ({ recordset: [] }))).recordset || [];
-      const salesSplitMap = new Map(salesSplitRows.map(sr => [Number(sr.ListNo), sr]));
+      const salesSplitMap = new Map((salesSplitRows || []).map(sr => [Number(sr.ListNo), sr]));
       for (const l of lines) {
         const sr = salesSplitMap.get(Number(l.LineNum));
         l.SalesMasterQty = l.IsGiveaway ? null : (sr?.SalesMasterQty ?? l.SalesMasterQty ?? null);
         l.SalesChildQty = l.IsGiveaway ? null : (sr?.SalesChildQty ?? l.SalesChildQty ?? null);
       }
     }
-    const auditR = await wfQuery(
-      `SELECT a.*, u.DisplayName, uAct.DisplayName AS ActorDisplayName
-       FROM wf.SalesOrderAudit a
-       JOIN wf.AppUser u ON u.Id = a.UserId
-       LEFT JOIN wf.AppUser uAct ON uAct.Id = a.ActorUserId
-       WHERE a.SoId = @id AND a.CreatedAt >= @globalStartUtc
-       ORDER BY a.CreatedAt DESC`,
-      { id: { type: sql.VarChar(50), value: String(so.Id) }, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } }
-    );
-    const weighR = await wfQuery(
-      `SELECT TOP 1 * FROM wf.WeighTicket WHERE SoId=@id AND CreatedAt >= @globalStartUtc ORDER BY Id DESC`,
-      { id: { type: sql.NVarChar(50), value: String(so.Id) }, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } }
-    );
     const auditRows = auditR.recordset || [];
     const weighTicket = weighR.recordset?.[0] || null;
-    const pendingQuote = await getPendingQuoteForSo(so.Id);
 
-    // printed documents name the bill's salesperson and the customer's own address: the A4 booking showed the
-    // person printing as salesperson, the tax id as address and phone, or the company's own address (UAT RPT-06)
-    const party = (await wfQuery(`
-      SELECT COALESCE(
-               (SELECT TOP 1 DisplayName FROM wf.AppUser WHERE Id = @uid),
-               (SELECT TOP 1 NULLIF(LTRIM(RTRIM(es.EmpName)), N'') FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp es WITH (NOLOCK) ON es.EmpID = h.EmpID WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104))
-             ) AS SalesName,
-             COALESCE(
-               (SELECT TOP 1 RTRIM(es.EmpCode) FROM wf.AppUser u WITH (NOLOCK) JOIN dbo.EMEmp es WITH (NOLOCK) ON LTRIM(RTRIM(ISNULL(u.EmpId, N''))) = CONVERT(nvarchar(20), es.EmpID) WHERE u.Id = @uid),
-               (SELECT TOP 1 RTRIM(es.EmpCode) FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp es WITH (NOLOCK) ON es.EmpID = h.EmpID WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104))
-             ) AS SalesEmpCode,
-             (SELECT CONVERT(varchar(10),DocuDate,23) FROM dbo.SOHD WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS NativeDocuDate,
-             (SELECT DocuType FROM dbo.SOHD WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS NativeDocuType,
-             (SELECT TOP 1 Appvid FROM dbo.SOHD WITH (NOLOCK) WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS AppvEmpId,
-             (SELECT TOP 1 RTRIM(ae.EmpCode) FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp ae WITH (NOLOCK) ON ae.EmpID = h.Appvid WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104)) AS ApproverEmpCode,
-             (SELECT TOP 1 LTRIM(RTRIM(ISNULL(ae.EmpName, N''))) FROM dbo.SOHD h WITH (NOLOCK) JOIN dbo.EMEmp ae WITH (NOLOCK) ON ae.EmpID = h.Appvid WHERE h.SOID=@native AND h.DocuNo=@nativeNo AND h.DocuType IN(103,104)) AS ApproverName,
-             (SELECT TOP 1 CONVERT(varchar(10), AppvDate, 23) FROM dbo.SOHD WITH (NOLOCK) WHERE SOID=@native AND DocuNo=@nativeNo AND DocuType IN(103,104)) AS AppvDate,
-             RTRIM(c.CustCode) AS CustCode,
-             c.CustAddr1, c.CustAddr2, c.Amphur, c.Province, c.PostCode, c.ContTel, c.ContTel1,
-             c.BillState, c.BillDay, c.BillDate, c.BillWeek,
-             LTRIM(RTRIM(CASE ISNULL(c.CustBillName,'') WHEN '' THEN ISNULL(NULLIF(RTRIM(c.CustTitle),'')+' ','')+ISNULL(c.CustName,'') ELSE c.CustBillName END)) AS CustDocName
-      FROM (SELECT 1 AS x) one
-      LEFT JOIN dbo.EMCust c WITH (NOLOCK) ON c.CustID = @cid`, {
-      uid: { type: sql.Int, value: so.SalesUserId ? Number(so.SalesUserId) : null },
-      native:{type:sql.Int,value:so.ImportedDocuNo&&/^\d+$/.test(String(so.Id))&&Number(so.Id)<=2147483647?Number(so.Id):null},
-      nativeNo:{type:sql.NVarChar(50),value:so.ImportedDocuNo||null},
-      cid: { type: sql.Int, value: /^\d+$/.test(String(so.CustId || '')) ? Number(so.CustId) : null },
-    })).recordset?.[0] || {};
     let resolvedApproverEmpId = party.AppvEmpId ?? null;
     let resolvedApproverEmpCode = party.ApproverEmpCode || null;
     let resolvedApproverName = String(party.ApproverName || '').trim() || null;
-    if (!resolvedApproverName) {
-      try {
-        const cfgPos = String(await require('../services/policy-contract').getSettingValue('NATIVE_AI_APPROVER_POSITION').catch(() => 'EXEC-SALE') || '').trim();
-        if (cfgPos) {
-          const holderRow = (await wfQuery(`
-            SELECT TOP 1 e.EmpID AS EmpId, RTRIM(e.EmpCode) AS EmpCode, LTRIM(RTRIM(COALESCE(NULLIF(e.EmpName, N''), u.DisplayName, N''))) AS ApproverName
-            FROM wf.AppUser u WITH (NOLOCK)
-            JOIN dbo.EMEmp e WITH (NOLOCK) ON LTRIM(RTRIM(ISNULL(u.EmpId, N''))) = CONVERT(nvarchar(20), e.EmpID)
-            WHERE u.PositionCode = @pos
-              AND ISNULL(u.IsActive, 0) = 1
-              AND UPPER(ISNULL(u.Role, N'')) <> N'SEPARATION'
-              AND UPPER(ISNULL(u.RoleCode, N'')) <> N'SEPARATION'
-              AND ISNULL(e.EmpStatus, '1') = '1'
-              AND e.EmpResignDate IS NULL
-            ORDER BY u.Id ASC
-          `, { pos: { type: sql.VarChar(50), value: cfgPos } })).recordset?.[0];
-          if (holderRow?.ApproverName) {
-            resolvedApproverEmpId = resolvedApproverEmpId ?? holderRow.EmpId ?? null;
-            resolvedApproverEmpCode = resolvedApproverEmpCode || holderRow.EmpCode || null;
-            resolvedApproverName = String(holderRow.ApproverName).trim() || null;
-          }
+
+    // Which WinSpeed documents this bill has reached; the bill is still shown when this read fails.
+    const stageCarrier = [{
+      id: so.Id,
+      importedDocuNo: so.ImportedDocuNo, status: so.Status,
+      docuType: party.NativeDocuType || 0,
+      truckPlate: so.TruckPlate,
+      soPrefix: so.SoPrefix,
+      noTruckRequired: so.NoTruckRequired,
+    }];
+
+    // Wave B: run document-stage, issued-delivery, WGHD plate/status, trip metadata, and cached approver holder in parallel
+    const [, , , tripMeta, holderRow] = await Promise.all([
+      (async () => {
+        try {
+          await require('../services/document-stage').attachDocumentStages(stageCarrier, { query: readQuery, sql, dataWindow });
+        } catch (stageError) {
+          console.warn('[so-detail] document stage unavailable:', stageError.code || '', stageError.message);
         }
-      } catch { /* non-fatal fallback */ }
+      })(),
+      require('../services/native-status').attachIssuedDeliveryMeta(stageCarrier, readQuery),
+      (async () => {
+        try {
+          await enrichNativeOrdersWithBookingPlateAndWghd(stageCarrier, {
+            query: readQuery, sql, dataWindow, allowWghdPlateFallback: false,
+          });
+        } catch (wghdError) {
+          console.warn('[so-detail] wghd enrichment unavailable:', wghdError.code || '', wghdError.message);
+        }
+      })(),
+      resolvedTripId
+        ? readQuery(
+            `SELECT TOP 1 TripId, TruckTypeId, LoadPlanStatus, WarehouseAckAt FROM wf.SalesTrip WITH (NOLOCK) WHERE TripId = @tripId`,
+            { tripId: { type: sql.Int, value: Number(resolvedTripId) } },
+          ).then(r => r.recordset?.[0] || null).catch(() => null)
+        : Promise.resolve(null),
+      (async () => {
+        if (resolvedApproverName) return null;
+        try {
+          const cfgPos = String(await require('../services/policy-contract').getSettingValue('NATIVE_AI_APPROVER_POSITION').catch(() => 'EXEC-SALE') || '').trim();
+          if (!cfgPos) return null;
+          const holderKey = JSON.stringify([db.getTarget?.() || '', db.getDbName?.() || '', cfgPos]);
+          return await approverHolderCache.get(holderKey, async () => {
+            const resHolder = await readQuery(`
+              SELECT TOP 1 e.EmpID AS EmpId, RTRIM(e.EmpCode) AS EmpCode, LTRIM(RTRIM(COALESCE(NULLIF(e.EmpName, N''), u.DisplayName, N''))) AS ApproverName
+              FROM wf.AppUser u WITH (NOLOCK)
+              JOIN dbo.EMEmp e WITH (NOLOCK) ON LTRIM(RTRIM(ISNULL(u.EmpId, N''))) = CONVERT(nvarchar(20), e.EmpID)
+              WHERE u.PositionCode = @pos
+                AND ISNULL(u.IsActive, 0) = 1
+                AND UPPER(ISNULL(u.Role, N'')) <> N'SEPARATION'
+                AND UPPER(ISNULL(u.RoleCode, N'')) <> N'SEPARATION'
+                AND ISNULL(e.EmpStatus, '1') = '1'
+                AND e.EmpResignDate IS NULL
+              ORDER BY u.Id ASC
+            `, { pos: { type: sql.VarChar(50), value: cfgPos } });
+            return resHolder.recordset?.[0] || null;
+          }, { ttl: APPROVER_HOLDER_TTL_MS, force: isStubbedDb() });
+        } catch {
+          return null;
+        }
+      })(),
+    ]);
+
+    if (!resolvedApproverName && holderRow?.ApproverName) {
+      resolvedApproverEmpId = resolvedApproverEmpId ?? holderRow.EmpId ?? null;
+      resolvedApproverEmpCode = resolvedApproverEmpCode || holderRow.EmpCode || null;
+      resolvedApproverName = String(holderRow.ApproverName).trim() || null;
     }
     const phone = [party.ContTel1, party.ContTel].map(v => String(v || '').trim()).find(v => v && !/^tax/i.test(v)) || null;
     const custAddress = [party.CustAddr1, party.CustAddr2, party.Amphur, party.Province, party.PostCode]
@@ -2194,28 +2411,6 @@ router.get('/:id', async (req, res) => {
       out: evaluatePickupTiming(so.ActualWeighOutAt, so.PickupDueDate),
     };
 
-    // Which WinSpeed documents this bill has reached; the bill is still shown when this read fails.
-    const stageCarrier = [{
-      id: so.Id,
-      importedDocuNo: so.ImportedDocuNo, status: so.Status,
-      docuType: party.NativeDocuType || 0,
-      truckPlate: so.TruckPlate,
-      soPrefix: so.SoPrefix,
-      noTruckRequired: so.NoTruckRequired,
-    }];
-    try {
-      await require('../services/document-stage').attachDocumentStages(stageCarrier, { query: wfQuery, sql, dataWindow });
-    } catch (stageError) {
-      console.warn('[so-detail] document stage unavailable:', stageError.code || '', stageError.message);
-    }
-    await require('../services/native-status').attachIssuedDeliveryMeta(stageCarrier, wfQuery);
-    try {
-      await enrichNativeOrdersWithBookingPlateAndWghd(stageCarrier, {
-        query: wfQuery, sql, dataWindow, allowWghdPlateFallback: false,
-      });
-    } catch (wghdError) {
-      console.warn('[so-detail] wghd enrichment unavailable:', wghdError.code || '', wghdError.message);
-    }
     const reconciledStatus = reconcileStatusWithWghd(
       stageCarrier[0].status,
       stageCarrier[0].docStage,
@@ -2223,13 +2418,6 @@ router.get('/:id', async (req, res) => {
     );
 
     const effectivePlate = stageCarrier[0].truckPlate ?? so.TruckPlate;
-    let tripMeta = null;
-    if (resolvedTripId) {
-      tripMeta = (await wfQuery(
-        `SELECT TOP 1 TripId, TruckTypeId, LoadPlanStatus, WarehouseAckAt FROM wf.SalesTrip WITH (NOLOCK) WHERE TripId = @tripId`,
-        { tripId: { type: sql.Int, value: Number(resolvedTripId) } },
-      ).catch(() => ({ recordset: [] }))).recordset?.[0] || null;
-    }
     const { findTruckPlateProfile } = require('../services/truck-plate-profile');
     const plateProfile = effectivePlate && !isPlaceholderPlate(effectivePlate)
       ? await findTruckPlateProfile(effectivePlate).catch(() => null)
@@ -2245,7 +2433,7 @@ router.get('/:id', async (req, res) => {
           MaxWeightTrailer: plateProfile.maxWeightTrailer,
         };
       } else {
-        resolvedTypeRow = (await wfQuery(
+        resolvedTypeRow = (await readQuery(
           `SELECT TOP 1 Id, Name, MaxWeightMain, MaxWeightTrailer FROM wf.TruckType WITH (NOLOCK) WHERE Id = @id`,
           { id: { type: sql.NVarChar(50), value: String(resolvedTruckTypeId) } },
         ).catch(() => ({ recordset: [] }))).recordset?.[0] || null;

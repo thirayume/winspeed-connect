@@ -52,12 +52,27 @@ IF OBJECT_ID(N'dbo.SOInvHD', N'U') IS NOT NULL
         ON dbo.SOInvHD (RefNo, Docutype, RefeAdvnFlag)
         INCLUDE (SOInvID, DocuNo, DocuDate);
 
--- 5. dbo.ICStockDetail (GoodID, StockFlag) INCLUDE (BrchID, RemaQty)
+-- 5. dbo.ICStockDetail (GoodID, StockFlag) INCLUDE (BrchID, RemaQty, GoodStockQty)
 IF OBJECT_ID(N'dbo.ICStockDetail', N'U') IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.ICStockDetail') AND name = N'IX_wf_ICStockDetail_GoodID_StockFlag')
-    CREATE NONCLUSTERED INDEX IX_wf_ICStockDetail_GoodID_StockFlag
-        ON dbo.ICStockDetail (GoodID, StockFlag)
-        INCLUDE (BrchID, RemaQty);
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.ICStockDetail') AND name = N'IX_wf_ICStockDetail_GoodID_StockFlag')
+        CREATE NONCLUSTERED INDEX IX_wf_ICStockDetail_GoodID_StockFlag
+            ON dbo.ICStockDetail (GoodID, StockFlag)
+            INCLUDE (BrchID, RemaQty, GoodStockQty);
+    ELSE IF NOT EXISTS (
+        SELECT 1
+        FROM sys.indexes i
+        JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+        JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        WHERE i.object_id = OBJECT_ID(N'dbo.ICStockDetail')
+          AND i.name = N'IX_wf_ICStockDetail_GoodID_StockFlag'
+          AND c.name = N'GoodStockQty'
+    )
+        CREATE NONCLUSTERED INDEX IX_wf_ICStockDetail_GoodID_StockFlag
+            ON dbo.ICStockDetail (GoodID, StockFlag)
+            INCLUDE (BrchID, RemaQty, GoodStockQty)
+            WITH (DROP_EXISTING = ON);
+END;
 
 -- 6. dbo.SODT (RefSOID, RefListNo) INCLUDE (SOID, GoodID, GoodQty2, RemaQty)
 IF OBJECT_ID(N'dbo.SODT', N'U') IS NOT NULL

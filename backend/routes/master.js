@@ -9,13 +9,19 @@
  * pool สำหรับอ่าน และไม่มี rowsAffected จึงตรวจไม่ได้ว่ามีแถวถูกแก้จริงหรือไม่
  */
 const router = require('express').Router();
+const crypto = require('crypto');
 const db = require('../db');
 const { sql, query, dboWrite, wfQuery, wfTransaction } = db;
 const readQuery = (...args) => (typeof db.wfReadQuery === 'function' ? db.wfReadQuery(...args) : db.wfQuery(...args));
 const { createReadCache, scopedReadKey } = require('../services/read-cache');
 const goodsCache = createReadCache(64);
 const customersCache = createReadCache(64);
+const goodImageCache = new Map(); // key -> { expiresAt, kind, mime, buf, etag, redirectUrl }
+const GOOD_IMAGE_CACHE_MAX = 256;
+const GOOD_IMAGE_TTL_MS = 5 * 60 * 1000;
 const isMasterCacheEnabled = () => !(process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT) || process.execArgv.includes('--test'));
+// CustID and GoodID are INT in WINSpeed; anything else cannot exist
+const isMasterId = v => /^\d{1,10}$/.test(String(v ?? ''));
 const { requireAuth, requireRole, requireCapability } = require('../middleware/auth');
 const { getBangkokDateString } = require('../services/so-pickup-policy');
 const { parseNullableAgingInput, getCreditAgingPolicyBounds } = require('../services/credit-service');
@@ -219,12 +225,73 @@ async function createMasterPriceInTransaction(tx, req, identity, item) {
   return { id, docuNo: result.DocuNo };
 }
 
+// Public binary product-photo endpoint (mounted BEFORE requireAuth so <img src="/api/master/goods/:id/image"> works directly).
+// Eliminates 24.9 MB inline base64 payloads from GET /api/master/goods while preserving browser HTTP caching.
+router.get('/goods/:id/image', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!isMasterId(id)) return res.status(404).end();
+
+    const cacheEnabled = isMasterCacheEnabled();
+    const cacheKey = `${typeof db.getTarget === 'function' ? db.getTarget() : ''}::${typeof db.getDbName === 'function' ? (db.getDbName() || '') : ''}::${id}`;
+    let entry = cacheEnabled ? goodImageCache.get(cacheKey) : null;
+    if (entry && entry.expiresAt <= Date.now()) {
+      goodImageCache.delete(cacheKey);
+      entry = null;
+    }
+
+    if (!entry) {
+      const r = await readQuery(
+        `SELECT TOP 1 ImageUrl FROM wf.GoodExtra WITH (NOLOCK) WHERE GoodId = @id`,
+        { id: { type: sql.NVarChar(40), value: id } },
+      );
+      const raw = String(r?.recordset?.[0]?.ImageUrl || '').trim();
+      const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(raw);
+      if (dataMatch) {
+        const mime = dataMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataMatch[1].toLowerCase();
+        const buf = Buffer.from(dataMatch[2].replace(/\s+/g, ''), 'base64');
+        const etag = `"${crypto.createHash('sha1').update(buf).digest('hex')}"`;
+        entry = { kind: 'buffer', mime, buf, etag, expiresAt: Date.now() + GOOD_IMAGE_TTL_MS };
+      } else if (/^https?:\/\//i.test(raw)) {
+        entry = { kind: 'redirect', redirectUrl: raw, expiresAt: Date.now() + GOOD_IMAGE_TTL_MS };
+      } else {
+        entry = { kind: 'none', expiresAt: Date.now() + 60 * 1000 };
+      }
+      if (cacheEnabled) {
+        if (goodImageCache.size >= GOOD_IMAGE_CACHE_MAX) {
+          const oldestKey = goodImageCache.keys().next().value;
+          if (oldestKey !== undefined) goodImageCache.delete(oldestKey);
+        }
+        goodImageCache.set(cacheKey, entry);
+      }
+    }
+
+    if (entry.kind === 'buffer') {
+      res.set('Content-Type', entry.mime);
+      res.set('Cache-Control', 'public, max-age=86400');
+      res.set('ETag', entry.etag);
+      if (req.headers['if-none-match'] === entry.etag) return res.status(304).end();
+      return res.status(200).send(entry.buf);
+    }
+    if (entry.kind === 'redirect') {
+      return res.redirect(302, entry.redirectUrl);
+    }
+    return res.status(404).end();
+  } catch (e) {
+    console.error('[master/goods/image]', e.message);
+    res.status(500).end();
+  }
+});
+
 router.use(requireAuth);
 router.use((req, res, next) => {
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
     res.on('finish', () => {
       if (res.statusCode < 400) {
-        if (req.path.startsWith('/goods') || req.path.startsWith('/good-groups')) goodsCache.clear();
+        if (req.path.startsWith('/goods') || req.path.startsWith('/good-groups')) {
+          goodsCache.clear();
+          goodImageCache.clear();
+        }
         if (req.path.startsWith('/customers') || req.path.startsWith('/customer-')) customersCache.clear();
       }
     });
@@ -281,8 +348,6 @@ function sendMasterError(res, e) {
   const m = masterWriteStatus(e);
   res.status(m.status).json({ message: m.message });
 }
-// CustID and GoodID are INT in WINSpeed; anything else cannot exist
-const isMasterId = v => /^\d{1,10}$/.test(String(v ?? ''));
 const AFFECTED_OUT = [{ name: 'Affected', sqlType: 'INT' }];
 const affectedOf = r => ({ rowsAffected: [Number(r.Affected || 0)] });
 
@@ -1218,7 +1283,7 @@ router.get('/goods', async (req, res) => {
              0                                AS SetPrice,
              COALESCE(st.RealStockQty, g.StockQty, 0) AS StockQty,
              g.RemaQty,
-             gx.ImageUrl,
+             CASE WHEN gx.ImageUrl LIKE N'data:%' THEN N'/api/master/goods/' + CAST(g.GoodID AS NVARCHAR(20)) + N'/image' ELSE gx.ImageUrl END AS ImageUrl,
              ISNULL(g.Inactive, 'A')          AS Inactive,
              CAST(0 AS DECIMAL(18,3)) AS TotalQtyTon,
              CAST(0 AS DECIMAL(18,3)) AS TotalQtyTonThisYear
@@ -1331,6 +1396,7 @@ router.post('/goods', requireRole('ADMIN', 'C_LEVEL'), async (req, res) => {
   try {
     const out = await masterGoods.createGood(req.user, req.body || {});
     goodsCache.clear();
+    goodImageCache.clear();
     res.status(201).json(out);
   }
   catch (e) { sendMasterError(res, e); }

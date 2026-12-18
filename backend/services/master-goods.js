@@ -71,13 +71,17 @@ async function run(fn) {
   try { return await wfTransaction(fn); } catch (e) { throw toHttpError(e); }
 }
 
+const SELF_GOOD_IMAGE_PROXY_RE = /^\/api\/master\/goods\/\d+\/image(\?.*)?$/;
+
 async function upsertExtra(tx, goodId, { BagPerTon, WeightKgPerBag, ImageUrl } = {}) {
   if (BagPerTon === undefined && WeightKgPerBag === undefined && ImageUrl === undefined) return;
+  const isSelfProxyUrl = typeof ImageUrl === 'string' && SELF_GOOD_IMAGE_PROXY_RE.test(ImageUrl.trim());
+  const normalizedImg = (ImageUrl === undefined || isSelfProxyUrl) ? null : (ImageUrl || null);
   const req = new sql.Request(tx);
   req.input('id', sql.NVarChar(40), String(goodId));
   req.input('bpt', sql.Int, BagPerTon === undefined || BagPerTon === null || BagPerTon === '' ? null : Number(BagPerTon));
   req.input('kgb', sql.Decimal(10, 4), WeightKgPerBag === undefined || WeightKgPerBag === null || WeightKgPerBag === '' ? null : Number(WeightKgPerBag));
-  req.input('img', sql.NVarChar(sql.MAX), ImageUrl === undefined ? null : (ImageUrl || null));
+  req.input('img', sql.NVarChar(sql.MAX), normalizedImg);
   await req.query(`
     IF EXISTS (SELECT 1 FROM wf.GoodExtra WITH (UPDLOCK, HOLDLOCK) WHERE GoodId = @id)
       UPDATE wf.GoodExtra SET BagPerTon = COALESCE(@bpt, BagPerTon), WeightKgPerBag = COALESCE(@kgb, WeightKgPerBag),
@@ -230,5 +234,5 @@ async function deleteGood(user, id) {
 
 module.exports = {
   GIVEAWAY_GROUP_ID, listGroups, listUnits, saveGroup, deleteGroup, createGood, createGiveaway, nextGiveawayCode,
-  updateGood, setStatus, deleteGood, toHttpError,
+  updateGood, setStatus, deleteGood, toHttpError, upsertExtra,
 };

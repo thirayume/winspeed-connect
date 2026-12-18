@@ -102,8 +102,16 @@ let profileReads = 0;
 let scopeReads = 0;
 let currentRoleRow = { Role: 'MANAGER', RoleCode: 'MANAGER', AuthVersion: 1, MustChangePassword: 0, IsActive: 1, PositionCode: 'SMGR-N', PositionName: 'Sales Manager N', PositionTier: 2, OrgUnit: 'SALES' };
 const approvalDbCalls = [];
+const goodExtraImages = new Map();
 
-const dbStub = h.installDbStub(({ text }) => {
+const dbStub = h.installDbStub(({ text, inputs }) => {
+  if (/SELECT TOP 1 ImageUrl FROM wf\.GoodExtra/i.test(text)) {
+    const val = goodExtraImages.get(String(inputs.id));
+    return val !== undefined ? [{ ImageUrl: val }] : [];
+  }
+  if (/FROM dbo\.EMGood g WITH \(NOLOCK\)/i.test(text)) {
+    return [{ GoodID: 1111, GoodCode: 'F16168', GoodName: '16-16-8', ImageUrl: '/api/master/goods/1111/image' }];
+  }
   if (/COL_LENGTH\('wf\.AppUser','AuthVersion'\)\s+AS\s+HasAuthVersion/i.test(text)) {
     return [{ HasAuthVersion: 4, HasPositionCode: 30, HasOrgPosition: 100 }];
   }
@@ -297,4 +305,92 @@ test('auth.js password change invalidates sessionProfile cache and server.js inv
   const routesIdx = serverSrc.indexOf("app.use('/api/so'");
   assert.ok(hookIdx > 0 && routesIdx > hookIdx, 'approval invalidation middleware must mount before /api/so routes');
   assert.match(serverSrc, /invalidateApprovalCountsCache\(\)/);
+});
+
+test('GET /api/master/goods rewrites data:% ImageUrl to proxy path and GET /goods/:id/image serves binary + 304 without auth', async () => {
+  const samplePngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const sampleDataUri = `data:image/png;base64,${samplePngBytes.toString('base64')}`;
+  goodExtraImages.clear();
+  goodExtraImages.set('1111', sampleDataUri);
+  goodExtraImages.set('2222', 'https://cdn.example.com/bag.jpg');
+  goodExtraImages.set('3333', '');
+
+  const express = require('express');
+  const http = require('http');
+  const masterRouter = require('../routes/master');
+  const ex = express();
+  ex.use(express.json());
+  ex.use('/api/master', masterRouter);
+  const srv = http.createServer(ex);
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  try {
+    // 1) GET /api/master/goods projects data:% -> /api/master/goods/<id>/image (no raw base64)
+    dbStub.calls.length = 0;
+    const goodsRes = await fetch(`http://127.0.0.1:${port}/api/master/goods`, {
+      headers: { Authorization: `Bearer ${h.token({ sub: 1, role: 'ADMIN' })}` },
+    });
+    assert.equal(goodsRes.status, 200);
+    const goodsQuery = dbStub.calls.find(c => /FROM dbo\.EMGood g WITH \(NOLOCK\)/.test(c.text));
+    assert.ok(goodsQuery, 'must execute goods SQL');
+    assert.match(goodsQuery.text, /CASE WHEN gx\.ImageUrl LIKE N'data:%' THEN N'\/api\/master\/goods\/' \+ CAST\(g\.GoodID AS NVARCHAR\(20\)\) \+ N'\/image' ELSE gx\.ImageUrl END AS ImageUrl/);
+
+    // 2) GET /api/master/goods/1111/image works WITHOUT Authorization header and returns exact binary + ETag
+    const imgRes = await fetch(`http://127.0.0.1:${port}/api/master/goods/1111/image`);
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get('content-type'), 'image/png');
+    assert.equal(imgRes.headers.get('cache-control'), 'public, max-age=86400');
+    const etag = imgRes.headers.get('etag');
+    assert.ok(etag, 'must set ETag');
+    const bodyBuf = Buffer.from(await imgRes.arrayBuffer());
+    assert.deepEqual(bodyBuf, samplePngBytes);
+
+    // 3) Matching If-None-Match returns 304 Not Modified
+    const cachedRes = await fetch(`http://127.0.0.1:${port}/api/master/goods/1111/image`, {
+      headers: { 'If-None-Match': etag },
+    });
+    assert.equal(cachedRes.status, 304);
+
+    // 4) https:// ImageUrl redirects 302
+    const redirRes = await fetch(`http://127.0.0.1:${port}/api/master/goods/2222/image`, { redirect: 'manual' });
+    assert.equal(redirRes.status, 302);
+    assert.equal(redirRes.headers.get('location'), 'https://cdn.example.com/bag.jpg');
+
+    // 5) Missing/empty or invalid ID returns 404
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/master/goods/3333/image`)).status, 404);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/master/goods/9999/image`)).status, 404);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/master/goods/not-an-id/image`)).status, 404);
+  } finally {
+    await new Promise(r => srv.close(r));
+  }
+});
+
+test('master-goods upsertExtra preserves existing stored ImageUrl when given its own proxy URL', async () => {
+  const masterGoods = require('../services/master-goods');
+  dbStub.calls.length = 0;
+
+  // Case A: self proxy URL -> @img must be null so COALESCE(@img, ImageUrl) preserves stored base64
+  await masterGoods.upsertExtra(dbStub.tx, 1111, {
+    BagPerTon: 25,
+    WeightKgPerBag: 40,
+    ImageUrl: '/api/master/goods/1111/image',
+  });
+  const callA = dbStub.calls.find(c => /wf\.GoodExtra/.test(c.text));
+  assert.ok(callA);
+  assert.equal(callA.inputs.img, null, 'proxy URL must not overwrite stored base64');
+  assert.equal(callA.inputs.bpt, 25);
+
+  // Case B: proxy URL with query string -> also treated as self proxy
+  dbStub.calls.length = 0;
+  await masterGoods.upsertExtra(dbStub.tx, 1111, {
+    ImageUrl: '/api/master/goods/1111/image?v=2',
+  });
+  assert.equal(dbStub.calls[0].inputs.img, null);
+
+  // Case C: real new data:image upload -> passed through intact
+  dbStub.calls.length = 0;
+  const newUpload = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+  await masterGoods.upsertExtra(dbStub.tx, 1111, { ImageUrl: newUpload });
+  assert.equal(dbStub.calls[0].inputs.img, newUpload);
 });
