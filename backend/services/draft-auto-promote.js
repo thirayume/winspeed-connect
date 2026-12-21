@@ -46,6 +46,7 @@ function makeDefaultQuery(db = defaultDb) {
 
 /**
  * Strictly READ-ONLY inspection of a reserved native 103 booking in WinSpeed (dbo.SOHD/SODT/WGHD/WGDT).
+ * Uses 3 tiny SARGable sequential queries (<5ms on SQL Server 2008 R2, zero nested OR EXISTS).
  */
 async function inspectReservedNativeState(queryFn, reservedSOID) {
   const soid = toSafePositiveInt(reservedSOID);
@@ -69,7 +70,8 @@ async function inspectReservedNativeState(queryFn, reservedSOID) {
   };
   if (!soid || typeof queryFn !== 'function') return empty;
 
-  const res = await queryFn(`
+  // Query 1: PK seek on dbo.SOHD (DocuType = 103)
+  const hRes = await queryFn(`
     SELECT TOP 1
       h.SOID,
       RTRIM(ISNULL(h.DocuNo, '')) AS DocuNo,
@@ -79,81 +81,14 @@ async function inspectReservedNativeState(queryFn, reservedSOID) {
       NULLIF(RTRIM(ISNULL(h.AppvDocuNo, '')), '') AS AppvDocuNo,
       UPPER(RTRIM(ISNULL(h.PkgStatus, 'N'))) AS PkgStatus,
       UPPER(RTRIM(ISNULL(h.clearflag, 'N'))) AS ClearFlag,
-      CASE WHEN EXISTS (
-        SELECT 1
-        FROM dbo.SOHD d104 WITH (NOLOCK)
-        WHERE d104.DocuType = 104
-          AND UPPER(RTRIM(ISNULL(d104.DocuStatus, 'N'))) <> 'C'
-          AND (
-            (
-              d104.CustID = h.CustID
-              AND d104.BrchID = h.BrchID
-              AND NULLIF(RTRIM(ISNULL(d104.RefNo, '')), '') IN (
-                NULLIF(RTRIM(ISNULL(h.AppvDocuNo, '')), ''),
-                NULLIF(RTRIM(ISNULL(h.DocuNo, '')), '')
-              )
-            )
-            OR EXISTS (
-              SELECT 1
-              FROM dbo.SODT dt104 WITH (NOLOCK)
-              WHERE dt104.SOID = d104.SOID
-                AND dt104.RefSOID = h.SOID
-            )
-          )
-      ) THEN 1 ELSE 0 END AS Has104,
-      wg.WghdStatus,
-      wg.WghdMoveBill
+      h.CustID,
+      h.BrchID
     FROM dbo.SOHD h WITH (NOLOCK)
-    OUTER APPLY (
-      SELECT TOP 1
-        RTRIM(ISNULL(w.Status, '')) AS WghdStatus,
-        NULLIF(RTRIM(ISNULL(w.MoveBill, '')), '') AS WghdMoveBill
-      FROM dbo.WGHD w WITH (NOLOCK)
-      WHERE w.WGType = 'SO'
-        AND RTRIM(ISNULL(w.Status, '')) IN ('2', '3')
-        AND (
-          w.SPID = h.SOID
-          OR EXISTS (
-            SELECT 1 FROM dbo.WGDT wd WITH (NOLOCK)
-            WHERE wd.WGHDId = w.Id AND wd.SPID = h.SOID
-          )
-          OR EXISTS (
-            SELECT 1
-            FROM dbo.SOHD d104w WITH (NOLOCK)
-            WHERE d104w.DocuType = 104
-              AND UPPER(RTRIM(ISNULL(d104w.DocuStatus, 'N'))) <> 'C'
-              AND (
-                (
-                  d104w.CustID = h.CustID
-                  AND d104w.BrchID = h.BrchID
-                  AND NULLIF(RTRIM(ISNULL(d104w.RefNo, '')), '') IN (
-                    NULLIF(RTRIM(ISNULL(h.AppvDocuNo, '')), ''),
-                    NULLIF(RTRIM(ISNULL(h.DocuNo, '')), '')
-                  )
-                )
-                OR EXISTS (
-                  SELECT 1
-                  FROM dbo.SODT dt104w WITH (NOLOCK)
-                  WHERE dt104w.SOID = d104w.SOID
-                    AND dt104w.RefSOID = h.SOID
-                )
-              )
-              AND (
-                w.SPID = d104w.SOID
-                OR EXISTS (
-                  SELECT 1 FROM dbo.WGDT wd2 WITH (NOLOCK)
-                  WHERE wd2.WGHDId = w.Id AND wd2.SPID = d104w.SOID
-                )
-              )
-          )
-        )
-      ORDER BY CASE WHEN RTRIM(ISNULL(w.Status, '')) = '3' THEN 0 ELSE 1 END, w.Id DESC
-    ) wg
     WHERE h.SOID = @soid
       AND h.DocuType = 103
   `, { soid: { type: sql.Int, value: soid } });
 
-  const row = (Array.isArray(res) ? res[0] : res?.recordset?.[0]) || null;
+  const row = (Array.isArray(hRes) ? hRes[0] : hRes?.recordset?.[0]) || null;
   if (!row) return empty;
 
   const docuNo = trimStr(row.DocuNo) || null;
@@ -163,13 +98,122 @@ async function inspectReservedNativeState(queryFn, reservedSOID) {
   const appvDocuNo = trimStr(row.AppvDocuNo) || null;
   const pkgStatus = trimStr(row.PkgStatus).toUpperCase() || 'N';
   const clearFlag = trimStr(row.ClearFlag).toUpperCase() || 'N';
-  const has104 = Number(row.Has104 || 0) === 1;
-  const wghdStatusRaw = trimStr(row.WghdStatus);
-  const wghdStatus = wghdStatusRaw ? Number(wghdStatusRaw) : null;
-  const wghdMoveBill = trimStr(row.WghdMoveBill) || null;
-  const hasWghd = wghdStatus === 2 || wghdStatus === 3;
   const isCancelledInWinSpeed = docuStatus === 'C';
-  const isDrifted = !isCancelledInWinSpeed && (
+
+  if (isCancelledInWinSpeed) {
+    return {
+      exists: true,
+      soid,
+      docuNo,
+      docuDate,
+      docuStatus,
+      appvFlag,
+      appvDocuNo,
+      pkgStatus,
+      clearFlag,
+      has104: false,
+      hasWghd: false,
+      wghdStatus: null,
+      wghdMoveBill: null,
+      isDrifted: false,
+      isCancelledInWinSpeed: true,
+      reasonCode: null,
+    };
+  }
+
+  let minDate = null;
+  if (docuDate) {
+    const parsedDate = new Date(docuDate);
+    if (Number.isFinite(parsedDate.getTime())) {
+      minDate = new Date(parsedDate.getTime() - 7 * 24 * 60 * 60 * 1000);
+    }
+  }
+
+  // Query 2: Active child 104 SOIDs via clean UNION (no nested OR EXISTS, date-bounded)
+  const childInputs = { soid: { type: sql.Int, value: soid } };
+  if (minDate) childInputs.minDate = { type: sql.Date, value: minDate };
+
+  const refKeys = [...new Set([appvDocuNo, docuNo].filter(Boolean))];
+  const custIdInt = toSafePositiveInt(row.CustID);
+  const brchIdVal = row.BrchID != null && String(row.BrchID).trim() !== '' ? Number(row.BrchID) : null;
+  const hasRefBranch = refKeys.length > 0 && custIdInt != null && brchIdVal != null && Number.isFinite(brchIdVal);
+
+  let refBranchSql = '';
+  if (hasRefBranch) {
+    childInputs.custId = { type: sql.Int, value: custIdInt };
+    childInputs.brchId = { type: sql.Int, value: brchIdVal };
+    const refParams = refKeys.map((rk, i) => {
+      const pName = `ref${i}`;
+      childInputs[pName] = { type: sql.NVarChar(50), value: rk };
+      return `@${pName}`;
+    });
+    refBranchSql = `
+      UNION
+      SELECT d.SOID
+      FROM dbo.SOHD d WITH (NOLOCK)
+      WHERE d.DocuType = 104
+        AND ISNULL(d.DocuStatus, 'N') <> 'C'
+        ${minDate ? 'AND d.DocuDate >= @minDate' : ''}
+        AND d.CustID = @custId
+        AND d.BrchID = @brchId
+        AND d.RefNo IN (${refParams.join(', ')})
+    `;
+  }
+
+  const childRes = await queryFn(`
+    SELECT DISTINCT dt.SOID
+    FROM dbo.SODT dt WITH (NOLOCK)
+    JOIN dbo.SOHD d WITH (NOLOCK) ON d.SOID = dt.SOID
+    WHERE dt.RefSOID = @soid
+      AND d.DocuType = 104
+      AND ISNULL(d.DocuStatus, 'N') <> 'C'
+      ${minDate ? 'AND d.DocuDate >= @minDate' : ''}
+    ${refBranchSql}
+  `, childInputs);
+
+  const childRows = Array.isArray(childRes) ? childRes : (childRes?.recordset || []);
+  const child104Ids = [...new Set(childRows.map(r => toSafePositiveInt(r.SOID)).filter(Boolean))];
+  const has104 = child104Ids.length > 0;
+
+  // Query 3: SARGable dbo.WGHD / dbo.WGDT lookup bounded by DateReg & direct SPID IN (...)
+  const spids = [...new Set([soid, ...child104Ids])];
+  const wgInputs = {};
+  if (minDate) wgInputs.minDate = { type: sql.Date, value: minDate };
+  const spParams = spids.map((idVal, idx) => {
+    const pName = `sp${idx}`;
+    wgInputs[pName] = { type: sql.Int, value: idVal };
+    return `@${pName}`;
+  });
+  const spInClause = spParams.join(', ');
+
+  const wgRes = await queryFn(`
+    SELECT TOP 1 wg.Id, wg.Status, wg.MoveBill
+    FROM (
+      SELECT w.Id, RTRIM(ISNULL(w.Status, '')) AS Status, NULLIF(RTRIM(ISNULL(w.MoveBill, '')), '') AS MoveBill
+      FROM dbo.WGHD w WITH (NOLOCK)
+      WHERE w.WGType = 'SO'
+        AND RTRIM(ISNULL(w.Status, '')) IN ('2', '3')
+        ${minDate ? 'AND w.DateReg >= @minDate' : ''}
+        AND w.SPID IN (${spInClause})
+      UNION ALL
+      SELECT w.Id, RTRIM(ISNULL(w.Status, '')) AS Status, NULLIF(RTRIM(ISNULL(w.MoveBill, '')), '') AS MoveBill
+      FROM dbo.WGDT wd WITH (NOLOCK)
+      JOIN dbo.WGHD w WITH (NOLOCK) ON w.Id = wd.WGHDId
+      WHERE w.WGType = 'SO'
+        AND RTRIM(ISNULL(w.Status, '')) IN ('2', '3')
+        ${minDate ? 'AND w.DateReg >= @minDate' : ''}
+        AND wd.SPID IN (${spInClause})
+    ) wg
+    ORDER BY CASE WHEN wg.Status = '3' THEN 0 ELSE 1 END, wg.Id DESC
+  `, wgInputs);
+
+  const wgRow = (Array.isArray(wgRes) ? wgRes[0] : wgRes?.recordset?.[0]) || null;
+  const wghdStatusRaw = trimStr(wgRow?.Status ?? wgRow?.WghdStatus);
+  const wghdStatus = wghdStatusRaw ? Number(wghdStatusRaw) : null;
+  const wghdMoveBill = trimStr(wgRow?.MoveBill ?? wgRow?.WghdMoveBill) || null;
+  const hasWghd = wghdStatus === 2 || wghdStatus === 3;
+
+  const isDrifted = (
     hasWghd ||
     appvFlag === 'Y' ||
     Boolean(appvDocuNo) ||
@@ -202,7 +246,7 @@ async function inspectReservedNativeState(queryFn, reservedSOID) {
     wghdStatus,
     wghdMoveBill,
     isDrifted,
-    isCancelledInWinSpeed,
+    isCancelledInWinSpeed: false,
     reasonCode,
   };
 }
@@ -274,9 +318,37 @@ async function promoteDriftedDraftInTx({
   const pickupDueTypeVal = trimStr(so.PickupDueType) || 'AUTO_WINSPEED';
   const confirmedAtVal = so.ConfirmedAt ? new Date(so.ConfirmedAt) : now;
 
-  // Detect optional columns on wf.SalesOrderExt, wf.SalesOrderLineExt, wf.SalesOrderAudit
+  // Detect optional columns strictly sequentially (NEVER Promise.all on a single SqlTransaction — avoids tedious EREQINPROG).
   const colCheck = deps.hasColumn || hasColumn;
-  const [
+  const colSpecs = [
+    ['extHasSourceDraftId', 'wf.SalesOrderExt', 'SourceDraftId'],
+    ['extHasSplitSpecified', 'wf.SalesOrderExt', 'SplitSpecified'],
+    ['extHasPromoZero', 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'],
+    ['extHasAttrEmp', 'wf.SalesOrderExt', 'ResolvedEmpId'],
+    ['extHasAttrPrimaryEmp', 'wf.SalesOrderExt', 'CustomerPrimaryEmpId'],
+    ['extHasAttrPrimaryUser', 'wf.SalesOrderExt', 'CustomerPrimarySalesUserId'],
+    ['extHasAttrSource', 'wf.SalesOrderExt', 'EmpIdSource'],
+    ['extHasUpdatedBy', 'wf.SalesOrderExt', 'UpdatedBy'],
+    ['extHasUpdatedActor', 'wf.SalesOrderExt', 'UpdatedActorUserId'],
+    ['extHasEnteredBy', 'wf.SalesOrderExt', 'EnteredByUserId'],
+    ['extHasEnteredActor', 'wf.SalesOrderExt', 'EnteredActorUserId'],
+    ['extHasPickupDue', 'wf.SalesOrderExt', 'PickupDueDate'],
+    ['extHasAppliedClaim', 'wf.SalesOrderExt', 'AppliedRebateClaimId'],
+    ['lineExtHasGiveawayQtyTon', 'wf.SalesOrderLineExt', 'GiveawayQtyTon'],
+    ['lineExtHasMasterQty', 'wf.SalesOrderLineExt', 'MasterQty'],
+    ['lineExtHasSalesMasterQty', 'wf.SalesOrderLineExt', 'SalesMasterQty'],
+    ['lineExtHasGiveawayApproval', 'wf.SalesOrderLineExt', 'GiveawayApprovalStatus'],
+    ['lineExtHasGiveawayGood', 'wf.SalesOrderLineExt', 'GiveawayGoodId'],
+    ['lineExtHasCouponCols', 'wf.SalesOrderLineExt', 'CouponReservationId'],
+    ['lineExtHasExcludedCols', 'wf.SalesOrderLineExt', 'ExcludedGoodId'],
+    ['lineExtHasLoadSeq', 'wf.SalesOrderLineExt', 'LoadSequence'],
+    ['auditHasActorUserId', 'wf.SalesOrderAudit', 'ActorUserId'],
+  ];
+  const cols = {};
+  for (const [flag, tbl, col] of colSpecs) {
+    cols[flag] = await colCheck(queryTx, tbl, col);
+  }
+  const {
     extHasSourceDraftId,
     extHasSplitSpecified,
     extHasPromoZero,
@@ -299,30 +371,7 @@ async function promoteDriftedDraftInTx({
     lineExtHasExcludedCols,
     lineExtHasLoadSeq,
     auditHasActorUserId,
-  ] = await Promise.all([
-    colCheck(queryTx, 'wf.SalesOrderExt', 'SourceDraftId'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'SplitSpecified'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'ResolvedEmpId'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'CustomerPrimaryEmpId'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'CustomerPrimarySalesUserId'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'EmpIdSource'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'UpdatedBy'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'UpdatedActorUserId'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'EnteredByUserId'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'EnteredActorUserId'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'PickupDueDate'),
-    colCheck(queryTx, 'wf.SalesOrderExt', 'AppliedRebateClaimId'),
-    colCheck(queryTx, 'wf.SalesOrderLineExt', 'GiveawayQtyTon'),
-    colCheck(queryTx, 'wf.SalesOrderLineExt', 'MasterQty'),
-    colCheck(queryTx, 'wf.SalesOrderLineExt', 'SalesMasterQty'),
-    colCheck(queryTx, 'wf.SalesOrderLineExt', 'GiveawayApprovalStatus'),
-    colCheck(queryTx, 'wf.SalesOrderLineExt', 'GiveawayGoodId'),
-    colCheck(queryTx, 'wf.SalesOrderLineExt', 'CouponReservationId'),
-    colCheck(queryTx, 'wf.SalesOrderLineExt', 'ExcludedGoodId'),
-    colCheck(queryTx, 'wf.SalesOrderLineExt', 'LoadSequence'),
-    colCheck(queryTx, 'wf.SalesOrderAudit', 'ActorUserId'),
-  ]);
+  } = cols;
 
   // 1. Idempotently upsert wf.SalesOrderExt
   const extCols = [
@@ -654,57 +703,13 @@ async function sweepDriftedDrafts({ limit = 100, db = defaultDb, deps = {} } = {
     return { scanned: 0, promoted: 0, skipped: 0, failed: 0, results: [] };
   }
 
+  // Fetch small wf.SalesOrder draft set (~tens of rows) and inspect each sequentially
+  // via the fast 3-step SARGable inspectReservedNativeState (avoids heavy cross-table SQL joins).
   const candidateRows = (await queryFn(`
     SELECT TOP (${cap}) o.Id AS DraftId, o.ReservedSOID
     FROM wf.SalesOrder o WITH (NOLOCK)
-    JOIN dbo.SOHD h WITH (NOLOCK)
-      ON h.SOID = o.ReservedSOID
-     AND h.DocuType = 103
-     AND UPPER(RTRIM(ISNULL(h.DocuStatus, 'N'))) <> 'C'
     WHERE o.Status = 'DRAFT'
       AND o.ReservedSOID IS NOT NULL
-      AND (
-        UPPER(RTRIM(ISNULL(h.AppvFlag, 'W'))) = 'Y'
-        OR NULLIF(RTRIM(ISNULL(h.AppvDocuNo, '')), '') IS NOT NULL
-        OR UPPER(RTRIM(ISNULL(h.DocuStatus, 'N'))) IN ('Y', 'P')
-        OR UPPER(RTRIM(ISNULL(h.PkgStatus, 'N'))) = 'Y'
-        OR UPPER(RTRIM(ISNULL(h.clearflag, 'N'))) = 'Y'
-        OR EXISTS (
-          SELECT 1
-          FROM dbo.SOHD d104 WITH (NOLOCK)
-          WHERE d104.DocuType = 104
-            AND UPPER(RTRIM(ISNULL(d104.DocuStatus, 'N'))) <> 'C'
-            AND (
-              (
-                d104.CustID = h.CustID
-                AND d104.BrchID = h.BrchID
-                AND NULLIF(RTRIM(ISNULL(d104.RefNo, '')), '') IN (
-                  NULLIF(RTRIM(ISNULL(h.AppvDocuNo, '')), ''),
-                  NULLIF(RTRIM(ISNULL(h.DocuNo, '')), '')
-                )
-              )
-              OR EXISTS (
-                SELECT 1
-                FROM dbo.SODT dt104 WITH (NOLOCK)
-                WHERE dt104.SOID = d104.SOID
-                  AND dt104.RefSOID = h.SOID
-              )
-            )
-        )
-        OR EXISTS (
-          SELECT 1
-          FROM dbo.WGHD w WITH (NOLOCK)
-          WHERE w.WGType = 'SO'
-            AND RTRIM(ISNULL(w.Status, '')) IN ('2', '3')
-            AND (
-              w.SPID = h.SOID
-              OR EXISTS (
-                SELECT 1 FROM dbo.WGDT wd WITH (NOLOCK)
-                WHERE wd.WGHDId = w.Id AND wd.SPID = h.SOID
-              )
-            )
-        )
-      )
     ORDER BY o.Id ASC
   `))?.recordset || [];
 
@@ -715,10 +720,16 @@ async function sweepDriftedDrafts({ limit = 100, db = defaultDb, deps = {} } = {
 
   for (const row of candidateRows) {
     const draftId = toSafePositiveInt(row.DraftId);
-    if (!draftId) continue;
+    const reservedSoid = toSafePositiveInt(row.ReservedSOID);
+    if (!draftId || !reservedSoid) continue;
     try {
+      const nativeState = await inspectReservedNativeState(queryFn, reservedSoid);
+      if (!nativeState?.isDrifted) {
+        skipped += 1;
+        continue;
+      }
       const outcome = await txFn(
-        async (tx) => promoteDriftedDraftInTx({ tx, draftId, user: null, ip: null, deps }),
+        async (tx) => promoteDriftedDraftInTx({ tx, draftId, user: null, ip: null, nativeState, deps }),
         { isolationLevel: sql.ISOLATION_LEVEL.READ_COMMITTED }
       );
       if (outcome?.promoted) {

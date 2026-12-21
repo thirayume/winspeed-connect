@@ -4,14 +4,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const h = require('./helpers/route-harness.cjs');
 
-let currentNativeStateRow = null;
+let currentNativeHeaderRow = null;
+let currentChild104Rows = [];
+let currentWghdRow = null;
 let currentDraftRow = null;
 let currentDraftLines = [];
 let currentTripRow = null;
-let currentWeighSlipCount = 0;
+let currentWeighSlipIds = [];
 let executedProcs = [];
 
-const dbHarness = h.installDbStub(({ kind, text, inputs, proc }) => {
+const dbHarness = h.installDbStub(({ kind, text, proc }) => {
   if (kind === 'proc' && proc) {
     executedProcs.push(proc);
     return { recordset: [], output: {} };
@@ -28,24 +30,35 @@ const dbHarness = h.installDbStub(({ kind, text, inputs, proc }) => {
     return [{ LockResult: 0 }];
   }
 
-  // inspectReservedNativeState query
-  if (/FROM dbo\.SOHD h WITH \(NOLOCK\)[\s\S]*OUTER APPLY/i.test(text)) {
-    return currentNativeStateRow ? [currentNativeStateRow] : [];
+  // inspectReservedNativeState Query 1: PK seek on dbo.SOHD (DocuType = 103)
+  if (/FROM dbo\.SOHD h WITH \(NOLOCK\)[\s\S]*WHERE h\.SOID = @soid[\s\S]*h\.DocuType = 103/i.test(text)) {
+    return currentNativeHeaderRow ? [currentNativeHeaderRow] : [];
+  }
+  // inspectReservedNativeState Query 2: child 104 lookup
+  if (/FROM dbo\.SODT dt WITH \(NOLOCK\)[\s\S]*dt\.RefSOID = @soid/i.test(text)) {
+    return currentChild104Rows;
+  }
+  // inspectReservedNativeState Query 3: WGHD / WGDT lookup
+  if (/SELECT TOP 1 wg\.Id, wg\.Status, wg\.MoveBill/i.test(text)) {
+    return currentWghdRow ? [currentWghdRow] : [];
   }
 
-  // countTripWeighSlips query
-  if (/SELECT COUNT\(DISTINCT w\.Id\) AS SlipCount/i.test(text)) {
-    return [{ SlipCount: currentWeighSlipCount }];
+  // countTripWeighSlips Step 1 (member SOIDs) & Step 2 (distinct WGHD IDs)
+  if (/SELECT DISTINCT soid\.SOID/i.test(text)) {
+    return currentDraftRow?.ReservedSOID ? [{ SOID: currentDraftRow.ReservedSOID }] : [];
+  }
+  if (/SELECT DISTINCT wg\.Id[\s\S]*FROM dbo\.WGHD w WITH \(NOLOCK\)/i.test(text)) {
+    return currentWeighSlipIds.map(id => ({ Id: id }));
   }
 
   // draft-confirmation check on SOHD
   if (/FROM dbo\.SOHD WITH \(UPDLOCK, HOLDLOCK\)[\s\S]*WHERE SOID = @rsoid/i.test(text)) {
-    return currentNativeStateRow
-      ? [{ SOID: currentNativeStateRow.SOID, DocuNo: currentNativeStateRow.DocuNo, DocuStatus: currentNativeStateRow.DocuStatus }]
+    return currentNativeHeaderRow
+      ? [{ SOID: currentNativeHeaderRow.SOID, DocuNo: currentNativeHeaderRow.DocuNo, DocuStatus: currentNativeHeaderRow.DocuStatus }]
       : [];
   }
 
-  // wf.SalesOrder lookup for assertDraftNotDriftedInWinSpeed / confirmDraft / promoteDriftedDraftInTx
+  // wf.SalesOrder lookups
   if (/SELECT TOP 1 ReservedSOID FROM wf\.SalesOrder/i.test(text)) {
     return currentDraftRow ? [{ ReservedSOID: currentDraftRow.ReservedSOID }] : [];
   }
@@ -115,9 +128,45 @@ const dbHarness = h.installDbStub(({ kind, text, inputs, proc }) => {
 const db = dbHarness.stub;
 db.wfTransaction = async (fn) => fn(dbHarness.tx);
 
+/**
+ * Wraps a transaction object to strictly enforce tedious single-flight semantics:
+ * throws EREQINPROG if a second request starts before the active request settles.
+ */
+function wrapSingleFlightTx(innerTx) {
+  let inFlight = false;
+  return {
+    request() {
+      const innerReq = innerTx.request();
+      const wrapAsync = (fn) => async (...args) => {
+        if (inFlight) {
+          throw Object.assign(
+            new Error('Requests can only be made in the LoggedIn state, not the SentClientRequest state'),
+            { code: 'EREQINPROG' }
+          );
+        }
+        inFlight = true;
+        try {
+          // Yield a microtask so any concurrent Promise.all caller immediately collides
+          await Promise.resolve();
+          return await fn.apply(innerReq, args);
+        } finally {
+          inFlight = false;
+        }
+      };
+      return {
+        input(k, t, v) { innerReq.input(k, t, v); return this; },
+        output(k, t, v) { innerReq.output(k, t, v); return this; },
+        query: wrapAsync(innerReq.query),
+        execute: wrapAsync(innerReq.execute),
+      };
+    },
+  };
+}
+
 const {
   inspectReservedNativeState,
   promoteDriftedDraftInTx,
+  sweepDriftedDrafts,
   DRAFT_DRIFTED_ERROR_CODE,
 } = require('../services/draft-auto-promote');
 const { createDraftAutoPromoteWorker, clampIntervalMs } = require('../services/draft-auto-promote-worker');
@@ -139,8 +188,10 @@ test.after(async () => {
 test.beforeEach(() => {
   dbHarness.calls.length = 0;
   executedProcs = [];
-  currentWeighSlipCount = 0;
-  currentNativeStateRow = null;
+  currentWeighSlipIds = [];
+  currentNativeHeaderRow = null;
+  currentChild104Rows = [];
+  currentWghdRow = null;
   currentDraftRow = {
     Id: 181,
     WfRef: 'K69-03742',
@@ -200,28 +251,44 @@ test.beforeEach(() => {
   };
 });
 
-test('inspectReservedNativeState classifies untouched, Group A (WGHD=3), Group B (AI/104), and WinSpeed-cancelled correctly', async () => {
+test('inspectReservedNativeState uses 3 SARGable queries (zero nested OR EXISTS) and classifies all states accurately', async () => {
+  const makeMockQuery = ({ header, child104 = [], wg = null }) => {
+    const queries = [];
+    const fn = async (text, inputs) => {
+      queries.push({ text, inputs });
+      assert.equal(/OUTER APPLY/i.test(text), false, 'must not use OUTER APPLY');
+      assert.equal(/OR EXISTS/i.test(text), false, 'must not use nested OR EXISTS');
+      if (/FROM dbo\.SOHD h WITH \(NOLOCK\)/i.test(text)) return { recordset: header ? [header] : [] };
+      if (/FROM dbo\.SODT dt WITH \(NOLOCK\)/i.test(text)) return { recordset: child104 };
+      if (/SELECT TOP 1 wg\.Id, wg\.Status, wg\.MoveBill/i.test(text)) return { recordset: wg ? [wg] : [] };
+      return { recordset: [] };
+    };
+    return { fn, queries };
+  };
+
   // 1. Untouched draft
-  const untouched = await inspectReservedNativeState(async () => ({
-    recordset: [{
+  const q1 = makeMockQuery({
+    header: {
       SOID: 292179, DocuNo: 'K69-03742', DocuDate: '2026-12-21', DocuStatus: 'N',
-      AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N',
-      Has104: 0, WghdStatus: null, WghdMoveBill: null,
-    }],
-  }), 292179);
+      AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1,
+    },
+  });
+  const untouched = await inspectReservedNativeState(q1.fn, 292179);
+  assert.equal(q1.queries.length, 3);
   assert.equal(untouched.exists, true);
   assert.equal(untouched.isDrifted, false);
   assert.equal(untouched.isCancelledInWinSpeed, false);
   assert.equal(untouched.reasonCode, null);
 
-  // 2. Group A: AppvFlag='W', no 104, but WGHD Status=3
-  const groupA = await inspectReservedNativeState(async () => ({
-    recordset: [{
+  // 2. Group A: AppvFlag='W', no 104, WGHD Status=3
+  const q2 = makeMockQuery({
+    header: {
       SOID: 292179, DocuNo: 'K69-03742', DocuDate: '2026-12-21', DocuStatus: 'N',
-      AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N',
-      Has104: 0, WghdStatus: '3', WghdMoveBill: '6907347',
-    }],
-  }), 292179);
+      AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1,
+    },
+    wg: { Id: 7451, Status: '3', MoveBill: '6907347' },
+  });
+  const groupA = await inspectReservedNativeState(q2.fn, 292179);
   assert.equal(groupA.isDrifted, true);
   assert.equal(groupA.hasWghd, true);
   assert.equal(groupA.wghdStatus, 3);
@@ -229,54 +296,66 @@ test('inspectReservedNativeState classifies untouched, Group A (WGHD=3), Group B
   assert.equal(groupA.reasonCode, 'WGHD_WEIGHED');
 
   // 3. Group B (104 issued, no WGHD)
-  const groupB104 = await inspectReservedNativeState(async () => ({
-    recordset: [{
+  const q3 = makeMockQuery({
+    header: {
       SOID: 292082, DocuNo: 'K69-03709', DocuDate: '2026-12-17', DocuStatus: 'N',
-      AppvFlag: 'Y', AppvDocuNo: 'AI69-01234', PkgStatus: 'N', ClearFlag: 'N',
-      Has104: 1, WghdStatus: null, WghdMoveBill: null,
-    }],
-  }), 292082);
+      AppvFlag: 'Y', AppvDocuNo: 'AI69-01234', PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1,
+    },
+    child104: [{ SOID: 300104 }],
+  });
+  const groupB104 = await inspectReservedNativeState(q3.fn, 292082);
   assert.equal(groupB104.isDrifted, true);
   assert.equal(groupB104.has104, true);
   assert.equal(groupB104.reasonCode, 'WINSPEED_104_ISSUED');
+  // Verify Query 3 included both 103 SOID and child 104 SOID
+  assert.equal(q3.queries[2].inputs.sp0.value, 292082);
+  assert.equal(q3.queries[2].inputs.sp1.value, 300104);
 
   // 4. Group B (AI approved only, no 104/WGHD)
-  const groupBAI = await inspectReservedNativeState(async () => ({
-    recordset: [{
+  const q4 = makeMockQuery({
+    header: {
       SOID: 292083, DocuNo: 'K69-03710', DocuDate: '2026-12-17', DocuStatus: 'N',
-      AppvFlag: 'Y', AppvDocuNo: 'AI69-01235', PkgStatus: 'N', ClearFlag: 'N',
-      Has104: 0, WghdStatus: null, WghdMoveBill: null,
-    }],
-  }), 292083);
+      AppvFlag: 'Y', AppvDocuNo: 'AI69-01235', PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1,
+    },
+  });
+  const groupBAI = await inspectReservedNativeState(q4.fn, 292083);
   assert.equal(groupBAI.isDrifted, true);
   assert.equal(groupBAI.reasonCode, 'WINSPEED_APPROVED_AI');
 
-  // 5. Cancelled in WinSpeed (DocuStatus='C') -> NOT drifted, marked cancelled
-  const cancelled = await inspectReservedNativeState(async () => ({
-    recordset: [{
+  // 5. Cancelled in WinSpeed (DocuStatus='C') -> short-circuits after Query 1
+  const q5 = makeMockQuery({
+    header: {
       SOID: 292084, DocuNo: 'K69-03711', DocuDate: '2026-12-17', DocuStatus: 'C',
-      AppvFlag: 'N', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N',
-      Has104: 0, WghdStatus: null, WghdMoveBill: null,
-    }],
-  }), 292084);
+      AppvFlag: 'N', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1,
+    },
+  });
+  const cancelled = await inspectReservedNativeState(q5.fn, 292084);
+  assert.equal(q5.queries.length, 1, 'cancelled 103 should short-circuit after Query 1');
   assert.equal(cancelled.isCancelledInWinSpeed, true);
   assert.equal(cancelled.isDrifted, false);
   assert.equal(cancelled.reasonCode, null);
 });
 
-test('promoteDriftedDraftInTx promotes wf.* records (incl. decimal fertilizer giveaway & coupon) with ZERO dbo.* writes', async () => {
-  currentNativeStateRow = {
+test('promoteDriftedDraftInTx enforces strict single-flight tx (zero EREQINPROG) and ZERO dbo.* writes', async () => {
+  currentNativeHeaderRow = {
     SOID: 292179, DocuNo: 'K69-03742', DocuDate: '2026-12-21', DocuStatus: 'N',
-    AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N',
-    Has104: 0, WghdStatus: '3', WghdMoveBill: '6907347',
+    AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1,
   };
+  currentWghdRow = { Id: 7451, Status: '3', MoveBill: '6907347' };
 
+  const strictTx = wrapSingleFlightTx(dbHarness.tx);
   const res = await promoteDriftedDraftInTx({
-    tx: dbHarness.tx,
+    tx: strictTx,
     draftId: 181,
     user: null,
     ip: null,
-    deps: { hasColumn: async () => true },
+    // Force real async queries through queryTx to prove sequential colCheck never collides with EREQINPROG
+    deps: {
+      hasColumn: async (qFn, table, col) => {
+        await qFn(`SELECT COL_LENGTH('${table}', '${col}') AS HasCol`);
+        return true;
+      },
+    },
   });
 
   assert.equal(res.promoted, true);
@@ -343,12 +422,58 @@ test('promoteDriftedDraftInTx promotes wf.* records (incl. decimal fertilizer gi
   assert.equal(ceCall.inputs.reasonCode, 'WGHD_WEIGHED');
 });
 
-test('P0 guards return 409 DRAFT_ALREADY_PROCESSED_IN_WINSPEED on PUT/PATCH/DELETE/bulk-cancel-delete and PUT /api/trips/:id', async () => {
-  currentNativeStateRow = {
-    SOID: 292179, DocuNo: 'K69-03742', DocuDate: '2026-12-21', DocuStatus: 'N',
-    AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N',
-    Has104: 0, WghdStatus: '3', WghdMoveBill: '6907347',
+test('sweepDriftedDrafts scans drafts without cross-table OR EXISTS, skips untouched, promotes drifted sequentially', async () => {
+  let broadcastCalls = 0;
+  const mockQuery = async (text, inputs = {}) => {
+    assert.equal(/OR EXISTS/i.test(text), false, 'sweep must never issue nested OR EXISTS');
+    if (/SELECT TOP \(\d+\) o\.Id AS DraftId, o\.ReservedSOID/i.test(text)) {
+      return {
+        recordset: [
+          { DraftId: 180, ReservedSOID: 292178 }, // untouched
+          { DraftId: 181, ReservedSOID: 292179 }, // drifted (WGHD=3)
+        ],
+      };
+    }
+    if (/FROM dbo\.SOHD h WITH \(NOLOCK\)/i.test(text)) {
+      const soid = inputs.soid?.value;
+      if (soid === 292178) {
+        return { recordset: [{ SOID: 292178, DocuNo: 'K69-03741', DocuDate: '2026-12-21', DocuStatus: 'N', AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1 }] };
+      }
+      return { recordset: [{ SOID: 292179, DocuNo: 'K69-03742', DocuDate: '2026-12-21', DocuStatus: 'N', AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1 }] };
+    }
+    if (/SELECT TOP 1 wg\.Id, wg\.Status, wg\.MoveBill/i.test(text)) {
+      if (inputs.sp0?.value === 292179) return { recordset: [{ Id: 7451, Status: '3', MoveBill: '6907347' }] };
+      return { recordset: [] };
+    }
+    return { recordset: [] };
   };
+
+  const out = await sweepDriftedDrafts({
+    limit: 50,
+    deps: {
+      wfQuery: mockQuery,
+      wfTransaction: async (fn) => fn(wrapSingleFlightTx(dbHarness.tx)),
+      hasColumn: async () => true,
+      invalidatePapertrail: () => {},
+      invalidateTrips: () => {},
+      broadcast: () => { broadcastCalls += 1; },
+    },
+  });
+
+  assert.equal(out.scanned, 2);
+  assert.equal(out.promoted, 1);
+  assert.equal(out.skipped, 1);
+  assert.equal(out.failed, 0);
+  assert.equal(out.results[0].soid, '292179');
+  assert.equal(broadcastCalls, 1);
+});
+
+test('P0 guards return 409 DRAFT_ALREADY_PROCESSED_IN_WINSPEED on PUT/PATCH/DELETE/bulk-cancel-delete and PUT /api/trips/:id', async () => {
+  currentNativeHeaderRow = {
+    SOID: 292179, DocuNo: 'K69-03742', DocuDate: '2026-12-21', DocuStatus: 'N',
+    AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1,
+  };
+  currentWghdRow = { Id: 7451, Status: '3', MoveBill: '6907347' };
 
   // 1. PUT /api/so/:id
   const rPut = await app.call('PUT', '/api/so/181', {
@@ -394,20 +519,20 @@ test('P0 guards return 409 DRAFT_ALREADY_PROCESSED_IN_WINSPEED on PUT/PATCH/DELE
   assert.equal(rTripPut.status, 409, JSON.stringify(rTripPut.body));
   assert.equal(rTripPut.body.code, DRAFT_DRIFTED_ERROR_CODE, JSON.stringify(rTripPut.body));
 
-  // Confirm neither sp_SyncDraftNative103 nor sp_CancelDraftNative103 ever executed
   assert.equal(executedProcs.includes('wf.sp_SyncDraftNative103'), false);
   assert.equal(executedProcs.includes('wf.sp_CancelDraftNative103'), false);
 });
 
 test('confirmDraft promotes drifted draft in-place without invoking sp_ConfirmSalesOrder or usp_AutoIssueBookingAI', async () => {
-  currentNativeStateRow = {
+  currentNativeHeaderRow = {
     SOID: 292179, DocuNo: 'K69-03742', DocuDate: '2026-12-21', DocuStatus: 'N',
-    AppvFlag: 'Y', AppvDocuNo: 'AI69-01234', PkgStatus: 'N', ClearFlag: 'N',
-    Has104: 1, WghdStatus: '3', WghdMoveBill: '6907347',
+    AppvFlag: 'Y', AppvDocuNo: 'AI69-01234', PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1,
   };
+  currentChild104Rows = [{ SOID: 300104 }];
+  currentWghdRow = { Id: 7451, Status: '3', MoveBill: '6907347' };
 
   const result = await confirmDraft({
-    tx: dbHarness.tx,
+    tx: wrapSingleFlightTx(dbHarness.tx),
     draftId: 181,
     user: { sub: 1, role: 'ADMIN' },
     ip: '127.0.0.1',
@@ -427,12 +552,12 @@ test('confirmDraft promotes drifted draft in-place without invoking sp_ConfirmSa
 
 test('GET /api/trips/:id returns weighSlipCount=0 for pure drafts and >=1 + drifted draft hints when WGHD exists', async () => {
   // 1. Pure untouched draft -> weighSlipCount = 0, no wghdStatus attached
-  currentWeighSlipCount = 0;
-  currentNativeStateRow = {
+  currentWeighSlipIds = [];
+  currentNativeHeaderRow = {
     SOID: 292179, DocuNo: 'K69-03742', DocuDate: '2026-12-21', DocuStatus: 'N',
-    AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N',
-    Has104: 0, WghdStatus: null, WghdMoveBill: null,
+    AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N', CustID: 1141, BrchID: 1,
   };
+  currentWghdRow = null;
   const rPure = await app.call('GET', '/api/trips/173', { user: { sub: 1, role: 'ADMIN' } });
   assert.equal(rPure.status, 200, JSON.stringify(rPure.body));
   assert.equal(rPure.body.weighSlipCount, 0);
@@ -440,12 +565,8 @@ test('GET /api/trips/:id returns weighSlipCount=0 for pure drafts and >=1 + drif
   assert.equal(rPure.body.orders[0].wghdStatus, undefined);
 
   // 2. Drifted draft with WGHD Status=3 -> weighSlipCount = 1 + wghdStatus/wghdMoveBill attached
-  currentWeighSlipCount = 1;
-  currentNativeStateRow = {
-    SOID: 292179, DocuNo: 'K69-03742', DocuDate: '2026-12-21', DocuStatus: 'N',
-    AppvFlag: 'W', AppvDocuNo: null, PkgStatus: 'N', ClearFlag: 'N',
-    Has104: 0, WghdStatus: '3', WghdMoveBill: '6907347',
-  };
+  currentWeighSlipIds = [7451];
+  currentWghdRow = { Id: 7451, Status: '3', MoveBill: '6907347' };
   const rWeighed = await app.call('GET', '/api/trips/173', { user: { sub: 1, role: 'ADMIN' } });
   assert.equal(rWeighed.status, 200, JSON.stringify(rWeighed.body));
   assert.equal(rWeighed.body.weighSlipCount, 1);
