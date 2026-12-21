@@ -10,6 +10,12 @@ const {
   setLandscapePageSetup,
 } = require('./excel-formula-utils');
 const { resolveUnitPrice, formatUnitPriceLabel } = require('./promotion-budget-document');
+const { formatIsoFormCode } = require('./iso-stamp-format');
+
+function appendIsoFooterRow(sheet, isoLabel) {
+  if (!isoLabel) return;
+  XLSX.utils.sheet_add_aoa(sheet, [[], [isoLabel]], { origin: -1 });
+}
 
 const PROMO_REGION_ORDER = [
   'ภาคเหนือ',
@@ -39,8 +45,9 @@ function n2(v) {
   return Number.isFinite(num) ? Math.round(num * 100) / 100 : 0;
 }
 
-function workbook(plan) {
+function workbook(plan, options = {}) {
   const wb = XLSX.utils.book_new();
+  const isoLabel = formatIsoFormCode(options?.isoStamp);
   const beYear = Number(plan.PeriodYear) < 2400 ? Number(plan.PeriodYear) + 543 : Number(plan.PeriodYear);
   const sortedAllocs = sortRegions(plan.allocations || []);
   const regions = sortedAllocs.map(a => String(a.Region));
@@ -296,6 +303,7 @@ function workbook(plan) {
     setFormula(sheet, remainRowIdx, c, fmla, sheet[addr(remainRowIdx, c)]?.v ?? 0, '#,##0.00');
   }
 
+  appendIsoFooterRow(sheet, isoLabel);
   setLandscapePageSetup(sheet);
   XLSX.utils.book_append_sheet(wb, sheet, `งบส่งเสริม_${beYear}`);
 
@@ -317,6 +325,7 @@ function workbook(plan) {
   } else {
     setFormula(evSheet, evTotalRowIdx, 2, '0', 0, '#,##0.00');
   }
+  appendIsoFooterRow(evSheet, isoLabel);
   setLandscapePageSetup(evSheet);
   XLSX.utils.book_append_sheet(wb, evSheet, customerSheetName);
 

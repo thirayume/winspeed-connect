@@ -100,6 +100,7 @@ function FmWh018SlipSheet({
         isSplitSubRow: false,
       }));
   const netKg = slip.weightNet != null && Number.isFinite(Number(slip.weightNet)) ? Math.abs(Number(slip.weightNet)) : null;
+  const resolvedFormCode = slip.formCode !== undefined ? slip.formCode : 'FM-WH-018 Rev.00 (8/10/2569)';
 
   return (
     <article
@@ -127,9 +128,11 @@ function FmWh018SlipSheet({
               {slip.moveBill || '-'}
             </div>
           </div>
-          <div className="text-[10px] font-bold text-gray-600 font-mono">
-            {slip.formCode || 'FM-WH-018 Rev.00 (8/10/2569)'}
-          </div>
+          {resolvedFormCode && (
+            <div className="text-[10px] font-bold text-gray-600 font-mono">
+              {resolvedFormCode}
+            </div>
+          )}
         </div>
       </div>
 
@@ -340,7 +343,7 @@ function FmWh018SlipSheet({
       {/* Form Footer */}
       <div className="mt-5 pt-2 border-t border-gray-300 flex items-center justify-between text-[10px] text-gray-600 font-mono">
         <span>WGHD #{slip.id} · SPID {slip.spid ?? '-'} · แหล่งข้อมูล Truckscale (dbo.WGHD / dbo.WGDT)</span>
-        <span className="font-bold text-black">{slip.formCode || 'FM-WH-018 Rev.00 (8/10/2569)'}</span>
+        {resolvedFormCode && <span className="font-bold text-black">{resolvedFormCode}</span>}
       </div>
     </article>
   );
@@ -415,15 +418,18 @@ export function FmWh018WeighSlipModal({
     rootRef.current.dataset.printMode = mode;
     const prevTitle = document.title;
     const activeSlip = slips[selectedIndex] || slips[0];
+    const isoPrefix = activeSlip?.isoStamp?.code || 'FM-WH-018';
     document.title = mode === 'all' && slips.length > 1
-      ? `FM-WH-018_${resolvedTripCode || tripId || 'Trip'}_${slips.length}slips`
-      : `FM-WH-018_${activeSlip?.moveBill || activeSlip?.id || 'WeighSlip'}`;
+      ? `${isoPrefix}_${resolvedTripCode || tripId || 'Trip'}_${slips.length}slips`
+      : `${isoPrefix}_${activeSlip?.moveBill || activeSlip?.id || 'WeighSlip'}`;
     window.print();
     document.title = prevTitle;
   }
 
   const companyName = companyInfo?.compName || 'บริษัท เวิลด์ เฟอท จำกัด';
   const companyAddr = [companyInfo?.addr1, companyInfo?.addr2, companyInfo?.addr3].filter(Boolean).join(' ');
+  const activeIsoCode = slips[selectedIndex]?.isoStamp?.code || (slips[0]?.isoStamp?.code) || '';
+  const activeIsoLabel = slips[selectedIndex]?.formCode || slips[0]?.formCode || '';
 
   const modal = (
     <div
@@ -443,12 +449,14 @@ export function FmWh018WeighSlipModal({
           <Scale size={18} className="text-[#0C447C] shrink-0" />
           <div className="min-w-0">
             <div className="font-bold text-sm text-gray-900 truncate">
-              พิมพ์ใบชั่งน้ำหนัก (FM-WH-018)
+              พิมพ์ใบชั่งน้ำหนัก{activeIsoCode ? ` (${activeIsoCode})` : ''}
               {resolvedTripCode ? ` · ${resolvedTripCode}` : ''}
             </div>
             {slips.length > 0 && (
               <div className="text-[11px] text-gray-500">
-                พบ {slips.length} ใบชั่ง {slips[selectedIndex]?.moveBill ? `· กำลังดู MoveBill ${slips[selectedIndex].moveBill}` : ''}
+                พบ {slips.length} ใบชั่ง
+                {slips[selectedIndex]?.moveBill ? ` · กำลังดู MoveBill ${slips[selectedIndex].moveBill}` : ''}
+                {activeIsoLabel ? ` · ${activeIsoLabel}` : ''}
               </div>
             )}
           </div>

@@ -11,6 +11,7 @@ import { canManageDocHeaderSettings } from '../../utils/permissions';
 import { formatThaiDate } from '../../utils/date';
 import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import { formatGiveawayQty, isFertilizerGiveaway } from '../../utils/giveaway';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 
 const COLOR_META: Record<string, { name: string; accent: string; bg: string }> = {
   WHITE:  { name: 'ขาว — ต้นฉบับ (บัญชี)', accent: '#475569', bg: '#FFFFFF' },
@@ -47,6 +48,7 @@ const PRINT_CSS = `
 export function PaperDocModal({ soIds, onClose }: { soIds: (string | number)[]; onClose: () => void }) {
   const currentUser = useAuthStore(s => s.user);
   const canManageHeader = canManageDocHeaderSettings(currentUser);
+  const isoStampLabel = useDocumentIsoStamp('paper-trail-4color');
   const [jobs, setJobs] = useState<{ doc: PaperDocument; copies: PrintedCopy[]; qr: Record<string, string> }[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -258,6 +260,14 @@ export function PaperDocModal({ soIds, onClose }: { soIds: (string | number)[]; 
                             </div>
                           );
                         })()}
+                        {isoStampLabel && (
+                          <div
+                            data-testid="doc-iso-stamp"
+                            className="mt-3 text-right text-[10px] font-mono text-gray-500"
+                          >
+                            {isoStampLabel}
+                          </div>
+                        )}
                       </div>
                     );
                   })}

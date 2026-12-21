@@ -193,6 +193,24 @@ function buildStylesXml(): string {
 }
 
 function buildFooterXml(model: AnnualBudgetMemoModel): string {
+  const isoStampPara = model.isoStampLabel
+    ? `
+  <w:p>
+    <w:pPr>
+      <w:spacing w:before="20" w:after="0" w:line="220" w:lineRule="auto"/>
+      <w:jc w:val="right"/>
+    </w:pPr>
+    <w:r>
+      <w:rPr>
+        <w:rFonts w:ascii="TH Sarabun New" w:hAnsi="TH Sarabun New" w:cs="TH Sarabun New"/>
+        <w:color w:val="475569"/>
+        <w:sz w:val="17"/>
+        <w:szCs w:val="17"/>
+      </w:rPr>
+      <w:t xml:space="preserve">${escapeXml(model.isoStampLabel)}</w:t>
+    </w:r>
+  </w:p>`
+    : '';
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:p>
@@ -227,7 +245,7 @@ function buildFooterXml(model: AnnualBudgetMemoModel): string {
       </w:rPr>
       <w:t xml:space="preserve">${escapeXml(model.footerLineEn)}</w:t>
     </w:r>
-  </w:p>
+  </w:p>${isoStampPara}
 </w:ftr>`;
 }
 
@@ -452,8 +470,9 @@ async function resolveLogoPngBytes(logoUrl?: string): Promise<Uint8Array | null>
 export async function downloadAnnualBudgetDocx(
   plan: any,
   headerConfig: Partial<DocHeaderConfig>,
+  options?: { isoStampLabel?: string | null },
 ): Promise<void> {
-  const model = buildAnnualBudgetMemoModel(plan, headerConfig);
+  const model = buildAnnualBudgetMemoModel(plan, headerConfig, options);
   const logoBytes = await resolveLogoPngBytes(model.logoUrl);
   const docxBytes = buildAnnualBudgetDocxBytes(model, logoBytes);
   const arrayBuffer = docxBytes.buffer.slice(

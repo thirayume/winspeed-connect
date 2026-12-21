@@ -256,8 +256,13 @@ const {
 } = require('../services/giveaway-quota');
 const { deductGiveawayWithdrawalsAtConfirm } = require('../services/draft-confirmation');
 const {
+  WEIGH_SLIP_REPORT_KEY,
+  DEFAULT_ISO_STAMP,
   FORM_CODE,
   STO_CODE_LABELS,
+  formatIsoEffectiveDateBE,
+  formatIsoFormCode,
+  resolveWeighSlipIsoStamp,
   formatWeighSlipRows,
   fetchWeighSlipsBySoIds,
 } = require('../services/weigh-slip-service');
@@ -270,6 +275,7 @@ test.before(async () => {
     ['/api/so', '../../routes/so'],
     ['/api/trips', '../../routes/trips'],
     ['/api/weighing', '../../routes/weighing'],
+    ['/api/reports', '../../routes/reports'],
   ]);
 });
 test.after(async () => { await app.close(); });
@@ -643,4 +649,49 @@ test('GET /api/trips/:id/weigh-slips allows SALES on in-scope trip, blocks out-o
   assert.equal(rWeighOk.body.fmWh018.formCode, FORM_CODE);
   assert.equal(rWeighOk.body.fmWh018.items[0].goodTon, 5);
   assert.equal(rWeighOk.body.fmWh018.items[0].soDocuNo, 'I69-05798');
+});
+
+test('FM-WH-018 ISO stamp formatting, dynamic resolver, and Report Catalog integration', async () => {
+  assert.equal(formatIsoEffectiveDateBE('2026-10-08'), '8/10/2569');
+  assert.equal(formatIsoEffectiveDateBE('2026-12-21'), '21/12/2569');
+  assert.equal(formatIsoEffectiveDateBE(''), '');
+  assert.equal(formatIsoEffectiveDateBE('invalid'), '');
+
+  assert.equal(formatIsoFormCode(DEFAULT_ISO_STAMP), 'FM-WH-018 Rev.00 (8/10/2569)');
+  assert.equal(
+    formatIsoFormCode({ code: 'FM-WH-099', revision: 'Rev.02', effectiveDate: '2026-12-21' }),
+    'FM-WH-099 Rev.02 (21/12/2569)'
+  );
+  assert.equal(formatIsoFormCode({ code: 'FM-WH-018', revision: '', effectiveDate: '' }), 'FM-WH-018');
+  assert.equal(formatIsoFormCode(null), '');
+  assert.equal(formatIsoFormCode({ code: '', revision: '01', effectiveDate: '2026-12-21' }), '');
+
+  const customStamp = { code: 'FM-WH-018', revision: '01', effectiveDate: '2026-12-21' };
+  assert.deepEqual(await resolveWeighSlipIsoStamp({ getCatalogConfig: async () => ({ isoStamps: {} }) }), DEFAULT_ISO_STAMP);
+  assert.deepEqual(
+    await resolveWeighSlipIsoStamp({ getCatalogConfig: async () => ({ isoStamps: { [WEIGH_SLIP_REPORT_KEY]: customStamp } }) }),
+    customStamp
+  );
+  assert.equal(
+    await resolveWeighSlipIsoStamp({ getCatalogConfig: async () => ({ isoStamps: { [WEIGH_SLIP_REPORT_KEY]: null } }) }),
+    null
+  );
+
+  const customSlip = formatWeighSlipRows({ Id: 1, MoveBill: '6907167', Status: '3' }, [], { isoStamp: customStamp });
+  assert.deepEqual(customSlip.isoStamp, customStamp);
+  assert.equal(customSlip.formCode, 'FM-WH-018 Rev.01 (21/12/2569)');
+
+  const clearedSlip = formatWeighSlipRows({ Id: 1, MoveBill: '6907167', Status: '3' }, [], { isoStamp: null });
+  assert.equal(clearedSlip.isoStamp, null);
+  assert.equal(clearedSlip.formCode, '');
+
+  const rCfg = await app.call('GET', '/api/reports/catalog-config', { user: { sub: 1, role: 'ADMIN' } });
+  assert.equal(rCfg.status, 200, JSON.stringify(rCfg.body));
+  const entry = rCfg.body.reports.find(r => r.key === WEIGH_SLIP_REPORT_KEY);
+  assert.ok(entry, 'catalog-config must include weigh-slip-fm-wh-018');
+  assert.deepEqual(entry.isoStamp, { code: 'FM-WH-018', revision: '00', effectiveDate: '2026-10-08' });
+
+  const rTypes = await app.call('GET', '/api/reports/types', { user: { sub: 1, role: 'ADMIN' } });
+  assert.equal(rTypes.status, 200);
+  assert.ok(!rTypes.body.some(r => r.key === WEIGH_SLIP_REPORT_KEY), 'hideFromReportCenter must exclude weigh-slip-fm-wh-018 from /types');
 });

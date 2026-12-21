@@ -839,10 +839,46 @@ REPORTS['cn-returns']={title:'ทะเบียนใบลดหนี้แ�
 const budgetReports=require('../services/promotion-budget-report');
 REPORTS['budget-project-register']={title:'ทะเบียนโครงการส่งเสริมการขายตามแผนรายปี',category:'finance',columns:budgetReports.projectColumns,organizationScope:true,run:(p,o)=>budgetReports.run(p,{...o,register:true})};
 REPORTS['budget-annual-estimate']={title:'ประมาณการค่าใช้จ่ายส่งเสริมการขายรายปี (1 ม.ค. – 31 ธ.ค.)',category:'finance',columns:budgetReports.columns,organizationScope:true,run:(p,o)=>budgetReports.run(p,o)};
-REPORTS['budget-plan-approval']={title:'คำขออนุมัติงบส่งเสริมการขาย',category:'finance',hideFromReportCenter:true,columns:budgetReports.columns,organizationScope:true,run:(p,o)=>{
+REPORTS['budget-plan-approval']={title:'คำขออนุมัติงบส่งเสริมการขาย',category:'finance',hideFromReportCenter:true,isPrintForm:true,sourceGroup:'budget',sourcePageLabel:'งบประมาณ (Budget Plan)',columns:budgetReports.columns,organizationScope:true,run:(p,o)=>{
   if(!p.planId)throw Object.assign(Error('กรุณาเลือกเลขแผนที่ต้องการพิมพ์คำขออนุมัติ'),{status:400});
   return budgetReports.run(p,o);
 }};
+REPORTS['weigh-slip-fm-wh-018'] = {
+  title: 'ใบชั่งน้ำหนัก / ใบส่งมอบสินค้า (Truckscale FM-WH-018)',
+  category: 'logistics',
+  hideFromReportCenter: true,
+  isPrintForm: true,
+  sourceGroup: 'warehouse-scale',
+  sourcePageLabel: 'คลังสินค้า & ตราชั่ง',
+  defaultIsoStamp: { code: 'FM-WH-018', revision: '00', effectiveDate: '2026-10-08' },
+  run: async () => ({ rows: [], summary: {} }),
+};
+const PRINT_FORM_DEFINITIONS = [
+  ['so-booking-a4', 'ใบสั่งจองสินค้า (SO) และใบสรุปเที่ยวรถ (A4)', 'sales', 'sales-trip', 'หน้าขาย & Sale Trip'],
+  ['paper-trail-4color', 'เอกสารจ่ายของ 4 สี (Paper Trail + QR)', 'logistics', 'sales-trip', 'หน้าขาย & Sale Trip'],
+  ['quotation-a4', 'ใบเสนอราคา (Quotation A4)', 'sales', 'quotation', 'หน้าใบเสนอราคา'],
+  ['scale-delivery-note', 'ใบจ่ายสินค้าตราชั่ง (สายพาน / BULK / คลังสินค้า)', 'weighing', 'warehouse-scale', 'คลังสินค้า & ตราชั่ง'],
+  ['budget-promo-breakdown', 'ประมาณการงบส่งเสริมการขายและโฆษณา (ส่วนที่ 2)', 'finance', 'budget', 'งบประมาณ (Budget Plan)'],
+  ['budget-disbursement', 'รายงานตัดคุมงบประมาณ / ตัดใช้ PV (ส่วนที่ 3)', 'finance', 'budget', 'งบประมาณ (Budget Plan)'],
+  ['accounting-summary-print', 'รายงานสรุปบัญชีและการจ่ายสินค้า', 'accounting', 'accounting-rebate', 'บัญชี & รีเบท'],
+  ['accounting-bill-detail', 'รายละเอียดบิลสินค้า (หน้าบัญชี)', 'accounting', 'accounting-rebate', 'บัญชี & รีเบท'],
+  ['rebate-claim-form', 'แบบฟอร์มใบขอใช้สิทธิ์รีเบท (Rebate Claim Form)', 'rebate', 'accounting-rebate', 'บัญชี & รีเบท'],
+  ['native-doc-104', 'ใบสั่งจ่ายสินค้า WinSpeed (104)', 'logistics', 'native-winspeed', 'เอกสาร WinSpeed Native'],
+  ['native-doc-116', 'ใบตัดตั๋ว / ใบขนส่ง WinSpeed (116)', 'logistics', 'native-winspeed', 'เอกสาร WinSpeed Native'],
+  ['native-doc-107', 'ใบส่งของ / ใบกำกับภาษี WinSpeed (107)', 'finance', 'native-winspeed', 'เอกสาร WinSpeed Native'],
+  ['org-hierarchy-chart', 'ผังโครงสร้างองค์กร (Organization Chart)', 'ops', 'admin', 'ผู้ดูแลระบบ'],
+];
+for (const [key, title, category, sourceGroup, sourcePageLabel] of PRINT_FORM_DEFINITIONS) {
+  REPORTS[key] = {
+    title,
+    category,
+    hideFromReportCenter: true,
+    isPrintForm: true,
+    sourceGroup,
+    sourcePageLabel,
+    run: async () => ({ rows: [], summary: {} }),
+  };
+}
 REPORTS['unbilled-103-by-trip'] = {
   title: 'รายงานใบสั่งจองคงค้างที่ยังไม่ออกใบสั่งขาย แยกตาม Sale Trip',
   category: 'sales',
@@ -1016,6 +1052,7 @@ const DEFAULT_REPORT_ORDER = [
   'weighbridge-log',
   'weighbridge-detail',
   'weighbridge-variance',
+  'weigh-slip-fm-wh-018',
   // Ops / Audit
   'rule-incidents',
   'native-documents',
@@ -1023,6 +1060,20 @@ const DEFAULT_REPORT_ORDER = [
   'control-ticket-alert-history',
   'native-print-log',
   'policy-history',
+  // Standalone Print Forms (ISO Stamp Registry; hidden from Report Center)
+  'so-booking-a4',
+  'paper-trail-4color',
+  'quotation-a4',
+  'scale-delivery-note',
+  'budget-promo-breakdown',
+  'budget-disbursement',
+  'accounting-summary-print',
+  'accounting-bill-detail',
+  'rebate-claim-form',
+  'native-doc-104',
+  'native-doc-116',
+  'native-doc-107',
+  'org-hierarchy-chart',
 ];
 const ORDERED_REPORT_KEYS = [
   ...DEFAULT_REPORT_ORDER.filter(k => Object.hasOwn(REPORTS, k)),
@@ -1033,10 +1084,31 @@ const catalog = require('../services/report-catalog').createReportCatalog(requir
 const getReportCatalogConfig = catalog.get;
 const saveReportCatalogConfig = catalog.save;
 
+function resolveIsoStamp(key, config) {
+  if (config && config.isoStamps && Object.hasOwn(config.isoStamps, key)) {
+    return config.isoStamps[key] || null;
+  }
+  return REPORTS[key]?.defaultIsoStamp || null;
+}
+
 function canManageReports(user) {
   if (!user) return false;
   return require('../services/secondary-budget-report-access').perspectives(user,true).every(p=>require('../services/role-capabilities').hasRole(p.user,'ACCOUNTING','MANAGER','C_LEVEL','ADMIN'));
 }
+
+router.get('/iso-stamps', async (_req, res) => {
+  try {
+    const config = await getReportCatalogConfig();
+    const isoStamps = {};
+    for (const key of ORDERED_REPORT_KEYS) {
+      isoStamps[key] = resolveIsoStamp(key, config);
+    }
+    res.json({ isoStamps });
+  } catch (err) {
+    console.error('Error fetching ISO stamps:', err);
+    res.status(500).json({ message: 'ไม่สามารถดึงข้อมูลรหัสแบบฟอร์ม ISO ได้' });
+  }
+});
 
 router.get('/catalog-config', async (req, res) => {
   try {
@@ -1054,7 +1126,12 @@ router.get('/catalog-config', async (req, res) => {
         available: r.available !== false,
         enabled: config.visibility[key] !== false,
         orderIndex: orderIdx >= 0 ? orderIdx : 9999,
-        isoStamp: config.isoStamps?.[key] || null,
+        isoStamp: resolveIsoStamp(key, config),
+        hideFromReportCenter: Boolean(r.hideFromReportCenter),
+        isPrintForm: Boolean(r.isPrintForm),
+        sourceGroup: r.sourceGroup || 'report-center',
+        sourcePageLabel: r.sourcePageLabel || 'คลังรายงาน',
+        defaultIsoStamp: r.defaultIsoStamp || null,
       };
     });
     reports.sort((a, b) => a.orderIndex - b.orderIndex);
@@ -1347,7 +1424,7 @@ router.get('/:type', async (req, res) => {
     }
     const data = await runReport(req.params.type, req.query, { scopes: req.reportScopes, user: req.user });
     if (!data) return res.status(404).json({ message: 'ไม่พบรายงาน' });
-    data.isoStamp = config.isoStamps?.[req.params.type] || null;
+    data.isoStamp = resolveIsoStamp(req.params.type, config);
     res.json(data);
   } catch (e) {
     const status = e.status || 500;
@@ -1482,7 +1559,7 @@ router.get('/:type/export', async (req, res) => {
     }
     const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-performance','unbilled-103-by-trip','product-profit-analysis','remain-delivery-as-of'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes,user:req.user});
     if (!data) return res.status(404).json({ message: 'ไม่พบรายงาน' });
-    data.isoStamp = config.isoStamps?.[req.params.type] || null;
+    data.isoStamp = resolveIsoStamp(req.params.type, config);
 
     const template = await resolveReportTemplate(req.params.type);
     const header = template.header || {};
@@ -2759,7 +2836,9 @@ async function runNativeDocumentsReport(params = {}, options = {}) {
 
 module.exports = router;
 module.exports.resolveReportTemplate = resolveReportTemplate;
+module.exports.getReportCatalogConfig = getReportCatalogConfig;
+module.exports.resolveIsoStamp = resolveIsoStamp;
 module.exports.__testing = { REPORTS, REPORT_ROLES, DEFAULT_REPORT_ORDER, ORDERED_REPORT_KEYS, reportCatalog: catalog, runReport, runArAgingReport, runUnbilled103ByTripReport, runRemainDeliveryAsOfReport, runCustomerDispatchReport, runSalesJournalReport, runNativeDocumentsReport, fetchInvoicesByPostIds, resolveReportTemplate,
   runPolicyHistoryReport, runSequenceCountersReport, runTruckHoldLogReport, runTicketAlertHistoryReport, runNativePrintLogReport,
-  getReportCatalogConfig, saveReportCatalogConfig, isUserAdmin, canRunReport, canRunReportAsync };
+  getReportCatalogConfig, saveReportCatalogConfig, resolveIsoStamp, isUserAdmin, canRunReport, canRunReportAsync };
 

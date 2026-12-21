@@ -16,8 +16,32 @@
 
 const db = require('../db');
 const { sql } = db;
+const { formatIsoEffectiveDateBE, formatIsoFormCode } = require('./iso-stamp-format');
 
+const WEIGH_SLIP_REPORT_KEY = 'weigh-slip-fm-wh-018';
+const DEFAULT_ISO_STAMP = Object.freeze({
+  code: 'FM-WH-018',
+  revision: '00',
+  effectiveDate: '2026-10-08',
+});
 const FORM_CODE = 'FM-WH-018 Rev.00 (8/10/2569)';
+
+async function resolveWeighSlipIsoStamp({ getCatalogConfig } = {}) {
+  try {
+    const reportsRoute = require('../routes/reports');
+    const loader = typeof getCatalogConfig === 'function'
+      ? getCatalogConfig
+      : (reportsRoute.getReportCatalogConfig || reportsRoute.__testing?.getReportCatalogConfig);
+    if (typeof loader !== 'function') return DEFAULT_ISO_STAMP;
+    const config = await loader();
+    if (config && config.isoStamps && Object.hasOwn(config.isoStamps, WEIGH_SLIP_REPORT_KEY)) {
+      return config.isoStamps[WEIGH_SLIP_REPORT_KEY];
+    }
+    return DEFAULT_ISO_STAMP;
+  } catch {
+    return DEFAULT_ISO_STAMP;
+  }
+}
 
 const STO_CODE_LABELS = Object.freeze({
   'สB': 'สายพาน(B/B)',
@@ -68,7 +92,7 @@ function resolveStoName(code, dbName = '') {
 /**
  * Format a raw WGHD header row and its WGDT item rows into the canonical FM-WH-018 payload.
  */
-function formatWeighSlipRows(headerRow, itemRows = []) {
+function formatWeighSlipRows(headerRow, itemRows = [], options = {}) {
   if (!headerRow) return null;
 
   const statusNum = Number(headerRow.Status);
@@ -188,6 +212,9 @@ function formatWeighSlipRows(headerRow, itemRows = []) {
   const totalKasob = toFiniteNumber(headerRow.TotalKasob, null) ?? summedKasob;
   const totalTon = toFiniteNumber(headerRow.TotalTon, null) ?? summedTon;
 
+  const effectiveIsoStamp = options.isoStamp !== undefined ? options.isoStamp : DEFAULT_ISO_STAMP;
+  const formCode = formatIsoFormCode(effectiveIsoStamp);
+
   return {
     id: toFiniteNumber(headerRow.Id, null),
     moveBill: trimStr(headerRow.MoveBill) || null,
@@ -212,7 +239,8 @@ function formatWeighSlipRows(headerRow, itemRows = []) {
     totalKasob,
     totalTon,
     remark: trimStr(headerRow.Remark),
-    formCode: FORM_CODE,
+    isoStamp: effectiveIsoStamp || null,
+    formCode,
     items,
     displayRows,
   };
@@ -286,7 +314,7 @@ async function loadItemsForWeighIds(weighIds, { globalStartDate = null, queryFn 
  * Fetch all weighed-in / weighed-out (Status IN ('2', '3')) SO weigh slips matching any of the given SOIDs
  * (via WGHD.SPID or WGDT.SPID), ordered chronologically by DateIn ASC, Id ASC.
  */
-async function fetchWeighSlipsBySoIds(soIds = [], { globalStartDate = null, queryFn = defaultReadQuery } = {}) {
+async function fetchWeighSlipsBySoIds(soIds = [], { globalStartDate = null, queryFn = defaultReadQuery, isoStamp, getCatalogConfig } = {}) {
   const validSoIds = normalizePositiveIntIds(soIds);
   if (!validSoIds.length) return [];
 
@@ -373,13 +401,14 @@ async function fetchWeighSlipsBySoIds(soIds = [], { globalStartDate = null, quer
     { globalStartDate, queryFn }
   );
 
-  return headers.map(h => formatWeighSlipRows(h, itemsByWeighId.get(Number(h.Id)) || []));
+  const resolvedIsoStamp = isoStamp !== undefined ? isoStamp : await resolveWeighSlipIsoStamp({ getCatalogConfig });
+  return headers.map(h => formatWeighSlipRows(h, itemsByWeighId.get(Number(h.Id)) || [], { isoStamp: resolvedIsoStamp }));
 }
 
 /**
  * Fetch a single weigh slip by WGHD.Id.
  */
-async function fetchWeighSlipById(weighId, { globalStartDate = null, queryFn = defaultReadQuery } = {}) {
+async function fetchWeighSlipById(weighId, { globalStartDate = null, queryFn = defaultReadQuery, isoStamp, getCatalogConfig } = {}) {
   const id = Number(weighId);
   if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) return null;
 
@@ -428,14 +457,20 @@ async function fetchWeighSlipById(weighId, { globalStartDate = null, queryFn = d
   const head = rows[0] || null;
   if (!head) return null;
 
+  const resolvedIsoStamp = isoStamp !== undefined ? isoStamp : await resolveWeighSlipIsoStamp({ getCatalogConfig });
   const itemsByWeighId = await loadItemsForWeighIds([id], { globalStartDate, queryFn });
-  return formatWeighSlipRows(head, itemsByWeighId.get(id) || []);
+  return formatWeighSlipRows(head, itemsByWeighId.get(id) || [], { isoStamp: resolvedIsoStamp });
 }
 
 module.exports = {
+  WEIGH_SLIP_REPORT_KEY,
+  DEFAULT_ISO_STAMP,
   FORM_CODE,
   STO_CODE_LABELS,
   WGHD_STATUS_LABELS,
+  formatIsoEffectiveDateBE,
+  formatIsoFormCode,
+  resolveWeighSlipIsoStamp,
   formatWeighSlipRows,
   fetchWeighSlipsBySoIds,
   fetchWeighSlipById,

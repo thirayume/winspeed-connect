@@ -19,6 +19,7 @@ import { thaiBahtText } from '../../utils/thaiBahtText';
 import { useCan } from '../../utils/capabilities';
 import { DeliveryOrderPages, DELIVERY_ORDER_PRINT_CSS } from './DeliveryOrderForm';
 import { formatThaiDate } from '../../utils/date';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 
 export type NativeDocType = 104 | 116 | 107;
 
@@ -295,6 +296,8 @@ const TITLES: Record<NativeDocType, string> = {
 const LOADERS = { 104: fetchNativeDeliveryOrderPrint, 116: fetchNativeSlipPrint, 107: fetchNativeInvoicePrint };
 
 export function NativeDocPrint({ type, docuNo, onClose }: { type: NativeDocType; docuNo: string; onClose: () => void }) {
+  const isoCatalogKey = type === 104 ? 'native-doc-104' : type === 116 ? 'native-doc-116' : 'native-doc-107';
+  const isoStampLabel = useDocumentIsoStamp(isoCatalogKey);
   const [data, setData] = useState<NativeSlipDoc | NativeInvoiceDoc | NativeDeliveryOrderDoc | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [guides, setGuides] = useState(true);
@@ -351,7 +354,7 @@ export function NativeDocPrint({ type, docuNo, onClose }: { type: NativeDocType;
       </div>
       {preprinted && data?.type === 104 ? (
         <div className="report-print-area mx-auto w-fit">
-          <DeliveryOrderPages d={data} guides={guides} />
+          <DeliveryOrderPages d={data} guides={guides} isoStampLabel={isoStampLabel} />
         </div>
       ) : (
         <div className={`report-print-area mx-auto ${width}`}>
@@ -360,6 +363,14 @@ export function NativeDocPrint({ type, docuNo, onClose }: { type: NativeDocType;
             {!data && !error && <p>กำลังโหลด...</p>}
             {data && data.type === 116 && <SlipBody d={data} />}
             {data && data.type === 107 && <InvoiceBody d={data} />}
+            {data && isoStampLabel && (
+              <div
+                data-testid="doc-iso-stamp"
+                className="mt-4 text-right text-[11px] font-mono text-gray-600"
+              >
+                {isoStampLabel}
+              </div>
+            )}
           </div>
         </div>
       )}

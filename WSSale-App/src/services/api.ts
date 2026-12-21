@@ -21,6 +21,7 @@ import { bangkokDate } from '../utils/date';
 import {useOrgScopeStore} from '../store/org-scope-store';
 import { deviceHeaders, getOrCreateDeviceId, type DeviceMetaPayload } from '../utils/deviceIdentity';
 import { shouldInvalidateMasterCache } from '../utils/perfClientGuard';
+import { clearIsoStampCache } from '../utils/isoStamp';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
 
@@ -2378,6 +2379,11 @@ export type ReportCatalogConfigItem = {
   enabled: boolean;
   orderIndex: number;
   isoStamp?: ReportIsoStamp | null;
+  hideFromReportCenter?: boolean;
+  isPrintForm?: boolean;
+  sourceGroup?: string;
+  sourcePageLabel?: string;
+  defaultIsoStamp?: ReportIsoStamp | null;
 };
 
 export type ReportIsoStamp = { code: string; revision: string; effectiveDate: string };
@@ -2830,12 +2836,19 @@ export const saveProductProfitExpensesBatch = (payload: {
 export const fetchReportPeriods = (kind: 'pricelist' | 'costlist', granularity: 'week' | 'month' = 'week') =>
   req<SelectablePeriodsResponse>(`/reports/${kind}-periods?granularity=${encodeURIComponent(granularity)}`);
 export const fetchReportCatalogConfig = () => req<ReportCatalogConfigResponse>('/reports/catalog-config');
-export const saveReportCatalogConfig = (payload: { order: string[]; visibility: Record<string, boolean>; isoStamps?: Record<string, ReportIsoStamp | null> }) =>
-  req<{ ok: boolean; message: string; config: { order: string[]; visibility: Record<string, boolean> } }>('/reports/catalog-config', {
+export const fetchReportIsoStamps = async (): Promise<Record<string, ReportIsoStamp | null>> => {
+  const res = await req<{ isoStamps?: Record<string, ReportIsoStamp | null> }>('/reports/iso-stamps');
+  return res?.isoStamps || {};
+};
+export const saveReportCatalogConfig = async (payload: { order: string[]; visibility: Record<string, boolean>; isoStamps?: Record<string, ReportIsoStamp | null> }) => {
+  const res = await req<{ ok: boolean; message: string; config: { order: string[]; visibility: Record<string, boolean> } }>('/reports/catalog-config', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  clearIsoStampCache();
+  return res;
+};
 
 // ── Costlist Org-Position Access Policy & Per-Report Access Rules ───────
 export interface CostlistPositionDirectoryItem {
@@ -3407,6 +3420,7 @@ export interface FmWh018Slip {
   totalKasob: number;
   totalTon: number;
   remark?: string | null;
+  isoStamp?: ReportIsoStamp | null;
   formCode: string;
   items: FmWh018SlipItem[];
   displayRows: FmWh018DisplayRow[];

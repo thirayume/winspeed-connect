@@ -32,6 +32,7 @@ export interface AnnualBudgetMemoModel {
   logoUrl: string;
   footerLineTh: string;
   footerLineEn: string;
+  isoStampLabel?: string;
   openingParagraph: string;
   items: AnnualBudgetMemoItem[];
   signers: {
@@ -95,6 +96,7 @@ function parsePlanDocument(plan: any): Record<string, any> {
 export function buildAnnualBudgetMemoModel(
   plan: any,
   headerConfig: Partial<DocHeaderConfig> = {},
+  options?: { isoStampLabel?: string | null },
 ): AnnualBudgetMemoModel {
   const rawPeriod = Number(plan?.PeriodYear ?? plan?.periodYear);
   const fallbackYear = beYear(new Date().getFullYear());
@@ -233,6 +235,8 @@ export function buildAnnualBudgetMemoModel(
     sec7Amount +
     sec8Amount;
 
+  const isoStampLabel = String(options?.isoStampLabel ?? '').trim() || undefined;
+
   return {
     planYearBE,
     prevYearBE,
@@ -243,6 +247,7 @@ export function buildAnnualBudgetMemoModel(
     logoUrl,
     footerLineTh,
     footerLineEn,
+    ...(isoStampLabel ? { isoStampLabel } : {}),
     openingParagraph: `ขออนุมัติงบส่งเสริมการขาย โฆษณา ประชาสัมพันธ์ งานเลี้ยง รวมถึง คดีความด้านปุ๋ย ประจำปี ${planYearBE} ( ใช้ตัวเลขเดิมของปี ${prevYearShort} ยกเว้นแต่ ** )`,
     items,
     signers: {

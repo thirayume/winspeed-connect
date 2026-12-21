@@ -3,6 +3,7 @@ import { FileText, Printer, X } from 'lucide-react';
 import { buildAnnualBudgetMemoModel, type AnnualBudgetMemoModel } from '../../utils/annualBudgetMemo';
 import { downloadAnnualBudgetDocx } from '../../utils/annualBudgetDocx';
 import { getDocHeaderConfig } from '../../utils/docHeaderSettings';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 
 interface AnnualBudgetMemoModalProps {
   plan: any;
@@ -141,6 +142,13 @@ function buildPrintableA4Html(model: AnnualBudgetMemoModel, origin: string): str
     line-height: 1.35;
     color: #64748b;
   }
+  .iso-stamp {
+    margin-top: 4px;
+    text-align: right;
+    font-size: 8.5pt;
+    color: #475569;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
 </style>
 </head>
 <body>
@@ -171,6 +179,7 @@ function buildPrintableA4Html(model: AnnualBudgetMemoModel, origin: string): str
     <footer class="footer">
       <div>${escapeHtml(model.footerLineTh)}</div>
       <div>${escapeHtml(model.footerLineEn)}</div>
+      ${model.isoStampLabel ? `<div class="iso-stamp" data-testid="doc-iso-stamp">${escapeHtml(model.isoStampLabel)}</div>` : ''}
     </footer>
   </div>
 </body>
@@ -178,10 +187,14 @@ function buildPrintableA4Html(model: AnnualBudgetMemoModel, origin: string): str
 }
 
 export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalProps) {
+  const isoStampLabel = useDocumentIsoStamp('budget-plan-approval');
   const [downloadingDocx, setDownloadingDocx] = useState(false);
   const [docxError, setDocxError] = useState('');
   const headerConfig = useMemo(() => getDocHeaderConfig('BUDGET_PLAN'), []);
-  const model = useMemo(() => buildAnnualBudgetMemoModel(plan, headerConfig), [plan, headerConfig]);
+  const model = useMemo(
+    () => buildAnnualBudgetMemoModel(plan, headerConfig, { isoStampLabel }),
+    [plan, headerConfig, isoStampLabel],
+  );
 
   const handlePrintA4 = () => {
     const iframe = document.createElement('iframe');
@@ -224,7 +237,7 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
     setDownloadingDocx(true);
     setDocxError('');
     try {
-      await downloadAnnualBudgetDocx(plan, headerConfig);
+      await downloadAnnualBudgetDocx(plan, headerConfig, { isoStampLabel });
     } catch (e) {
       setDocxError((e as Error).message || 'ไม่สามารถสร้างไฟล์ Word (.docx) ได้');
     } finally {
@@ -354,6 +367,14 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
             <div className="border-t border-slate-300 pt-2 mt-8 text-center text-[11px] leading-snug text-slate-500">
               <div>{model.footerLineTh}</div>
               <div>{model.footerLineEn}</div>
+              {model.isoStampLabel && (
+                <div
+                  data-testid="doc-iso-stamp"
+                  className="mt-1 text-right text-[10px] font-mono text-slate-600"
+                >
+                  {model.isoStampLabel}
+                </div>
+              )}
             </div>
           </div>
         </div>

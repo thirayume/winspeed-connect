@@ -99,7 +99,21 @@ const FOOT: Record<string, Box> = {
   net: { x: 2949, y: 644, w: 485, h: 92, align: 1, guide: 'จำนวนเงินสุทธิ' },
 };
 
-function Page({ d, lines, first, last, guides }: { d: NativeDeliveryOrderDoc; lines: NativeDeliveryOrderItem[]; first: number; last: boolean; guides: boolean }) {
+function Page({
+  d,
+  lines,
+  first,
+  last,
+  guides,
+  isoStampLabel,
+}: {
+  d: NativeDeliveryOrderDoc;
+  lines: NativeDeliveryOrderItem[];
+  first: number;
+  last: boolean;
+  guides: boolean;
+  isoStampLabel?: string;
+}) {
   const f = (top: number, box: Box, value: ReactNode) => <Field top={top} box={box} guides={guides}>{value}</Field>;
   const num = (v: unknown) => Number(v ?? 0);
   return (
@@ -147,12 +161,28 @@ function Page({ d, lines, first, last, guides }: { d: NativeDeliveryOrderDoc; li
         {f(FOOTER_TOP, FOOT.words, `(    ${thaiBahtText(num(d.NetAmnt))}    )`)}
         {f(FOOTER_TOP, FOOT.net, num(d.NetAmnt) ? money(d.NetAmnt) : '')}
       </>}
+      {isoStampLabel && (
+        <div
+          data-testid="doc-iso-stamp"
+          className="absolute right-[0.35in] bottom-[0.18in] text-right font-mono text-[10px] text-gray-700"
+        >
+          {isoStampLabel}
+        </div>
+      )}
     </div>
   );
 }
 
-export function DeliveryOrderPages({ d, guides }: { d: NativeDeliveryOrderDoc; guides: boolean }) {
+export function DeliveryOrderPages({
+  d,
+  guides,
+  isoStampLabel,
+}: {
+  d: NativeDeliveryOrderDoc;
+  guides: boolean;
+  isoStampLabel?: string;
+}) {
   const pages: NativeDeliveryOrderItem[][] = [];
   for (let i = 0; i < Math.max(d.items.length, 1); i += ROWS_PER_PAGE) pages.push(d.items.slice(i, i + ROWS_PER_PAGE));
-  return <>{pages.map((lines, p) => <Page key={p} d={d} lines={lines} first={p * ROWS_PER_PAGE} last={p === pages.length - 1} guides={guides} />)}</>;
+  return <>{pages.map((lines, p) => <Page key={p} d={d} lines={lines} first={p * ROWS_PER_PAGE} last={p === pages.length - 1} guides={guides} isoStampLabel={isoStampLabel} />)}</>;
 }

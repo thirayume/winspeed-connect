@@ -11,6 +11,7 @@ import { formatThaiDate } from '../../utils/date';
 import { isActiveUserOption } from '../../utils/activeRecords';
 import { formatNumber, formatQty } from '../../utils/number';
 import { giveawayUnitLabel, isFertilizerGiveaway, linePhysicalTons } from '../../utils/giveaway';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 import type { SalesOrder, EMCust, AdminUser } from '../../types';
 
 const PRINT_CSS = `
@@ -113,6 +114,7 @@ export function SOBookingDocModal({
 }) {
   const currentUser = useAuthStore(s => s.user);
   const canManageHeader = canManageDocHeaderSettings(currentUser);
+  const isoStampLabel = useDocumentIsoStamp('so-booking-a4');
 
   const [orders, setOrders] = useState<NormalizedSO[]>([]);
   const [loading, setLoading] = useState(true);
@@ -697,6 +699,14 @@ export function SOBookingDocModal({
                     )}
                   </div>
                 )}
+                {isoStampLabel && (
+                  <div
+                    data-testid="doc-iso-stamp"
+                    className="mt-3 text-right text-[10px] font-mono text-gray-600"
+                  >
+                    {isoStampLabel}
+                  </div>
+                )}
               </div>
 
               {/* ────────────────────────────────────────────────────────── */}
@@ -940,6 +950,14 @@ export function SOBookingDocModal({
                             <div>{headerConfig.showPageNumber ? `หน้า ${pageIdx + (orders.length > 1 ? 2 : 1)} / ${orders.length + (orders.length > 1 ? 1 : 0)}` : ''}</div>
                           </div>
                         )}
+                      </div>
+                    )}
+                    {isoStampLabel && (
+                      <div
+                        data-testid="doc-iso-stamp"
+                        className="mt-2 text-right text-[10px] font-mono text-gray-600"
+                      >
+                        {isoStampLabel}
                       </div>
                     )}
                   </div>

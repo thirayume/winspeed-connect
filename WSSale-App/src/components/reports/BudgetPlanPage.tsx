@@ -23,6 +23,7 @@ import {
 } from '../../utils/budgetPlan';
 import { downloadAnnualBudgetDocx } from '../../utils/annualBudgetDocx';
 import { getDocHeaderConfig } from '../../utils/docHeaderSettings';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
 
 const statusLabel: Record<string, string> = {
@@ -37,6 +38,7 @@ const money = (n: number) => formatThaiMoney(n);
 
 export function BudgetPlanPage() {
   const user = useAuthStore(s => s.user);
+  const budgetApprovalIsoLabel = useDocumentIsoStamp('budget-plan-approval');
   const [budgetContext, setBudgetContext] = useState<{
     database: string;
     userId: number;
@@ -541,7 +543,9 @@ export function BudgetPlanPage() {
                       setExportingDocx(true);
                       setError('');
                       try {
-                        await downloadAnnualBudgetDocx(current, getDocHeaderConfig('BUDGET_PLAN'));
+                        await downloadAnnualBudgetDocx(current, getDocHeaderConfig('BUDGET_PLAN'), {
+                          isoStampLabel: budgetApprovalIsoLabel,
+                        });
                       } catch (e) {
                         setError((e as Error).message || 'ไม่สามารถส่งออกไฟล์ Word (.docx) ได้');
                       } finally {

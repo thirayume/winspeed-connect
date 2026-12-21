@@ -8,6 +8,12 @@ const {
   setNumberFormat,
   setLandscapePageSetup,
 } = require('./excel-formula-utils');
+const { formatIsoFormCode } = require('./iso-stamp-format');
+
+function appendIsoFooterRow(sheet, isoLabel) {
+  if (!isoLabel) return;
+  XLSX.utils.sheet_add_aoa(sheet, [[], [isoLabel]], { origin: -1 });
+}
 
 const { sortRegions } = (() => {
   const PROMO_REGION_ORDER = [
@@ -488,6 +494,7 @@ function buildPromoCategoryMatrixSheet(plan, disbursements, regionOrAll, beYear)
 
 function workbook(plan, disbursements = [], options = {}) {
   const wb = XLSX.utils.book_new();
+  const isoLabel = formatIsoFormCode(options?.isoStamp);
   const beYear = Number(plan.PeriodYear) < 2400 ? Number(plan.PeriodYear) + 543 : Number(plan.PeriodYear);
   const { annualSections, sortedAllocs, pb, promoCatSpentSatang } = computeSummaryData(
     plan,
@@ -498,16 +505,19 @@ function workbook(plan, disbursements = [], options = {}) {
   if (options.mode === 'customer' && options.region) {
     const region = String(options.region);
     const custSheet = buildCustomerMatrixSheet(plan, disbursements, region, beYear);
+    appendIsoFooterRow(custSheet, isoLabel);
     const safeTab = `ตัดงบ_${region}`.replace(/[\\/*?:\[\]]/g, '_').slice(0, 31);
     XLSX.utils.book_append_sheet(wb, custSheet, safeTab);
   } else if (options.mode === 'bag_item') {
     const regionOrAll = options.region ? String(options.region) : 'ALL';
     const bagSheet = buildBagMatrixSheet(plan, disbursements, regionOrAll, beYear);
+    appendIsoFooterRow(bagSheet, isoLabel);
     const safeTab = `ตัดงบกระเป๋า_${regionOrAll === 'ALL' ? 'ทุกภาค' : regionOrAll}`.replace(/[\\/*?:\[\]]/g, '_').slice(0, 31);
     XLSX.utils.book_append_sheet(wb, bagSheet, safeTab);
   } else if (options.mode === 'promo_category') {
     const regionOrAll = options.region ? String(options.region) : 'ALL';
     const catSheet = buildPromoCategoryMatrixSheet(plan, disbursements, regionOrAll, beYear);
+    appendIsoFooterRow(catSheet, isoLabel);
     const safeTab = `ตัดงบหมวดย่อย_${regionOrAll === 'ALL' ? 'ทุกภาค' : regionOrAll}`.replace(/[\\/*?:\[\]]/g, '_').slice(0, 31);
     XLSX.utils.book_append_sheet(wb, catSheet, safeTab);
   }
@@ -595,6 +605,7 @@ function workbook(plan, disbursements = [], options = {}) {
     setFormula(wsSec, secTotalRowIdx, 16, `P${secTotalRowIdx + 1}-O${secTotalRowIdx + 1}`, n2(totB - totS), '#,##0.00');
     setFormula(wsSec, secTotalRowIdx, 17, `IF(P${secTotalRowIdx + 1}>0,ROUND(O${secTotalRowIdx + 1}/P${secTotalRowIdx + 1}*100,1),0)`, totPct, '0.0');
   }
+  appendIsoFooterRow(wsSec, isoLabel);
   setLandscapePageSetup(wsSec);
   XLSX.utils.book_append_sheet(wb, wsSec, 'สรุปคุมงบ_1-8');
 
@@ -656,6 +667,7 @@ function workbook(plan, disbursements = [], options = {}) {
     setFormula(wsPromo, promoTotRowIdx, 4, `C${promoTotRowIdx + 1}-D${promoTotRowIdx + 1}`, n2(pTotB - pTotS), '#,##0.00');
     setFormula(wsPromo, promoTotRowIdx, 5, `IF(C${promoTotRowIdx + 1}>0,ROUND(D${promoTotRowIdx + 1}/C${promoTotRowIdx + 1}*100,1),0)`, pTotPct, '0.0');
   }
+  appendIsoFooterRow(wsPromo, isoLabel);
   setLandscapePageSetup(wsPromo);
   XLSX.utils.book_append_sheet(wb, wsPromo, 'สรุปงบส่งเสริม_1-3');
 
@@ -721,6 +733,7 @@ function workbook(plan, disbursements = [], options = {}) {
     setFormula(wsReg, regTotRowIdx, 7, `SUM(H${first1}:H${last1})`, regQtySum, '#,##0');
     setFormula(wsReg, regTotRowIdx, 8, `SUM(I${first1}:I${last1})`, regAmtSum, '#,##0.00');
   }
+  appendIsoFooterRow(wsReg, isoLabel);
   setLandscapePageSetup(wsReg);
   XLSX.utils.book_append_sheet(wb, wsReg, 'ทะเบียน_PV');
 

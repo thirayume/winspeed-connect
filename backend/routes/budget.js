@@ -246,14 +246,14 @@ router.get('/plans/:id/history',async(req,res)=>{
 async function report(req,key,id){
  if(id!==null&&(!Number.isSafeInteger(id)||id<=0))throw Object.assign(Error('เลขแผนไม่ถูกต้อง'),{status:400});
  const reports=require('./reports');
- const config=await require('../services/report-catalog').createReportCatalog(require('../db'),[key]).get();
+ const config=await reports.getReportCatalogConfig();
  if(config.visibility[key]===false)throw Object.assign(Error('รายงานนี้ยังไม่เผยแพร่'),{status:403});
  if(!id){const actor=require('../services/business-identity').actorPerspective(req.user);for(const u of [req.user,actor])if(!access.canReadAllBudget(u))throw Object.assign(Error('ไม่มีสิทธิ์ดูรายงานรวมทุกแผน'),{status:403});}
  const data=await require('../db').wfTransaction(async tx=>{
   const q=budget.query(tx,sql);let p;
   if(id){p=await budget.load(q,id,true);if(!budget.canRead(req.user,p))throw Object.assign(Error('ไม่มีสิทธิ์ในแผนนี้'),{status:403});const start=(await require('../services/global-data-window-store').readGlobalDataWindow()).businessDate;if(budget.year(p.PeriodYear)<Number(start.slice(0,4)))throw Object.assign(Error('แผนอยู่ก่อนวันเริ่มข้อมูล'),{status:404});}
   const r=await require('../services/promotion-budget-report').run({...req.query,planId:id||undefined,year:p?.PeriodYear||req.query.year},{queryFn:q,register:key==='budget-project-register',scopes:req.user.budgetRecordScopes});
-  return {type:key,title:key==='budget-plan-approval'?'คำขออนุมัติงบส่งเสริมการขาย '+p.Title:key==='budget-project-register'?'ทะเบียนโครงการส่งเสริมการขาย':'ประมาณการค่าใช้จ่ายส่งเสริมการขายรายปี',columns:require('../services/promotion-budget-report').columns,...r,isoStamp:config.isoStamps?.[key]||null};
+  return {type:key,title:key==='budget-plan-approval'?'คำขออนุมัติงบส่งเสริมการขาย '+p.Title:key==='budget-project-register'?'ทะเบียนโครงการส่งเสริมการขาย':'ประมาณการค่าใช้จ่ายส่งเสริมการขายรายปี',columns:require('../services/promotion-budget-report').columns,...r,isoStamp:reports.resolveIsoStamp(key,config)};
  },{isolationLevel:sql.ISOLATION_LEVEL.SERIALIZABLE});
  return {data,template:await reports.resolveReportTemplate(key)};
 }
@@ -280,7 +280,10 @@ router.get('/plans/:id/promo-breakdown/export',async(req,res)=>{
   const start=(await require('../services/global-data-window-store').readGlobalDataWindow()).businessDate;
   if(budget.year(p.PeriodYear)<Number(start.slice(0,4)))return res.status(404).json({message:'แผนอยู่ก่อนวันเริ่มข้อมูล'});
   const XLSX=require('xlsx');
-  const wb=require('../services/promo-breakdown-workbook').workbook(p);
+  const reports=require('./reports');
+  let isoStamp=null;
+  try{isoStamp=reports.resolveIsoStamp('budget-promo-breakdown',await reports.getReportCatalogConfig());}catch{isoStamp=null;}
+  const wb=require('../services/promo-breakdown-workbook').workbook(p,{isoStamp});
   const yearBe=Number(p.PeriodYear)<2400?Number(p.PeriodYear)+543:Number(p.PeriodYear);
   res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition',`attachment; filename="promo-breakdown-${yearBe}.xlsx"`);
@@ -363,9 +366,13 @@ router.get('/plans/:id/disbursements/export',async(req,res)=>{
   });
   const plan=await budget.load(wfQuery,id,false,false);
   const XLSX=require('xlsx');
+  const reports=require('./reports');
+  let isoStamp=null;
+  try{isoStamp=reports.resolveIsoStamp('budget-disbursement',await reports.getReportCatalogConfig());}catch{isoStamp=null;}
   const wb=require('../services/budget-disbursement-workbook').workbook(plan,listRes.data||[],{
    mode:req.query?.mode?String(req.query.mode):'',
    region:req.query?.exportRegion?String(req.query.exportRegion):(req.query?.region?String(req.query.region):''),
+   isoStamp,
   });
   const yearBe=Number(plan.PeriodYear)<2400?Number(plan.PeriodYear)+543:Number(plan.PeriodYear);
   res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');

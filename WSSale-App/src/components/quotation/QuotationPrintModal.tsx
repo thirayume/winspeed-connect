@@ -14,6 +14,7 @@ import { useAuthStore } from '../../store/auth-store';
 import { canManageDocHeaderSettings } from '../../utils/permissions';
 import { thaiBahtText } from '../../utils/thaiBahtText';
 import { formatThaiDate } from '../../utils/date';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 import type { Quotation } from '../../types';
 
 const PRINT_CSS = `
@@ -39,6 +40,7 @@ const thaiDate = (d?: string | null) => formatThaiDate(d);
 
 export function QuotationPrintModal({ quoteId, onClose }: { quoteId: number; onClose: () => void }) {
   const currentUser = useAuthStore(s => s.user);
+  const isoStampLabel = useDocumentIsoStamp('quotation-a4');
   const [quote, setQuote] = useState<PrintableQuote | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [headerConfig, setHeaderConfig] = useState<DocHeaderConfig>(() => getDocHeaderConfig('QUOTATION'));
@@ -199,6 +201,14 @@ export function QuotationPrintModal({ quoteId, onClose }: { quoteId: number; onC
 
               {headerConfig.showFooterNote && (
                 <div className="text-[10px] text-gray-500 text-center mt-10">{headerConfig.footerNote}</div>
+              )}
+              {isoStampLabel && (
+                <div
+                  data-testid="doc-iso-stamp"
+                  className="mt-4 text-right text-[10px] font-mono text-gray-600"
+                >
+                  {isoStampLabel}
+                </div>
               )}
             </div>
           )}

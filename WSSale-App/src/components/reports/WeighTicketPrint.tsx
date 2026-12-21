@@ -104,7 +104,8 @@ function buildFallbackFmWh018Slip(t: WeighingTicket): FmWh018Slip {
     totalKasob: Number(t.TotalKasob ?? t.totals?.kasob ?? 0),
     totalTon: Number(t.TotalTon ?? t.totals?.ton ?? 0),
     remark: t.Remark || null,
-    formCode: 'FM-WH-018 Rev.00 (8/10/2569)',
+    isoStamp: t.fmWh018?.isoStamp !== undefined ? t.fmWh018.isoStamp : undefined,
+    formCode: t.fmWh018?.formCode !== undefined ? t.fmWh018.formCode : 'FM-WH-018 Rev.00 (8/10/2569)',
     items: (t.items || []).map(i => ({
       id: i.Id,
       listNo: i.ListNo,

@@ -1,6 +1,7 @@
 import { X, Printer } from 'lucide-react';
 import { formatThaiDate } from '../../utils/date';
 import { formatNumber, formatQty } from '../../utils/number';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 import type { ShippedRow } from '../../types';
 
 interface Props {
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export function AccountingPrintModal({ startDate, endDate, rows, onClose }: Props) {
+  const isoStampLabel = useDocumentIsoStamp('accounting-summary-print');
   const handlePrint = () => {
     window.print();
   };
@@ -158,6 +160,15 @@ export function AccountingPrintModal({ startDate, endDate, rows, onClose }: Prop
               <p className="text-gray-400 text-[10px] mt-0.5">วันที่ ......../......../............</p>
             </div>
           </div>
+
+          {isoStampLabel && (
+            <div
+              data-testid="doc-iso-stamp"
+              className="mt-4 text-right text-[10px] font-mono text-gray-500"
+            >
+              {isoStampLabel}
+            </div>
+          )}
 
         </div>
       </div>

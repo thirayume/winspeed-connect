@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Printer, X } from 'lucide-react';
 import { formatReportNumber, formatThaiMoney } from '../../utils/budgetPlan';
 import type { DisbursementMatrixModel } from '../../utils/budgetDisbursement';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 
 type DisbursementColumn = DisbursementMatrixModel['columns'][number];
 
@@ -80,6 +81,7 @@ function renderMatrixPageHtml(
   blankRowsCount: number,
   pageNo: number,
   totalPages: number,
+  isoStampLabel?: string,
 ): string {
   const colHeaders = cols
     .map(
@@ -196,10 +198,15 @@ function renderMatrixPageHtml(
         </tbody>
       </table>
       ${includeSummary ? `<div class="footnote">${escapeHtml(model.footnote)}</div>` : ''}
+      ${isoStampLabel ? `<div class="iso-stamp" data-testid="doc-iso-stamp">${escapeHtml(isoStampLabel)}</div>` : ''}
     </section>`;
 }
 
-function buildPrintableHtml(model: DisbursementMatrixModel, blankRowsCount: number): string {
+function buildPrintableHtml(
+  model: DisbursementMatrixModel,
+  blankRowsCount: number,
+  isoStampLabel?: string,
+): string {
   const flatItems: BodyRowItem[] = [];
   for (const m of model.months) {
     flatItems.push({ kind: 'month', monthLabel: m.monthLabel });
@@ -234,6 +241,7 @@ function buildPrintableHtml(model: DisbursementMatrixModel, blankRowsCount: numb
           blankRowsCount,
           pageNo++,
           totalPages,
+          isoStampLabel,
         ),
       );
     });
@@ -368,6 +376,13 @@ function buildPrintableHtml(model: DisbursementMatrixModel, blankRowsCount: numb
     font-size: 11pt;
     font-weight: 600;
   }
+  .iso-stamp {
+    margin-top: 6px;
+    text-align: right;
+    font-size: 8.5pt;
+    color: #4b5563;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
 </style>
 </head>
 <body>
@@ -377,11 +392,12 @@ function buildPrintableHtml(model: DisbursementMatrixModel, blankRowsCount: numb
 }
 
 export function BudgetDisbursementPrintModal({ model, onClose }: BudgetDisbursementPrintModalProps) {
+  const isoStampLabel = useDocumentIsoStamp('budget-disbursement');
   const [blankRowsCount, setBlankRowsCount] = useState(3);
 
   const html = useMemo(
-    () => buildPrintableHtml(model, blankRowsCount),
-    [model, blankRowsCount],
+    () => buildPrintableHtml(model, blankRowsCount, isoStampLabel),
+    [model, blankRowsCount, isoStampLabel],
   );
 
   const handlePrint = () => {

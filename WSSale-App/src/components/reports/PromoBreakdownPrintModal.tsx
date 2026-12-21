@@ -10,6 +10,7 @@ import {
   sortPromoAllocations,
   type PromoBreakdownConfig,
 } from '../../utils/budgetPlan';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 
 interface PromoBreakdownPrintModalProps {
   plan: any;
@@ -34,6 +35,7 @@ function buildPrintableHtml(
   regions: string[],
   pb: PromoBreakdownConfig,
   summary: ReturnType<typeof computePromoBreakdownSummary>,
+  isoStampLabel?: string,
 ): string {
   const thRegions = regions
     .map(r => `<th class="col-num">${escapeHtml(r)}</th>`)
@@ -218,6 +220,7 @@ function buildPrintableHtml(
           </tbody>
         </table>
         ${pg.footerHtml || ''}
+        ${isoStampLabel ? `<div class="iso-stamp" data-testid="doc-iso-stamp">${escapeHtml(isoStampLabel)}</div>` : ''}
       </section>`,
     )
     .join('');
@@ -350,6 +353,13 @@ function buildPrintableHtml(
     padding: 4px 6px;
     font-size: 10.5pt;
   }
+  .iso-stamp {
+    margin-top: 6px;
+    text-align: right;
+    font-size: 8.5pt;
+    color: #4b5563;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
 </style>
 </head>
 <body>
@@ -364,6 +374,7 @@ export function PromoBreakdownPrintModal({
   breakdown,
   onClose,
 }: PromoBreakdownPrintModalProps) {
+  const isoStampLabel = useDocumentIsoStamp('budget-promo-breakdown');
   const periodBe = beYear(Number(plan?.PeriodYear || 2569));
   const sortedAllocs = useMemo(
     () =>
@@ -383,8 +394,8 @@ export function PromoBreakdownPrintModal({
     [pb, sortedAllocs],
   );
   const printableHtml = useMemo(
-    () => buildPrintableHtml(periodBe, regions, pb, summary),
-    [periodBe, regions, pb, summary],
+    () => buildPrintableHtml(periodBe, regions, pb, summary, isoStampLabel),
+    [periodBe, regions, pb, summary, isoStampLabel],
   );
 
   const handlePrint = () => {

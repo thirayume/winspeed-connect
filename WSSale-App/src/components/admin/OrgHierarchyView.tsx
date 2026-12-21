@@ -16,6 +16,7 @@ import {
 } from '../../services/api';
 import type { AdminUser } from '../../types';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 
 const UNASSIGNED = '__none__';
 
@@ -82,6 +83,7 @@ interface TreePositionNode {
 }
 
 export function OrgHierarchyView() {
+  const isoStampLabel = useDocumentIsoStamp('org-hierarchy-chart');
   const companyInfo = useCompanyStore(s => s.companyInfo);
   const fetchCompanyInfo = useCompanyStore(s => s.fetchCompanyInfo);
   const session = useAuthStore(s => s.user);
@@ -1394,6 +1396,14 @@ export function OrgHierarchyView() {
                 </tbody>
               </table>
             </div>
+          </div>
+        )}
+        {isoStampLabel && (
+          <div
+            data-testid="doc-iso-stamp"
+            className="mt-2 px-2 text-right text-[10px] font-mono text-slate-500 shrink-0"
+          >
+            {isoStampLabel}
           </div>
         )}
       </div>

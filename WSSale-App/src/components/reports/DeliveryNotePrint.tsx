@@ -23,6 +23,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, X, AlertTriangle } from 'lucide-react';
 import { fetchDeliveryNote, type DeliveryNote } from '../../services/api';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 
 const PRINT_CSS = `
 @media print {
@@ -87,6 +88,7 @@ function variantFromGodown(godown?: string): DeliveryNoteVariant | null {
 export function DeliveryNotePrint({
   sequence, variant: variantProp, onClose,
 }: { sequence: string; variant?: DeliveryNoteVariant; onClose: () => void }) {
+  const isoStampLabel = useDocumentIsoStamp('scale-delivery-note');
   const [data, setData] = useState<DeliveryNote | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -247,6 +249,15 @@ export function DeliveryNotePrint({
                   </div>
                 ))}
               </div>
+
+              {isoStampLabel && (
+                <div
+                  data-testid="doc-iso-stamp"
+                  className="mt-6 text-right text-[11px] font-mono text-gray-600"
+                >
+                  {isoStampLabel}
+                </div>
+              )}
 
               <div className="report-no-print mt-8 border-t pt-2 text-xs text-gray-500">
                 ใบชั่ง {data.Sequence} · เลขที่ขน {data.Movebill} · น้ำหนักสุทธิ {nf(scaleKg, 0)} กก.

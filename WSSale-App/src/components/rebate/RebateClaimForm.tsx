@@ -22,6 +22,7 @@ import { useAuthStore } from '../../store/auth-store';
 import { canViewRebateAmounts } from '../../utils/permissions';
 import type { RebatePool, RebateAccrualLot, RebateOpeningBalance } from '../../types';
 import { formatThaiDate } from '../../utils/date';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
 const NAVY = '#0C447C';
@@ -495,6 +496,7 @@ const STATUS_LABEL: Record<string, string> = {
 export function ClaimDetailDialog({ claimId, onClose, onChanged }:
   { claimId: number; onClose: () => void; onChanged: () => void }) {
 
+  const isoStampLabel = useDocumentIsoStamp('rebate-claim-form');
   const user = useAuthStore(s => s.user);
   const role = user?.role;
   const seeMoney = canViewRebateAmounts(user);
@@ -831,6 +833,15 @@ export function ClaimDetailDialog({ claimId, onClose, onChanged }:
               </div>
             ))}
           </div>
+
+          {isoStampLabel && (
+            <div
+              data-testid="doc-iso-stamp"
+              className="mt-4 text-right text-[10px] font-mono text-gray-500"
+            >
+              {isoStampLabel}
+            </div>
+          )}
 
           {err && !canAct && <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-lg px-3 py-2 print:hidden">{err}</p>}
         </div>

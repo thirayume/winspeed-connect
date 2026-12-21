@@ -5,6 +5,7 @@ import { formatThaiDate } from '../../utils/date';
 import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import type { AccountingBillDetail } from '../../types';
 import { isControlTicketPlate } from '../../utils/plate';
+import { useDocumentIsoStamp } from '../../utils/isoStamp';
 
 interface Props {
   billId: number | string;
@@ -12,6 +13,7 @@ interface Props {
 }
 
 export function AccountingBillDetailModal({ billId, onClose }: Props) {
+  const isoStampLabel = useDocumentIsoStamp('accounting-bill-detail');
   const [data, setData] = useState<AccountingBillDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'items' | 'scale' | 'trace' | 'audit'>('items');
@@ -464,10 +466,19 @@ export function AccountingBillDetailModal({ billId, onClose }: Props) {
               )}
             </div>
           )}
+
+          {isoStampLabel && (
+            <div
+              data-testid="doc-iso-stamp"
+              className="mt-4 text-right text-[10px] font-mono text-gray-500"
+            >
+              {isoStampLabel}
+            </div>
+          )}
         </div>
 
         {/* Footer */}
-        <div className="p-4 bg-gray-50 border-t border-gray-200 flex justify-end shrink-0">
+        <div className="p-4 bg-gray-50 border-t border-gray-200 flex justify-end shrink-0 print:hidden">
           <button
             onClick={onClose}
             className="px-5 py-2 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-lg text-xs font-semibold transition"
