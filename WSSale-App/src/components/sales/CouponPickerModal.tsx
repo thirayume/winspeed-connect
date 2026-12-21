@@ -1,9 +1,23 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, Search, Ticket, AlertCircle, CheckCircle, RefreshCw, Shield, ArrowRight, UserCheck, Clock, Ban } from 'lucide-react';
-import { apiFetch } from '../../services/api';
-import { formatThaiDate } from '../../utils/date';
+import { X, Search, Ticket, AlertCircle, CheckCircle, RefreshCw, Shield, ArrowRight, UserCheck, Clock, Ban, ChevronDown, ChevronUp, Truck } from 'lucide-react';
+import { apiFetch, type CouponActiveReservationSummary } from '../../services/api';
+import { formatThaiDate, formatThaiDateTime } from '../../utils/date';
 import { formatQty } from '../../utils/number';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { useAuthStore } from '../../store/auth-store';
+import { useAppStore } from '../../store/app-store';
+import { canDo } from '../../utils/capabilities';
+
+function reservationStatusMeta(status?: string | null, isOrphanDraft?: boolean): { label: string; cls: string } {
+  if (isOrphanDraft) return { label: 'บิลร่างค้างลอย', cls: 'bg-rose-100 text-rose-800 border-rose-200' };
+  const s = String(status || '').toUpperCase();
+  if (s === 'DRAFT') return { label: 'บิลร่าง', cls: 'bg-amber-100 text-amber-800 border-amber-200' };
+  if (s === 'CONFIRMED' || s === 'PENDING_PICKING' || s === 'PICKING' || s === 'READY') return { label: 'ยืนยันแล้ว', cls: 'bg-blue-100 text-blue-800 border-blue-200' };
+  if (s === 'SHIPPED' || s === 'LOADED' || s === 'IMPORTED' || s === 'DELIVERED') return { label: 'ส่งของแล้ว', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
+  if (s === 'CANCELLED') return { label: 'ยกเลิกแล้ว', cls: 'bg-gray-200 text-gray-700 border-gray-300' };
+  if (s) return { label: s, cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+  return { label: 'จองค้าง', cls: 'bg-amber-50 text-amber-700 border-amber-200' };
+}
 
 export interface CouponItem {
   couponId: number;
@@ -39,6 +53,8 @@ export interface CouponItem {
   isExpiringSoon?: boolean;
   warningLeadDays?: number;
   consumedQty?: number;
+  redeemedQty?: number;
+  activeReservations?: CouponActiveReservationSummary[];
   hasUnmatchedCuts?: boolean;
   sourceConflict?: boolean;
   goodCode?: string;
@@ -81,6 +97,14 @@ export const CouponPickerModal: React.FC<CouponPickerModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [retryOpKey, setRetryOpKey] = useState<string | null>(null);
+  const [expandedResIds, setExpandedResIds] = useState<Record<number, boolean>>({});
+  const currentUser = useAuthStore(s => s.user);
+  const canSettle = canDo(currentUser, 'coupon.settle');
+
+  const toggleExpandedReservations = (couponId: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setExpandedResIds(prev => ({ ...prev, [couponId]: !prev[couponId] }));
+  };
 
   const loadCoupons = useCallback(async () => {
     if (!customerId) return;
@@ -105,6 +129,7 @@ export const CouponPickerModal: React.FC<CouponPickerModalProps> = ({
       setError(null);
       setSuccessMessage(null);
       setRetryOpKey(null);
+      setExpandedResIds({});
     }
   }, [isOpen, loadCoupons]);
 
@@ -260,20 +285,24 @@ export const CouponPickerModal: React.FC<CouponPickerModalProps> = ({
                 const expired = c.useExpired ?? (c.controlExpiryExpired || c.isExpired);
                 const expirySourceLabel = (c.useExpirySource ?? (c.controlExpiryDate ? 'CONTROL_TICKET' : 'DEFAULT')) === 'CONTROL_TICKET'
                   ? 'กำหนดบนตั๋วคุม' : (c.useExpirySource === 'MANUAL' ? 'กำหนดบนตั๋ว' : `อายุมาตรฐาน ${c.ticketLifeDays ?? 180} วัน`);
+                const redeemedQty = c.redeemedQty ?? c.consumedQty ?? 0;
+                const activeResList = c.activeReservations || [];
+                const isResExpanded = Boolean(expandedResIds[c.couponId]);
 
                 return (
                   <div
                     key={c.couponId}
                     onClick={() => isUsable && setSelectedCoupon(c)}
-                    className={`relative flex flex-col rounded-xl border p-4 transition cursor-pointer ${
+                    className={`relative flex flex-col rounded-xl border p-4 transition ${
                       isSelected
-                        ? 'border-blue-500 bg-blue-50/50 shadow-md ring-2 ring-blue-500/20'
+                        ? 'border-blue-500 bg-blue-50/50 shadow-md ring-2 ring-blue-500/20 cursor-pointer'
                         : isUsable
-                        ? 'border-slate-200 bg-white hover:border-slate-300 hover:shadow-sm'
-                        : 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
+                        ? 'border-slate-200 bg-white hover:border-slate-300 hover:shadow-sm cursor-pointer'
+                        : 'border-slate-200 bg-slate-50/90'
                     }`}
                     data-testid={`card-coupon-${c.couponId}`}
                   >
+                    <div className={!isUsable ? 'opacity-70' : ''}>
                     {/* Top Row: DocuNo & Right Type Badge */}
                     <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-2.5">
                       <div>
@@ -335,39 +364,122 @@ export const CouponPickerModal: React.FC<CouponPickerModalProps> = ({
                       )}
                     </div>
 
-                    {/* Quantities Grid: Settled vs Reserved */}
-                    <div className="mt-auto grid grid-cols-4 gap-1.5 rounded-lg bg-slate-50 p-2 text-center text-xs border border-slate-100">
+                    </div>
+
+                    {/* Quantities Grid: WinSpeed Remaining vs Reserved vs Redeemed vs Available */}
+                    <div className={`mt-auto grid grid-cols-4 gap-1.5 rounded-lg bg-slate-50 p-2 text-center text-xs border border-slate-100 ${!isUsable ? 'opacity-85' : ''}`}>
                       <div>
-                        <div className="text-slate-400 text-[10px]">คงเหลือเดิม</div>
-                        <div className="font-bold text-slate-700 mt-0.5">{c.nativeRemainingQty.toLocaleString()} ตัน</div>
+                        <div className="text-slate-400 text-[10px]">คงเหลือ WinSpeed</div>
+                        <div className="font-bold text-slate-700 mt-0.5 tabular-nums">{formatQty(c.nativeRemainingQty, 3)} ตัน</div>
+                        {c.totalQty > 0 && (
+                          <div className="text-[9px] text-slate-400 tabular-nums">ยอดเดิม {formatQty(c.totalQty, 3)} ตัน</div>
+                        )}
                       </div>
                       <div>
                         <div className="text-slate-400 text-[10px]">จองค้าง</div>
-                        <div className="font-bold text-amber-600 mt-0.5">{c.reservedQty.toLocaleString()} ตัน</div>
+                        <div className="font-bold text-amber-600 mt-0.5 tabular-nums">{formatQty(c.reservedQty, 3)} ตัน</div>
                       </div>
                       <div>
                         <div className="text-slate-400 text-[10px]">ตัดตั๋วแล้ว</div>
-                        <div className="font-bold text-blue-600 mt-0.5">{(c.consumedQty || 0).toLocaleString()} ตัน</div>
+                        <div className="font-bold text-blue-600 mt-0.5 tabular-nums">{formatQty(redeemedQty, 3)} ตัน</div>
                       </div>
-                      <div className="bg-emerald-50 rounded border border-emerald-200 p-0.5">
-                        <div className="text-emerald-700 font-medium text-[10px]">พร้อมใช้</div>
-                        <div className="font-extrabold text-emerald-700 text-xs mt-0.5">
-                          {c.availableQty.toLocaleString()} ตัน
+                      <div className={`rounded border p-0.5 ${isUsable ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-100 border-slate-200'}`}>
+                        <div className={`font-medium text-[10px] ${isUsable ? 'text-emerald-700' : 'text-slate-500'}`}>พร้อมใช้</div>
+                        <div className={`font-extrabold text-xs mt-0.5 tabular-nums ${isUsable ? 'text-emerald-700' : 'text-slate-500'}`}>
+                          {formatQty(c.availableQty, 3)} ตัน
                         </div>
                       </div>
                     </div>
 
+                    {/* Expandable Active Reservation Breakdown (always clickable even when card is dimmed / unavailable) */}
+                    {c.reservedQty > 0 && (
+                      <div className="mt-2" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={(e) => toggleExpandedReservations(c.couponId, e)}
+                          className="w-full flex items-center justify-between gap-1.5 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100/70 transition cursor-pointer"
+                          data-testid={`btn-toggle-reservations-${c.couponId}`}
+                        >
+                          <span>
+                            ดูรายละเอียดการจอง ({activeResList.length > 0 ? `${activeResList.length} บิล` : `${formatQty(c.reservedQty, 3)} ตัน`})
+                          </span>
+                          {isResExpanded ? <ChevronUp className="h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                        {isResExpanded && (
+                          <div className="mt-1.5 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2 text-[11px] text-slate-700" data-testid={`reservations-list-${c.couponId}`}>
+                            {activeResList.length > 0 ? (
+                              activeResList.map((r) => {
+                                const st = reservationStatusMeta(r.soStatus, r.isOrphanDraft);
+                                const docLabel = r.carrierDocuNo || (r.isOrphanDraft ? 'บิลร่างค้าง' : (r.carrierSoId ? String(r.carrierSoId) : 'บิลร่างค้าง'));
+                                return (
+                                  <div key={r.id} className="rounded border border-slate-100 bg-slate-50/80 px-2 py-1.5 space-y-0.5">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="font-mono font-bold text-[#0C447C] truncate">{docLabel}</span>
+                                        <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold border ${st.cls}`}>{st.label}</span>
+                                      </div>
+                                      <span className="font-bold text-amber-700 tabular-nums shrink-0">
+                                        {formatQty(r.remainingReservedQty ?? r.reservedQty, 3)} ตัน
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 flex-wrap">
+                                      <span className="flex items-center gap-1">
+                                        <Truck className="h-3 w-3 text-slate-400 shrink-0" />
+                                        {r.tripPlate || '-'}
+                                        {(r.tripNo || r.tripId) && <span className="font-mono text-slate-400">· {r.tripNo || `ทริป #${r.tripId}`}</span>}
+                                      </span>
+                                      <span className="tabular-nums text-slate-400">
+                                        {r.createdAt ? formatThaiDateTime(r.createdAt) : '-'}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })
+                            ) : (
+                              <div className="text-slate-400 text-center py-1">
+                                ไม่พบรายละเอียดใบจองรายบิล (ยอดจองรวม {formatQty(c.reservedQty, 3)} ตัน)
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {c.hasUnmatchedCuts && (
-                      <div className="mt-2 flex items-center gap-1.5 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2 font-medium" data-testid={`unmatched-hint-${c.couponId}`}>
-                        <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
-                        <span>มีการตัดตั๋วที่ยังจับคู่ไม่ได้ — ให้บัญชี/ผู้จัดการตรวจที่หน้ากระทบยอด</span>
+                      <div className="mt-2 flex flex-col gap-1.5 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2 font-medium" data-testid={`unmatched-hint-${c.couponId}`}>
+                        <div className="flex items-center gap-1.5">
+                          <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
+                          <span>มีการตัดตั๋วที่ยังจับคู่ไม่ได้ — ให้บัญชี/ผู้จัดการตรวจที่หน้ากระทบยอด</span>
+                        </div>
+                        {canSettle && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onClose();
+                                useAppStore.getState().navigate('recon', { reconTab: 'COUPON_SETTLEMENT', couponNo: c.couponNo });
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700 transition cursor-pointer"
+                              data-testid={`btn-goto-recon-${c.couponId}`}
+                            >
+                              ไปหน้ากระทบยอด →
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
 
                     {!isUsable && (
-                      <div className="mt-2 flex items-center gap-1 text-xs text-red-600">
-                        <Ban className="h-3.5 w-3.5" />
-                        <span>{c.sourceConflict ? 'พักตั๋วไว้ตรวจใบขนที่เปลี่ยนหรือไม่ครบ' : 'ยอดพร้อมใช้หมดแล้ว'}</span>
+                      <div className="mt-2 flex items-center gap-1 text-xs text-red-600 font-medium">
+                        <Ban className="h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          {c.sourceConflict
+                            ? 'พักตั๋วไว้ตรวจใบขนที่เปลี่ยนหรือไม่ครบ'
+                            : c.hasUnmatchedCuts
+                            ? 'ยอดพร้อมใช้เป็น 0 (รอจับคู่การตัดตั๋ว — อาจหักยอดซ้ำ)'
+                            : 'ถูกจองค้างเต็มแล้ว (พร้อมใช้ 0 ตัน)'}
+                        </span>
                       </div>
                     )}
                   </div>

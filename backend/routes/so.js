@@ -3364,6 +3364,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
                     CarrierDocuNo = @wfRefStr,
                     LineNum = @lineNum,
                     TripId = COALESCE(TripId, @tripIdVal),
+                    ExpiresAt = NULL,
                     UpdatedAt = GETUTCDATE()
                 WHERE Id = @resId AND Status = 'RESERVED'
               `);
@@ -4301,6 +4302,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
                   CarrierDocuNo = @wfRefStr,
                   LineNum = @lineNum,
                   TripId = COALESCE(TripId, @tripIdVal),
+                  ExpiresAt = NULL,
                   UpdatedAt = GETUTCDATE()
               WHERE Id = @resId AND Status = 'RESERVED'
             `);

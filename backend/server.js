@@ -51,6 +51,8 @@ require('./services/scale-ship-sync').start();
 require('./services/rebate-evidence-discovery-worker').createWorker().start();
 // Owner, 22 Nov 2026: Rebate ticket lines become final at their 116, or go back when the 103 is cancelled in WinSpeed.
 require('./services/rebate-ticket-settlement-worker').createWorker().start();
+// Authoritative WGHD-backed coupon reservation auto-settlement + stale draft/cancelled-103 cleanup.
+require('./services/coupon-settlement-worker').createCouponSettlementWorker().start();
 
 // CORS — supports comma-separated origins or '*'
 // Set CORS_ORIGIN in env, e.g.: https://app.example.com,http://localhost:5173

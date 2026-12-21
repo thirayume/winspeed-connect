@@ -17,6 +17,30 @@ async function visibleRedemptionIds(ids,window,queryFn=wfQuery) {
   return allowed;
 }
 
+const {toBangkokDateString}=require('./coupon-settlement-matcher');
+
+function isCandidateInWindow(candidate, window) {
+  if (!candidate || !window?.businessDate) return false;
+  if (candidate.carrierWithinWindow != null) {
+    return Number(candidate.carrierWithinWindow) === 1 || candidate.carrierWithinWindow === true;
+  }
+  const dateStr = toBangkokDateString(candidate.confirmDate || candidate.createdAt);
+  return Boolean(dateStr && dateStr >= window.businessDate);
+}
+
+function presentCandidate(c, window) {
+  const base = { id: c.id, reservedQty: c.reservedQty, remainingReservedQty: c.remainingReservedQty };
+  if (!isCandidateInWindow(c, window)) return base;
+  return {
+    ...base,
+    carrierSoId: c.carrierSoId ?? null,
+    carrierDocuNo: c.carrierDocuNo ?? null,
+    plate: c.plate ?? null,
+    beneficiaryName: c.beneficiaryName ?? null,
+    createdAt: c.createdAt ?? c.confirmDate ?? null,
+  };
+}
+
 async function presentSettlement(result,window,queryFn=wfQuery){
   const groups=[result.settlements||[],result.ambiguous||[],result.unmatched||[]];
   const ids=groups.flat().map(x=>x.redemptionId).filter(x=>x!=null);
@@ -26,14 +50,19 @@ async function presentSettlement(result,window,queryFn=wfQuery){
   }
   const inWindow=x=>visible.has(String(x.redemptionId));
   const settlements=groups[0].filter(inWindow).map(x=>({reservationId:x.reservationId,redemptionId:x.redemptionId,
-    redemptionDocuNo:x.redemptionDocuNo,nativeDocuNo:x.nativeDocuNo,docuNo:x.docuNo,matchedQty:x.matchedQty,settledQty:x.settledQty,qty:x.qty}));
+    redemptionDocuNo:x.redemptionDocuNo,nativeDocuNo:x.nativeDocuNo,docuNo:x.docuNo,matchedQty:x.matchedQty,settledQty:x.settledQty,qty:x.qty,
+    ...(x.matchMethod ? { matchMethod: x.matchMethod } : {}),
+    ...(x.couponId != null ? { couponId: x.couponId } : {}),
+    ...(x.couponNo ? { couponNo: x.couponNo } : {})}));
   const ambiguous=groups[1].filter(inWindow).map(x=>({redemptionId:x.redemptionId,
     redemptionDocuNo:x.redemptionDocuNo,cutQty:x.cutQty,
-    docuNo:x.docuNo ?? x.redemptionDocuNo,qty:x.qty ?? x.cutQty,reason:x.reason}));
+    docuNo:x.docuNo ?? x.redemptionDocuNo,qty:x.qty ?? x.cutQty,reason:x.reason,
+    ...(x.couponId != null ? { couponId: x.couponId } : {}),
+    ...(x.couponNo != null ? { couponNo: x.couponNo } : {}),
+    ...(x.docuDate != null ? { docuDate: x.docuDate } : {}),
+    ...(Array.isArray(x.candidateReservations) ? { candidateReservations: x.candidateReservations.map(c=>presentCandidate(c,window)) } : {})}));
   const unmatched=groups[2].filter(inWindow).map(x=>({redemptionId:x.redemptionId,couponId:x.couponId,couponNo:x.couponNo,docuNo:x.docuNo,docuDate:x.docuDate,
-    goodQty:x.goodQty,receiver:x.receiver,plate:x.plate,reason:x.reason,candidateReservations:(x.candidateReservations||[]).map(c=>({
-    id:c.id,reservedQty:c.reservedQty,remainingReservedQty:c.remainingReservedQty,
-  }))}));
+    goodQty:x.goodQty,receiver:x.receiver,plate:x.plate,reason:x.reason,candidateReservations:(x.candidateReservations||[]).map(c=>presentCandidate(c,window))}));
   return {...result,settlements,ambiguous,unmatched};
 }
 module.exports={visibleRedemptionIds,presentSettlement};

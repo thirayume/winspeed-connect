@@ -29,3 +29,39 @@ test('review queue exposes the current cut number and quantity expected by the s
   const output=await presentSettlement({ambiguous:[{redemptionId:4,redemptionDocuNo:'TEST',cutQty:0.3,reason:'CUT_EXCEEDS_RESERVATION'}]},window,async()=>({recordset:[{RedemtionID:4}]}));
   assert.deepEqual(output.ambiguous,[{redemptionId:4,redemptionDocuNo:'TEST',cutQty:0.3,docuNo:'TEST',qty:0.3,reason:'CUT_EXCEEDS_RESERVATION'}]);
 });
+test('in-window candidates expose carrier metadata on unmatched and ambiguous while pre-window carriers remain redacted',async()=>{
+  const mixed={
+    settledCount:0,
+    settlements:[],
+    ambiguous:[{
+      redemptionId:2,couponId:42,couponNo:'C6908592',redemptionDocuNo:'6907002',docuDate:'2026-12-15',cutQty:10,reason:'AUTHORITATIVE_LINK_REQUIRED',
+      candidateReservations:[
+        {id:'38',carrierSoId:'292044',carrierDocuNo:'I69-05734',confirmDate:'2026-12-15',createdAt:'2026-12-15T01:56:00Z',plate:'อด70-7220/7221',beneficiaryName:'สหกรณ์ ทดสอบ',reservedQty:10,remainingReservedQty:10},
+        {id:'9',carrierSoId:'100',carrierDocuNo:'OLD-SOURCE',confirmDate:'2025-11-01',createdAt:'2025-11-01T00:00:00Z',plate:'SECRET-OLD',beneficiaryName:'ลับ',reservedQty:5,remainingReservedQty:5},
+      ],
+    }],
+    unmatched:[{
+      redemptionId:2,couponId:42,couponNo:'C6908592',docuNo:'6907002',docuDate:'2026-12-15',goodQty:10,receiver:'',plate:'อด70-7220/7221',reason:'AUTHORITATIVE_LINK_REQUIRED',
+      candidateReservations:[
+        {id:'38',carrierSoId:'292044',carrierDocuNo:'I69-05734',confirmDate:'2026-12-15',createdAt:'2026-12-15T01:56:00Z',plate:'อด70-7220/7221',beneficiaryName:'สหกรณ์ ทดสอบ',reservedQty:10,remainingReservedQty:10},
+        {id:'9',carrierSoId:'100',carrierDocuNo:'OLD-SOURCE',confirmDate:'2025-11-01',createdAt:'2025-11-01T00:00:00Z',plate:'SECRET-OLD',beneficiaryName:'ลับ',reservedQty:5,remainingReservedQty:5},
+      ],
+    }],
+  };
+  const output=await presentSettlement(mixed,window,async()=>({recordset:[{RedemtionID:2}]}));
+  assert.equal(output.ambiguous.length,1);
+  assert.equal(output.ambiguous[0].couponId,42);
+  assert.equal(output.ambiguous[0].couponNo,'C6908592');
+  assert.equal(output.ambiguous[0].docuDate,'2026-12-15');
+  assert.deepEqual(output.ambiguous[0].candidateReservations[0],{
+    id:'38',reservedQty:10,remainingReservedQty:10,
+    carrierSoId:'292044',carrierDocuNo:'I69-05734',plate:'อด70-7220/7221',beneficiaryName:'สหกรณ์ ทดสอบ',createdAt:'2026-12-15T01:56:00Z',
+  });
+  assert.deepEqual(output.ambiguous[0].candidateReservations[1],{id:'9',reservedQty:5,remainingReservedQty:5});
+  assert.deepEqual(output.unmatched[0].candidateReservations[0],{
+    id:'38',reservedQty:10,remainingReservedQty:10,
+    carrierSoId:'292044',carrierDocuNo:'I69-05734',plate:'อด70-7220/7221',beneficiaryName:'สหกรณ์ ทดสอบ',createdAt:'2026-12-15T01:56:00Z',
+  });
+  assert.deepEqual(output.unmatched[0].candidateReservations[1],{id:'9',reservedQty:5,remainingReservedQty:5});
+  assert.doesNotMatch(JSON.stringify(output),/OLD-SOURCE|SECRET-OLD/);
+});

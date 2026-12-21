@@ -163,7 +163,7 @@ router.post('/reserve', requireRole('SALES', 'COUNTER_SALES', 'ADMIN', 'MANAGER'
  * POST /api/coupons/cancel
  * Cancel coupon reservation and release available balance
  */
-router.post('/cancel', requireRole('SALES', 'COUNTER_SALES', 'ADMIN', 'MANAGER', 'C_LEVEL'), async (req, res) => {
+router.post('/cancel', requireRole('SALES', 'COUNTER_SALES', 'ACCOUNTING', 'ADMIN', 'MANAGER', 'C_LEVEL'), async (req, res) => {
   try {
     const { reservationId, reason } = req.body || {};
     if (!reservationId) {
@@ -432,6 +432,27 @@ router.post('/post-native-delivery', requireRole('WAREHOUSE', 'ADMIN', 'MANAGER'
 });
 
 /**
+ * GET /api/coupons/settlement-queue
+ * Strictly read-only preview of unmatched cuts, ambiguous cuts, WGHD auto-matchable count,
+ * and stale orphan DRAFT reservations for ReconciliationPage.
+ */
+router.get('/settlement-queue', requireCapability('coupon.settle'), async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const { couponNo, limit } = req.query || {};
+    const queue = await couponService.previewSettlementQueue({
+      couponNo,
+      limit,
+      actor: req.user,
+    });
+    res.json(queue);
+  } catch (err) {
+    console.error('[coupons/settlement-queue]', err);
+    res.status(err.status || 500).json({ message: err.message, code: err.code });
+  }
+});
+
+/**
  * POST /api/coupons/settle-cuts
  * Trigger automatic settlement of native cuts against reservations (R6-5 / D4)
  */
@@ -440,9 +461,21 @@ router.post('/settle-cuts', requireCapability('coupon.settle'), async (req, res)
     const window=await require('../services/global-data-window-store').readGlobalDataWindow();
     const {presentSettlement}=require('../services/coupon-settlement-presentation');
     const { couponId } = req.body || {};
+
+    let staleCleanup = { cancelledWinspeed103: [], expiredDrafts: [], cancelledWinSpeedCount: 0, expiredDraftCount: 0, totalCancelled: 0 };
+    if (typeof couponService.cleanupStaleCouponReservations === 'function') {
+      try {
+        staleCleanup = await couponService.cleanupStaleCouponReservations({ actorUserId: req.user?.sub || null });
+      } catch (cleanupErr) {
+        if (cleanupErr?.code !== 'MANUAL_SETTLEMENT_PRIMARY_REQUIRED') {
+          console.warn('[coupons/settle-cuts] staleCleanup skipped:', cleanupErr?.code || cleanupErr?.message);
+        }
+      }
+    }
+
     if (couponId) {
       const result = await couponService.settleCouponReservations(couponId, req.user);
-      return res.json(await presentSettlement(result,window));
+      return res.json({ ...(await presentSettlement(result, window)), staleCleanup });
     }
 
     // If no couponId provided, check all coupons with active reservations
@@ -488,6 +521,7 @@ router.post('/settle-cuts', requireCapability('coupon.settle'), async (req, res)
       failedCoupons:failures.length,
       failures,
       partial:failures.length>0,
+      staleCleanup,
       ...(failures.length ? {note:`มี ${failures.length} ตั๋วที่ตรวจไม่สำเร็จ กรุณาลองใหม่`} : {}),
     },window);
     res.status(failures.length ? 207 : 200).json(response);
@@ -522,7 +556,16 @@ router.post('/manual-settle-document', requireCapability('coupon.settle'), async
  */
 router.post('/manual-settle', requireCapability('coupon.settle'), async (req, res) => {
   try {
-    const { reservationId, redemptionId, reason, qty, beneficiaryCustId, overridePlate } = req.body || {};
+    const {
+      reservationId,
+      redemptionId,
+      reason,
+      qty,
+      beneficiaryCustId,
+      overridePlate,
+      overrideBeneficiary,
+      overrideBeneficiaryReason,
+    } = req.body || {};
     const window=await require('../services/global-data-window-store').readGlobalDataWindow();
     if (!(await require('../services/coupon-settlement-presentation').visibleRedemptionIds([redemptionId],window)).has(String(Number(redemptionId))))
       return res.status(404).json({message:'ไม่พบรายการตัดตั๋ว'});
@@ -533,6 +576,8 @@ router.post('/manual-settle', requireCapability('coupon.settle'), async (req, re
       qty,
       beneficiaryCustId,
       overridePlate: overridePlate === true,
+      overrideBeneficiary: overrideBeneficiary === true,
+      overrideBeneficiaryReason,
       dataWindow: window,
       actor: req.user,
     });

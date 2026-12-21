@@ -5,18 +5,23 @@ import { NativeCutReviewQueue } from './NativeCutReviewQueue';
 import { CouponBridgeQueue } from './CouponBridgePanel';
 import { NativeEditApprovalForm } from './NativeEditApprovalForm';
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { Scale, RefreshCw, AlertTriangle, CheckCircle, ShieldCheck, FileCheck2, Info, Ticket, CheckCircle2, AlertCircle, X } from 'lucide-react';
+import { Scale, RefreshCw, AlertTriangle, CheckCircle, ShieldCheck, FileCheck2, Info, Ticket, CheckCircle2, AlertCircle, X, Search, Clock } from 'lucide-react';
 import {
   fetchReconCases, fetchReconSummary, resolveReconCase,
-  settleCouponCuts, manualSettleCouponCut, manualSettleCouponDocument, verifyRedemptionDocument, type CouponSettlementResult,
+  fetchCouponSettlementQueue, settleCouponCuts, manualSettleCouponCut, manualSettleCouponDocument, cancelCouponReservation, verifyRedemptionDocument,
+  type CouponSettlementResult,
+  type CouponSettlementQueueResult,
   type UnmatchedCut,
+  type AmbiguousCut,
+  type StaleDraftReservation,
   type NativeEditTarget,
   type ReconCase, type ReconSummary, type ReconCheck,
 } from '../../services/api';
 import { useSocketEvent } from '../../hooks/useSocket';
-import { appAlert, appPrompt } from '../ui/AppAlert';
+import { appAlert, appConfirm, appPrompt } from '../ui/AppAlert';
 import { useAuthStore } from '../../store/auth-store';
-import { formatThaiDate } from '../../utils/date';
+import { useAppStore } from '../../store/app-store';
+import { formatThaiDate, formatThaiDateTime } from '../../utils/date';
 import { formatMoney, formatQty } from '../../utils/number';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 
@@ -93,13 +98,29 @@ function glKind(s: ReconCase['verifiedGlStatus']) {
 }
 
 export function ReconciliationPage() {
+  const navParams = useAppStore(s => s.navParams);
+  const clearNavParams = useAppStore(s => s.clearNavParams);
+  const initialQuery = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const queryTab = initialQuery?.get('tab');
+  const queryCouponNo = initialQuery?.get('couponNo') || '';
+  const resolvedInitialTab: 'SO_WEIGH' | 'COUPON_SETTLEMENT' | 'WINSPEED_SYNC' =
+    navParams?.reconTab ||
+    (queryTab === 'COUPON_SETTLEMENT' || queryTab === 'WINSPEED_SYNC' || queryTab === 'SO_WEIGH' ? queryTab : 'SO_WEIGH');
+
   const [cases, setCases]     = useState<ReconCase[]>([]);
   const [summary, setSummary] = useState<ReconSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [days, setDays]       = useState(7);
   const [filter, setFilter]   = useState<'' | 'EXCEPTION' | 'RESOLVED' | 'OK' | 'AMBIGUOUS'>('');
   const [busy, setBusy]       = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'SO_WEIGH' | 'COUPON_SETTLEMENT' | 'WINSPEED_SYNC'>('SO_WEIGH');
+  const [activeTab, setActiveTab] = useState<'SO_WEIGH' | 'COUPON_SETTLEMENT' | 'WINSPEED_SYNC'>(resolvedInitialTab);
+  const initialCouponFilter = navParams?.couponNo || queryCouponNo;
+  const [couponSearch, setCouponSearch] = useState<string>(initialCouponFilter);
+  const [serverCouponFilter, setServerCouponFilter] = useState<string>(initialCouponFilter);
+  const [queueData, setQueueData] = useState<CouponSettlementQueueResult | null>(null);
+  const [queueLoading, setQueueLoading] = useState(false);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [releasingDraftId, setReleasingDraftId] = useState<number | null>(null);
   const [settleResult, setSettleResult] = useState<CouponSettlementResult | null>(null);
   const [settling, setSettling] = useState(false);
   const [verifyNumber, setVerifyNumber] = useState('');
@@ -111,6 +132,40 @@ export function ReconciliationPage() {
   const authToken = useAuthStore(s => s.token);
   // O-3 / R12 item 6: ADMIN, MANAGER, C_LEVEL and ACCOUNTING (shared capability 'coupon.settle')
   const canSettle = canDo(currentUser, 'coupon.settle');
+
+  useEffect(() => {
+    if (!navParams?.reconTab && !navParams?.couponNo) return;
+    if (navParams.reconTab) setActiveTab(navParams.reconTab);
+    if (navParams.couponNo) {
+      setCouponSearch(navParams.couponNo);
+      setServerCouponFilter(navParams.couponNo);
+    }
+    clearNavParams();
+  }, [navParams, clearNavParams]);
+
+  const loadSettlementQueue = useCallback(async (couponNoOverride?: string) => {
+    if (!canSettle) return;
+    const effectiveCouponNo = (couponNoOverride !== undefined ? couponNoOverride : serverCouponFilter).trim();
+    setQueueLoading(true);
+    setQueueError(null);
+    try {
+      const data = await fetchCouponSettlementQueue(
+        effectiveCouponNo ? { couponNo: effectiveCouponNo } : undefined,
+        { silent: true },
+      );
+      setQueueData(data);
+    } catch (err: unknown) {
+      setQueueError((err as Error).message || 'ไม่สามารถโหลดคิวกระทบยอดตั๋วได้');
+    } finally {
+      setQueueLoading(false);
+    }
+  }, [canSettle, serverCouponFilter]);
+
+  useEffect(() => {
+    if (activeTab === 'COUPON_SETTLEMENT' && canSettle) {
+      void loadSettlementQueue();
+    }
+  }, [activeTab, canSettle, loadSettlementQueue]);
 
   useEffect(() => {
     verifyGeneration.current++;
@@ -137,10 +192,38 @@ export function ReconciliationPage() {
     try {
       const res = await settleCouponCuts();
       setSettleResult(res);
+      await loadSettlementQueue();
     } catch (err: unknown) {
       void appAlert((err as Error).message || 'ไม่สามารถตรวจการตัดตั๋วได้', 'error');
     } finally {
       setSettling(false);
+    }
+  }
+
+  async function handleReleaseStaleDraft(draft: StaleDraftReservation) {
+    const label = draft.couponNo ? `ตั๋ว ${draft.couponNo}` : `ตั๋ว #${draft.couponId}`;
+    const confirmed = await appConfirm(
+      `ยืนยันปล่อยยอดจอง DRAFT ค้างลอย #${draft.id} (${label} · ${formatQty(draft.remainingReservedQty ?? draft.reservedQty, 3)} ตัน)?`,
+    );
+    if (!confirmed) return;
+    const reason = await appPrompt(
+      `ระบุเหตุผลการปล่อยใบจอง DRAFT ค้างลอย #${draft.id}:`,
+      'ปล่อยใบจองร่างค้างลอยที่ไม่ได้บันทึกบิล',
+    );
+    if (reason === null) return;
+    if (!reason.trim()) {
+      void appAlert('กรุณาระบุเหตุผลการปล่อยยอดจอง', 'warning');
+      return;
+    }
+    setReleasingDraftId(draft.id);
+    try {
+      await cancelCouponReservation(draft.id, reason.trim());
+      void appAlert(`ปล่อยยอดจอง #${draft.id} เรียบร้อยแล้ว`, 'success');
+      await loadSettlementQueue();
+    } catch (err: unknown) {
+      void appAlert((err as Error).message || 'ไม่สามารถปล่อยยอดจองได้', 'error');
+    } finally {
+      setReleasingDraftId(null);
     }
   }
 
@@ -149,6 +232,8 @@ export function ReconciliationPage() {
   const [manualReason, setManualReason] = useState<string>('');
   const [manualQty, setManualQty] = useState<string>('');
   const [manualOverridePlate, setManualOverridePlate] = useState(false);
+  const [manualOverrideBeneficiary, setManualOverrideBeneficiary] = useState(false);
+  const [manualOverrideBeneficiaryReason, setManualOverrideBeneficiaryReason] = useState('');
   const [manualSubmitting, setManualSubmitting] = useState(false);
   const [manualError, setManualError] = useState<string | null>(null);
   const [documentCuts, setDocumentCuts] = useState<UnmatchedCut[]>([]);
@@ -180,6 +265,8 @@ export function ReconciliationPage() {
     setManualCut(cut);
     setManualReason('');
     setManualOverridePlate(false);
+    setManualOverrideBeneficiary(false);
+    setManualOverrideBeneficiaryReason('');
     setManualError(null);
     setManualQty(cut.goodQty ? String(cut.goodQty) : '');
     if (cut.candidateReservations && cut.candidateReservations.length > 0) {
@@ -189,8 +276,28 @@ export function ReconciliationPage() {
     }
   }
 
+  function openManualSettleFromAmbiguous(amb: AmbiguousCut) {
+    if (amb.redemptionId == null) return;
+    const candidates = amb.candidateReservations && amb.candidateReservations.length > 0
+      ? amb.candidateReservations
+      : (amb.candidateReservationIds || []).map(id => ({ id }));
+    openManualSettle({
+      redemptionId: amb.redemptionId,
+      couponId: amb.couponId,
+      couponNo: amb.couponNo,
+      docuNo: amb.docuNo || '-',
+      docuDate: amb.docuDate || '',
+      goodQty: amb.goodQty ?? amb.qty ?? 0,
+      receiver: amb.receiver,
+      plate: amb.plate,
+      reason: amb.reason || 'AMBIGUOUS',
+      candidateReservations: candidates,
+    });
+  }
+
   async function submitManualSettle() {
     if (!manualCut || !manualResId || manualReason.trim().length < 10) return;
+    if (manualOverrideBeneficiary && !manualOverrideBeneficiaryReason.trim()) return;
     setManualSubmitting(true);
     setManualError(null);
     try {
@@ -202,6 +309,8 @@ export function ReconciliationPage() {
         qty: manualQty ? Number(manualQty) : undefined,
         beneficiaryCustId: selectedCand?.beneficiaryCustId,
         overridePlate: manualOverridePlate || undefined,
+        overrideBeneficiary: manualOverrideBeneficiary || undefined,
+        overrideBeneficiaryReason: manualOverrideBeneficiary ? manualOverrideBeneficiaryReason.trim() : undefined,
       });
       setManualCut(null);
       await handleSettleCuts();
@@ -323,18 +432,563 @@ export function ReconciliationPage() {
                   ระบบกระทบยอดและตรวจการตัดตั๋วคูปอง (Coupon Settlement)
                 </h2>
                 <p className="text-xs text-gray-500 mt-1">
-                  ตรวจสอบการตัดตั๋วปุ๋ยจาก WINSpeed (WFRedemtion) เทียบกับการจองคูปอง (wf.CouponReservation) ตามเกณฑ์ R6-5 / D4
+                  ตรวจสอบการตัดตั๋วปุ๋ยจาก WINSpeed (WFRedemtion) เทียบกับการจองคูปอง (wf.CouponReservation) และหลักฐานตราชั่ง (WGHD)
                 </p>
               </div>
-              <button
-                disabled={settling || !canSettle}
-                onClick={handleSettleCuts}
-                className="px-4 py-2.5 rounded-xl text-white text-xs font-bold bg-[#0C447C] hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2 shrink-0 shadow-sm transition-opacity"
-              >
-                <RefreshCw size={14} className={settling ? 'animate-spin' : ''} />
-                {settling ? 'กำลังตรวจสอบการตัดตั๋ว...' : 'ตรวจการตัดตั๋ว (Settle Cuts)'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={queueLoading || !canSettle}
+                  onClick={() => void loadSettlementQueue()}
+                  className="px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white text-xs font-bold text-gray-700 hover:bg-gray-50 disabled:opacity-50 flex items-center justify-center gap-1.5"
+                >
+                  <RefreshCw size={14} className={queueLoading ? 'animate-spin' : ''} />
+                  โหลดคิวล่าสุด
+                </button>
+                <button
+                  disabled={settling || !canSettle}
+                  onClick={handleSettleCuts}
+                  className="px-4 py-2.5 rounded-xl text-white text-xs font-bold bg-[#0C447C] hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2 shrink-0 shadow-sm transition-opacity"
+                  data-testid="btn-settle-cuts"
+                >
+                  <RefreshCw size={14} className={settling ? 'animate-spin' : ''} />
+                  {settling ? 'กำลังซิงค์และจับคู่...' : 'ซิงค์และจับคู่ตัดตั๋วอัตโนมัติ (Settle Cuts)'}
+                </button>
+              </div>
             </div>
+
+            {queueError && (
+              <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+                <AlertCircle size={15} className="shrink-0" />
+                <span>{queueError}</span>
+              </div>
+            )}
+
+            {(() => {
+              const rawUnmatched = queueData?.unmatched ?? settleResult?.unmatched ?? [];
+              const rawAmbiguous = queueData?.ambiguous ?? settleResult?.ambiguous ?? [];
+              const rawStaleDrafts = queueData?.staleDraftReservations ?? [];
+              const q = couponSearch.trim().toLowerCase();
+
+              const matchesQuery = (fields: Array<string | number | null | undefined>) =>
+                !q || fields.some(f => f != null && String(f).toLowerCase().includes(q));
+
+              const filteredUnmatched = rawUnmatched.filter(cut =>
+                matchesQuery([
+                  cut.couponNo,
+                  cut.couponId,
+                  cut.docuNo,
+                  cut.plate,
+                  cut.receiver,
+                  ...(cut.candidateReservations || []).flatMap(c => [c.carrierDocuNo, c.plate, c.beneficiaryName]),
+                ]),
+              );
+              const filteredAmbiguous = rawAmbiguous.filter(amb =>
+                matchesQuery([
+                  amb.couponNo,
+                  amb.couponId,
+                  amb.docuNo,
+                  amb.plate,
+                  amb.receiver,
+                  ...(amb.candidateReservations || []).flatMap(c => [c.carrierDocuNo, c.plate, c.beneficiaryName]),
+                ]),
+              );
+              const filteredStaleDrafts = rawStaleDrafts.filter(d =>
+                matchesQuery([d.couponNo, d.couponId, d.carrierDocuNo, d.carrierSoId, d.tripNo, d.tripPlate, d.beneficiaryName]),
+              );
+
+              const cancelledWsCount =
+                settleResult?.staleCleanup?.cancelledWinSpeedCount ??
+                settleResult?.staleCleanup?.cancelledWinspeed103?.length ??
+                0;
+              const expiredDraftCount =
+                settleResult?.staleCleanup?.expiredDraftCount ??
+                settleResult?.staleCleanup?.expiredDrafts?.length ??
+                0;
+              const staleCleanupTotal =
+                settleResult?.staleCleanup?.totalCancelled ??
+                (cancelledWsCount + expiredDraftCount);
+
+              return (queueData || settleResult || queueLoading) ? (
+                <div className="space-y-4">
+                  {/* Search / Filter bar */}
+                  <div className="bg-white rounded-2xl border border-gray-100 shadow-sm px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="relative flex-1 min-w-[240px]">
+                      <Search size={15} className="absolute left-3 top-2.5 text-gray-400" />
+                      <input
+                        type="text"
+                        value={couponSearch}
+                        onChange={e => {
+                          const v = e.target.value;
+                          setCouponSearch(v);
+                          if (!v.trim() && serverCouponFilter) {
+                            setServerCouponFilter('');
+                          }
+                        }}
+                        placeholder="กรองตามเลขตั๋ว (CouponNo), เลขใบขน (116) หรือทะเบียนรถ..."
+                        className="w-full rounded-xl border border-gray-200 bg-gray-50/70 py-2 pl-9 pr-8 text-xs focus:bg-white focus:border-[#0C447C] focus:outline-none focus:ring-2 focus:ring-[#0C447C]/20"
+                        data-testid="input-recon-coupon-search"
+                      />
+                      {couponSearch && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCouponSearch('');
+                            if (serverCouponFilter) setServerCouponFilter('');
+                          }}
+                          aria-label="ล้างคำค้นหา"
+                          className="absolute right-2.5 top-2 text-gray-400 hover:text-gray-600"
+                        >
+                          <X size={15} />
+                        </button>
+                      )}
+                    </div>
+                    {serverCouponFilter && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-blue-50 text-[#0C447C] border border-blue-200">
+                        โหลดเฉพาะตั๋ว: {serverCouponFilter}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setServerCouponFilter('');
+                            setCouponSearch('');
+                          }}
+                          className="underline hover:text-blue-900"
+                        >
+                          แสดงทั้งหมด
+                        </button>
+                      </span>
+                    )}
+                    {queueData && queueData.autoMatchableCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        พร้อมจับคู่อัตโนมัติ (WGHD): {queueData.autoMatchableCount} รายการ
+                      </span>
+                    )}
+                  </div>
+
+                  {settleResult && (
+                    <div className={`p-4 rounded-xl border text-sm flex items-start gap-3 ${
+                      settleResult.partial || (settleResult.ambiguous?.length ?? 0) > 0 || (settleResult.unmatched?.length ?? 0) > 0
+                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                        : settleResult.settledCount > 0 || staleCleanupTotal > 0
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-blue-50 border-blue-200 text-blue-800'
+                    }`}>
+                      {settleResult.partial || (settleResult.ambiguous?.length ?? 0) > 0 || (settleResult.unmatched?.length ?? 0) > 0
+                        ? <AlertTriangle size={18} className="mt-0.5 shrink-0" />
+                        : <CheckCircle2 size={18} className="mt-0.5 shrink-0" />}
+                      <div>
+                        <div className="font-bold">
+                          {settleResult.partial
+                            ? `ตรวจไม่สำเร็จ ${settleResult.failedCoupons ?? 0} ใบ · บันทึกตัดตั๋วสำเร็จ ${settleResult.settledCount} รายการ`
+                            : settleResult.settledCount > 0
+                            ? `ตัดตั๋วสำเร็จ ${settleResult.settledCount} รายการ (จากตั๋วที่มีการจอง ${settleResult.processedCoupons ?? 0} ใบ)`
+                            : (settleResult.ambiguous?.length ?? 0) > 0 || (settleResult.unmatched?.length ?? 0) > 0
+                            ? 'พบรายการตัดตั๋วที่ต้องตรวจหลักฐานก่อนจับคู่'
+                            : `ตรวจสอบเรียบร้อย — ไม่พบการตัดตั๋วใหม่ที่ต้องบันทึก (ตรวจไป ${settleResult.processedCoupons ?? 0} ใบ)`}
+                          {staleCleanupTotal > 0 && (
+                            <span className="ml-2 font-semibold">
+                              · ล้างใบจองค้างอัตโนมัติ {staleCleanupTotal} รายการ
+                              {(cancelledWsCount > 0 || expiredDraftCount > 0)
+                                ? ` (103 ยกเลิก ${cancelledWsCount} · DRAFT หมดอายุ ${expiredDraftCount})`
+                                : ''}
+                            </span>
+                          )}
+                        </div>
+                        {settleResult.note && (
+                          <div className="text-xs mt-1 text-gray-600">{settleResult.note}</div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                    {card(<Ticket size={20} />, 'ตั๋วที่ตรวจสอบ', queueData?.checkedCoupons ?? settleResult?.processedCoupons ?? 0, 'bg-blue-50 text-blue-600')}
+                    {card(
+                      <CheckCircle size={20} />,
+                      settleResult ? 'บันทึกตัดตั๋วสำเร็จ' : 'พร้อมจับคู่อัตโนมัติ',
+                      settleResult ? settleResult.settledCount : (queueData?.autoMatchableCount ?? 0),
+                      'bg-emerald-50 text-emerald-600',
+                    )}
+                    {card(<AlertTriangle size={20} />, 'ตัดตั๋วกำกวมต้องตรวจ', filteredAmbiguous.length, 'bg-amber-50 text-amber-600')}
+                    {card(<AlertCircle size={20} />, 'ตัดตั๋วที่จับคู่ไม่ได้', filteredUnmatched.length, 'bg-rose-50 text-rose-600')}
+                  </div>
+
+                  {/* Unmatched cuts table (FR-1) */}
+                  <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
+                    <div className="px-5 py-4 border-b border-gray-100 bg-rose-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-rose-900 flex items-center gap-2">
+                          <AlertCircle size={16} className="text-rose-600" />
+                          รายการตัดตั๋วที่จับคู่ไม่ได้ (Unmatched Ticket Cuts)
+                        </h3>
+                        <p className="text-xs text-rose-700/80 mt-0.5">
+                          รายการตัดตั๋วจาก WINSpeed ที่ยังไม่สามารถจับคู่อัตโนมัติได้ — บัญชี/ผู้จัดการสามารถตรวจสอบและเลือกจับคู่แบบแมนนวล (Manual Settle) ได้ตามสิทธิ์
+                        </p>
+                      </div>
+                      {filteredUnmatched.length > 0 && (
+                        <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-200 self-start sm:self-auto">
+                          {filteredUnmatched.length} รายการ
+                        </span>
+                      )}
+                    </div>
+                    {queueLoading && !queueData && !settleResult ? (
+                      <div className="py-8 flex justify-center">
+                        <RefreshCw size={20} className="animate-spin text-gray-300" />
+                      </div>
+                    ) : filteredUnmatched.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-gray-400">
+                        {q ? 'ไม่พบรายการตัดตั๋วที่ตรงกับคำค้นหา' : 'ไม่พบรายการตัดตั๋วที่จับคู่ไม่ได้'}
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm min-w-full">
+                          <thead className="bg-gray-50 text-xs text-gray-500 uppercase whitespace-nowrap">
+                            <tr>
+                              <th className="px-4 py-3 text-left">เลขตั๋ว (CouponNo)</th>
+                              <th className="px-4 py-3 text-left">เลขที่ตัดตั๋ว (116) / ID</th>
+                              <th className="px-4 py-3 text-left">วันที่ตัดตั๋ว</th>
+                              <th className="px-4 py-3 text-right">จำนวนตัด (ตัน)</th>
+                              <th className="px-4 py-3 text-left">ผู้รับ (Receiver)</th>
+                              <th className="px-4 py-3 text-left">ทะเบียนรถ (Plate)</th>
+                              <th className="px-4 py-3 text-left">สาเหตุที่ไม่จับคู่</th>
+                              <th className="px-4 py-3 text-left">รายการจองที่เกี่ยวข้อง (Candidates)</th>
+                              <th className="px-4 py-3 text-center">จัดการ</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-50">
+                            {filteredUnmatched.map((cut, idx) => {
+                              const sameDocument = filteredUnmatched.filter(row => String(row.redemptionId) === String(cut.redemptionId));
+                              const wholeDocumentOffered = sameDocument.length > 1 && sameDocument[0] === cut &&
+                                sameDocument.every(row => row.couponId && row.goodQty > 0 && row.candidateReservations?.length) &&
+                                new Set(sameDocument.map(row => row.couponId)).size === sameDocument.length;
+                              const reasonMeta = UNMATCHED_REASON_LABEL[cut.reason] || {
+                                label: cut.reason,
+                                badgeClass: 'bg-gray-100 text-gray-700 border-gray-200',
+                              };
+                              return (
+                                <tr key={`${cut.redemptionId}-${cut.couponId ?? idx}`} className="hover:bg-rose-50/20">
+                                  <td className="px-4 py-2.5 font-mono text-xs whitespace-nowrap">
+                                    <div className="font-bold text-[#0C447C]">{cut.couponNo || (cut.couponId ? `#${cut.couponId}` : '-')}</div>
+                                    {cut.couponId && cut.couponNo && <div className="text-[10px] text-gray-400">#{cut.couponId}</div>}
+                                  </td>
+                                  <td className="px-4 py-2.5 font-mono text-xs whitespace-nowrap">
+                                    <div className="font-semibold text-gray-800">{cut.docuNo || '-'}</div>
+                                    <div className="text-[11px] text-gray-400">ID: {cut.redemptionId}</div>
+                                  </td>
+                                  <td className="px-4 py-2.5 text-xs text-gray-600 whitespace-nowrap">
+                                    {cut.docuDate ? formatThaiDate(cut.docuDate) : '-'}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-right font-bold text-gray-800 tabular-nums whitespace-nowrap">
+                                    {cut.goodQty != null ? formatQty(cut.goodQty, 3) : '-'}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-xs text-gray-700 max-w-[140px] truncate" title={cut.receiver || ''}>
+                                    {cut.receiver || '-'}
+                                  </td>
+                                  <td className="px-4 py-2.5 font-mono text-xs text-gray-700 whitespace-nowrap">
+                                    {cut.plate || '-'}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-xs whitespace-nowrap">
+                                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${reasonMeta.badgeClass}`}>
+                                      {reasonMeta.label}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-2.5 text-xs text-gray-600">
+                                    {cut.candidateReservations && cut.candidateReservations.length > 0 ? (
+                                      <div className="space-y-1 max-w-[260px]">
+                                        {cut.candidateReservations.map(c => (
+                                          <div key={c.id} className="bg-gray-50 p-1.5 rounded border border-gray-100 text-[11px] leading-tight">
+                                            <span className="font-bold text-gray-700">จอง #{c.id}</span>
+                                            {(c.carrierDocuNo || c.carrierSoId) && (
+                                              <span className="ml-1 font-mono text-[#0C447C]">({c.carrierDocuNo || c.carrierSoId})</span>
+                                            )}
+                                            <div>ทะเบียน: {c.plate || '-'} | เหลือ: {formatQty(c.remainingReservedQty ?? c.reservedQty ?? 0, 3)} ตัน</div>
+                                            {c.beneficiaryName && <div className="text-gray-500 truncate">ผู้รับสิทธิ์: {c.beneficiaryName}</div>}
+                                            {(c.confirmDate || c.createdAt) && (
+                                              <div className="text-gray-400 text-[10px]">
+                                                {c.confirmDate ? `ยืนยัน: ${formatThaiDate(c.confirmDate)}` : `จอง: ${formatThaiDateTime(c.createdAt)}`}
+                                              </div>
+                                            )}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <span className="text-gray-400 italic text-[11px]">ไม่พบรายการจอง</span>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-center whitespace-nowrap">
+                                    <button
+                                      disabled={!canSettle}
+                                      onClick={() => openManualSettle(cut)}
+                                      title={canSettle ? 'เลือกจับคู่การตัดตั๋วนี้แบบแมนนวล' : 'เฉพาะบทบาท ADMIN, MANAGER, C_LEVEL, ACCOUNTING เท่านั้น'}
+                                      className="px-3 py-1 rounded-lg text-xs font-semibold bg-[#0C447C] text-white hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm transition"
+                                    >
+                                      ตัดตั๋วแบบแมนนวล
+                                    </button>
+                                    {wholeDocumentOffered && <button type="button" disabled={!canSettle}
+                                      onClick={() => openDocumentReview(sameDocument)}
+                                      className="ml-2 px-3 py-1 rounded-lg text-xs font-semibold border border-[#0C447C] text-[#0C447C] disabled:opacity-40">
+                                      ตรวจและจับคู่ทั้งใบ
+                                    </button>}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Ambiguous cuts table (now actionable with Manual Settle) */}
+                  <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
+                    <div className="px-5 py-4 border-b border-gray-100 bg-amber-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-bold text-amber-900 flex items-center gap-2">
+                          <AlertTriangle size={16} className="text-amber-600" />
+                          รายการตัดตั๋วกำกวม (Ambiguous Cuts) — รอการตรวจสอบ
+                        </h3>
+                        <p className="text-xs text-amber-700/80 mt-0.5">
+                          รายการตัดตั๋วจาก WINSpeed ที่ยอดไม่ตรง หรือมีการจองที่ตรงกันหลายใบ ระบบปฏิเสธการตัดอัตโนมัติ — สามารถตรวจหลักฐานและจับคู่ด้วยมือได้
+                        </p>
+                      </div>
+                      {filteredAmbiguous.length > 0 && (
+                        <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-200 self-start sm:self-auto">
+                          {filteredAmbiguous.length} รายการ
+                        </span>
+                      )}
+                    </div>
+                    {filteredAmbiguous.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-gray-400">
+                        {q ? 'ไม่พบรายการตัดตั๋วกำกวมที่ตรงกับคำค้นหา' : 'ไม่พบรายการตัดตั๋วกำกวม'}
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm min-w-full">
+                          <thead className="bg-gray-50 text-xs text-gray-500 uppercase whitespace-nowrap">
+                            <tr>
+                              <th className="px-4 py-3 text-left">เลขตั๋ว (CouponNo)</th>
+                              <th className="px-4 py-3 text-left">เลขที่ตัดตั๋ว (116) / ID</th>
+                              <th className="px-4 py-3 text-left">วันที่ตัดตั๋ว</th>
+                              <th className="px-4 py-3 text-right">จำนวนตัน</th>
+                              <th className="px-4 py-3 text-left">สาเหตุที่ระบบไม่ตัดอัตโนมัติ</th>
+                              <th className="px-4 py-3 text-left">รายการจองที่เกี่ยวข้อง (Candidates)</th>
+                              <th className="px-4 py-3 text-center">จัดการ</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-50">
+                            {filteredAmbiguous.map((amb, idx) => (
+                              <tr key={`${amb.redemptionId ?? idx}-${amb.couponId ?? idx}`} className="hover:bg-amber-50/30">
+                                <td className="px-4 py-2.5 font-mono text-xs whitespace-nowrap">
+                                  <div className="font-bold text-[#0C447C]">{amb.couponNo || (amb.couponId ? `#${amb.couponId}` : '-')}</div>
+                                  {amb.couponId && amb.couponNo && <div className="text-[10px] text-gray-400">#{amb.couponId}</div>}
+                                </td>
+                                <td className="px-4 py-2.5 font-mono text-xs whitespace-nowrap">
+                                  <div className="font-semibold text-gray-800">{amb.docuNo ?? '-'}</div>
+                                  <div className="text-[11px] text-gray-400">ID: {amb.redemptionId ?? '-'}</div>
+                                </td>
+                                <td className="px-4 py-2.5 text-xs text-gray-600 whitespace-nowrap">
+                                  {amb.docuDate ? formatThaiDate(amb.docuDate) : '-'}
+                                </td>
+                                <td className="px-4 py-2.5 text-right font-bold text-gray-800 tabular-nums whitespace-nowrap">
+                                  {(amb.goodQty ?? amb.qty) != null ? `${formatQty(amb.goodQty ?? amb.qty ?? 0, 3)} ตัน` : '-'}
+                                </td>
+                                <td className="px-4 py-2.5 text-xs text-amber-800 font-medium">
+                                  {amb.reason === 'MULTIPLE_CANDIDATE_RESERVATIONS'
+                                    ? 'พบการจองที่อาจตรงกันหลายรายการ กรุณาตรวจหลักฐาน'
+                                    : amb.reason === 'CUT_EXCEEDS_RESERVATION'
+                                      ? 'ยอดใบขนเกินยอดจอง กรุณาตรวจหลักฐาน'
+                                      : amb.reason === 'AUTHORITATIVE_LINK_REQUIRED'
+                                        ? 'ยังไม่มีหลักฐานเชื่อมใบขนกับรายการจอง กรุณาตรวจสอบ'
+                                      : amb.reason || 'ยอดไม่ตรงหรือพบการจองตรงกันหลายรายการ'}
+                                </td>
+                                <td className="px-4 py-2.5 text-xs text-gray-600">
+                                  {amb.candidateReservations && amb.candidateReservations.length > 0 ? (
+                                    <div className="space-y-1 max-w-[260px]">
+                                      {amb.candidateReservations.map(c => (
+                                        <div key={c.id} className="bg-gray-50 p-1.5 rounded border border-gray-100 text-[11px] leading-tight">
+                                          <span className="font-bold text-gray-700">จอง #{c.id}</span>
+                                          {(c.carrierDocuNo || c.carrierSoId) && (
+                                            <span className="ml-1 font-mono text-[#0C447C]">({c.carrierDocuNo || c.carrierSoId})</span>
+                                          )}
+                                          <div>ทะเบียน: {c.plate || '-'} | เหลือ: {formatQty(c.remainingReservedQty ?? c.reservedQty ?? 0, 3)} ตัน</div>
+                                          {c.beneficiaryName && <div className="text-gray-500 truncate">ผู้รับสิทธิ์: {c.beneficiaryName}</div>}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ) : amb.candidateReservationIds && amb.candidateReservationIds.length > 0 ? (
+                                    <div className="flex flex-wrap gap-1">
+                                      {amb.candidateReservationIds.map(id => (
+                                        <span key={id} className="px-1.5 py-0.5 rounded bg-gray-100 font-mono text-[11px] text-gray-700">#{id}</span>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <span className="text-gray-400 italic text-[11px]">ไม่พบรายการจอง</span>
+                                  )}
+                                </td>
+                                <td className="px-4 py-2.5 text-center whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    disabled={!canSettle || amb.redemptionId == null}
+                                    onClick={() => openManualSettleFromAmbiguous(amb)}
+                                    title={canSettle ? 'ตรวจหลักฐานและจับคู่รายการนี้ด้วยมือ' : 'เฉพาะบทบาท ADMIN, MANAGER, C_LEVEL, ACCOUNTING เท่านั้น'}
+                                    className="px-3 py-1 rounded-lg text-xs font-semibold bg-[#0C447C] text-white hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm transition"
+                                    data-testid={`btn-manual-settle-amb-${amb.redemptionId ?? idx}`}
+                                  >
+                                    จับคู่ด้วยมือ (Manual Settle)
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Stale Orphan DRAFT Reservations Section */}
+                  {rawStaleDrafts.length > 0 && (
+                    <div className="bg-white rounded-2xl border border-amber-200 shadow-sm overflow-hidden" data-testid="stale-draft-reservations-section">
+                      <div className="px-5 py-4 border-b border-amber-100 bg-amber-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-bold text-amber-900 flex items-center gap-2">
+                            <Clock size={16} className="text-amber-600" />
+                            ใบจอง DRAFT ค้างลอย (Stale Orphan Draft Reservations)
+                          </h3>
+                          <p className="text-xs text-amber-800/80 mt-0.5">
+                            รายการจองตั๋วที่สร้างไว้ในหน้าเปิดบิลร่างแต่ไม่ได้บันทึกเป็นเอกสาร — สามารถตรวจสอบและปล่อยยอดจองคืนตั๋วได้
+                          </p>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-200 self-start sm:self-auto">
+                          {filteredStaleDrafts.length} รายการ
+                        </span>
+                      </div>
+                      {filteredStaleDrafts.length === 0 ? (
+                        <div className="py-6 text-center text-xs text-gray-400">
+                          ไม่พบใบจอง DRAFT ค้างลอยที่ตรงกับคำค้นหา
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-sm min-w-full">
+                            <thead className="bg-gray-50 text-xs text-gray-500 uppercase whitespace-nowrap">
+                              <tr>
+                                <th className="px-4 py-3 text-left">ID / ใบจอง</th>
+                                <th className="px-4 py-3 text-left">เลขตั๋ว (CouponNo)</th>
+                                <th className="px-4 py-3 text-left">ทริป / ทะเบียนรถ</th>
+                                <th className="px-4 py-3 text-left">ผู้รับสิทธิ์</th>
+                                <th className="px-4 py-3 text-left">วันที่สร้าง</th>
+                                <th className="px-4 py-3 text-right">ยอดจองค้าง (ตัน)</th>
+                                <th className="px-4 py-3 text-center">จัดการ</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-gray-50">
+                              {filteredStaleDrafts.map(draft => {
+                                const ageHrs = draft.ageHours ?? (draft.ageMinutes != null ? draft.ageMinutes / 60 : null);
+                                return (
+                                <tr key={draft.id} className="hover:bg-amber-50/20">
+                                  <td className="px-4 py-2.5 font-mono text-xs whitespace-nowrap">
+                                    <div className="font-bold text-gray-800">#{draft.id}</div>
+                                    <div className="text-[11px] text-amber-700">{draft.carrierDocuNo || draft.carrierSoId || 'DRAFT'}</div>
+                                  </td>
+                                  <td className="px-4 py-2.5 text-xs whitespace-nowrap">
+                                    <div className="font-mono font-bold text-[#0C447C]">{draft.couponNo || `#${draft.couponId}`}</div>
+                                    {draft.goodName && <div className="text-[11px] text-gray-500 max-w-[160px] truncate" title={draft.goodName}>{draft.goodName}</div>}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-xs text-gray-700 whitespace-nowrap">
+                                    <div>{draft.tripPlate || '-'}</div>
+                                    {(draft.tripNo || draft.tripId) && (
+                                      <div className="text-[11px] font-mono text-gray-400">{draft.tripNo || `ทริป #${draft.tripId}`}</div>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-xs text-gray-700 max-w-[160px] truncate" title={draft.beneficiaryName || draft.beneficiaryCustId || ''}>
+                                    {draft.beneficiaryName || draft.beneficiaryCustId || '-'}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-xs text-gray-600 whitespace-nowrap tabular-nums">
+                                    <div>{draft.createdAt ? formatThaiDateTime(draft.createdAt) : '-'}</div>
+                                    <div className="flex items-center gap-1.5 mt-0.5">
+                                      {ageHrs != null && (
+                                        <span className="text-[10px] text-amber-700">ค้างประมาณ {Math.round(ageHrs)} ชม.</span>
+                                      )}
+                                      {draft.isExpired && (
+                                        <span className="px-1.5 py-0.2 rounded bg-rose-100 text-rose-700 text-[10px] font-semibold">หมดอายุแล้ว</span>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-2.5 text-right font-bold text-amber-700 tabular-nums whitespace-nowrap">
+                                    {formatQty(draft.remainingReservedQty ?? draft.reservedQty, 3)}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-center whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      disabled={!canSettle || releasingDraftId === draft.id}
+                                      onClick={() => void handleReleaseStaleDraft(draft)}
+                                      className="px-3 py-1 rounded-lg text-xs font-bold bg-red-600 text-white hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed transition"
+                                      data-testid={`btn-release-stale-draft-${draft.id}`}
+                                    >
+                                      {releasingDraftId === draft.id ? 'กำลังปล่อย...' : 'ปล่อยยอดจอง'}
+                                    </button>
+                                  </td>
+                                </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Settled cuts table */}
+                  {settleResult?.settlements && settleResult.settlements.length > 0 && (
+                    <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
+                      <div className="px-5 py-4 border-b border-gray-100 bg-emerald-50/50">
+                        <h3 className="text-sm font-bold text-emerald-900 flex items-center gap-2">
+                          <CheckCircle size={16} className="text-emerald-600" />
+                          รายการตัดตั๋วสำเร็จในรอบนี้ (Settled / Consumed)
+                        </h3>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm min-w-full">
+                          <thead className="bg-gray-50 text-xs text-gray-500 uppercase whitespace-nowrap">
+                            <tr>
+                              <th className="px-4 py-3 text-left">Reservation ID</th>
+                              <th className="px-4 py-3 text-left">Redemption ID</th>
+                              <th className="px-4 py-3 text-left">เลขที่เอกสารตัดตั๋ว</th>
+                              <th className="px-4 py-3 text-right">จำนวนตัน</th>
+                              <th className="px-4 py-3 text-center">สถานะ</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-50">
+                            {settleResult.settlements.map((st, idx) => (
+                              <tr key={idx} className="hover:bg-emerald-50/30">
+                                <td className="px-4 py-2.5 font-mono text-xs font-semibold text-gray-700 whitespace-nowrap">
+                                  #{st.reservationId}
+                                </td>
+                                <td className="px-4 py-2.5 font-mono text-xs text-gray-600 whitespace-nowrap">
+                                  {st.redemptionId}
+                                </td>
+                                <td className="px-4 py-2.5 font-mono text-xs text-[#0C447C] whitespace-nowrap">
+                                  {st.redemptionDocuNo || st.nativeDocuNo || st.docuNo || '-'}
+                                </td>
+                                <td className="px-4 py-2.5 text-right font-bold text-gray-800 tabular-nums whitespace-nowrap">
+                                  {(st.matchedQty ?? st.settledQty ?? st.qty) != null
+                                    ? `${formatQty(st.matchedQty ?? st.settledQty ?? st.qty, 3)} ตัน`
+                                    : '-'}
+                                </td>
+                                <td className="px-4 py-2.5 text-center whitespace-nowrap">
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">
+                                    CONSUMED
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : null;
+            })()}
 
             <AccountBooksPanel />
 
@@ -362,259 +1016,6 @@ export function ReconciliationPage() {
               </div>}
               {canSettle && verifyResult?.editTarget && <NativeEditApprovalForm target={verifyResult.editTarget} />}
             </section>
-
-            {settleResult && (
-              <div className="space-y-4">
-                <div className={`p-4 rounded-xl border text-sm flex items-start gap-3 ${
-                  settleResult.partial || (settleResult.ambiguous?.length ?? 0) > 0 || (settleResult.unmatched?.length ?? 0) > 0
-                    ? 'bg-amber-50 border-amber-200 text-amber-900'
-                    : settleResult.settledCount > 0
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-blue-50 border-blue-200 text-blue-800'
-                }`}>
-                  {settleResult.partial || (settleResult.ambiguous?.length ?? 0) > 0 || (settleResult.unmatched?.length ?? 0) > 0
-                    ? <AlertTriangle size={18} className="mt-0.5 shrink-0" />
-                    : <CheckCircle2 size={18} className="mt-0.5 shrink-0" />}
-                  <div>
-                    <div className="font-bold">
-                      {settleResult.partial
-                        ? `ตรวจไม่สำเร็จ ${settleResult.failedCoupons ?? 0} ใบ · บันทึกตัดตั๋วสำเร็จ ${settleResult.settledCount} รายการ`
-                        : (settleResult.ambiguous?.length ?? 0) > 0 || (settleResult.unmatched?.length ?? 0) > 0
-                        ? 'พบรายการตัดตั๋วที่ต้องตรวจหลักฐานก่อนจับคู่'
-                        : settleResult.settledCount > 0
-                        ? `ตัดตั๋วสำเร็จ ${settleResult.settledCount} รายการ (จากตั๋วที่มีการจอง ${settleResult.processedCoupons ?? 0} ใบ)`
-                        : `ตรวจสอบเรียบร้อย — ไม่พบการตัดตั๋วใหม่ที่ต้องบันทึก (ตรวจไป ${settleResult.processedCoupons ?? 0} ใบ)`}
-                    </div>
-                    {settleResult.note && (
-                      <div className="text-xs mt-1 text-gray-600">{settleResult.note}</div>
-                    )}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-                  {card(<Ticket size={20} />, 'ตั๋วที่ตรวจสอบ', settleResult.processedCoupons ?? 0, 'bg-blue-50 text-blue-600')}
-                  {card(<CheckCircle size={20} />, 'บันทึกตัดตั๋วสำเร็จ', settleResult.settledCount, 'bg-emerald-50 text-emerald-600')}
-                  {card(<AlertTriangle size={20} />, 'ตัดตั๋วกำกวมต้องตรวจ', settleResult.ambiguous?.length ?? 0, 'bg-amber-50 text-amber-600')}
-                  {card(<AlertCircle size={20} />, 'ตัดตั๋วที่จับคู่ไม่ได้', settleResult.unmatched?.length ?? 0, 'bg-rose-50 text-rose-600')}
-                </div>
-
-                {/* Unmatched cuts table (FR-1) */}
-                <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
-                  <div className="px-5 py-4 border-b border-gray-100 bg-rose-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-sm font-bold text-rose-900 flex items-center gap-2">
-                        <AlertCircle size={16} className="text-rose-600" />
-                        รายการตัดตั๋วที่จับคู่ไม่ได้ (Unmatched Ticket Cuts)
-                      </h3>
-                      <p className="text-xs text-rose-700/80 mt-0.5">
-                        รายการตัดตั๋วจาก WINSpeed ที่ยังไม่สามารถจับคู่อัตโนมัติได้ — บัญชี/ผู้จัดการสามารถตรวจสอบและเลือกจับคู่แบบแมนนวล (Manual Settle) ได้ตามสิทธิ์
-                      </p>
-                    </div>
-                    {settleResult.unmatched && settleResult.unmatched.length > 0 && (
-                      <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-200 self-start sm:self-auto">
-                        {settleResult.unmatched.length} รายการ
-                      </span>
-                    )}
-                  </div>
-                  {(!settleResult.unmatched || settleResult.unmatched.length === 0) ? (
-                    <div className="py-8 text-center text-xs text-gray-400">
-                      ไม่พบรายการตัดตั๋วที่จับคู่ไม่ได้
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-sm min-w-full">
-                        <thead className="bg-gray-50 text-xs text-gray-500 uppercase whitespace-nowrap">
-                          <tr>
-                            <th className="px-4 py-3 text-left">เลขที่ตัดตั๋ว (Redemption ID) / เลขที่เอกสาร</th>
-                            <th className="px-4 py-3 text-left">วันที่ตัดตั๋ว</th>
-                            <th className="px-4 py-3 text-right">จำนวนตัด (ตัน)</th>
-                            <th className="px-4 py-3 text-left">ผู้รับ (Receiver)</th>
-                            <th className="px-4 py-3 text-left">ทะเบียนรถ (Plate)</th>
-                            <th className="px-4 py-3 text-left">สาเหตุที่ไม่จับคู่</th>
-                            <th className="px-4 py-3 text-left">รายการจองที่เกี่ยวข้อง (Candidates)</th>
-                            <th className="px-4 py-3 text-center">จัดการ</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-gray-50">
-                          {settleResult.unmatched.map((cut, idx) => {
-                            const sameDocument = settleResult.unmatched!.filter(row => String(row.redemptionId) === String(cut.redemptionId));
-                            const wholeDocumentOffered = sameDocument.length > 1 && sameDocument[0] === cut &&
-                              sameDocument.every(row => row.couponId && row.goodQty > 0 && row.candidateReservations?.length) &&
-                              new Set(sameDocument.map(row => row.couponId)).size === sameDocument.length;
-                            const reasonMeta = UNMATCHED_REASON_LABEL[cut.reason] || {
-                              label: cut.reason,
-                              badgeClass: 'bg-gray-100 text-gray-700 border-gray-200',
-                            };
-                            return (
-                              <tr key={idx} className="hover:bg-rose-50/20">
-                                <td className="px-4 py-2.5 font-mono text-xs whitespace-nowrap">
-                                  <div className="font-semibold text-gray-800">{cut.docuNo || '-'}</div>
-                                  <div className="text-[11px] text-gray-400">ID: {cut.redemptionId}</div>
-                                </td>
-                                <td className="px-4 py-2.5 text-xs text-gray-600 whitespace-nowrap">
-                                  {cut.docuDate ? formatThaiDate(cut.docuDate) : '-'}
-                                </td>
-                                <td className="px-4 py-2.5 text-right font-bold text-gray-800 tabular-nums whitespace-nowrap">
-                                  {cut.goodQty != null ? formatQty(cut.goodQty, 3) : '-'}
-                                </td>
-                                <td className="px-4 py-2.5 text-xs text-gray-700 max-w-[140px] truncate" title={cut.receiver || ''}>
-                                  {cut.receiver || '-'}
-                                </td>
-                                <td className="px-4 py-2.5 font-mono text-xs text-gray-700 whitespace-nowrap">
-                                  {cut.plate || '-'}
-                                </td>
-                                <td className="px-4 py-2.5 text-xs whitespace-nowrap">
-                                  <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${reasonMeta.badgeClass}`}>
-                                    {reasonMeta.label}
-                                  </span>
-                                </td>
-                                <td className="px-4 py-2.5 text-xs text-gray-600">
-                                  {cut.candidateReservations && cut.candidateReservations.length > 0 ? (
-                                    <div className="space-y-1 max-w-[260px]">
-                                      {cut.candidateReservations.map(c => (
-                                        <div key={c.id} className="bg-gray-50 p-1.5 rounded border border-gray-100 text-[11px] leading-tight">
-                                          <span className="font-bold text-gray-700">จอง #{c.id}</span>
-                                          {c.carrierDocuNo && <span className="ml-1 text-[#0C447C]">({c.carrierDocuNo})</span>}
-                                          <div>ทะเบียน: {c.plate || '-'} | เหลือ: {c.remainingReservedQty ?? c.reservedQty} ตัน</div>
-                                          {c.beneficiaryName && <div className="text-gray-500 truncate">ผู้รับสิทธิ์: {c.beneficiaryName}</div>}
-                                          {c.confirmDate && <div className="text-gray-400 text-[10px]">ยืนยัน: {formatThaiDate(c.confirmDate)}</div>}
-                                        </div>
-                                      ))}
-                                    </div>
-                                  ) : (
-                                    <span className="text-gray-400 italic text-[11px]">ไม่พบรายการจอง</span>
-                                  )}
-                                </td>
-                                <td className="px-4 py-2.5 text-center whitespace-nowrap">
-                                  <button
-                                    disabled={!canSettle}
-                                    onClick={() => openManualSettle(cut)}
-                                    title={canSettle ? 'เลือกจับคู่การตัดตั๋วนี้แบบแมนนวล' : 'เฉพาะบทบาท ADMIN, MANAGER, C_LEVEL, ACCOUNTING เท่านั้น'}
-                                    className="px-3 py-1 rounded-lg text-xs font-semibold bg-[#0C447C] text-white hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm transition"
-                                  >
-                                    ตัดตั๋วแบบแมนนวล
-                                  </button>
-                                  {wholeDocumentOffered && <button type="button" disabled={!canSettle}
-                                    onClick={() => openDocumentReview(sameDocument)}
-                                    className="ml-2 px-3 py-1 rounded-lg text-xs font-semibold border border-[#0C447C] text-[#0C447C] disabled:opacity-40">
-                                    ตรวจและจับคู่ทั้งใบ
-                                  </button>}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-
-                {/* Ambiguous cuts table */}
-                <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
-                  <div className="px-5 py-4 border-b border-gray-100 bg-amber-50/50">
-                    <h3 className="text-sm font-bold text-amber-900 flex items-center gap-2">
-                      <AlertTriangle size={16} className="text-amber-600" />
-                      รายการตัดตั๋วกำกวม (Ambiguous Cuts) — รอการตรวจสอบ
-                    </h3>
-                    <p className="text-xs text-amber-700/80 mt-0.5">
-                      รายการตัดตั๋วจาก WINSpeed ที่ยอดไม่ตรง หรือมีการจองที่ตรงกันหลายใบ ระบบปฏิเสธการตัดอัตโนมัติเพื่อป้องกันข้อมูลคลาดเคลื่อน
-                    </p>
-                  </div>
-                  {(!settleResult.ambiguous || settleResult.ambiguous.length === 0) ? (
-                    <div className="py-8 text-center text-xs text-gray-400">
-                      ไม่พบรายการตัดตั๋วกำกวม
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-sm min-w-full">
-                        <thead className="bg-gray-50 text-xs text-gray-500 uppercase whitespace-nowrap">
-                          <tr>
-                            <th className="px-4 py-3 text-left">เลขที่ตัดตั๋ว (Redemption ID)</th>
-                            <th className="px-4 py-3 text-left">เลขที่เอกสารตัดตั๋ว</th>
-                            <th className="px-4 py-3 text-right">จำนวนตัน</th>
-                            <th className="px-4 py-3 text-left">สาเหตุที่ระบบไม่ตัดอัตโนมัติ</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-gray-50">
-                          {settleResult.ambiguous.map((amb, idx) => (
-                            <tr key={idx} className="hover:bg-amber-50/30">
-                              <td className="px-4 py-2.5 font-mono text-xs font-semibold text-gray-700 whitespace-nowrap">
-                                {amb.redemptionId ?? '-'}
-                              </td>
-                              <td className="px-4 py-2.5 font-mono text-xs text-gray-600 whitespace-nowrap">
-                                {amb.docuNo ?? '-'}
-                              </td>
-                              <td className="px-4 py-2.5 text-right font-bold text-gray-800 tabular-nums whitespace-nowrap">
-                                {amb.qty != null ? `${formatQty(amb.qty, 3)} ตัน` : '-'}
-                              </td>
-                              <td className="px-4 py-2.5 text-xs text-amber-800 font-medium">
-                                {amb.reason === 'MULTIPLE_CANDIDATE_RESERVATIONS'
-                                  ? 'พบการจองที่อาจตรงกันหลายรายการ กรุณาตรวจหลักฐาน'
-                                  : amb.reason === 'CUT_EXCEEDS_RESERVATION'
-                                    ? 'ยอดใบขนเกินยอดจอง กรุณาตรวจหลักฐาน'
-                                    : amb.reason === 'AUTHORITATIVE_LINK_REQUIRED'
-                                      ? 'ยังไม่มีหลักฐานเชื่อมใบขนกับรายการจอง กรุณาตรวจสอบ'
-                                    : amb.reason || 'ยอดไม่ตรงหรือพบการจองตรงกันหลายรายการ'}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-
-                {/* Settled cuts table */}
-                {settleResult.settlements && settleResult.settlements.length > 0 && (
-                  <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
-                    <div className="px-5 py-4 border-b border-gray-100 bg-emerald-50/50">
-                      <h3 className="text-sm font-bold text-emerald-900 flex items-center gap-2">
-                        <CheckCircle size={16} className="text-emerald-600" />
-                        รายการตัดตั๋วสำเร็จในรอบนี้ (Settled / Consumed)
-                      </h3>
-                    </div>
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-sm min-w-full">
-                        <thead className="bg-gray-50 text-xs text-gray-500 uppercase whitespace-nowrap">
-                          <tr>
-                            <th className="px-4 py-3 text-left">Reservation ID</th>
-                            <th className="px-4 py-3 text-left">Redemption ID</th>
-                            <th className="px-4 py-3 text-left">เลขที่เอกสารตัดตั๋ว</th>
-                            <th className="px-4 py-3 text-right">จำนวนตัน</th>
-                            <th className="px-4 py-3 text-center">สถานะ</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-gray-50">
-                          {settleResult.settlements.map((st, idx) => (
-                            <tr key={idx} className="hover:bg-emerald-50/30">
-                              <td className="px-4 py-2.5 font-mono text-xs font-semibold text-gray-700 whitespace-nowrap">
-                                #{st.reservationId}
-                              </td>
-                              <td className="px-4 py-2.5 font-mono text-xs text-gray-600 whitespace-nowrap">
-                                {st.redemptionId}
-                              </td>
-                              <td className="px-4 py-2.5 font-mono text-xs text-[#0C447C] whitespace-nowrap">
-                                {st.redemptionDocuNo || st.nativeDocuNo || st.docuNo || '-'}
-                              </td>
-                              <td className="px-4 py-2.5 text-right font-bold text-gray-800 tabular-nums whitespace-nowrap">
-                                {(st.matchedQty ?? st.settledQty ?? st.qty) != null
-                                  ? `${formatQty(st.matchedQty ?? st.settledQty ?? st.qty, 3)} ตัน`
-                                  : '-'}
-                              </td>
-                              <td className="px-4 py-2.5 text-center whitespace-nowrap">
-                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">
-                                  CONSUMED
-                                </span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
 
             {/* Manual settle dialog modal (FR-1) */}
             {documentCuts.length > 0 && (
@@ -684,12 +1085,13 @@ export function ReconciliationPage() {
                     <div className="bg-gray-50 rounded-xl p-3.5 border border-gray-100 space-y-1.5 text-xs text-gray-700">
                       <div className="font-bold text-gray-800 text-sm">ข้อมูลการตัดตั๋วจาก WINSpeed</div>
                       <div className="grid grid-cols-2 gap-2 pt-1">
+                        <div><span className="text-gray-400">เลขตั๋ว:</span> <span className="font-mono font-bold text-[#0C447C]">{manualCut.couponNo || (manualCut.couponId ? `#${manualCut.couponId}` : '-')}</span></div>
                         <div><span className="text-gray-400">เลขที่เอกสาร:</span> <span className="font-mono font-bold">{manualCut.docuNo}</span></div>
                         <div><span className="text-gray-400">Redemption ID:</span> <span className="font-mono">{manualCut.redemptionId}</span></div>
                         <div><span className="text-gray-400">วันที่ตัดตั๋ว:</span> <span>{manualCut.docuDate ? formatThaiDate(manualCut.docuDate) : '-'}</span></div>
                         <div><span className="text-gray-400">จำนวนตัด:</span> <span className="font-bold text-emerald-700">{manualCut.goodQty} ตัน</span></div>
                         <div><span className="text-gray-400">ทะเบียนรถ:</span> <span className="font-mono">{manualCut.plate || '-'}</span></div>
-                        <div><span className="text-gray-400">ผู้รับ:</span> <span>{manualCut.receiver || '-'}</span></div>
+                        <div className="col-span-2"><span className="text-gray-400">ผู้รับ (IssueName):</span> <span>{manualCut.receiver || '-'}</span></div>
                       </div>
                     </div>
 
@@ -770,6 +1172,41 @@ export function ReconciliationPage() {
                         <span className="block text-[11px] text-gray-400">ระบบจะบันทึกว่าเป็นการยกเว้นทะเบียนไว้ในหลักฐาน</span>
                       </span>
                     </label>
+
+                    <div className="space-y-2 rounded-xl border border-amber-200/80 bg-amber-50/40 p-3">
+                      <label className="flex items-start gap-2 text-xs text-gray-700">
+                        <input
+                          type="checkbox"
+                          checked={manualOverrideBeneficiary}
+                          onChange={e => {
+                            setManualOverrideBeneficiary(e.target.checked);
+                            if (!e.target.checked) setManualOverrideBeneficiaryReason('');
+                          }}
+                          className="mt-0.5"
+                          data-testid="checkbox-override-beneficiary"
+                        />
+                        <span>
+                          ยกเว้นการตรวจชื่อผู้รับ (IssueName)
+                          <span className="block text-[11px] text-gray-500">ใช้เมื่อใบตัดตั๋ว WinSpeed ไม่ระบุชื่อผู้รับ หรือชื่อผู้รับไม่ตรงกับชื่อผู้รับสิทธิ์ในระบบ</span>
+                        </span>
+                      </label>
+                      {manualOverrideBeneficiary && (
+                        <div>
+                          <label className="block text-[11px] font-bold text-amber-900 mb-1">
+                            เหตุผลที่ยกเว้นการตรวจชื่อผู้รับ <span className="text-red-500">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={200}
+                            value={manualOverrideBeneficiaryReason}
+                            onChange={e => setManualOverrideBeneficiaryReason(e.target.value)}
+                            placeholder="ระบุเหตุผล เช่น ใบตัดตั๋ว 116 ใน WinSpeed ไม่กรอก IssueName และตรวจเอกสารตราชั่งตรงกันแล้ว"
+                            className="w-full border border-amber-300 bg-white rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-400"
+                            data-testid="input-override-beneficiary-reason"
+                          />
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="px-6 py-4 bg-gray-50 border-t border-gray-100 flex items-center justify-end gap-2">
@@ -782,7 +1219,12 @@ export function ReconciliationPage() {
                     </button>
                     <button
                       type="button"
-                      disabled={manualSubmitting || !manualResId || manualReason.trim().length < 10}
+                      disabled={
+                        manualSubmitting ||
+                        !manualResId ||
+                        manualReason.trim().length < 10 ||
+                        (manualOverrideBeneficiary && !manualOverrideBeneficiaryReason.trim())
+                      }
                       onClick={submitManualSettle}
                       className="px-4 py-2 rounded-xl text-xs font-bold bg-[#0C447C] text-white hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed shadow-sm flex items-center gap-1.5"
                     >

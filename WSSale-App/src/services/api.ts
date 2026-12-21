@@ -1116,19 +1116,24 @@ export interface CouponSettlementResult {
     nativeDocuNo?: string;
     matchedQty?: number;
     settledQty?: number;
+    matchMethod?: string;
+    couponId?: number;
+    couponNo?: string;
   }>;
-  ambiguous?: Array<{
-    redemptionId?: number | string;
-    docuNo?: string;
-    qty?: number;
-    reason?: string;
-  }>;
+  ambiguous?: AmbiguousCut[];
   unmatched?: UnmatchedCut[];
   processedCoupons?: number;
   failedCoupons?: number;
   partial?: boolean;
   failures?: Array<{ code: string }>;
   note?: string;
+  staleCleanup?: {
+    cancelledWinSpeedCount?: number;
+    expiredDraftCount?: number;
+    totalCancelled?: number;
+    cancelledWinspeed103?: number[];
+    expiredDrafts?: number[];
+  };
 }
 
 export interface CandidateReservation {
@@ -1139,9 +1144,27 @@ export interface CandidateReservation {
   reservedQty?: number;
   remainingReservedQty?: number;
   confirmDate?: string;
+  createdAt?: string | null;
   beneficiaryCustId?: string;
   beneficiaryName?: string;
   beneficiaryCode?: string;
+}
+
+export interface AmbiguousCut {
+  redemptionId?: number | string;
+  couponId?: number;
+  couponNo?: string;
+  docuNo?: string;
+  docuDate?: string;
+  qty?: number;
+  goodQty?: number;
+  receiver?: string;
+  plate?: string;
+  reason?: string;
+  candidateReservationIds?: Array<number | string>;
+  candidateReservations?: CandidateReservation[];
+  sourceDocumentHidden?: boolean;
+  carrierDocumentsHidden?: boolean;
 }
 
 export interface UnmatchedCut {
@@ -1153,8 +1176,39 @@ export interface UnmatchedCut {
   goodQty: number;
   receiver?: string;
   plate?: string;
-  reason: 'CUT_BEFORE_CONFIRM' | 'QTY_MISMATCH' | 'RECEIVER_MISMATCH' | 'NO_CANDIDATE' | 'AUTHORITATIVE_LINK_REQUIRED';
+  reason: 'CUT_BEFORE_CONFIRM' | 'QTY_MISMATCH' | 'RECEIVER_MISMATCH' | 'NO_CANDIDATE' | 'AUTHORITATIVE_LINK_REQUIRED' | string;
   candidateReservations: CandidateReservation[];
+}
+
+export interface StaleDraftReservation {
+  id: number;
+  couponId: number;
+  couponNo?: string | null;
+  goodName?: string | null;
+  carrierSoId: string | null;
+  carrierDocuNo?: string | null;
+  tripId?: number | null;
+  tripNo?: string | null;
+  tripPlate?: string | null;
+  reservedQty: number;
+  consumedQty?: number;
+  remainingReservedQty?: number;
+  beneficiaryCustId?: string | null;
+  beneficiaryName?: string | null;
+  createdAt?: string | null;
+  expiresAt?: string | null;
+  ageHours?: number | null;
+  ageMinutes?: number | null;
+  isExpired?: boolean;
+  isOrphanDraft?: boolean;
+}
+
+export interface CouponSettlementQueueResult {
+  unmatched: UnmatchedCut[];
+  ambiguous: AmbiguousCut[];
+  autoMatchableCount: number;
+  staleDraftReservations: StaleDraftReservation[];
+  checkedCoupons: number;
 }
 
 // R12 K-F4 — account books (read-only)
@@ -1171,6 +1225,13 @@ export type AccountMismatch = {
 export const fetchActiveBooks = () => req<ActiveBooks>('/recon/active-books');
 export const fetchAccountMismatches = (days = 60) =>
   req<{ days: number; count: number; data: AccountMismatch[] }>(`/recon/account-mismatches?days=${days}`);
+
+export const fetchCouponSettlementQueue = (params?: { couponNo?: string }, init?: { silent?: boolean }) => {
+  const qs = new URLSearchParams();
+  if (params?.couponNo && params.couponNo.trim()) qs.set('couponNo', params.couponNo.trim());
+  const str = qs.toString();
+  return req<CouponSettlementQueueResult>(`/coupons/settlement-queue${str ? `?${str}` : ''}`, { silent: init?.silent ?? true });
+};
 
 export const settleCouponCuts = (couponId?: number) =>
   req<CouponSettlementResult>('/coupons/settle-cuts', {
@@ -1196,6 +1257,8 @@ export const manualSettleCouponCut = (payload: {
   qty?: number;
   beneficiaryCustId?: string;
   overridePlate?: boolean;
+  overrideBeneficiary?: boolean;
+  overrideBeneficiaryReason?: string;
 }) =>
   req<{
     success: boolean;
@@ -4291,6 +4354,21 @@ export const fetchWeighCandidatesForSO = (soid: number | string) =>
   req<{ soid: number; candidates: WeighCandidate[]; count: number }>(`/weighing/for-so/${soid}`);
 
 // ── SO-08 Coupon Engine ───────────────────────────────────────
+export interface CouponActiveReservationSummary {
+  id: number;
+  carrierSoId: string | number | null;
+  carrierDocuNo: string | null;
+  tripId: number | null;
+  tripNo?: string | null;
+  tripPlate: string | null;
+  reservedQty: number;
+  consumedQty: number;
+  remainingReservedQty: number;
+  createdAt: string | null;
+  soStatus?: string | null;
+  isOrphanDraft?: boolean;
+}
+
 export type AvailableCoupon = {
   couponId: number;
   couponNo: string;
@@ -4302,6 +4380,9 @@ export type AvailableCoupon = {
   nativeRemainingQty: number;
   activeReservedQty: number;
   availableQty: number;
+  redeemedQty?: number;
+  consumedQty?: number;
+  activeReservations?: CouponActiveReservationSummary[];
   ownerCustId: string;
   ownerCustName: string;
   isOwner: boolean;
@@ -4324,6 +4405,7 @@ export type CouponReconcileReservation = {
   carrierSoId: string | number | null;
   carrierDocuNo: string | null;
   tripId: number | null;
+  tripNo?: string | null;
   reservedQty: number;
   consumedQty: number;
   remainingReservedQty: number;
@@ -4332,6 +4414,8 @@ export type CouponReconcileReservation = {
   beneficiaryName: string | null;
   beneficiaryCode: string | null;
   createdAt: string | null;
+  soStatus?: string | null;
+  isOrphanDraft?: boolean;
   carrierDocumentHidden?: boolean;
 };
 

@@ -75,6 +75,9 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
     const remaining = r.remainingReservedQty != null
       ? Number(r.remainingReservedQty)
       : (r.RemainingReservedQty != null ? Number(r.RemainingReservedQty) : Math.max(0, Number((reserved - consumed).toFixed(4))));
+    const rawCarrierSoId = r.carrierSoId != null ? r.carrierSoId : r.CarrierSoId;
+    const rawCarrierDocuNo = r.carrierDocuNo != null ? r.carrierDocuNo : r.CarrierDocuNo;
+    const rawNativeSoid = r.nativeSoid != null ? r.nativeSoid : r.NativeSoid;
     return {
       id: String(r.id != null ? r.id : r.Id),
       couponId: Number(r.couponId != null ? r.couponId : r.CouponId),
@@ -84,8 +87,12 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
       plate: normalizePlate(r.plate || r.TripPlate || r.TransRegistration || r.CarrierPlate),
       confirmDate: r.confirmDate || r.ConfirmedAt || r.DocuDate || r.createdAt || r.CreatedAt,
       createdAt: r.createdAt || r.CreatedAt || r.confirmDate || r.ConfirmedAt || r.DocuDate,
-      carrierSoId: r.carrierSoId || r.CarrierSoId,
-      carrierDocuNo: r.carrierDocuNo || r.CarrierDocuNo,
+      carrierSoId: rawCarrierSoId,
+      carrierDocuNo: rawCarrierDocuNo,
+      carrierSoIdStr: rawCarrierSoId != null ? String(rawCarrierSoId).trim() : '',
+      carrierDocuNoTrimmed: rawCarrierDocuNo != null ? String(rawCarrierDocuNo).trim().toUpperCase() : '',
+      nativeSoid: rawNativeSoid != null ? String(rawNativeSoid).trim() : '',
+      carrierWithinWindow: r.carrierWithinWindow != null ? r.carrierWithinWindow : r.CarrierWithinWindow,
       beneficiaryCustId: r.beneficiaryCustId || r.BeneficiaryCustId,
       beneficiaryName: r.beneficiaryName || r.BeneficiaryName,
       beneficiaryCode: r.beneficiaryCode || r.BeneficiaryCode,
@@ -93,6 +100,19 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
       isSettled: remaining <= 0,
     };
   });
+
+  const toStringSet = (val, upper = false) => {
+    const out = new Set();
+    if (!val) return out;
+    const items = val instanceof Set ? Array.from(val) : (Array.isArray(val) ? val : []);
+    for (const item of items) {
+      if (item == null) continue;
+      const s = String(item).trim();
+      if (!s) continue;
+      out.add(upper ? s.toUpperCase() : s);
+    }
+    return out;
+  };
 
   // Sort cuts chronologically: oldest cuts match first
   const sortedCuts = (cuts || [])
@@ -105,11 +125,93 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
       docuDate: c.docuDate || c.DocuDate,
       plate: normalizePlate(c.carLicense || c.CarLicense || c.carPlate || c.CarPlate || c.plate),
       receiver: String(c.receiver || c.issueName || c.IssueName || '').trim(),
+      authoritativeCarrierDocuNos: toStringSet(c.authoritativeCarrierDocuNos, true),
+      authoritativeCarrierSoIds: toStringSet(c.authoritativeCarrierSoIds, false),
       raw: c,
     }))
     .filter(c => c.goodQty > 0)
     .sort((a, b) => new Date(a.docuDate).getTime() - new Date(b.docuDate).getTime());
 
+  const formatCandidate = (r) => ({
+    id: r.id,
+    carrierSoId: r.carrierSoId,
+    carrierDocuNo: r.carrierDocuNo,
+    plate: r.plate,
+    reservedQty: r.reservedQty,
+    remainingReservedQty: r.remainingReservedQty,
+    confirmDate: r.confirmDate,
+    createdAt: r.createdAt,
+    carrierWithinWindow: r.carrierWithinWindow,
+    beneficiaryCustId: r.beneficiaryCustId,
+    beneficiaryName: r.beneficiaryName,
+    beneficiaryCode: r.beneficiaryCode,
+  });
+
+  // Stage 0: Authoritative WGHD Match (WGHD.DocuNo / WGHD.SPID -> WGHD.MoveBill = 116 DocuNo)
+  // Deterministically proves which carrier 103 reservation produced this 116 redemption slip,
+  // independent of plate formatting/typos or confirmDate ordering. Allowed even when
+  // options.requireAuthoritativeLink === true.
+  for (const cut of sortedCuts) {
+    if (usedRedemptionIds.has(cut.redemptionId)) continue;
+    if (cut.authoritativeCarrierDocuNos.size === 0 && cut.authoritativeCarrierSoIds.size === 0) continue;
+
+    const cutDateStr = toBangkokDateString(cut.docuDate);
+    if (goLiveCutoff && cutDateStr && cutDateStr < goLiveCutoff) {
+      continue;
+    }
+
+    const candidates = resWorking.filter(r => {
+      if (r.couponId !== cut.couponId) return false;
+      if (r.remainingReservedQty <= 0) return false;
+      return (
+        (r.carrierDocuNoTrimmed && cut.authoritativeCarrierDocuNos.has(r.carrierDocuNoTrimmed)) ||
+        (r.carrierSoIdStr && cut.authoritativeCarrierSoIds.has(r.carrierSoIdStr)) ||
+        (r.nativeSoid && cut.authoritativeCarrierSoIds.has(r.nativeSoid))
+      );
+    });
+
+    if (candidates.length === 0) {
+      continue; // Fall through to Stage 1
+    }
+
+    if (candidates.length > 1) {
+      usedRedemptionIds.add(cut.redemptionId);
+      ambiguous.push({
+        redemptionId: cut.redemptionId,
+        redemptionDocuNo: cut.docuNo,
+        couponId: cut.couponId,
+        couponNo: cut.couponNo,
+        docuDate: cut.docuDate,
+        plate: cut.plate,
+        cutQty: cut.goodQty,
+        reason: 'MULTIPLE_CANDIDATE_RESERVATIONS',
+        candidateReservationIds: candidates.map(c => c.id),
+        candidateReservations: candidates.map(formatCandidate),
+      });
+      continue;
+    }
+
+    if (Math.round(cut.goodQty * 10000) > Math.round(candidates[0].remainingReservedQty * 10000)) {
+      usedRedemptionIds.add(cut.redemptionId);
+      ambiguous.push({
+        redemptionId: cut.redemptionId,
+        redemptionDocuNo: cut.docuNo,
+        couponId: cut.couponId,
+        couponNo: cut.couponNo,
+        docuDate: cut.docuDate,
+        plate: cut.plate,
+        cutQty: cut.goodQty,
+        reason: 'CUT_EXCEEDS_RESERVATION',
+        candidateReservationIds: [candidates[0].id],
+        candidateReservations: [formatCandidate(candidates[0])],
+      });
+      continue;
+    }
+
+    applyMatch(candidates[0], cut, 'WGHD_AUTHORITATIVE');
+  }
+
+  // Stage 1: Circumstantial plate + date matching (held as AUTHORITATIVE_LINK_REQUIRED when requireAuthoritativeLink === true)
   for (const cut of sortedCuts) {
     if (usedRedemptionIds.has(cut.redemptionId)) continue;
 
@@ -154,10 +256,14 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
       ambiguous.push({
         redemptionId: cut.redemptionId,
         redemptionDocuNo: cut.docuNo,
+        couponId: cut.couponId,
+        couponNo: cut.couponNo,
+        docuDate: cut.docuDate,
         plate: cut.plate,
         cutQty: cut.goodQty,
         reason: 'MULTIPLE_CANDIDATE_RESERVATIONS',
         candidateReservationIds: candidates.map(c => c.id),
+        candidateReservations: candidates.map(formatCandidate),
       });
       continue;
     } else {
@@ -165,10 +271,14 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
         ambiguous.push({
           redemptionId: cut.redemptionId,
           redemptionDocuNo: cut.docuNo,
+          couponId: cut.couponId,
+          couponNo: cut.couponNo,
+          docuDate: cut.docuDate,
           plate: cut.plate,
           cutQty: cut.goodQty,
           reason: 'CUT_EXCEEDS_RESERVATION',
           candidateReservationIds: [candidates[0].id],
+          candidateReservations: [formatCandidate(candidates[0])],
         });
         continue;
       }
@@ -179,18 +289,22 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
         ambiguous.push({
           redemptionId: cut.redemptionId,
           redemptionDocuNo: cut.docuNo,
+          couponId: cut.couponId,
+          couponNo: cut.couponNo,
+          docuDate: cut.docuDate,
           plate: cut.plate,
           cutQty: cut.goodQty,
           reason: 'AUTHORITATIVE_LINK_REQUIRED',
           candidateReservationIds: [candidates[0].id],
+          candidateReservations: [formatCandidate(candidates[0])],
         });
         continue;
       }
-      applyMatch(candidates[0], cut);
+      applyMatch(candidates[0], cut, 'PLATE_DATE');
     }
   }
 
-  function applyMatch(res, cut) {
+  function applyMatch(res, cut, matchMethod = 'PLATE_DATE') {
     usedRedemptionIds.add(cut.redemptionId);
     const matchedQty = Math.min(res.remainingReservedQty, cut.goodQty);
     const isPartial = matchedQty < res.remainingReservedQty;
@@ -203,6 +317,8 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
 
     matches.push({
       reservationId: res.id,
+      couponId: cut.couponId,
+      couponNo: cut.couponNo,
       carrierSoId: res.carrierSoId,
       carrierDocuNo: res.carrierDocuNo,
       redemptionId: cut.redemptionId,
@@ -211,6 +327,7 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
       plate: cut.plate,
       matchedQty,
       isPartial,
+      matchMethod,
       originalReservedQty: res.reservedQty,
       remainingReservedQty: res.remainingReservedQty,
     });
@@ -218,6 +335,8 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
 
   const doubleCountedReservations = matches.map(m => ({
     reservationId: m.reservationId,
+    couponId: m.couponId,
+    couponNo: m.couponNo,
     carrierSoId: m.carrierSoId,
     carrierDocuNo: m.carrierDocuNo,
     reservedQty: m.matchedQty,
@@ -225,6 +344,7 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
     matchingRedemptionDocuNo: m.redemptionDocuNo,
     cutQty: m.matchedQty,
     isPartial: m.isPartial,
+    matchMethod: m.matchMethod,
     remainingReservedQty: m.remainingReservedQty,
   }));
 
@@ -314,18 +434,7 @@ function matchCutsToReservations(reservations = [], cuts = [], options = {}) {
         receiver: cut.receiver,
         plate: cut.plate,
         reason,
-        candidateReservations: candidateReservations.map(r => ({
-          id: r.id,
-          carrierSoId: r.carrierSoId,
-          carrierDocuNo: r.carrierDocuNo,
-          plate: r.plate,
-          reservedQty: r.reservedQty,
-          remainingReservedQty: r.remainingReservedQty,
-          confirmDate: r.confirmDate,
-          beneficiaryCustId: r.beneficiaryCustId,
-          beneficiaryName: r.beneficiaryName,
-          beneficiaryCode: r.beneficiaryCode
-        }))
+        candidateReservations: candidateReservations.map(formatCandidate)
       };
     });
 

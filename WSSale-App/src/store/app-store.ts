@@ -11,6 +11,8 @@ type NavParams = {
   action?: 'edit' | 'view';
   search?: string;
   reportKey?: string | null;
+  reconTab?: 'SO_WEIGH' | 'COUPON_SETTLEMENT' | 'WINSPEED_SYNC';
+  couponNo?: string;
 };
 
 type AppState = {

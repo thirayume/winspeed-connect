@@ -9,12 +9,14 @@ import {
   reconcileCoupon,
   cancelCouponReservation,
   type CouponReconcileResult,
+  type CouponReconcileReservation,
 } from '../../services/api';
 import type { ControlTicketDraw } from '../../types';
 import { NativeTraceFinance } from './NativeTraceFinance';
 import { VoucherPage } from '../voucher/VoucherPage';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
-import { formatThaiDate } from '../../utils/date';
+import { appPrompt, appAlert } from '../ui/AppAlert';
+import { formatThaiDate, formatThaiDateTime } from '../../utils/date';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
 import { formatMoney, formatNumber, formatQty } from '../../utils/number';
@@ -175,13 +177,24 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
     setDetailLoading(false);
   }
 
-  async function handleReleaseConflictReservation(reservationId: number) {
+  async function handleReleaseReservation(reservation: CouponReconcileReservation, isConflictState: boolean) {
     if (!sel) return;
-    if (!window.confirm(`ยืนยันปล่อยยอดจอง #${reservationId} เนื่องจากยอดตั๋วใน WinSpeed ลดลงหรือไม่?`)) return;
-    setCancellingResId(reservationId);
+    const defaultReason = isConflictState
+      ? 'ยกเลิกยอดจองเนื่องจากยอดตั๋วใน WinSpeed ลดลง'
+      : (reservation.isOrphanDraft || !reservation.carrierDocuNo || reservation.carrierDocuNo === 'บิลร่าง')
+      ? 'ยกเลิกใบจองร่างค้างลอยที่ไม่ได้บันทึกบิล'
+      : 'ปล่อยยอดจองค้างหลังตรวจสอบรายการ';
+    const docLabel = reservation.carrierDocuNo ? ` (${reservation.carrierDocuNo})` : '';
+    const reason = await appPrompt(`ระบุเหตุผลการปล่อยยอดจอง #${reservation.id}${docLabel}:`, defaultReason);
+    if (reason === null) return;
+    if (!reason.trim()) {
+      void appAlert('กรุณาระบุเหตุผลการปล่อยยอดจอง', 'warning');
+      return;
+    }
+    setCancellingResId(reservation.id);
     setConflictActionError(null);
     try {
-      await cancelCouponReservation(reservationId, 'ยกเลิกยอดจองเนื่องจากยอดตั๋วใน WinSpeed ลดลง');
+      await cancelCouponReservation(reservation.id, reason.trim());
       await Promise.all([open(sel), load()]);
     } catch (err: any) {
       setConflictActionError(err?.message || 'ไม่สามารถปล่อยยอดจองได้ กรุณาตรวจสอบสิทธิ์หรือสถานะการจอง');
@@ -541,99 +554,158 @@ export function ControlTicketPage({warningsOnly=false,allowHierarchy=true,initia
                 color={sel.hasConflict || sel.hasShortfall || Number(sel.AvailableQtyTon ?? rem(sel)) < 0 ? '#DC2626' : '#059669'}
               />
             </div>
-            {(reconcile?.hasConflict || reconcile?.hasShortfall || sel.hasConflict || sel.hasShortfall) && (
-              <div className="bg-red-50 border border-red-200 rounded-2xl p-4 space-y-4">
-                <div className="flex items-start gap-2.5">
-                  <AlertCircle size={18} className="text-red-600 shrink-0 mt-0.5" />
-                  <div className="space-y-1 text-xs text-red-900">
-                    <div className="font-bold text-sm">ยอดตั๋ว WinSpeed ขัดแย้งกับยอดจองใน Sale-App</div>
-                    <div>
-                      WinSpeed คงเหลือจริง{' '}
-                      <strong>{formatQty(Number(reconcile?.nativeRemaQty ?? sel.NativeRemainingQtyTon ?? 0), 2)}</strong>{' '}
-                      · ยอดจองค้างใน Sale-App{' '}
-                      <strong>{formatQty(Number(reconcile?.activeReservedQty ?? sel.ReservedQtyTon ?? 0), 2)}</strong>{' '}
-                      {(reconcile?.hasShortfall || sel.hasShortfall) && (
-                        <>
-                          · <span className="font-bold text-red-700">ขาด {formatQty(Number(reconcile?.shortfallQty ?? sel.shortfallQty ?? 0), 2)} {sel.GoodUnitName || 'หน่วย'}</span>
-                        </>
-                      )}
-                    </div>
+            {(() => {
+              const isConflictState = Boolean(reconcile?.hasConflict || reconcile?.hasShortfall || sel.hasConflict || sel.hasShortfall);
+              const activeReservations = reconcile?.activeReservations || [];
+              if (!isConflictState && activeReservations.length === 0) return null;
+
+              const statusBadge = (r: CouponReconcileReservation) => {
+                if (r.isOrphanDraft) return { label: 'บิลร่างค้างลอย', cls: 'bg-rose-100 text-rose-800 border-rose-200' };
+                const s = String(r.soStatus || '').toUpperCase();
+                if (s === 'DRAFT') return { label: 'บิลร่าง', cls: 'bg-amber-100 text-amber-800 border-amber-200' };
+                if (s === 'CONFIRMED' || s === 'PENDING_PICKING' || s === 'PICKING' || s === 'READY') return { label: 'ยืนยันแล้ว', cls: 'bg-blue-100 text-blue-800 border-blue-200' };
+                if (s === 'SHIPPED' || s === 'LOADED' || s === 'IMPORTED' || s === 'DELIVERED') return { label: 'ส่งของแล้ว', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
+                if (s === 'CANCELLED') return { label: 'ยกเลิกแล้ว', cls: 'bg-gray-200 text-gray-700 border-gray-300' };
+                return { label: s || 'จองค้าง', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+              };
+
+              const reservationsTable = (
+                <div className={`bg-white rounded-xl border p-3 space-y-2 ${isConflictState ? 'border-red-100' : 'border-blue-100'}`}>
+                  <div className="text-xs font-bold text-gray-700">
+                    รายการจองค้างใน Sale-App ({activeReservations.length} รายการ)
                   </div>
-                </div>
-                {conflictActionError && (
-                  <div role="alert" className="p-2.5 rounded-xl bg-white border border-red-300 text-xs text-red-700 font-medium">
-                    {conflictActionError}
-                  </div>
-                )}
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                  <div className="bg-white rounded-xl border border-red-100 p-3 space-y-2">
-                    <div className="text-xs font-bold text-gray-700">ความเคลื่อนไหวฝั่ง WinSpeed</div>
-                    {reconcile?.nativeMovements && reconcile.nativeMovements.length > 0 ? (
-                      <div className="space-y-1.5 text-xs">
-                        {reconcile.nativeMovements.map((m, idx) => (
-                          <div key={`${m.type}-${m.docuId ?? idx}`} className="flex items-center justify-between py-1 border-b border-gray-50 last:border-b-0">
-                            <div>
-                              <span className="font-semibold text-gray-800">{m.label}</span>
-                              {m.docuNo && <span className="ml-2 font-mono text-[#0C447C]">{m.docuNo}</span>}
-                              {m.docuDate && <span className="ml-2 text-gray-400">{formatThaiDate(m.docuDate)}</span>}
-                              {m.documentHidden && <span className="ml-2 text-gray-400">(นอกช่วงวันที่แสดง)</span>}
-                            </div>
-                            <span className="font-mono font-bold text-red-700 tabular-nums">{formatQty(m.qty, 2)}</span>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-gray-400">ไม่พบเอกสารลดยอดเพิ่มเติมในช่วงข้อมูลที่แสดง</p>
-                    )}
-                  </div>
-                  <div className="bg-white rounded-xl border border-red-100 p-3 space-y-2">
-                    <div className="text-xs font-bold text-gray-700">รายการจองค้างใน Sale-App</div>
-                    {reconcile?.activeReservations && reconcile.activeReservations.length > 0 ? (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-xs">
-                          <thead className="text-gray-400 border-b border-gray-100">
-                            <tr>
-                              <th className="py-1 text-left">ID / ใบจอง</th>
-                              <th className="py-1 text-left">ทะเบียน / ผู้รับสิทธิ์</th>
-                              <th className="py-1 text-right">จองค้าง</th>
-                              <th className="py-1 text-right">จัดการ</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-gray-50">
-                            {reconcile.activeReservations.map(r => (
+                  {activeReservations.length > 0 ? (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs">
+                        <thead className="text-gray-400 border-b border-gray-100 whitespace-nowrap">
+                          <tr>
+                            <th className="py-1.5 pr-2 text-left">ID / ใบจอง</th>
+                            <th className="py-1.5 pr-2 text-left">วันที่จอง</th>
+                            <th className="py-1.5 pr-2 text-left">ทริป</th>
+                            <th className="py-1.5 pr-2 text-left">ทะเบียน / ผู้รับสิทธิ์</th>
+                            <th className="py-1.5 pr-2 text-center">สถานะบิล</th>
+                            <th className="py-1.5 pr-2 text-right">ตัดแล้ว / คงเหลือจอง</th>
+                            <th className="py-1.5 text-right">จัดการ</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-50">
+                          {activeReservations.map(r => {
+                            const st = statusBadge(r);
+                            return (
                               <tr key={r.id}>
-                                <td className="py-1.5 font-mono">
+                                <td className="py-1.5 pr-2 font-mono whitespace-nowrap">
                                   <div>#{r.id}</div>
-                                  <div className="text-[11px] text-[#0C447C]">{r.carrierDocuNo || '-'}</div>
+                                  <div className="text-[11px] text-[#0C447C] font-semibold">
+                                    {r.carrierDocuNo || (r.isOrphanDraft ? 'บิลร่างค้าง' : '-')}
+                                  </div>
                                 </td>
-                                <td className="py-1.5 text-gray-700">
-                                  <div>{r.tripPlate || '-'}</div>
-                                  <div className="text-[11px] text-gray-500">{r.beneficiaryName || r.beneficiaryCustId || '-'}</div>
+                                <td className="py-1.5 pr-2 text-gray-600 whitespace-nowrap tabular-nums">
+                                  {r.createdAt ? formatThaiDateTime(r.createdAt) : '-'}
                                 </td>
-                                <td className="py-1.5 text-right font-mono font-bold text-amber-700 tabular-nums">
-                                  {formatQty(r.remainingReservedQty, 2)}
+                                <td className="py-1.5 pr-2 font-mono text-gray-600 whitespace-nowrap">
+                                  {r.tripNo || (r.tripId ? `#${r.tripId}` : '-')}
                                 </td>
-                                <td className="py-1.5 text-right">
+                                <td className="py-1.5 pr-2 text-gray-700">
+                                  <div className="whitespace-nowrap">{r.tripPlate || '-'}</div>
+                                  <div className="text-[11px] text-gray-500 truncate max-w-[160px]" title={r.beneficiaryName || r.beneficiaryCustId || ''}>
+                                    {r.beneficiaryName || r.beneficiaryCustId || '-'}
+                                  </div>
+                                </td>
+                                <td className="py-1.5 pr-2 text-center whitespace-nowrap">
+                                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${st.cls}`}>
+                                    {st.label}
+                                  </span>
+                                </td>
+                                <td className="py-1.5 pr-2 text-right font-mono whitespace-nowrap tabular-nums">
+                                  <span className="text-blue-600">{formatQty(r.consumedQty || 0, 2)}</span>
+                                  <span className="text-gray-400 mx-1">/</span>
+                                  <span className="font-bold text-amber-700">{formatQty(r.remainingReservedQty, 2)}</span>
+                                </td>
+                                <td className="py-1.5 text-right whitespace-nowrap">
                                   <button
                                     disabled={cancellingResId === r.id}
-                                    onClick={() => handleReleaseConflictReservation(r.id)}
-                                    className="px-2 py-1 rounded-lg bg-red-600 text-white font-bold hover:bg-red-700 disabled:opacity-50"
+                                    onClick={() => handleReleaseReservation(r, isConflictState)}
+                                    className={`px-2 py-1 rounded-lg font-bold disabled:opacity-50 ${
+                                      isConflictState
+                                        ? 'bg-red-600 text-white hover:bg-red-700'
+                                        : 'border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                    }`}
                                   >
                                     {cancellingResId === r.id ? 'กำลังปล่อย...' : 'ปล่อยยอดจอง'}
                                   </button>
                                 </td>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    ) : (
-                      <p className="text-xs text-gray-400">ไม่พบรายการจองค้างที่เปิดอยู่</p>
-                    )}
-                  </div>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-gray-400">ไม่พบรายการจองค้างที่เปิดอยู่</p>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+
+              return (
+                <div className={`border rounded-2xl p-4 space-y-4 ${isConflictState ? 'bg-red-50 border-red-200' : 'bg-blue-50/50 border-blue-200'}`}>
+                  <div className="flex items-start gap-2.5">
+                    {isConflictState ? (
+                      <AlertCircle size={18} className="text-red-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <Info size={18} className="text-[#0C447C] shrink-0 mt-0.5" />
+                    )}
+                    <div className={`space-y-1 text-xs ${isConflictState ? 'text-red-900' : 'text-blue-950'}`}>
+                      <div className="font-bold text-sm">
+                        {isConflictState ? 'ยอดตั๋ว WinSpeed ขัดแย้งกับยอดจองใน Sale-App' : 'รายการจองค้างใน Sale-App'}
+                      </div>
+                      <div>
+                        WinSpeed คงเหลือจริง{' '}
+                        <strong>{formatQty(Number(reconcile?.nativeRemaQty ?? sel.NativeRemainingQtyTon ?? 0), 2)}</strong>{' '}
+                        · ยอดจองค้างใน Sale-App{' '}
+                        <strong>{formatQty(Number(reconcile?.activeReservedQty ?? sel.ReservedQtyTon ?? 0), 2)}</strong>{' '}
+                        {(reconcile?.hasShortfall || sel.hasShortfall) && (
+                          <>
+                            · <span className="font-bold text-red-700">ขาด {formatQty(Number(reconcile?.shortfallQty ?? sel.shortfallQty ?? 0), 2)} {sel.GoodUnitName || 'หน่วย'}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  {conflictActionError && (
+                    <div role="alert" className="p-2.5 rounded-xl bg-white border border-red-300 text-xs text-red-700 font-medium">
+                      {conflictActionError}
+                    </div>
+                  )}
+                  {isConflictState ? (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                      <div className="bg-white rounded-xl border border-red-100 p-3 space-y-2">
+                        <div className="text-xs font-bold text-gray-700">ความเคลื่อนไหวฝั่ง WinSpeed</div>
+                        {reconcile?.nativeMovements && reconcile.nativeMovements.length > 0 ? (
+                          <div className="space-y-1.5 text-xs">
+                            {reconcile.nativeMovements.map((m, idx) => (
+                              <div key={`${m.type}-${m.docuId ?? idx}`} className="flex items-center justify-between py-1 border-b border-gray-50 last:border-b-0">
+                                <div>
+                                  <span className="font-semibold text-gray-800">{m.label}</span>
+                                  {m.docuNo && <span className="ml-2 font-mono text-[#0C447C]">{m.docuNo}</span>}
+                                  {m.docuDate && <span className="ml-2 text-gray-400">{formatThaiDate(m.docuDate)}</span>}
+                                  {m.documentHidden && <span className="ml-2 text-gray-400">(นอกช่วงวันที่แสดง)</span>}
+                                </div>
+                                <span className="font-mono font-bold text-red-700 tabular-nums">{formatQty(m.qty, 2)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-gray-400">ไม่พบเอกสารลดยอดเพิ่มเติมในช่วงข้อมูลที่แสดง</p>
+                        )}
+                      </div>
+                      {reservationsTable}
+                    </div>
+                  ) : (
+                    reservationsTable
+                  )}
+                </div>
+              );
+            })()}
             <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 flex flex-col justify-between">
               <div className="text-xs text-gray-400">สถานะอายุตั๋ว</div>
               <div className="mt-1 flex items-center justify-between">
