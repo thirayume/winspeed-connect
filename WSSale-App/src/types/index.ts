@@ -414,6 +414,7 @@ export type SalesOrder = {
   aiNo?: string | null;
   deliveryNo?: string | null;
   deliverySoid?: number | null;
+  reservedSoid?: number | null;
   /** set by the bill list; null when the stage could not be read */
   docStage?: DocStage | null;
   /** WGHD evidence; populated for native 103/104 rows on the Sales Portal list. */

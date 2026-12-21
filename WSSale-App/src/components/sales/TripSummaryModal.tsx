@@ -3,7 +3,7 @@ import { DocumentDate } from '../common/DocumentDate';
 import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
 import { deriveSaleOwners, isCreatedOnBehalf } from '../../utils/recordTrace';
 import { useState, useEffect, useRef } from 'react';
-import { X, Truck, Package, Clock, FileText, CheckCircle2, ShieldAlert, Printer, Edit, AlertTriangle, Plus, Send, Users, Check, Undo2, ArrowUp, ArrowDown, GripVertical, Scale } from 'lucide-react';
+import { X, Truck, Package, Clock, FileText, CheckCircle2, ShieldAlert, Printer, Edit, AlertTriangle, Plus, Send, Users, Check, Undo2, ArrowUp, ArrowDown, GripVertical, Scale, RefreshCw } from 'lucide-react';
 import type { SaleOwnerSummary, SalesOrder, EMGood, TruckType } from '../../types';
 import { useErpStore } from '../../store/erp-store';
 import { useTripStore } from '../../store/trip-store';
@@ -34,6 +34,7 @@ import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
 import { giveawayPieces, isFertilizerGiveaway, isPhysicalCargoLine, linePhysicalTons, formatGiveawayQty, giveawayUnitLabel } from '../../utils/giveaway';
 import { isDirectEditable103 } from '../../utils/doc103';
+import { shouldShowTripWeighSlipButton, isDriftedDraftOrder } from '../../utils/tripWeighSlipGuard';
 import { formatRebateConfirmError } from '../../utils/rebateBookingErrors';
 import { filterTruckPlates } from '../../utils/truck-picker';
 import { LoadSequencer, type SequencedLine } from './LoadSequencer';
@@ -117,6 +118,8 @@ export function TripSummaryModal({
     updatedAt?: string | null;
   } | null>(null);
   const [serverOrderTraceById, setServerOrderTraceById] = useState<Record<string, Partial<SalesOrder>>>({});
+  const [weighSlipCount, setWeighSlipCount] = useState<number>(0);
+  const [reloadingTrip, setReloadingTrip] = useState<boolean>(false);
   const [isLoadInOrderMode, setIsLoadInOrderMode] = useState<boolean>(false);
   const [loadSequenceDirty, setLoadSequenceDirty] = useState<boolean>(false);
   const [draggedPlanIdx, setDraggedPlanIdx] = useState<number | null>(null);
@@ -155,6 +158,7 @@ export function TripSummaryModal({
     setServerCustCodeByOrderId({});
     setServerTripTrace(null);
     setServerOrderTraceById({});
+    setWeighSlipCount(0);
     setShowMultiCustForm(false);
     setMultiCustApproveMode(null);
     setLoadSequenceDirty(false);
@@ -198,12 +202,14 @@ export function TripSummaryModal({
           setTripRevision(Number(res.documentRevision));
           setTripPickupDueDate(res.pickupDueDate ? res.pickupDueDate.split('T')[0] : '');
           setMultiCustApproval(res.multiCustApproval || null);
+          setWeighSlipCount(Number(res.weighSlipCount || 0));
           const nextCodeMap: Record<string, string> = {};
           const nextOrderTraceMap: Record<string, Partial<SalesOrder>> = {};
+          const driftedIds = new Set<string>();
           for (const ord of (res.orders || [])) {
             if (ord?.id != null) {
               if (ord.custCode) nextCodeMap[String(ord.id)] = String(ord.custCode);
-              nextOrderTraceMap[String(ord.id)] = {
+              const mergedHint: Partial<SalesOrder> = {
                 salesUserId: ord.salesUserId ?? null,
                 salesName: ord.salesName ?? null,
                 salesEmpCode: ord.salesEmpCode ?? null,
@@ -218,11 +224,26 @@ export function TripSummaryModal({
                 updatedByActorUserId: ord.updatedByActorUserId ?? null,
                 updatedByActorName: ord.updatedByActorName ?? null,
                 updatedAt: ord.updatedAt ?? null,
+                ...(ord.reservedSoid !== undefined ? { reservedSoid: ord.reservedSoid } : {}),
+                ...(ord.wghdStatus !== undefined && ord.wghdStatus !== null ? { wghdStatus: ord.wghdStatus } : {}),
+                ...(ord.wghdStatusText !== undefined && ord.wghdStatusText !== null ? { wghdStatusText: ord.wghdStatusText } : {}),
+                ...(ord.wghdMoveBill !== undefined && ord.wghdMoveBill !== null ? { wghdMoveBill: ord.wghdMoveBill } : {}),
+                ...(ord.docStage !== undefined && ord.docStage !== null ? { docStage: ord.docStage } : {}),
               };
+              nextOrderTraceMap[String(ord.id)] = mergedHint;
+              if (isDriftedDraftOrder({ status: ord.status, ...mergedHint })) {
+                driftedIds.add(String(ord.id));
+              }
             }
           }
           setServerCustCodeByOrderId(nextCodeMap);
           setServerOrderTraceById(nextOrderTraceMap);
+          if (driftedIds.size > 0) {
+            setSelectedSoIds(prev => {
+              const next = new Set(Array.from(prev).filter(id => !driftedIds.has(String(id))));
+              return next.size === prev.size ? prev : next;
+            });
+          }
           setServerTripTrace({
             saleOwners: res.saleOwners,
             createdBy: res.createdBy ?? res.createdByUserId ?? null,
@@ -683,9 +704,79 @@ export function TripSummaryModal({
     }
   };
 
+  const mergeOrderWithServerState = (order: SalesOrder): SalesOrder => {
+    const serverPatch = serverOrderTraceById[String(order.id ?? '')];
+    if (!serverPatch) return order;
+    return {
+      ...order,
+      ...(serverPatch.reservedSoid !== undefined ? { reservedSoid: serverPatch.reservedSoid } : {}),
+      ...(serverPatch.wghdStatus != null ? { wghdStatus: serverPatch.wghdStatus } : {}),
+      ...(serverPatch.wghdStatusText != null ? { wghdStatusText: serverPatch.wghdStatusText } : {}),
+      ...(serverPatch.wghdMoveBill != null ? { wghdMoveBill: serverPatch.wghdMoveBill } : {}),
+      ...(serverPatch.docStage != null ? { docStage: serverPatch.docStage } : {}),
+    };
+  };
+
+  const handleReloadTripState = async () => {
+    if (reloadingTrip) return;
+    const effectiveTripId = (trip as any)?.tripId || (trip?.orders?.[0] as any)?.tripId;
+    setReloadingTrip(true);
+    try {
+      if (effectiveTripId && Number(effectiveTripId) > 0) {
+        const res = await fetchTrip(effectiveTripId);
+        setWeighSlipCount(Number(res.weighSlipCount || 0));
+        setMultiCustApproval(res.multiCustApproval || null);
+        setTripRevision(Number(res.documentRevision));
+        const nextOrderTraceMap: Record<string, Partial<SalesOrder>> = {};
+        const driftedIds = new Set<string>();
+        for (const ord of (res.orders || [])) {
+          if (ord?.id != null) {
+            const mergedHint: Partial<SalesOrder> = {
+              salesUserId: ord.salesUserId ?? null,
+              salesName: ord.salesName ?? null,
+              salesEmpCode: ord.salesEmpCode ?? null,
+              enteredByUserId: ord.enteredByUserId ?? null,
+              createdByUserId: ord.createdByUserId ?? ord.enteredByUserId ?? null,
+              createdByName: ord.createdByName ?? null,
+              createdByActorUserId: ord.createdByActorUserId ?? null,
+              createdByActorName: ord.createdByActorName ?? null,
+              createdAt: ord.createdAt ?? undefined,
+              updatedByUserId: ord.updatedByUserId ?? null,
+              updatedByName: ord.updatedByName ?? null,
+              updatedByActorUserId: ord.updatedByActorUserId ?? null,
+              updatedByActorName: ord.updatedByActorName ?? null,
+              updatedAt: ord.updatedAt ?? null,
+              ...(ord.reservedSoid !== undefined ? { reservedSoid: ord.reservedSoid } : {}),
+              ...(ord.wghdStatus !== undefined && ord.wghdStatus !== null ? { wghdStatus: ord.wghdStatus } : {}),
+              ...(ord.wghdStatusText !== undefined && ord.wghdStatusText !== null ? { wghdStatusText: ord.wghdStatusText } : {}),
+              ...(ord.wghdMoveBill !== undefined && ord.wghdMoveBill !== null ? { wghdMoveBill: ord.wghdMoveBill } : {}),
+              ...(ord.docStage !== undefined && ord.docStage !== null ? { docStage: ord.docStage } : {}),
+            };
+            nextOrderTraceMap[String(ord.id)] = mergedHint;
+            if (isDriftedDraftOrder({ status: ord.status, ...mergedHint })) {
+              driftedIds.add(String(ord.id));
+            }
+          }
+        }
+        setServerOrderTraceById(nextOrderTraceMap);
+        if (driftedIds.size > 0) {
+          setSelectedSoIds(prev => new Set(Array.from(prev).filter(id => !driftedIds.has(String(id)))));
+        }
+        loadTripPlan(Number(effectiveTripId));
+      }
+      onUpdate?.();
+    } catch (err) {
+      console.warn('reload trip state failed', err);
+    } finally {
+      setReloadingTrip(false);
+    }
+  };
+
   const handleConfirmTripOrders = async () => {
     if (!tripLoaded) return;
-    const draftOrders = trip.orders.filter(o => o.status === 'DRAFT');
+    const draftOrders = trip.orders
+      .map(mergeOrderWithServerState)
+      .filter(o => o.status === 'DRAFT' && !isDriftedDraftOrder(o));
     const selectedOrders = draftOrders.filter(o => selectedSoIds.has(o.id!));
     if (selectedOrders.length === 0) {
       appAlert('กรุณาเลือกบิลที่ต้องการยืนยันอย่างน้อย 1 บิล', 'warning');
@@ -981,8 +1072,11 @@ export function TripSummaryModal({
     )
   ).length;
 
+  const mergedTripOrders = trip.orders.map(mergeOrderWithServerState);
+  const driftedDraftOrders = mergedTripOrders.filter(isDriftedDraftOrder);
+  const hasDriftedDraftInTrip = driftedDraftOrders.length > 0;
   const allDraft = trip.orders.every(o => o.status === 'DRAFT');
-  const allEditable103 = trip.orders.length > 0 && trip.orders.every(o => isDirectEditable103(o));
+  const allEditable103 = mergedTripOrders.length > 0 && mergedTripOrders.every(o => isDirectEditable103(o) && !isDriftedDraftOrder(o));
   const effectiveQuoteDays = hasMaePuiInTrip ? Math.min(quoteDays, maePuiMaxDays) : quoteDays;
   // a bill unlocked for an edit reads DRAFT while the rest of its confirmed trip stays as it was
   const hasRelockableBill = !allDraft && trip.orders.some(o => o.status === 'DRAFT');
@@ -1372,28 +1466,54 @@ export function TripSummaryModal({
                           </div>
                         );
                       })()}
+                      {hasDriftedDraftInTrip && (
+                        <div
+                          data-testid="drifted-draft-banner"
+                          className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 space-y-2"
+                        >
+                          <div className="flex items-start gap-2">
+                            <AlertTriangle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                            <span className="font-semibold leading-snug">
+                              บิลนี้ถูกชั่งน้ำหนักหรือดำเนินการใน WinSpeed แล้ว — ระบบกำลังซิงก์สถานะอัตโนมัติ
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy || reloadingTrip}
+                            onClick={() => { void handleReloadTripState(); }}
+                            className="w-full py-1.5 px-2.5 rounded-lg border border-amber-400 bg-white hover:bg-amber-100 text-amber-900 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                          >
+                            <RefreshCw size={13} className={reloadingTrip ? 'animate-spin' : ''} />
+                            <span>{reloadingTrip ? 'กำลังรีโหลดสถานะ...' : 'รีโหลดสถานะ'}</span>
+                          </button>
+                        </div>
+                      )}
                       {(allDraft || hasRelockableBill) && !isQuoteLocked && (() => {
-                        const selectedOrdersForConfirm = trip.orders.filter(o => selectedSoIds.has(o.id!));
+                        const actionableDraftOrders = mergedTripOrders.filter(o => o.status === 'DRAFT' && !isDriftedDraftOrder(o));
+                        const selectedOrdersForConfirm = actionableDraftOrders.filter(o => selectedSoIds.has(o.id!));
                         const hasControlTicketToConfirm = selectedOrdersForConfirm.some(isControlTicketOrder) || isControlTicketOnlyTrip;
                         const blockedByControlTicketPerm = hasControlTicketToConfirm && !can('so.control-ticket');
+                        const blockedByDriftedDraft = selectedOrdersForConfirm.length === 0 && hasDriftedDraftInTrip;
                         return (
                           <button
                             data-testid="btn-confirm-trip-orders"
-                            disabled={busy || selectedSoIds.size === 0 || !can('so.confirm') || !isMultiCustApprovedForSelection || blockedByControlTicketPerm}
+                            disabled={busy || selectedOrdersForConfirm.length === 0 || !can('so.confirm') || !isMultiCustApprovedForSelection || blockedByControlTicketPerm || blockedByDriftedDraft}
                             onClick={handleConfirmTripOrders}
                             title={
-                              blockedByControlTicketPerm
-                                ? 'ตั๋วคุมต้องให้ผู้มีสิทธิ์ (Counter Sale / ผู้จัดการ) เป็นผู้กดยืนยัน'
-                                : !isMultiCustApprovedForSelection
-                                  ? `ต้องได้รับการอนุมัติทริปหลายลูกค้า (>= ${effectiveMinCust} ราย) ก่อนยืนยัน`
-                                  : undefined
+                              blockedByDriftedDraft
+                                ? 'บิลนี้ถูกชั่งน้ำหนักหรือดำเนินการใน WinSpeed แล้ว — ระบบกำลังซิงก์สถานะอัตโนมัติ'
+                                : blockedByControlTicketPerm
+                                  ? 'ตั๋วคุมต้องให้ผู้มีสิทธิ์ (Counter Sale / ผู้จัดการ) เป็นผู้กดยืนยัน'
+                                  : !isMultiCustApprovedForSelection
+                                    ? `ต้องได้รับการอนุมัติทริปหลายลูกค้า (>= ${effectiveMinCust} ราย) ก่อนยืนยัน`
+                                    : undefined
                             }
                             className="w-full bg-green-600 text-white py-2.5 sm:py-3 rounded-xl font-bold text-sm sm:text-base flex items-center justify-center gap-2 hover:bg-green-700 shadow-sm disabled:opacity-50 transition-colors"
                           >
                             <CheckCircle2 size={18} />{' '}
                             {blockedByControlTicketPerm
                               ? 'รอผู้มีสิทธิ์ตั๋วคุมยืนยัน'
-                              : `ยืนยัน ${selectedSoIds.size} บิลที่เลือก ${selectedSoIds.size < trip.orders.filter(o => o.status === 'DRAFT').length ? '(แยกบิลตกค้าง -R)' : 'ทั้งเที่ยว'}`}
+                              : `ยืนยัน ${selectedOrdersForConfirm.length} บิลที่เลือก ${selectedOrdersForConfirm.length < actionableDraftOrders.length ? '(แยกบิลตกค้าง -R)' : 'ทั้งเที่ยว'}`}
                           </button>
                         );
                       })()}
@@ -1405,7 +1525,7 @@ export function TripSummaryModal({
                               value={effectiveQuoteDays}
                               onChange={e => setQuoteDays(Number(e.target.value))}
                               className="flex-1 rounded-lg border border-blue-100 bg-white px-2 py-1.5 text-xs font-bold text-[#0C447C] outline-none"
-                              disabled={busy}
+                              disabled={busy || hasDriftedDraftInTrip}
                             >
                               {(hasMaePuiInTrip
                                 ? Array.from({ length: Math.min(maePuiMaxDays, 7) }, (_, i) => i + 1).concat(maePuiMaxDays > 7 ? [maePuiMaxDays] : [])
@@ -1423,7 +1543,7 @@ export function TripSummaryModal({
                             </p>
                           )}
                           <button
-                            disabled={busy}
+                            disabled={busy || hasDriftedDraftInTrip}
                             onClick={handleCreateQuotation}
                             className="w-full bg-white text-[#0C447C] border border-blue-200 py-2 rounded-lg font-bold text-sm flex items-center justify-center gap-2 hover:bg-blue-100 disabled:opacity-50 transition-colors"
                           >
@@ -1522,7 +1642,7 @@ export function TripSummaryModal({
                       <FileText size={15} /> พิมพ์ใบสั่งจอง (A4)
                     </button>
                   </div>
-                  {(trip.tripId || trip.orders[0]?.tripId) && (
+                  {(trip.tripId || trip.orders[0]?.tripId) && shouldShowTripWeighSlipButton({ isControlTicketOnlyTrip, weighSlipCount }) && (
                     <button
                       type="button"
                       disabled={busy}
@@ -1530,7 +1650,7 @@ export function TripSummaryModal({
                       data-testid="btn-print-trip-fm-wh-018"
                       className="w-full py-2.5 rounded-xl border border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs sm:text-sm font-bold shadow-sm disabled:opacity-50 flex items-center justify-center gap-1.5 transition-colors mt-1.5"
                     >
-                      <Scale size={15} /> พิมพ์ใบชั่ง (FM-WH-018)
+                      <Scale size={15} /> พิมพ์ใบชั่ง (FM-WH-018) · {weighSlipCount} ใบ
                     </button>
                   )}
                   
@@ -1971,7 +2091,8 @@ export function TripSummaryModal({
                 <FileText size={18} className="text-gray-500" /> รายการเอกสาร ({trip.orders.length} ใบ)
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 items-start">
-                {trip.orders.map(order => {
+                {mergedTripOrders.map(order => {
+                  const isDriftedDraft = isDriftedDraftOrder(order);
                   const pendingReq = unlockRequests.find(r => r.SoId === order.id);
                   const isShippedOrImported = ['SHIPPED', 'IMPORTED', 'CANCELLED'].includes(order.status);
                   
@@ -1992,8 +2113,10 @@ export function TripSummaryModal({
                             {order.status === 'DRAFT' && !isQuoteLocked && (
                               <input
                                 type="checkbox"
-                                checked={selectedSoIds.has(order.id!)}
+                                disabled={busy || isDriftedDraft}
+                                checked={!isDriftedDraft && selectedSoIds.has(order.id!)}
                                 onChange={() => {
+                                  if (isDriftedDraft) return;
                                   setSelectedSoIds(prev => {
                                     const next = new Set(prev);
                                     if (next.has(order.id!)) next.delete(order.id!);
@@ -2001,7 +2124,7 @@ export function TripSummaryModal({
                                     return next;
                                   });
                                 }}
-                                className="w-4 h-4 rounded text-[#0C447C] focus:ring-[#0C447C] cursor-pointer mr-1"
+                                className="w-4 h-4 rounded text-[#0C447C] focus:ring-[#0C447C] cursor-pointer mr-1 disabled:opacity-40 disabled:cursor-not-allowed"
                               />
                             )}
                             <FileText size={16} />
@@ -2162,10 +2285,14 @@ export function TripSummaryModal({
                         </div>
 
                         {/* Actions: Direct edit & cancel for any DocuType 103 bill (DRAFT, PENDING_APPROVAL, CONFIRMED before 104) */}
-                        {isDirectEditable103(order) && !isQuoteLocked && (
+                        {isDriftedDraft ? (
+                          <div className="mt-auto pt-2 border-t border-amber-200 text-[11px] font-semibold text-amber-800 bg-amber-50/70 rounded px-2 py-1.5">
+                            ถูกชั่งน้ำหนัก/ดำเนินการใน WinSpeed แล้ว · รอซิงก์อัตโนมัติ
+                          </div>
+                        ) : isDirectEditable103(order) && !isQuoteLocked && (
                           <div className="flex gap-2 mt-auto pt-2 border-t border-gray-100">
                             <button
-                              disabled={busy || !can('so.cancel')}
+                              disabled={busy || !can('so.cancel') || isDriftedDraft}
                               onClick={(e) => {
                                 e.preventDefault();
                                 e.stopPropagation();
@@ -2177,7 +2304,7 @@ export function TripSummaryModal({
                             </button>
                             {onEditBill && can('so.edit') && (
                               <button
-                                disabled={busy}
+                                disabled={busy || isDriftedDraft}
                                 onClick={(e) => {
                                   e.preventDefault();
                                   e.stopPropagation();

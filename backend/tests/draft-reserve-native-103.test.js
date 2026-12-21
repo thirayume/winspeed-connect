@@ -313,7 +313,7 @@ test('confirmDraft preserves WfRef when ReservedSOID is present and active, and 
     assert.match(writeAuditCalls[0].note, /ออก AI AI69-09999/);
     assert.equal(execCalls.some(c => c.name === 'wf.usp_AutoIssueBookingAI'), true);
     assert.equal(
-      queryTexts.some(t => /UPDATE\s+dbo\.SOHD\b/i.test(t) || /\bAppvDocuNo\b/i.test(t) || /\bAppvFlag\b/i.test(t) || /\bAppvid\b/i.test(t) || /\bAppvDate\b/i.test(t)),
+      queryTexts.some(t => /\b(UPDATE|INSERT|DELETE|MERGE)\b[\s\S]*\bdbo\.SOHD\b/i.test(t) || (/\bUPDATE\b/i.test(t) && /\b(AppvDocuNo|AppvFlag|Appvid|AppvDate)\b/i.test(t))),
       false,
       'confirmDraft must not issue ad-hoc UPDATE dbo.SOHD for AI columns'
     );

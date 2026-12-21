@@ -4200,6 +4200,7 @@ export const fetchTrip = (id: number | string) =>
     tripId: number; tripCode: string; transRegistration: string | null;
     tripRemark: string | null; preSlingRequired: boolean; documentRevision: number;
     pickupDueDate: string | null;
+    weighSlipCount?: number;
     saleOwners?: import('../types').SaleOwnerSummary[];
     createdBy?: number | null;
     createdByUserId?: number | null;
@@ -4220,6 +4221,11 @@ export const fetchTrip = (id: number | string) =>
       custCode?: string | null;
       custName?: string | null;
       status: string;
+      reservedSoid?: number | null;
+      wghdStatus?: number | null;
+      wghdStatusText?: string | null;
+      wghdMoveBill?: string | null;
+      docStage?: import('../types').DocStage | null;
       salesUserId?: number | null;
       salesName?: string | null;
       salesEmpCode?: string | null;

@@ -462,6 +462,96 @@ async function fetchWeighSlipById(weighId, { globalStartDate = null, queryFn = d
   return formatWeighSlipRows(head, itemsByWeighId.get(id) || [], { isoStamp: resolvedIsoStamp });
 }
 
+/**
+ * Count distinct Truckscale weigh slips (dbo.WGHD Status 2/3, WGType='SO')
+ * linked to any active order (SOID, ReservedSOID, or child 104) in a trip.
+ * Strictly READ-ONLY (WITH (NOLOCK)).
+ */
+async function countTripWeighSlips(tripId, queryFn = defaultReadQuery, { globalStartDate = null } = {}) {
+  const tid = Number(tripId);
+  if (!Number.isSafeInteger(tid) || tid <= 0 || tid > 2147483647) return 0;
+
+  const inputs = { id: { type: sql.Int, value: tid } };
+  if (globalStartDate) {
+    inputs.globalStartDate = { type: sql.Date, value: globalStartDate };
+  }
+
+  const safeSoidExpr = `CASE WHEN soe.SOID IS NOT NULL AND LTRIM(RTRIM(soe.SOID)) <> '' AND LTRIM(RTRIM(soe.SOID)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(soe.SOID))) <= 10 AND CONVERT(BIGINT, LTRIM(RTRIM(soe.SOID))) BETWEEN 1 AND 2147483647 THEN CONVERT(INT, LTRIM(RTRIM(soe.SOID))) ELSE NULL END`;
+
+  const res = await queryFn(`
+    SELECT COUNT(DISTINCT w.Id) AS SlipCount
+    FROM dbo.WGHD w WITH (NOLOCK)
+    WHERE w.WGType = 'SO'
+      AND RTRIM(w.Status) IN ('2', '3')
+      ${globalStartDate ? 'AND w.DateReg >= @globalStartDate' : ''}
+      AND (
+        w.SPID IN (
+          SELECT ${safeSoidExpr}
+          FROM wf.SalesOrderExt soe WITH (NOLOCK)
+          JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeSoidExpr}
+          WHERE soe.TripId = @id
+            AND ISNULL(soe.IsDeleted, 0) = 0
+            AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')
+          UNION
+          SELECT o.ReservedSOID
+          FROM wf.SalesOrder o WITH (NOLOCK)
+          WHERE o.TripId = @id
+            AND o.Status NOT IN ('CANCELLED', 'DELETED')
+            AND o.ReservedSOID IS NOT NULL
+          UNION
+          SELECT s104.SOID
+          FROM wf.SalesOrderExt soe WITH (NOLOCK)
+          JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeSoidExpr} AND h.DocuType = 103
+          JOIN dbo.SOHD s104 WITH (NOLOCK)
+            ON s104.DocuType = 104
+           AND ISNULL(s104.DocuStatus, '') <> 'C'
+           AND s104.CustID = h.CustID
+           AND s104.BrchID = h.BrchID
+           AND s104.RefNo = COALESCE(NULLIF(RTRIM(h.AppvDocuNo), ''), h.DocuNo)
+          WHERE soe.TripId = @id
+            AND ISNULL(soe.IsDeleted, 0) = 0
+            AND ISNULL(h.DocuStatus, '') <> 'C'
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM dbo.WGDT d WITH (NOLOCK)
+          WHERE d.WGHDId = w.Id
+            AND d.SPID IN (
+              SELECT ${safeSoidExpr}
+              FROM wf.SalesOrderExt soe WITH (NOLOCK)
+              JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeSoidExpr}
+              WHERE soe.TripId = @id
+                AND ISNULL(soe.IsDeleted, 0) = 0
+                AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')
+              UNION
+              SELECT o.ReservedSOID
+              FROM wf.SalesOrder o WITH (NOLOCK)
+              WHERE o.TripId = @id
+                AND o.Status NOT IN ('CANCELLED', 'DELETED')
+                AND o.ReservedSOID IS NOT NULL
+              UNION
+              SELECT s104.SOID
+              FROM wf.SalesOrderExt soe WITH (NOLOCK)
+              JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeSoidExpr} AND h.DocuType = 103
+              JOIN dbo.SOHD s104 WITH (NOLOCK)
+                ON s104.DocuType = 104
+               AND ISNULL(s104.DocuStatus, '') <> 'C'
+               AND s104.CustID = h.CustID
+               AND s104.BrchID = h.BrchID
+               AND s104.RefNo = COALESCE(NULLIF(RTRIM(h.AppvDocuNo), ''), h.DocuNo)
+              WHERE soe.TripId = @id
+                AND ISNULL(soe.IsDeleted, 0) = 0
+                AND ISNULL(h.DocuStatus, '') <> 'C'
+            )
+        )
+      )
+  `, inputs);
+
+  const row = (Array.isArray(res) ? res[0] : res?.recordset?.[0]) || null;
+  const count = Number(row?.SlipCount || 0);
+  return Number.isFinite(count) && count > 0 ? count : 0;
+}
+
 module.exports = {
   WEIGH_SLIP_REPORT_KEY,
   DEFAULT_ISO_STAMP,
@@ -474,4 +564,5 @@ module.exports = {
   formatWeighSlipRows,
   fetchWeighSlipsBySoIds,
   fetchWeighSlipById,
+  countTripWeighSlips,
 };

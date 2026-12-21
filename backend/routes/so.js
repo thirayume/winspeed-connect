@@ -792,6 +792,40 @@ async function assertNoIssuedDelivery(so) {
   }
 }
 
+async function assertDraftNotDriftedInWinSpeed(so, { queryFn = wfQuery, knownReservedSoid = undefined } = {}) {
+  if (!so || so.Status !== 'DRAFT' || so.ImportedDocuNo) return null;
+  let reservedSoid = knownReservedSoid !== undefined ? knownReservedSoid : so.ReservedSOID;
+  if (reservedSoid === undefined) {
+    const has292 = await checkMigration292(queryFn);
+    if (!has292) return null;
+    const draftId = Number(so.Id);
+    if (!Number.isSafeInteger(draftId) || draftId <= 0) return null;
+    const r = await queryFn(
+      `SELECT TOP 1 ReservedSOID FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
+      { id: { type: sql.Int, value: draftId } }
+    );
+    reservedSoid = r?.recordset?.[0]?.ReservedSOID ?? null;
+  }
+  if (!reservedSoid) return null;
+  const {
+    inspectReservedNativeState,
+    sweepDriftedDrafts,
+    DRAFT_DRIFTED_ERROR_CODE,
+    DRAFT_DRIFTED_MESSAGE,
+  } = require('../services/draft-auto-promote');
+  const nativeState = await inspectReservedNativeState(queryFn, reservedSoid);
+  if (nativeState?.isDrifted) {
+    if (!isStubbedDb() && String(process.env.DISABLE_BACKGROUND_WORKERS || '').toLowerCase() !== 'true') {
+      sweepDriftedDrafts({ limit: 5 }).catch(() => {});
+    }
+    throw Object.assign(new Error(DRAFT_DRIFTED_MESSAGE), {
+      status: 409,
+      code: DRAFT_DRIFTED_ERROR_CODE,
+    });
+  }
+  return nativeState;
+}
+
 // R12 O-4: is this bill (draft or native) inside the user's own + team scope?
 async function soVisibleTo(user, so, knownScope = null) {
   const scope = knownScope || await getVisibleScope(user);
@@ -4062,6 +4096,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       return res.json({ id: so.Id, wfRef: so.WfRef, needsApproval: false, winspeedReapprovalRequired: Boolean(approvalReset), voidedApproval: approvalReset || null });
     }
 
+    await assertDraftNotDriftedInWinSpeed(so);
+
     await wfTransaction(async tx => {
       let { soPrefix, custId, custName, controlTicketNo, deliveryDate, requestedAt, isOwnTruck, noTruckRequired, pSling, remark, lines, rebateDiscountAmt, creditDays, truckRemark, billRemark, transpId } = order;
       await assertCustomerWithinWriteScope(req.user,custId,txQueryFn(tx));
@@ -4152,6 +4188,12 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       }
 
       const hasReservedNative103 = Boolean(has292 && existingRow.ReservedSOID);
+      if (hasReservedNative103) {
+        await assertDraftNotDriftedInWinSpeed(so, {
+          queryFn: queryTx,
+          knownReservedSoid: existingRow.ReservedSOID,
+        });
+      }
       if (hasReservedNative103 && String(soPrefix) !== String(existingRow.SoPrefix)) {
         throw Object.assign(
           new Error(`ไม่สามารถเปลี่ยนประเภทบิล (I/K) ได้ เนื่องจากจองเลขที่เอกสาร 103 (${so.WfRef}) ใน WinSpeed แล้ว — หากต้องการเปลี่ยนเล่มกรุณายกเลิกบิลนี้และสร้างบิลใหม่`),
@@ -5801,6 +5843,7 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
     for (const id of soIds) {
       const so = await getSoOrThrow(id);
       await assertNoIssuedDelivery(so);
+      await assertDraftNotDriftedInWinSpeed(so);
       if (['SHIPPED', 'IMPORTED'].includes(so.Status)) {
         return res.status(400).json({
           message: `ไม่สามารถดำเนินการได้ เนื่องจากบิล ${so.WfRef || so.Id} อยู่ในสถานะ ${so.Status}`,
@@ -6019,7 +6062,7 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
     });
   } catch (e) {
     console.error('[so/bulk-cancel-delete]', e);
-    res.status(e.status || 500).json({ message: e.message });
+    res.status(e.status || 500).json({ message: e.message, ...(e.code ? { code: e.code } : {}) });
   }
 });
 
@@ -6171,6 +6214,7 @@ router.patch('/:id/cancel', requireCapability('so.cancel'), requireSoInScope, as
     if (['SHIPPED', 'IMPORTED', 'CANCELLED', 'DELETED'].includes(so.Status))
       return res.status(400).json({ message: 'ยกเลิกไม่ได้ในสถานะนี้' });
     await assertNoIssuedDelivery(so);
+    await assertDraftNotDriftedInWinSpeed(so);
     if (so.ImportedDocuNo && /^\d+$/.test(String(so.Id))) {
       const scaleRow = (await wfQuery(`
         SELECT TOP 1 w.Id, RTRIM(w.Status) AS Status
@@ -6214,7 +6258,7 @@ router.patch('/:id/cancel', requireCapability('so.cancel'), requireSoInScope, as
       broadcast('trip_updated', { tripId: cancelledTripId, action: 'cancelled' });
     }
     res.json({ id: so.Id, status: 'CANCELLED', deleted: true });
-  } catch (e) { res.status(e.status || 500).json({ message: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ message: e.message, ...(e.code ? { code: e.code } : {}) }); }
 });
 
 // ── DELETE /api/so/:id — Permanently remove DRAFT/CANCELLED SO ──
@@ -6222,6 +6266,7 @@ router.delete('/:id', requireCapability('so.cancel'), requireSoInScope, async (r
   try {
     const so = await getSoOrThrow(req.params.id);
     await assertNoIssuedDelivery(so);
+    await assertDraftNotDriftedInWinSpeed(so);
     if (!['DRAFT', 'CANCELLED'].includes(so.Status))
       return res.status(400).json({ message: `ลบได้เฉพาะบิลร่างหรือยกเลิกแล้ว (ปัจจุบัน: ${so.Status})` });
 
@@ -6336,7 +6381,7 @@ router.delete('/:id', requireCapability('so.cancel'), requireSoInScope, async (r
       broadcast('trip_updated', { tripId: affectedTripId, action: 'deleted' });
     }
     res.json({ id: so.Id, deleted: true });
-  } catch (e) { res.status(e.status || 500).json({ message: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ message: e.message, ...(e.code ? { code: e.code } : {}) }); }
 });
 
 // ── Internal: Book Rebate Accrual ────────────────────────────

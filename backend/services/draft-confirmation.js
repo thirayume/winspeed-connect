@@ -123,6 +123,27 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
    if (!reservedRow || reservedRow.DocuStatus === 'C') {
      fail('เอกสาร 103 ที่จองไว้ใน WinSpeed ถูกยกเลิกหรือไม่พบ กรุณาตรวจสอบก่อนยืนยัน', 409);
    }
+   const { inspectReservedNativeState, promoteDriftedDraftInTx } = require('./draft-auto-promote');
+   const nativeState = await inspectReservedNativeState(confirmationQuery, so.ReservedSOID);
+   if (nativeState?.isDrifted) {
+     await promoteDriftedDraftInTx({
+       tx: confirmationTx,
+       draftId: so.Id,
+       user,
+       ip,
+       nativeState,
+     });
+     return {
+       id: String(so.ReservedSOID),
+       soid: String(so.ReservedSOID),
+       wfRef: nativeState.docuNo || so.WfRef,
+       status: 'CONFIRMED',
+       isControlTicket: false,
+       isPromoZeroControlTicket: Boolean(so.IsPromoZeroControlTicket),
+       alreadyProcessedInWinSpeed: true,
+       reasonCode: nativeState.reasonCode,
+     };
+   }
  } else {
    const collision=(await confirmationQuery('SELECT TOP 1 SOID FROM dbo.SOHD WHERE DocuType=103 AND DocuNo=@ref',{ref:{type:sql.NVarChar(30),value:so.WfRef}})).recordset[0];
    // R12 K-F1: WINSpeed may have issued this number since the draft was saved (its counter passed it)

@@ -1498,15 +1498,17 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
     });
     if (!trip.recordset[0]) return res.status(404).json({ message: 'ไม่พบ Trip นี้' });
 
-    const [hasPromoZeroDraftDetail, hasPromoZeroExtDetail] = await Promise.all([
+    const [hasPromoZeroDraftDetail, hasPromoZeroExtDetail, hasReservedSoidDetail] = await Promise.all([
       hasColumn(wfQuery, 'wf.SalesOrder', 'IsPromoZeroControlTicket'),
       hasColumn(wfQuery, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket'),
+      hasColumn(wfQuery, 'wf.SalesOrder', 'ReservedSOID'),
     ]);
     const orders = await wfQuery(`
       SELECT o.Id, o.WfRef, o.SoPrefix, o.CustId, RTRIM(co.CustCode) AS CustCode, o.CustName, o.TruckPlate, o.Status,
              o.CreatedAt, o.UpdatedAt, o.NoTruckRequired, o.PSling, o.DeliveryDate, o.RequestedAt, o.PickupDueDate, o.TripId,
              ISNULL(o.SplitSpecified, 0) AS SplitSpecified,
              ${hasPromoZeroDraftDetail ? 'ISNULL(o.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+             ${hasReservedSoidDetail ? 'o.ReservedSOID' : 'CAST(NULL AS INT)'} AS ReservedSoid,
              CAST(NULL AS DATETIME) AS DocuDate, CAST(NULL AS SMALLINT) AS DocuType,
              CAST(NULL AS NVARCHAR(50)) AS ImportedDocuNo,
              o.SalesUserId,
@@ -1545,6 +1547,7 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
              COALESCE(soe.CreatedAt, CAST(soh.DocuDate AS DATETIME2)) AS CreatedAt, soe.UpdatedAt, soe.NoTruckRequired, soe.PSling, soe.DeliveryDate, soe.RequestedAt, soe.PickupDueDate, soe.TripId,
              ISNULL(soe.SplitSpecified, 0) AS SplitSpecified,
              ${hasPromoZeroExtDetail ? 'ISNULL(soe.IsPromoZeroControlTicket, 0)' : 'CAST(0 AS BIT)'} AS IsPromoZeroControlTicket,
+             CAST(NULL AS INT) AS ReservedSoid,
              soh.DocuDate, soh.DocuType, soh.DocuNo AS ImportedDocuNo,
              soe.SalesUserId,
              COALESCE(uSale.DisplayName, NULLIF(LTRIM(RTRIM(eSale.EmpName)), '')) AS SalesName,
@@ -1616,6 +1619,34 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
         }
       } catch (wghdErr) {
         console.warn('[trip-detail] wghd enrichment unavailable:', wghdErr.code || '', wghdErr.message);
+      }
+    }
+    const { countTripWeighSlips } = require('../services/weigh-slip-service');
+    const { inspectReservedNativeState } = require('../services/draft-auto-promote');
+    let detailWindowDate = null;
+    try {
+      const dw = await readGlobalDataWindow();
+      detailWindowDate = dw?.businessDate || null;
+    } catch { /* non-fatal */ }
+    data.weighSlipCount = await countTripWeighSlips(Number(req.params.id), wfQuery, {
+      globalStartDate: detailWindowDate,
+    }).catch(() => 0);
+    for (const o of data.orders) {
+      if (o.status === 'DRAFT' && o.reservedSoid) {
+        try {
+          const st = await inspectReservedNativeState(wfQuery, o.reservedSoid);
+          if (st?.isDrifted) {
+            if (st.wghdStatus != null) o.wghdStatus = st.wghdStatus;
+            if (st.wghdMoveBill) o.wghdMoveBill = st.wghdMoveBill;
+            if (!o.docStage) {
+              o.docStage = {
+                code: st.has104 ? 'ORDER_ISSUED' : (st.appvFlag === 'Y' || st.appvDocuNo ? 'BOOKING_APPROVED' : 'BOOKING_WAITING'),
+                docType: st.has104 ? 104 : 103,
+                docuNo: st.docuNo || o.wfRef || null,
+              };
+            }
+          }
+        } catch { /* non-fatal */ }
       }
     }
     const [plateProfileMap, truckTypesRes] = await Promise.all([
@@ -3298,6 +3329,27 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
           TruckCapacityTon=@cap, TruckTypeId=@type, WarehouseAckAt=NULL, WarehouseAckBy=NULL,
           DocumentRevision=DocumentRevision+1, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE TripId=@id`);
       const { syncDraftNative103 } = require('../services/draft-native-103');
+      const {
+        inspectReservedNativeState,
+        DRAFT_DRIFTED_ERROR_CODE,
+        DRAFT_DRIFTED_MESSAGE,
+      } = require('../services/draft-auto-promote');
+      const txQuery = (text, inputs = {}) => {
+        const r = tx.request();
+        for (const [k, v] of Object.entries(inputs)) r.input(k, v.type, v.value);
+        return r.query(text);
+      };
+      for (const member of members) {
+        if (member.ReservedSOID) {
+          const nativeState = await inspectReservedNativeState(txQuery, member.ReservedSOID);
+          if (nativeState?.isDrifted) {
+            throw Object.assign(new Error(DRAFT_DRIFTED_MESSAGE), {
+              status: 409,
+              code: DRAFT_DRIFTED_ERROR_CODE,
+            });
+          }
+        }
+      }
       for (const member of members) {
         const isTicket = Boolean(member.NoTruckRequired || member.SoPrefix === 'AI' || isControlTicketPlate(member.TruckPlate));
         await tx.request().input('id',sql.Int,member.Id)
@@ -3364,7 +3416,7 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
     }
     const { _plate, _truckTypeId, ...publicResult } = result;
     res.json({...publicResult,warning:check?.warning || null});
-  } catch (error) { res.status(error.status || 500).json({message:error.message}); }
+  } catch (error) { res.status(error.status || 500).json({message:error.message, ...(error.code ? { code: error.code } : {})}); }
 });
 
 // POST /api/trips/:id/confirm — Atomic Trip Confirmation and Residual Split (SO-05)
