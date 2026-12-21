@@ -1,3 +1,5 @@
+import { isFertilizerGiveaway, isPhysicalCargoLine } from './giveaway.ts';
+
 export type TruckCapacityInput = {
   Id?: string;
   Name?: string;
@@ -19,6 +21,10 @@ export type CargoLineInput = {
   qtyBag?: number | null;
   qtyPiece?: number | null;
   isGiveaway?: boolean | number | null;
+  isFertilizerGiveaway?: boolean | null;
+  goodGroupId?: number | string | null;
+  unitName?: string | null;
+  giveawayUnit?: string | null;
   loadSequence?: number | null;
   masterQty?: number | null;
   childQty?: number | null;
@@ -54,6 +60,7 @@ export type VisualBedBlock = {
   splitSpecified?: boolean;
   salesMasterQty?: number | null;
   salesChildQty?: number | null;
+  isGiveaway?: boolean;
 };
 
 export type SalesSplitDeviation = {
@@ -86,7 +93,7 @@ export function splitLinesToTruckBeds(
   const maxMain = Number(truckType?.MaxWeightMain ?? 15) || 15;
   const hasTrailer = Number(truckType?.MaxWeightTrailer ?? 0) > 0;
 
-  const physical = (lines || []).filter(l => !l.isGiveaway);
+  const physical = (lines || []).filter(l => isPhysicalCargoLine(l));
   const main: VisualBedBlock[] = [];
   const trailer: VisualBedBlock[] = [];
   const autoFitQueue: Array<{ block: VisualBedBlock; orderKey: number }> = [];
@@ -127,6 +134,7 @@ export function splitLinesToTruckBeds(
       splitSpecified,
       salesMasterQty,
       salesChildQty,
+      isGiveaway: Boolean(l.isGiveaway && isFertilizerGiveaway(l)),
     });
 
     if (!hasTrailer) {
@@ -321,7 +329,7 @@ export function detectSalesSplitDeviations(
 
   const deviations: SalesSplitDeviation[] = [];
   (sourceLines || []).forEach((l, idx) => {
-    if (l.isGiveaway || l.splitSpecified !== true) return;
+    if (!isPhysicalCargoLine(l) || l.splitSpecified !== true) return;
     const memberKind: 'DRAFT' | 'CONFIRMED' = l.memberKind === 'DRAFT' ? 'DRAFT' : 'CONFIRMED';
     const memberId = String(l.memberId ?? '');
     const lineNum = Number(l.lineNum ?? l.listNo ?? l.lineNo ?? idx + 1);

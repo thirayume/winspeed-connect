@@ -10,6 +10,7 @@ import { canManageDocHeaderSettings } from '../../utils/permissions';
 import { formatThaiDate } from '../../utils/date';
 import { isActiveUserOption } from '../../utils/activeRecords';
 import { formatNumber, formatQty } from '../../utils/number';
+import { giveawayUnitLabel, isFertilizerGiveaway, linePhysicalTons } from '../../utils/giveaway';
 import type { SalesOrder, EMCust, AdminUser } from '../../types';
 
 const PRINT_CSS = `
@@ -92,6 +93,10 @@ export type NormalizedSO = {
     qtyTon: number;
     qtyBag: number;
     isGiveaway: boolean;
+    isFertilizerGiveaway?: boolean;
+    goodGroupId?: number | null;
+    unitName?: string | null;
+    giveawayUnit?: string | null;
     masterQty: number | null;
     childQty: number | null;
   }>;
@@ -222,6 +227,10 @@ export function SOBookingDocModal({
               qtyTon: Number(l.qtyTon ?? l.QtyTon ?? 0),
               qtyBag: Number(l.qtyBag ?? l.QtyBag ?? (Number(l.qtyTon ?? l.QtyTon ?? 0) * 20)),
               isGiveaway: Boolean(l.isGiveaway ?? l.IsGiveaway),
+              isFertilizerGiveaway: l.isFertilizerGiveaway,
+              goodGroupId: l.goodGroupId ?? l.GoodGroupID ?? null,
+              unitName: l.unitName ?? l.UnitName ?? null,
+              giveawayUnit: l.giveawayUnit ?? null,
               masterQty: l.masterQty ?? l.MotherLoadQty ?? l.MasterQty ?? null,
               childQty: l.childQty ?? l.ChildLoadQty ?? l.ChildQty ?? null,
               isCouponDrawn: Boolean(l.isCouponDrawn || l.IsCouponDrawn || l.couponReservationId || l.CouponReservationId),
@@ -262,23 +271,35 @@ export function SOBookingDocModal({
   const fmtDate = (d?: string) => formatThaiDate(d);
 
   // Consolidated Items for Summary Attachment Page
-  const combinedItemsMap = new Map<string, { goodCode: string; goodName: string; totalTon: number; totalBag: number; totalMaster: number; totalChild: number; isGiveaway: boolean }>();
+  const combinedItemsMap = new Map<string, { goodCode: string; goodName: string; totalTon: number; totalBag: number; totalMaster: number; totalChild: number; isGiveaway: boolean; isFertilizerGiveaway: boolean; giveawayUnit: 'ตัน' | 'ใบ' | 'ชิ้น' }>();
   orders.forEach(ord => {
     ord.lines.forEach(l => {
-      const key = `${l.goodCode}${l.isGiveaway ? '#gift' : ''}`;
-      const existing = combinedItemsMap.get(key) || { goodCode: l.goodCode, goodName: l.goodName, totalTon: 0, totalBag: 0, totalMaster: 0, totalChild: 0, isGiveaway: l.isGiveaway };
-      existing.totalTon += l.qtyTon;
+      const isFertGw = Boolean(l.isGiveaway && isFertilizerGiveaway(l));
+      const isPieceGw = Boolean(l.isGiveaway && !isFertGw);
+      const key = `${l.goodCode}${l.isGiveaway ? (isFertGw ? '#gift-ton' : '#gift') : ''}`;
+      const existing = combinedItemsMap.get(key) || {
+        goodCode: l.goodCode,
+        goodName: l.goodName,
+        totalTon: 0,
+        totalBag: 0,
+        totalMaster: 0,
+        totalChild: 0,
+        isGiveaway: l.isGiveaway,
+        isFertilizerGiveaway: isFertGw,
+        giveawayUnit: l.isGiveaway ? giveawayUnitLabel(l) : 'ตัน',
+      };
+      existing.totalTon += isPieceGw ? 0 : l.qtyTon;
       existing.totalBag += l.qtyBag;
-      existing.totalMaster += l.isGiveaway ? 0 : Number(l.masterQty ?? l.qtyTon ?? 0);
-      existing.totalChild += l.isGiveaway ? 0 : Number(l.childQty ?? 0);
+      existing.totalMaster += isPieceGw ? 0 : Number(l.masterQty ?? l.qtyTon ?? 0);
+      existing.totalChild += isPieceGw ? 0 : Number(l.childQty ?? 0);
       combinedItemsMap.set(key, existing);
     });
   });
   const consolidatedItems = Array.from(combinedItemsMap.values());
-  const grandTotalTon = consolidatedItems.reduce((s, i) => s + i.totalTon, 0);
-  const grandTotalBag = consolidatedItems.reduce((s, i) => s + (i.isGiveaway ? 0 : i.totalBag), 0);
-  const grandTotalMaster = consolidatedItems.reduce((s, i) => s + (i.isGiveaway ? 0 : i.totalMaster), 0);
-  const grandTotalChild = consolidatedItems.reduce((s, i) => s + (i.isGiveaway ? 0 : i.totalChild), 0);
+  const grandTotalTon = consolidatedItems.reduce((s, i) => s + (i.isGiveaway && !i.isFertilizerGiveaway ? 0 : i.totalTon), 0);
+  const grandTotalBag = consolidatedItems.reduce((s, i) => s + (i.isGiveaway && !i.isFertilizerGiveaway ? 0 : i.totalBag), 0);
+  const grandTotalMaster = consolidatedItems.reduce((s, i) => s + (i.isGiveaway && !i.isFertilizerGiveaway ? 0 : i.totalMaster), 0);
+  const grandTotalChild = consolidatedItems.reduce((s, i) => s + (i.isGiveaway && !i.isFertilizerGiveaway ? 0 : i.totalChild), 0);
   const summaryTruckTypeName = orders.map(o => o.truckTypeName).find(Boolean) || null;
   const summaryVerified = orders.some(o => Boolean(o.truckTypeVerifiedByWarehouse));
   const summaryIsTrailer = orders.some(o => Boolean(o.isTrailerTruck));
@@ -568,24 +589,29 @@ export function SOBookingDocModal({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-300 text-gray-900">
-                      {consolidatedItems.map((item, idx) => (
+                      {consolidatedItems.map((item, idx) => {
+                        const isPieceItem = item.isGiveaway && !item.isFertilizerGiveaway;
+                        return (
                         <tr key={idx} className="min-h-[30px]">
                           <td className="py-2 px-2 border-r border-black text-center font-mono">{idx + 1}</td>
                           <td className="py-2 px-2 border-r border-black font-mono font-bold">{item.goodCode}</td>
-                          <td className="py-2 px-3 border-r border-black font-medium">{item.goodName}</td>
+                          <td className="py-2 px-3 border-r border-black font-medium">
+                            {item.goodName}{item.isGiveaway ? ' (แถม)' : ''}
+                          </td>
                           {showSummarySplitCols && (
-                            <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{item.isGiveaway ? '-' : formatQty(item.totalMaster, 2)}</td>
+                            <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{isPieceItem ? '-' : formatQty(item.totalMaster, 3)}</td>
                           )}
                           {showSummarySplitCols && (
-                            <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{item.isGiveaway ? '-' : formatQty(item.totalChild, 2)}</td>
+                            <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{isPieceItem ? '-' : formatQty(item.totalChild, 3)}</td>
                           )}
-                          <td className="py-2 px-2 border-r border-black text-right font-black text-sm tabular-nums">{item.isGiveaway ? '-' : formatQty(item.totalTon, 2)}</td>
-                          <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{item.isGiveaway ? `${formatNumber(item.totalBag, 0)} ชิ้น (แถม)` : formatNumber(item.totalBag, 0)}</td>
+                          <td className="py-2 px-2 border-r border-black text-right font-black text-sm tabular-nums">{isPieceItem ? '-' : formatQty(item.totalTon, 3)}</td>
+                          <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{isPieceItem ? `${formatNumber(item.totalBag, 0)} ${item.giveawayUnit} (แถม)` : formatNumber(item.totalBag, 0)}</td>
                           <td className="py-2 px-2 text-center">
                             <div className="w-4 h-4 border border-black inline-block rounded-sm"></div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                     <tfoot>
                       <tr className="border-t border-black font-bold text-xs bg-gray-50">
@@ -677,10 +703,10 @@ export function SOBookingDocModal({
               {/* PAGE 2..N: Individual Sales Order Booking Documents (A4) */}
               {/* ────────────────────────────────────────────────────────── */}
               {orders.map((so, pageIdx) => {
-                const totalTon = so.lines.reduce((sum, l) => sum + (Number(l.qtyTon) || 0), 0);
+                const totalTon = so.lines.reduce((sum, l) => sum + linePhysicalTons(l), 0);
                 const confirmedNonTrailer = Boolean(so.truckTypeVerifiedByWarehouse && !so.isTrailerTruck);
-                const pageTotalMaster = so.lines.reduce((sum, l) => sum + (l.isGiveaway ? 0 : (confirmedNonTrailer ? Number(l.qtyTon || 0) : Number(l.masterQty ?? l.qtyTon ?? 0))), 0);
-                const pageTotalChild = confirmedNonTrailer ? 0 : so.lines.reduce((sum, l) => sum + (l.isGiveaway ? 0 : Number(l.childQty ?? 0)), 0);
+                const pageTotalMaster = so.lines.reduce((sum, l) => sum + (l.isGiveaway && !isFertilizerGiveaway(l) ? 0 : (confirmedNonTrailer ? Number(l.qtyTon || 0) : Number(l.masterQty ?? l.qtyTon ?? 0))), 0);
+                const pageTotalChild = confirmedNonTrailer ? 0 : so.lines.reduce((sum, l) => sum + (l.isGiveaway && !isFertilizerGiveaway(l) ? 0 : Number(l.childQty ?? 0)), 0);
                 const qrUrl = qrCodeUrls[so.wfRef];
 
                 return (
@@ -779,11 +805,14 @@ export function SOBookingDocModal({
                         </thead>
                         <tbody className="divide-y divide-gray-300 text-gray-900">
                           {so.lines && so.lines.length > 0 ? (
-                            so.lines.map((l, idx) => (
+                            so.lines.map((l, idx) => {
+                              const isFertGw = Boolean(l.isGiveaway && isFertilizerGiveaway(l));
+                              const isPieceGw = Boolean(l.isGiveaway && !isFertGw);
+                              return (
                               <tr key={idx} className="min-h-[28px]">
                                 <td className="py-2 px-2 border-r border-black font-mono font-medium">{l.goodCode}</td>
                                 <td className="py-2 px-3 border-r border-black font-medium">
-                                  {l.goodName}
+                                  {l.goodName}{isFertGw ? ' (แถม)' : ''}
                                   {(l as any).isCouponDrawn && (
                                     <div className="text-[10px] text-blue-900 font-normal mt-0.5 leading-tight">
                                       ตัดตั๋วคูปอง: <span className="font-mono font-semibold">{(l as any).refCouponDocuNo || '-'}</span>
@@ -796,16 +825,17 @@ export function SOBookingDocModal({
                                     </div>
                                   )}
                                 </td>
-                                <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{l.isGiveaway ? formatNumber(l.qtyBag, 0) : formatQty(l.qtyTon, 2)}</td>
-                                <td className="py-2 px-2 border-r border-black text-center">{l.isGiveaway ? 'ชิ้น (แถม)' : 'ตัน'}</td>
+                                <td className="py-2 px-2 border-r border-black text-right font-bold tabular-nums">{isPieceGw ? formatNumber(l.qtyBag, 0) : formatQty(l.qtyTon, 3)}</td>
+                                <td className="py-2 px-2 border-r border-black text-center">{l.isGiveaway ? `${giveawayUnitLabel(l)} (แถม)` : 'ตัน'}</td>
                                 <td className="py-2 px-2 border-r border-black text-right tabular-nums">
-                                  {l.isGiveaway ? '-' : confirmedNonTrailer ? formatQty(l.qtyTon, 2) : (l.masterQty != null ? formatQty(l.masterQty, 2) : '-')}
+                                  {isPieceGw ? '-' : confirmedNonTrailer ? formatQty(l.qtyTon, 3) : (l.masterQty != null ? formatQty(l.masterQty, 3) : '-')}
                                 </td>
                                 <td className="py-2 px-2 text-right tabular-nums">
-                                  {l.isGiveaway || confirmedNonTrailer ? '-' : (l.childQty != null ? formatQty(l.childQty, 2) : '-')}
+                                  {isPieceGw || confirmedNonTrailer ? '-' : (l.childQty != null ? formatQty(l.childQty, 3) : '-')}
                                 </td>
                               </tr>
-                            ))
+                              );
+                            })
                           ) : (
                             <tr>
                               <td colSpan={6} className="py-8 text-center text-gray-400">ไม่มีรายการสินค้า</td>

@@ -212,7 +212,7 @@ test('POST /api/so accepts uncatalogued giveaway with normal sale row of the sam
   assert.equal(Number(lineInserts[0].inputs.isGiveaway?.value ?? lineInserts[0].inputs.isGiveaway), 0);
   assert.equal(Number(lineInserts[0].inputs.qtyTon?.value ?? lineInserts[0].inputs.qtyTon), 10);
   assert.equal(Number(lineInserts[1].inputs.isGiveaway?.value ?? lineInserts[1].inputs.isGiveaway), 1);
-  assert.equal(Number(lineInserts[1].inputs.qtyTon?.value ?? lineInserts[1].inputs.qtyTon), 0);
+  assert.equal(Number(lineInserts[1].inputs.qtyTon?.value ?? lineInserts[1].inputs.qtyTon), 2);
   assert.equal(Number(lineInserts[1].inputs.qtyBag?.value ?? lineInserts[1].inputs.qtyBag), 2);
 
   const incidentInserts = calls.filter(c => /INSERT INTO wf\.RuleIncident/i.test(c.text));

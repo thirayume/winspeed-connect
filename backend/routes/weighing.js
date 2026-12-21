@@ -54,6 +54,7 @@ const router = require('express').Router();
 const { sql, query } = require('../db');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { isValidStartDate } = require('../services/data-window');
+const { formatWeighSlipRows } = require('../services/weigh-slip-service');
 
 router.use(requireAuth);
 router.use(requireRole('ACCOUNTING', 'MANAGER', 'ADMIN', 'C_LEVEL', 'WAREHOUSE', 'WEIGHBRIDGE'));
@@ -447,7 +448,10 @@ router.get('/tickets/:id', guard(async (req, res) => {
 
   const head = (await query(`
     SELECT h.Id, h.WGType, h.Status, ${STATUS_SQL} AS StatusText,
-           h.MoveBill, h.CarNo, RTRIM(dr.FullName) AS DriverName,
+           h.MoveBill, h.CarNo, h.EMDriverId,
+           RTRIM(dr.FullName) AS DriverName,
+           RTRIM(ISNULL(dr.Address, '')) AS DriverAddress,
+           RTRIM(ISNULL(dr.Tel, '')) AS DriverTel,
            h.CVCode, RTRIM(h.CVName) AS CVName, ${SOURCE_ID_SQL} AS SPID,
            CASE WHEN ${SOURCE_VISIBLE_SQL}=1 AND RTRIM(h.DocuNo)=RTRIM(${SOURCE_NUMBER_SQL})
                 THEN h.DocuNo END AS DocuNo,
@@ -456,6 +460,8 @@ router.get('/tickets/:id', guard(async (req, res) => {
            CONVERT(varchar(16), h.DateReg, 120) AS DateReg,
            CONVERT(varchar(16), h.DateIn,  120) AS DateInText,
            CONVERT(varchar(16), h.DateOut, 120) AS DateOutText,
+           CONVERT(varchar(19), h.DateIn,  120) AS DateInFull,
+           CONVERT(varchar(19), h.DateOut, 120) AS DateOutFull,
            h.WeightIn, h.WeightOut, h.WeightNet, h.TotalTon, h.TotalKasob,
            so.DocuNo AS SODocuNo, so.DocuType AS SODocuType,
            CONVERT(varchar(10), so.DocuDate, 120) AS SODate,
@@ -468,16 +474,19 @@ router.get('/tickets/:id', guard(async (req, res) => {
   if (!head) return res.status(404).json({ message: 'ไม่พบใบชั่ง' });
 
   const items = await query(`
-    SELECT d.Id, d.ListNo, d.GoodID, RTRIM(d.GoodName) AS GoodName,
-           d.GoodQty2, d.GoodTon, d.GoodKasob, d.GoodKG,
-           RTRIM(d.STOCode) AS StoreCode, RTRIM(s.STOName) AS StoreName,
-           RTRIM(d.STOCode2) AS StoreCode2, RTRIM(s2.STOName) AS StoreName2,
+    SELECT d.Id, d.ListNo, d.SPID, d.GoodID, RTRIM(d.GoodName) AS GoodName,
+           d.GoodQty2, d.GoodTon, d.GoodKasob, d.GoodKG, d.GoodWeight,
+           d.GoodKasob1, d.GoodTon1, d.GoodKasob2, d.GoodTon2,
+           RTRIM(d.STOCode) AS StoreCode, RTRIM(d.STOCode) AS STOCode, RTRIM(s.STOName) AS StoreName,
+           RTRIM(d.STOCode2) AS StoreCode2, RTRIM(d.STOCode2) AS STOCode2, RTRIM(s2.STOName) AS StoreName2,
            NULLIF(RTRIM(d.CouponNo), '') AS CouponNo,
+           RTRIM(ISNULL(lsoh.DocuNo, '')) AS SoDocuNo,
            CASE WHEN @sourceVisible=1 AND RTRIM(d.RefNo)=RTRIM(@sourceNumber)
                 THEN d.RefNo END AS RefNo
       FROM dbo.WGDT d
       LEFT JOIN dbo.EMSTOType s  ON RTRIM(s.STOCode)  = RTRIM(d.STOCode)
       LEFT JOIN dbo.EMSTOType s2 ON RTRIM(s2.STOCode) = RTRIM(d.STOCode2)
+      LEFT JOIN dbo.SOHD lsoh ON lsoh.SOID = d.SPID AND lsoh.DocuDate >= @globalStartDate
      WHERE d.WGHDId = @id ORDER BY d.ListNo`, {
     ...idIn, sourceVisible: { type: sql.Bit, value: Number(head.SourceDocumentVisible) === 1 },
     sourceNumber: { type: sql.NVarChar(100), value: head.VerifiedSourceNumber || null },
@@ -486,9 +495,16 @@ router.get('/tickets/:id', guard(async (req, res) => {
   const ton = items.reduce((s, i) => s + Number(i.GoodTon || 0), 0);
   const kasob = items.reduce((s, i) => s + Number(i.GoodKasob || 0), 0);
   const { VerifiedSourceNumber, ...publicHead } = head;
+  const fmWh018 = formatWeighSlipRows({
+    ...publicHead,
+    HeaderSoDocuNo: publicHead.SODocuNo || publicHead.DocuNo || '',
+    DateInText: publicHead.DateInFull || publicHead.DateInText || null,
+    DateOutText: publicHead.DateOutFull || publicHead.DateOutText || null,
+  }, items);
   res.json({
     ...publicHead, items,
     totals: { ton, kasob, kgFromSacks: kasob * KG_PER_SACK },
+    fmWh018,
   });
 }));
 

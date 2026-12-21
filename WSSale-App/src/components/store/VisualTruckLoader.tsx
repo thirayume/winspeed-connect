@@ -29,6 +29,7 @@ import {
   type VisualBedBlock,
   type AggregatedLoadSequence,
 } from '../../utils/visualTruckPlan';
+import { formatGiveawayQty, isFertilizerGiveaway } from '../../utils/giveaway';
 
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
@@ -195,6 +196,10 @@ export const VisualTruckLoader = ({
         qtyBag: Number(r.qtyBag || 0),
         qtyPiece: Number(r.qtyPiece || 0),
         isGiveaway: Boolean(r.isGiveaway),
+        isFertilizerGiveaway: (r as any).isFertilizerGiveaway,
+        goodGroupId: (r as any).goodGroupId ?? (r as any).GoodGroupID ?? null,
+        unitName: (r as any).unitName ?? (r as any).UnitName ?? null,
+        giveawayUnit: (r as any).giveawayUnit ?? null,
         loadSequence: r.loadSequence != null ? Number(r.loadSequence) : null,
         split: r.split || null,
         splitSpecified: Boolean(r.splitSpecified),
@@ -225,6 +230,10 @@ export const VisualTruckLoader = ({
       qtyTon: Number(l.qtyTon || 0),
       qtyBag: Number(l.qtyBag || 0),
       isGiveaway: Boolean(l.isGiveaway),
+      isFertilizerGiveaway: l.isFertilizerGiveaway,
+      goodGroupId: l.goodGroupId ?? (l as any).GoodGroupID ?? null,
+      unitName: l.unitName ?? (l as any).UnitName ?? null,
+      giveawayUnit: l.giveawayUnit ?? null,
       loadSequence: l.loadSequence != null ? Number(l.loadSequence) : null,
       masterQty: l.masterQty ?? null,
       childQty: l.childQty ?? null,
@@ -243,7 +252,7 @@ export const VisualTruckLoader = ({
   }, [planData, order]);
 
   const giveawayLines = useMemo(
-    () => rawCargoInputs.filter(l => Boolean(l.isGiveaway)),
+    () => rawCargoInputs.filter(l => Boolean(l.isGiveaway) && !isFertilizerGiveaway(l)),
     [rawCargoInputs],
   );
 
@@ -579,6 +588,11 @@ export const VisualTruckLoader = ({
                           {block.deliveryNo && (
                             <span className="text-[10px] font-mono px-1 rounded bg-white/20">
                               104:{block.deliveryNo}
+                            </span>
+                          )}
+                          {block.isGiveaway && (
+                            <span className="text-[10px] px-1.5 rounded bg-emerald-600 text-white font-bold">
+                              แถม
                             </span>
                           )}
                           {block.splitZone !== 'SINGLE' && (
@@ -1048,7 +1062,7 @@ export const VisualTruckLoader = ({
                   </span>
                   {giveawayLines.map((g, i) => (
                     <span key={g.uid || i} className="rounded bg-white border border-pink-200 px-2 py-0.5 text-[11px] font-medium">
-                      {g.goodName} × {formatNumber(g.qtyPiece || g.qtyBag || 0, 0)} ชิ้น
+                      {g.goodName} × {formatGiveawayQty(g)}
                     </span>
                   ))}
                 </div>

@@ -12,6 +12,7 @@ import { deriveSaleOwners, isCreatedOnBehalf } from '../../utils/recordTrace';
 import { displayStatus, soStatusLabel } from '../../constants/soStatus';
 import { formatMoney } from '../../utils/number';
 import { isControlTicketPlate, isPromoControlTicketPlate, isRealTruckPlate, stripCutTicketSuffix } from '../../utils/plate';
+import { linePhysicalTons } from '../../utils/giveaway';
 
 const PLATE_TRUCK_TYPE_STORAGE_KEY = 'wf_plate_truck_type_v1';
 
@@ -421,8 +422,7 @@ export function SaleTripManager({
               ) : g.orders.map(order => {
                 const totalAmt = (order.lines || []).reduce((s, l) => s + (l.qtyTon * l.pricePerTon), 0);
                 const orderTon = (order.lines || [])
-                  .filter(l => !l.isGiveaway)
-                  .reduce((s, l) => s + Number(l.qtyTon || 0), 0) || Number((order as any).totalQtyTon || 0);
+                  .reduce((s, l) => s + linePhysicalTons(l), 0) || Number((order as any).totalQtyTon || 0);
                 const hasGiveaway = (order.lines || []).some(l => l.isGiveaway);
                 const isPromoZero = Boolean(
                   (order as any).isPromoZeroControlTicket ||

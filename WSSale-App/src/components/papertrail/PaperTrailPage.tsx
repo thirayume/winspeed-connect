@@ -31,6 +31,7 @@ import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { bangkokDate } from '../../utils/date';
 import { formatQty } from '../../utils/number';
 import { isControlTicketPlate, isRealTruckPlate as checkRealTruckPlate } from '../../utils/plate';
+import { linePhysicalTons } from '../../utils/giveaway';
 
 import { SO_STATUS_META, SO_STATUS_ORDER } from '../../constants/soStatus';
 const CAN_PAPER_OPS = ['COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'];
@@ -483,7 +484,7 @@ export function PaperTrailPage() {
         0,
       );
       const totalTon = loadedOrders.reduce(
-        (sum, o) => sum + (isTicketOrder(o) ? 0 : (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0)),
+        (sum, o) => sum + (isTicketOrder(o) ? 0 : (o.lines || []).reduce((ls, l) => ls + linePhysicalTons(l), 0)),
         0,
       );
 

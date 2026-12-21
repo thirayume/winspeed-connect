@@ -24,6 +24,7 @@ import { useSocketEvents } from '../../hooks/useSocket';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { formatMoney } from '../../utils/number';
+import { formatGiveawayQty, isFertilizerGiveaway } from '../../utils/giveaway';
 import { DocumentDate } from '../common/DocumentDate';
 import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
 import { deriveSaleOwners, isCreatedOnBehalf } from '../../utils/recordTrace';
@@ -84,9 +85,13 @@ function LineRow({ l }: { l: TripLine }) {
           )}
         </span>
       </td>
-      <td className="px-2 py-1.5 text-right tabular-nums text-gray-800">{l.isGiveaway ? '—' : ton(l.qtyTon)}</td>
+      <td className="px-2 py-1.5 text-right tabular-nums text-gray-800">
+        {l.isGiveaway && !isFertilizerGiveaway(l) ? '—' : ton(l.qtyTon)}
+      </td>
       <td className="px-2 py-1.5 text-right tabular-nums text-gray-500">
-        {l.qtyBag ? `${Number(l.qtyBag).toLocaleString('th-TH')}${l.isGiveaway ? ' ชิ้น' : ''}` : '—'}
+        {l.isGiveaway && !isFertilizerGiveaway(l)
+          ? formatGiveawayQty(l)
+          : (l.qtyBag ? Number(l.qtyBag).toLocaleString('th-TH') : '—')}
       </td>
     </tr>
   );

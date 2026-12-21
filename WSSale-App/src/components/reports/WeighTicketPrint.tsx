@@ -1,196 +1,176 @@
 /**
- * ใบชั่งเข้า–ชั่งออก สำหรับพิมพ์ — อ่านจาก `dbo.WGHD` / `dbo.WGDT` ของ WINSpeed
- *
- * ใช้คลาสสำหรับพิมพ์ชุดเดียวกับ DeliveryNotePrint
- * (report-modal-root / report-print-area / report-page / report-no-print)
- * เพื่อให้พฤติกรรมตอนสั่งพิมพ์เหมือนเอกสารใบอื่นทั้งหมด
- *
- * ใบนี้เป็น **หลักฐานการชั่ง** จึงต้องมีครบสามชุดตัวเลขพร้อมวันเวลาของแต่ละครั้ง
- * และต้องบอกให้ชัดว่าน้ำหนักไหนคือรถเปล่า น้ำหนักไหนคือรถบรรทุกสินค้าแล้ว
- * เพราะ **ทิศทางกลับกันระหว่างขายออกกับซื้อเข้า**
- *
- *   ขายออก (SO) รถเข้ามาเปล่า ออกไปหนัก  ⇒ ชั่งเข้า = รถเปล่า
- *   ซื้อเข้า (PO) รถเข้ามาหนัก ออกไปเปล่า ⇒ ชั่งออก = รถเปล่า
- *
- * ถ้าชั่งยังไม่ครบ ต้องแสดงว่ายังไม่ครบ ไม่ใช่เติมศูนย์ให้ดูเหมือนชั่งแล้วได้ศูนย์
+ * WeighTicketPrint.tsx — ใบชั่งเข้า–ชั่งออก (อัปเกรดใช้เทมเพลต A4 FM-WH-018 Rev.00 (8/10/2569))
+ * อ่านจาก `GET /api/weighing/tickets/:id` และแปลงเป็น FmWh018Slip (ใช้ ticket.fmWh018 เป็นหลัก พร้อม fallback จากฟิลด์เดิม)
  */
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Printer, X, AlertTriangle } from 'lucide-react';
-import { fetchWeighingTicket, type WeighingTicket } from '../../services/api';
-import { formatThaiDate } from '../../utils/date';
+import { AlertTriangle, RefreshCw, X } from 'lucide-react';
+import { fetchWeighingTicket, type FmWh018DisplayRow, type FmWh018Slip, type WeighingTicket } from '../../services/api';
+import { FmWh018WeighSlipModal } from './FmWh018WeighSlipModal';
 
-const PRINT_CSS = `
-@media print {
-  @page { size: A4 portrait; margin: 12mm; }
-  body { margin: 0; padding: 0; background: white; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-  body > :not(.report-modal-root) { display: none !important; }
-  .report-modal-root { display: block !important; position: static !important; padding: 0 !important; background: none !important; overflow: visible !important; }
-  .report-print-area { width: 100%; margin: 0 !important; display: block !important; }
-  .report-no-print { display: none !important; }
-  .report-page { width: 100%; min-height: auto; box-shadow: none !important; border: 0 !important; }
-}`;
+function buildFallbackFmWh018Slip(t: WeighingTicket): FmWh018Slip {
+  const displayRows: FmWh018DisplayRow[] = [];
+  for (const item of t.items || []) {
+    const sto1 = String(item.STOCode || item.StoreCode || '').trim() || null;
+    const sto2 = String(item.STOCode2 || item.StoreCode2 || '').trim() || null;
+    const ton2 = Number(item.GoodTon2 || 0);
+    const weight = Number(item.GoodWeight || 50) || 50;
+    const soDoc = item.SoDocuNo || t.SODocuNo || t.DocuNo || null;
 
-const KG_PER_SACK = 50;
-const nf = (v: unknown, d = 0) =>
-  Number(v ?? 0).toLocaleString('th-TH', { minimumFractionDigits: d, maximumFractionDigits: d });
+    if (sto2 && ton2 > 0) {
+      const k1 = Number(item.GoodKasob1 ?? item.GoodKasob ?? 0);
+      const t1 = Number(item.GoodTon1 ?? item.GoodTon ?? 0);
+      const k2 = Number(item.GoodKasob2 ?? 0);
+      displayRows.push({
+        rowKey: `${item.Id}-1`,
+        listNo: item.ListNo,
+        goodId: item.GoodID,
+        goodName: item.GoodName,
+        goodWeight: weight,
+        kasob: k1,
+        ton: t1,
+        goodKasob: k1,
+        goodTon: t1,
+        soDocuNo: soDoc,
+        couponNo: item.CouponNo || null,
+        stoCode: sto1,
+        stoName: item.StoreName || null,
+        stoLabel: item.StoreName || null,
+        splitPart: 1,
+        isSplitSubRow: false,
+      });
+      displayRows.push({
+        rowKey: `${item.Id}-2`,
+        listNo: item.ListNo,
+        goodId: item.GoodID,
+        goodName: item.GoodName,
+        goodWeight: weight,
+        kasob: k2,
+        ton: ton2,
+        goodKasob: k2,
+        goodTon: ton2,
+        soDocuNo: soDoc,
+        couponNo: item.CouponNo || null,
+        stoCode: sto2,
+        stoName: item.StoreName2 || null,
+        stoLabel: item.StoreName2 || null,
+        splitPart: 2,
+        isSplitSubRow: true,
+      });
+    } else {
+      const k = Number(item.GoodKasob || 0);
+      const tonVal = Number(item.GoodTon || 0);
+      displayRows.push({
+        rowKey: `${item.Id}`,
+        listNo: item.ListNo,
+        goodId: item.GoodID,
+        goodName: item.GoodName,
+        goodWeight: weight,
+        kasob: k,
+        ton: tonVal,
+        goodKasob: k,
+        goodTon: tonVal,
+        soDocuNo: soDoc,
+        couponNo: item.CouponNo || null,
+        stoCode: sto1,
+        stoName: item.StoreName || null,
+        stoLabel: item.StoreName || null,
+        splitPart: null,
+        isSplitSubRow: false,
+      });
+    }
+  }
 
-/** ค่าที่ยังไม่มีต้องขึ้นว่า "ยังไม่ชั่ง" ไม่ใช่ 0 — ศูนย์เป็นน้ำหนักที่ชั่งได้จริงได้เหมือนกัน */
-const weight = (v: number | null | undefined) =>
-  v == null ? <span className="text-gray-400">ยังไม่ชั่ง</span> : <>{nf(v)} กก.</>;
-
-const WGTYPE: Record<string, string> = { SO: 'ขายออก', PO: 'ซื้อเข้า', MO: 'เคลื่อนย้ายภายใน' };
+  return {
+    id: t.Id,
+    moveBill: t.MoveBill,
+    wgType: t.WGType,
+    status: t.Status,
+    statusText: t.StatusText,
+    customerCode: t.CVCode,
+    customerName: t.CVName,
+    truckPlate: t.CarNo,
+    docuNo: t.SODocuNo || t.DocuNo,
+    spid: t.SPID,
+    driverName: t.DriverName,
+    driverAddress: t.DriverAddress || null,
+    driverTel: t.DriverTel || null,
+    dateReg: t.DateReg,
+    dateInText: t.DateInFull || t.DateInText,
+    dateOutText: t.DateOutFull || t.DateOutText,
+    weightIn: t.WeightIn,
+    weightOut: t.WeightOut,
+    weightNet: t.WeightNet,
+    totalKasob: Number(t.TotalKasob ?? t.totals?.kasob ?? 0),
+    totalTon: Number(t.TotalTon ?? t.totals?.ton ?? 0),
+    remark: t.Remark || null,
+    formCode: 'FM-WH-018 Rev.00 (8/10/2569)',
+    items: (t.items || []).map(i => ({
+      id: i.Id,
+      listNo: i.ListNo,
+      goodId: i.GoodID,
+      goodName: i.GoodName,
+      goodWeight: Number(i.GoodWeight || 50) || 50,
+      goodKasob: Number(i.GoodKasob || 0),
+      goodTon: Number(i.GoodTon || 0),
+      soDocuNo: i.SoDocuNo || t.SODocuNo || t.DocuNo || null,
+      couponNo: i.CouponNo || null,
+      stoCode: i.STOCode || i.StoreCode || null,
+      stoCode2: i.STOCode2 || i.StoreCode2 || null,
+      goodKasob1: i.GoodKasob1 ?? null,
+      goodKasob2: i.GoodKasob2 ?? null,
+      goodTon1: i.GoodTon1 ?? null,
+      goodTon2: i.GoodTon2 ?? null,
+    })),
+    displayRows,
+  };
+}
 
 export function WeighTicketPrint({ id, onClose }: { id: number; onClose: () => void }) {
-  const [data, setData] = useState<WeighingTicket | null>(null);
+  const [slip, setSlip] = useState<FmWh018Slip | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
+    setSlip(null);
+    setError(null);
     fetchWeighingTicket(id)
-      .then(d => { if (alive) setData(d); })
-      .catch(e => { if (alive) setError(e?.message || 'โหลดข้อมูลไม่สำเร็จ'); });
+      .then(d => {
+        if (!alive) return;
+        setSlip(d.fmWh018 || buildFallbackFmWh018Slip(d));
+      })
+      .catch(e => {
+        if (!alive) return;
+        setError(e?.message || 'โหลดข้อมูลไม่สำเร็จ');
+      });
     return () => { alive = false; };
   }, [id]);
 
-  const isPurchase = data?.WGType === 'PO';
-  // ป้ายกำกับต้องสลับตามทิศทาง ไม่งั้นใบซื้อเข้าจะอ่านผิดว่ารถเข้ามาเปล่า
-  const labelIn = isPurchase ? 'ชั่งเข้า (รถ + สินค้า)' : 'ชั่งเข้า (รถเปล่า)';
-  const labelOut = isPurchase ? 'ชั่งออก (รถเปล่า)' : 'ชั่งออก (รถ + สินค้า)';
+  if (slip) {
+    return <FmWh018WeighSlipModal slips={[slip]} initialSlipId={slip.id} onClose={onClose} />;
+  }
 
-  // ยอดที่คีย์ไว้ในบรรทัดสินค้า เทียบกับน้ำหนักสุทธิที่ชั่งได้ (1 กระสอบ = 50 กก.)
-  const keyedKg = data ? data.totals.kasob * KG_PER_SACK : 0;
-  const netKg = data?.WeightNet == null ? null : Math.abs(Number(data.WeightNet));
-  const mismatch = netKg != null && netKg > 0 && keyedKg > 0 && Math.abs(keyedKg - netKg) > KG_PER_SACK;
-  const notWeighed = data && (data.WeightIn == null || data.WeightOut == null);
-
-  const body = (
-    <div className="report-modal-root fixed inset-0 z-50 overflow-auto bg-black/50 p-4">
-      <div className="report-no-print mx-auto mb-3 flex max-w-[210mm] items-center justify-between rounded-lg bg-white px-4 py-2 shadow">
-        <span className="font-medium">ใบชั่งเข้า–ชั่งออก {data ? `#${data.Id}` : ''}</span>
-        <div className="flex gap-2">
-          <button onClick={() => window.print()} disabled={!data}
-            className="flex items-center gap-1 rounded bg-blue-600 px-3 py-1.5 text-white disabled:opacity-50">
-            <Printer size={16} /> พิมพ์
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
+      <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl text-center space-y-3" onClick={e => e.stopPropagation()}>
+        <div className="flex justify-end">
+          <button type="button" onClick={onClose} className="rounded-lg border p-1 text-gray-500 hover:bg-gray-100">
+            <X size={16} />
           </button>
-          <button onClick={onClose} className="rounded border px-3 py-1.5"><X size={16} /></button>
         </div>
+        {error ? (
+          <>
+            <AlertTriangle size={28} className="mx-auto text-red-500" />
+            <p className="text-sm font-bold text-red-700">เกิดข้อผิดพลาด: {error}</p>
+          </>
+        ) : (
+          <>
+            <RefreshCw size={24} className="mx-auto animate-spin text-[#0C447C]" />
+            <p className="text-sm text-gray-600">กำลังโหลดข้อมูลใบชั่ง #{id}...</p>
+          </>
+        )}
       </div>
-
-      <div className="report-print-area mx-auto max-w-[210mm]">
-        <div className="report-page bg-white p-10 shadow" style={{ fontFamily: '"Sarabun","TH Sarabun New",sans-serif' }}>
-          {error && <p className="text-red-600">เกิดข้อผิดพลาด: {error}</p>}
-          {!data && !error && <p>กำลังโหลด...</p>}
-
-          {data && (
-            <>
-              <div className="flex items-start justify-between">
-                <div className="text-[15px]">
-                  <div>ใบชั่งเข้า–ชั่งออก</div>
-                  <div className="mt-1">เลขที่เที่ยว <span className="ml-2">{data.MoveBill || '-'}</span></div>
-                </div>
-                <h1 className="mt-1 text-2xl font-bold">{(data.WGType && WGTYPE[data.WGType]) || data.WGType || 'การชั่ง'}</h1>
-                <div className="pt-1 text-right text-[15px]">
-                  <div>วันที่ {formatThaiDate(data.DateReg)}</div>
-                  <div className="mt-1 text-gray-600">สถานะ {data.Status} · {data.StatusText}</div>
-                </div>
-              </div>
-
-              <div className="mt-6 grid grid-cols-2 gap-x-10 gap-y-2 text-[15px]">
-                <div>{isPurchase ? 'ผู้ขาย' : 'ลูกค้า'} <span className="ml-2 border-b border-dotted px-2">{data.CVName || '-'}</span></div>
-                <div>ทะเบียนรถ <span className="ml-2 border-b border-dotted px-2">{data.CarNo || '-'}</span></div>
-                <div>รหัส <span className="ml-2 border-b border-dotted px-2">{data.CVCode || '-'}</span></div>
-                <div>คนขับ <span className="ml-2 border-b border-dotted px-2">{data.DriverName || '-'}</span></div>
-                <div>ใบสั่งจอง <span className="ml-2 border-b border-dotted px-2">{data.SODocuNo || '-'}</span></div>
-                <div>ใบอนุมัติ <span className="ml-2 border-b border-dotted px-2">{data.AppvDocuNo || '-'}</span></div>
-              </div>
-
-              <table className="mt-6 w-full text-[15px]">
-                <tbody>
-                  <tr>
-                    <td className="py-1 pr-4 align-top">{labelIn}</td>
-                    <td className="py-1 pr-8 text-right tabular-nums">{weight(data.WeightIn)}</td>
-                    <td className="py-1 text-gray-600">{data.DateInText ? formatThaiDate(data.DateInText, true) : ''}</td>
-                  </tr>
-                  <tr>
-                    <td className="py-1 pr-4 align-top">{labelOut}</td>
-                    <td className="py-1 pr-8 text-right tabular-nums">{weight(data.WeightOut)}</td>
-                    <td className="py-1 text-gray-600">{data.DateOutText ? formatThaiDate(data.DateOutText, true) : ''}</td>
-                  </tr>
-                  <tr className="border-t border-gray-300 font-semibold">
-                    <td className="py-1.5 pr-4">น้ำหนักสินค้าสุทธิ</td>
-                    <td className="py-1.5 pr-8 text-right tabular-nums">{weight(data.WeightNet)}</td>
-                    <td className="py-1.5 text-gray-600">
-                      {netKg != null && <>= {nf(netKg / 1000, 2)} ตัน · {nf(netKg / KG_PER_SACK, 0)} กระสอบ</>}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-
-              {notWeighed && (
-                <p className="report-no-print mt-3 flex items-center gap-1 text-sm text-amber-700">
-                  <AlertTriangle size={14} />
-                  ใบนี้ยังชั่งไม่ครบ — พิมพ์ออกไปจะเป็นเอกสารที่ยังไม่สมบูรณ์
-                </p>
-              )}
-
-              <div className="mt-8 text-[15px] font-medium">รายการสินค้า</div>
-              <table className="mt-2 w-full text-[15px]">
-                <thead className="border-b border-gray-300 text-left">
-                  <tr>
-                    <th className="py-1 font-medium">สินค้า</th>
-                    <th className="py-1 font-medium">คลัง</th>
-                    <th className="py-1 text-right font-medium">ตัน</th>
-                    <th className="py-1 text-right font-medium">กระสอบ</th>
-                    <th className="py-1 font-medium">เลขตั๋วคุม</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.items.map(i => (
-                    <tr key={i.Id} className="border-b border-gray-100">
-                      <td className="py-1">{i.GoodName}</td>
-                      <td className="py-1">{i.StoreName || i.StoreCode || '—'}</td>
-                      <td className="py-1 text-right tabular-nums">{nf(i.GoodTon, 2)}</td>
-                      <td className="py-1 text-right tabular-nums">{nf(i.GoodKasob)}</td>
-                      <td className="py-1">{i.CouponNo || <span className="text-gray-400">—</span>}</td>
-                    </tr>
-                  ))}
-                  <tr className="font-semibold">
-                    <td className="py-1.5" colSpan={2}>รวม</td>
-                    <td className="py-1.5 text-right tabular-nums">{nf(data.totals.ton, 2)}</td>
-                    <td className="py-1.5 text-right tabular-nums">{nf(data.totals.kasob)}</td>
-                    <td />
-                  </tr>
-                </tbody>
-              </table>
-
-              {mismatch && (
-                <p className="report-no-print mt-3 flex items-center gap-1 text-sm text-red-700">
-                  <AlertTriangle size={14} />
-                  ยอดที่คีย์ {nf(keyedKg)} กก. ({nf(data.totals.kasob)} กระสอบ × {KG_PER_SACK})
-                  ไม่ตรงกับน้ำหนักสุทธิที่ชั่งได้ {nf(netKg)} กก.
-                </p>
-              )}
-
-              <div className="mt-16 flex justify-around text-center text-[15px]">
-                {['ผู้ชั่งเข้า', 'ผู้ชั่งออก', 'ผู้ตรวจสอบ'].map(t => (
-                  <div key={t} className="w-56">
-                    <div className="border-b border-dotted" />
-                    <div className="mt-1">{t}</div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="report-no-print mt-8 border-t pt-2 text-xs text-gray-500">
-                WGHD #{data.Id} · SPID {data.SPID ?? '—'} · แหล่งข้อมูล WINSpeed (dbo.WGHD / dbo.WGDT) · อ่านอย่างเดียว
-              </div>
-            </>
-          )}
-        </div>
-      </div>
-      <style>{PRINT_CSS}</style>
-    </div>
+    </div>,
+    document.body,
   );
-
-  return createPortal(body, document.body);
 }

@@ -8,7 +8,7 @@ import { VisualTruckLoader } from './VisualTruckLoader';
 import { SO_STATUS_META } from '../../constants/soStatus';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { appAlert, appPrompt } from '../ui/AppAlert';
-import { giveawayPieces } from '../../utils/giveaway';
+import { formatGiveawayQty, giveawayPieces, isFertilizerGiveaway } from '../../utils/giveaway';
 import { formatThaiDate } from '../../utils/date';
 import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
 import { isCreatedOnBehalf } from '../../utils/recordTrace';
@@ -308,7 +308,19 @@ export const PickingQueue = ({
                 )}
                 {giveawayLines.length > 0 && (
                   <div className="rounded-md bg-amber-50 px-2 py-1.5 text-xs font-bold text-amber-700 border border-amber-100">
-                    ของแถม {giveawayLines.length} รายการ · {giveawayLines.reduce((s, l) => s + giveawayPieces(l), 0)} ชิ้น
+                    {(() => {
+                      const fertGw = giveawayLines.filter(l => isFertilizerGiveaway(l));
+                      const pieceGw = giveawayLines.filter(l => !isFertilizerGiveaway(l));
+                      const parts: string[] = [];
+                      if (fertGw.length > 0) {
+                        const tons = fertGw.reduce((s, l) => s + (Number(l.qtyTon) || 0), 0);
+                        parts.push(`ปุ๋ยแถม ${formatTon(tons)} ตัน`);
+                      }
+                      if (pieceGw.length > 0) {
+                        parts.push(`${pieceGw.reduce((s, l) => s + giveawayPieces(l), 0)} ชิ้น`);
+                      }
+                      return `ของแถม ${giveawayLines.length} รายการ · ${parts.join(' + ') || formatGiveawayQty(giveawayLines[0])}`;
+                    })()}
                   </div>
                 )}
               </div>

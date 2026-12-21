@@ -26,6 +26,7 @@ import { SO_STATUS_META, SO_STATUS_ORDER } from '../../constants/soStatus';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
 import { isControlTicketPlate, isRealTruckPlate } from '../../utils/plate';
+import { linePhysicalTons } from '../../utils/giveaway';
 
 // /api/so returns at most 100 bills per page.
 const SALES_PAGE_SIZES = [10, 20, 50, 100];
@@ -138,7 +139,7 @@ export const SalesPortal = () => {
   const handleExportOrders = () => {
     const rows = orders.map(o => {
       const totalAmt = (o.lines || []).reduce((s, l) => s + (l.qtyTon * l.pricePerTon), 0);
-      const totalTon = (o.lines || []).reduce((s, l) => s + (l.isGiveaway ? 0 : l.qtyTon), 0);
+      const totalTon = (o.lines || []).reduce((s, l) => s + linePhysicalTons(l), 0);
       return {
         wfRef: o.wfRef || (o as any).docuNo || `#${o.id}`,
         custName: customersMap[o.custId] || o.custName || o.custId,
@@ -422,7 +423,7 @@ export const SalesPortal = () => {
       const orderWithCode = o.custCode || !custCodeMap[o.custId] ? o : { ...o, custCode: custCodeMap[o.custId] };
       g.orders.push(orderWithCode);
       g.totalAmt += (o.lines || []).reduce((s, l) => s + (l.qtyTon * l.pricePerTon), 0);
-      const billTon = (o.lines || []).reduce((s, l) => s + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0);
+      const billTon = (o.lines || []).reduce((s, l) => s + linePhysicalTons(l), 0);
       if (isControlTicketOrder(o)) {
         g.ticketTon += billTon;
       } else {
@@ -517,9 +518,9 @@ export const SalesPortal = () => {
             const totalAmt = (so.lines || []).reduce((s, l) => s + (Number(l.qtyTon || 0) * Number(l.pricePerTon || 0)), 0);
             const totalTon = isControlTicketOrder(so)
               ? 0
-              : (so.lines || []).reduce((s, l) => s + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0);
+              : (so.lines || []).reduce((s, l) => s + linePhysicalTons(l), 0);
             const ticketTon = isControlTicketOrder(so)
-              ? (so.lines || []).reduce((s, l) => s + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0)
+              ? (so.lines || []).reduce((s, l) => s + linePhysicalTons(l), 0)
               : 0;
             const meta = so.tripId ? tripMetaById[Number(so.tripId)] : undefined;
             const resolvedPlate = isRealTruckPlate(meta?.transRegistration)
@@ -597,8 +598,8 @@ export const SalesPortal = () => {
     if (tripOrders.length === 0) return null;
 
     const totalAmt = tripOrders.reduce((s, l) => s + (l.lines || []).reduce((ss, ll) => ss + (ll.qtyTon * ll.pricePerTon), 0), 0);
-    const totalTon = tripOrders.reduce((s, o) => s + (isControlTicketOrder(o) ? 0 : (o.lines || []).reduce((ss, ll) => ss + (ll.isGiveaway ? 0 : Number(ll.qtyTon || 0)), 0)), 0);
-    const ticketTon = tripOrders.reduce((s, o) => s + (isControlTicketOrder(o) ? (o.lines || []).reduce((ss, ll) => ss + (ll.isGiveaway ? 0 : Number(ll.qtyTon || 0)), 0) : 0), 0);
+    const totalTon = tripOrders.reduce((s, o) => s + (isControlTicketOrder(o) ? 0 : (o.lines || []).reduce((ss, ll) => ss + linePhysicalTons(ll), 0)), 0);
+    const ticketTon = tripOrders.reduce((s, o) => s + (isControlTicketOrder(o) ? (o.lines || []).reduce((ss, ll) => ss + linePhysicalTons(ll), 0) : 0), 0);
     const meta = activeTrip.tripId ? tripMetaById[Number(activeTrip.tripId)] : undefined;
     const activePlate = isRealTruckPlate(activeTrip.truckPlate)
       ? String(activeTrip.truckPlate).trim()

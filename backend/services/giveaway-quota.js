@@ -284,8 +284,63 @@ function quotaErrorMessage(problems = []) {
   return `โควต้าของแถมไม่พอ — ${parts.join(' · ')} กรุณากด "ขอยืม" โควต้าจากภาคอื่นก่อน`;
 }
 
+function isFertilizerGiveawayGroup(goodGroupId) {
+  const g = Number(goodGroupId);
+  return g === 1003 || g === 1004;
+}
+
+/**
+ * Resolve stored quantities for a giveaway line:
+ * - Fertilizer giveaways (GoodGroupID 1003 / 1004): keep decimal tonnage (up to 3 decimals)
+ *   in QtyTon and computed bag count in QtyBag (`isTonGiveaway = true`).
+ * - Catalog promo (1005) / bag (1000) / other piece giveaways: keep QtyTon = 0 and integer
+ *   piece count in QtyBag (`isTonGiveaway = false`).
+ */
+function resolveGiveawayQuantities(line = {}, goodMeta = null) {
+  const metaFound = Boolean(goodMeta && goodMeta.found);
+  const metaGroupId = goodMeta?.goodGroupId ?? goodMeta?.GoodGroupID ?? null;
+  const lineGroupId = line._serverGoodGroupId ?? line.goodGroupId ?? line.GoodGroupId ?? line.GoodGroupID ?? null;
+  const isTonGiveaway = metaFound
+    ? Boolean(goodMeta.isFertilizerGood || isFertilizerGiveawayGroup(metaGroupId))
+    : (line._isFertilizerGiveaway !== undefined
+      ? Boolean(line._isFertilizerGiveaway)
+      : (Boolean(line.isFertilizerGiveaway) || isFertilizerGiveawayGroup(lineGroupId)));
+
+  if (isTonGiveaway) {
+    const rawTon = Number(line.qtyTon ?? line.QtyTon ?? line.pieceQty ?? line.QtyPiece ?? line.qtyPiece ?? 0);
+    const qtyTon = Number.isFinite(rawTon) && rawTon > 0 ? Number(rawTon.toFixed(3)) : 0;
+    const bagPerTon = Number(goodMeta?.bagPerTon ?? line.bagPerTon ?? line.BagPerTon) || 20;
+    const rawBag = Number(line.qtyBag ?? line.QtyBag);
+    const qtyBag = Number.isFinite(rawBag) && rawBag > 0
+      ? Math.round(rawBag)
+      : (qtyTon > 0 ? Math.max(1, Math.round(qtyTon * bagPerTon)) : 0);
+    return { qtyTon, qtyBag, isTonGiveaway: true };
+  }
+
+  const rawPieces = linePieces(line);
+  const qtyBag = Number.isFinite(rawPieces) && rawPieces > 0 ? Math.max(1, Math.round(rawPieces)) : 0;
+  return { qtyTon: 0, qtyBag, isTonGiveaway: false };
+}
+
+function resolveGiveawayDisplayMeta(line = {}) {
+  const isGw = Boolean(line.isGiveaway ?? line.IsGiveaway);
+  const rawGid = line._serverGoodGroupId ?? line.goodGroupId ?? line.GoodGroupId ?? line.GoodGroupID;
+  const goodGroupId = rawGid != null && rawGid !== '' && Number.isFinite(Number(rawGid)) ? Number(rawGid) : null;
+  const qtyTon = Number(line.qtyTon ?? line.QtyTon ?? 0);
+  const hasExplicitPieceQty = line.pieceQty != null || line.QtyPiece != null || line.qtyPiece != null;
+  const isBagGw = isGw && (Boolean(line._isBagGiveaway || line.isBagGiveaway) || goodGroupId === 1000);
+  const isFertGw = isGw && !isBagGw && (
+    Boolean(line._isFertilizerGiveaway || line.isFertilizerGiveaway) ||
+    isFertilizerGiveawayGroup(goodGroupId) ||
+    (!hasExplicitPieceQty && qtyTon > 0 && goodGroupId !== 1005 && goodGroupId !== 1000)
+  );
+  const giveawayUnit = !isGw ? null : (isFertGw ? 'ตัน' : (isBagGw ? 'ใบ' : 'ชิ้น'));
+  return { goodGroupId, isFertilizerGiveaway: isFertGw, isBagGiveaway: isBagGw, giveawayUnit };
+}
+
 module.exports = {
   checkGiveawayQuota, quotaErrorMessage, linePieces, currentBuddhistYear,
   loadQuotaRows, committedOnOpenDrafts, quotaKey,
   classifyGiveawayCatalogGood, findUncataloguedGiveawayLines, recordUncataloguedGiveawayIncidentsTx,
+  isFertilizerGiveawayGroup, resolveGiveawayQuantities, resolveGiveawayDisplayMeta,
 };

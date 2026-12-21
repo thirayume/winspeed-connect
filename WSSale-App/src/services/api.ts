@@ -3333,25 +3333,113 @@ export const fetchWeighingReport = (
 export type WeighingTicketItem = {
   Id: number; ListNo: number; GoodID: number; GoodName: string;
   GoodQty2: number | null; GoodTon: number | null; GoodKasob: number | null; GoodKG: number | null;
+  GoodWeight?: number | null;
+  SoDocuNo?: string | null;
   StoreCode: string | null; StoreName: string | null;
   StoreCode2: string | null; StoreName2: string | null;
+  STOCode?: string | null;
+  STOCode2?: string | null;
+  GoodKasob1?: number | null;
+  GoodKasob2?: number | null;
+  GoodTon1?: number | null;
+  GoodTon2?: number | null;
   CouponNo: string | null; RefNo: string | null;
 };
+
+export interface FmWh018DisplayRow {
+  rowKey?: string;
+  listNo: number;
+  goodId?: number | null;
+  goodName: string;
+  goodWeight: number;
+  kasob?: number;
+  ton?: number;
+  goodKasob?: number;
+  goodTon?: number;
+  soDocuNo: string | null;
+  couponNo: string | null;
+  stoCode: string | null;
+  stoName?: string | null;
+  stoLabel?: string | null;
+  splitPart?: number | null;
+  isSplitSubRow?: boolean;
+}
+
+export interface FmWh018SlipItem {
+  id?: number;
+  listNo: number;
+  goodId?: number | null;
+  goodName: string;
+  goodWeight: number;
+  goodKasob: number;
+  goodTon: number;
+  soDocuNo: string | null;
+  couponNo: string | null;
+  stoCode: string | null;
+  stoCode2?: string | null;
+  goodKasob1?: number | null;
+  goodKasob2?: number | null;
+  goodTon1?: number | null;
+  goodTon2?: number | null;
+}
+
+export interface FmWh018Slip {
+  id: number;
+  moveBill: string | null;
+  wgType: string | null;
+  status: string | number | null;
+  statusText: string | null;
+  customerCode: string | null;
+  customerName: string | null;
+  truckPlate: string | null;
+  docuNo: string | null;
+  spid: number | null;
+  driverId?: number | null;
+  driverName: string | null;
+  driverAddress: string | null;
+  driverTel?: string | null;
+  dateReg?: string | null;
+  dateInText: string | null;
+  dateOutText: string | null;
+  weightIn: number | null;
+  weightOut: number | null;
+  weightNet: number | null;
+  totalKasob: number;
+  totalTon: number;
+  remark?: string | null;
+  formCode: string;
+  items: FmWh018SlipItem[];
+  displayRows: FmWh018DisplayRow[];
+}
+
+export interface TripWeighSlipsResponse {
+  ok: boolean;
+  tripId: number | string;
+  tripCode?: string | null;
+  truckPlate?: string | null;
+  slips: FmWh018Slip[];
+}
+
 /** ใบชั่งของ WINSpeed (dbo.WGHD) — คนละตัวกับ `WeighTicket` ใน ../types ซึ่งเป็นใบชั่งของแอปเอง */
 export type WeighingTicket = {
   Id: number; WGType: WgType | null; Status: number | string; StatusText: string;
   MoveBill: string | null; CarNo: string | null; DriverName: string | null;
+  DriverAddress?: string | null; DriverTel?: string | null;
   CVCode: string | null; CVName: string | null; SPID: number | null; DocuNo: string | null;
   DateReg: string | null;
-  DateInText: string | null; WeightIn: number | null;
-  DateOutText: string | null; WeightOut: number | null; WeightNet: number | null;
+  DateInText: string | null; DateInFull?: string | null; WeightIn: number | null;
+  DateOutText: string | null; DateOutFull?: string | null; WeightOut: number | null; WeightNet: number | null;
   TotalTon: number | null; TotalKasob: number | null;
   SODocuNo: string | null; SODocuType: number | string | null; SODate: string | null;
   AppvDocuNo: string | null; CouponFlag: string | null; SOPlate: string | null;
+  Remark?: string | null;
   items: WeighingTicketItem[];
   totals: { ton: number; kasob: number; kgFromSacks: number };
+  fmWh018?: FmWh018Slip;
 };
 export const fetchWeighingTicket = (id: number) => req<WeighingTicket>(`/weighing/tickets/${id}`);
+export const fetchTripWeighSlips = (tripId: number | string) =>
+  req<TripWeighSlipsResponse>(`/trips/${encodeURIComponent(String(tripId))}/weigh-slips`);
 
 /**
  * Resolve native 103/104 rows to actual WGHD evidence.  This is read-only:

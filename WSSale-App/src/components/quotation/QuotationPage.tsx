@@ -24,6 +24,7 @@ import { ExtendMaePuiQuoteModal } from './ExtendMaePuiQuoteModal';
 import { isMaePuiGood, getLocalDateStr, parseMaePuiMaxValidDays, formatThaiShortDate } from '../../utils/quotation-policy';
 import { isActiveUserOption } from '../../utils/activeRecords';
 import { resolveCustomerBillType } from '../../utils/customer-bill-type';
+import { isFertilizerGiveaway, giveawayUnitLabel } from '../../utils/giveaway';
 
 import { Pagination, usePageSize } from '../ui/Pagination';
 const STATUS_STYLE: Record<QuoteStatus, string> = {
@@ -1158,7 +1159,11 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                 {lines.length > 0 && (
                   <div className="space-y-2 mt-4 border-t border-gray-100 pt-4">
                     <p className="text-xs font-semibold text-gray-500 uppercase">รายการ</p>
-                    {lines.map(l => (
+                    {lines.map(l => {
+                      const isFertGw = Boolean(l.isGiveaway && isFertilizerGiveaway(l));
+                      const isPieceGw = Boolean(l.isGiveaway && !isFertGw);
+                      const unitText = l.isGiveaway ? giveawayUnitLabel(l) : 'ตัน';
+                      return (
                       <div key={l.tempId} className="flex items-center gap-2 p-2.5 rounded-xl border border-gray-100 bg-gray-50">
                         <div className="flex-1 min-w-0">
                           <div className="text-xs font-bold text-gray-700 truncate flex items-center gap-1">
@@ -1170,12 +1175,12 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                               <label className="text-[10px] text-gray-500">จำนวน:</label>
                               <ThaiNumberInput
                                 decimals="auto"
-                                maxDecimals={l.isGiveaway ? 0 : 3}
+                                maxDecimals={isPieceGw ? 0 : 3}
                                 value={l.qtyTon}
                                 onChange={val => upd(l.tempId, { qtyTon: val })}
                                 className="w-24 border border-gray-200 rounded px-2 py-1 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
                               />
-                              <span className="text-[10px] text-gray-400">{l.isGiveaway ? 'ชิ้น' : 'ตัน'}</span>
+                              <span className="text-[10px] text-gray-400">{unitText}</span>
                             </div>
                             <div className="flex items-center gap-1.5">
                               <label className="text-[10px] text-gray-500">ราคา:</label>
@@ -1217,7 +1222,8 @@ export function CreateQuoteDialog({ onClose, onDone }: { onClose: () => void; on
                           <X size={14} />
                         </button>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 

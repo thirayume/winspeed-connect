@@ -381,6 +381,10 @@ export type SalesOrderLine = {
   rebatePerTon?: number;      // computed: pricePerTon - netPricePerTon
   rebateAmount?: number;      // computed: rebatePerTon * qtyTon
   isGiveaway: boolean;
+  isFertilizerGiveaway?: boolean;
+  goodGroupId?: number | null;
+  unitName?: string | null;
+  giveawayUnit?: 'ตัน' | 'ใบ' | 'ชิ้น' | string | null;
   giveawayApprovalStatus?: 'PENDING' | 'APPROVED' | 'REJECTED' | null;
   giveawayApprovedBy?: number | null;
   giveawayApprovedAt?: string | null;

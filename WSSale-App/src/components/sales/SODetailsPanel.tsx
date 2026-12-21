@@ -18,7 +18,7 @@ import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import {DocumentDate} from '../common/DocumentDate';
 import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
 import { formatTraceActorLabel, hasMeaningfulUpdate, isCreatedOnBehalf } from '../../utils/recordTrace';
-import { giveawayPieces } from '../../utils/giveaway';
+import { formatGiveawayQty, isFertilizerGiveaway } from '../../utils/giveaway';
 import type { SalesOrder } from '../../types';
 import { isControlTicketPlate } from '../../utils/plate';
 import { NativeAiApprovalButton } from './NativeAiApprovalButton';
@@ -447,7 +447,7 @@ export function SODetailsPanel({
                       <td className="px-3 py-2.5 whitespace-nowrap">
                         <div className="font-medium text-gray-800 text-xs">{l.goodCode}</div>
                         <div className="text-[10px] text-gray-400 truncate max-w-[140px]">{l.goodName}</div>
-                        {showSplitDetails && !l.isGiveaway && (
+                        {showSplitDetails && (!l.isGiveaway || isFertilizerGiveaway(l)) && (
                           <div className="mt-1">
                             <span className="inline-flex items-center rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800 tabular-nums">
                               ตัวแม่ {formatQty(l.masterQty ?? l.qtyTon ?? 0, 2)} / ตัวลูก {formatQty(l.childQty ?? 0, 2)} ตัน
@@ -520,7 +520,7 @@ export function SODetailsPanel({
                           </div>
                         )}
                       </td>
-                      <td className="px-3 py-2.5 text-right text-xs text-gray-600 tabular-nums whitespace-nowrap">{l.isGiveaway ? `${formatNumber(giveawayPieces(l), 0)} ชิ้น` : formatQty(l.qtyTon, 3)}</td>
+                      <td className="px-3 py-2.5 text-right text-xs text-gray-600 tabular-nums whitespace-nowrap">{l.isGiveaway ? formatGiveawayQty(l) : formatQty(l.qtyTon, 3)}</td>
                       <td className="px-3 py-2.5 text-right text-xs font-medium text-gray-800 tabular-nums whitespace-nowrap">
                         {l.isGiveaway ? '–' : ((l as any).isCouponDrawn || (l as any).couponReservationId || l.pricePerTon === 0) ? (
                           <div>

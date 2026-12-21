@@ -3,7 +3,7 @@ import { DocumentDate } from '../common/DocumentDate';
 import { RecordTracePopover, SaleOwnerBadge } from '../common/RecordTracePopover';
 import { deriveSaleOwners, isCreatedOnBehalf } from '../../utils/recordTrace';
 import { useState, useEffect, useRef } from 'react';
-import { X, Truck, Package, Clock, FileText, CheckCircle2, ShieldAlert, Printer, Edit, AlertTriangle, Plus, Send, Users, Check, Undo2, ArrowUp, ArrowDown, GripVertical } from 'lucide-react';
+import { X, Truck, Package, Clock, FileText, CheckCircle2, ShieldAlert, Printer, Edit, AlertTriangle, Plus, Send, Users, Check, Undo2, ArrowUp, ArrowDown, GripVertical, Scale } from 'lucide-react';
 import type { SaleOwnerSummary, SalesOrder, EMGood, TruckType } from '../../types';
 import { useErpStore } from '../../store/erp-store';
 import { useTripStore } from '../../store/trip-store';
@@ -24,6 +24,7 @@ import { SOCancelDeleteModal } from '../common/SOCancelDeleteModal';
 import { TripSetupModal, type TripSetupData } from './TripSetupModal';
 import { PaperDocModal } from '../papertrail/PaperDocModal';
 import { SOBookingDocModal } from './SOBookingDocModal';
+import { FmWh018WeighSlipModal } from '../reports/FmWh018WeighSlipModal';
 import { displayStatus, SO_STATUS_META, soStatusLabel } from '../../constants/soStatus';
 import { isControlTicketPlate, isPromoControlTicketPlate, isRealTruckPlate } from '../../utils/plate';
 import { DocStageChip } from './DocStageChip';
@@ -31,7 +32,7 @@ import { QuickShipModal } from './QuickShipModal';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
 import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
-import { giveawayPieces } from '../../utils/giveaway';
+import { giveawayPieces, isFertilizerGiveaway, isPhysicalCargoLine, linePhysicalTons, formatGiveawayQty, giveawayUnitLabel } from '../../utils/giveaway';
 import { isDirectEditable103 } from '../../utils/doc103';
 import { formatRebateConfirmError } from '../../utils/rebateBookingErrors';
 import { filterTruckPlates } from '../../utils/truck-picker';
@@ -288,6 +289,7 @@ export function TripSummaryModal({
   
   const [isEditTripOpen, setIsEditTripOpen] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
+  const [isPrintingWeighSlip, setIsPrintingWeighSlip] = useState(false);
   const [selectedBookingSoId, setSelectedBookingSoId] = useState<string | number | null>(null);
   const [shipModalConfig, setShipModalConfig] = useState<{ isOpen: boolean; soIds: (string | number)[] }>({ isOpen: false, soIds: [] });
   const [cancelModalConfig, setCancelModalConfig] = useState<{ isOpen: boolean; order: SalesOrder | null }>({ isOpen: false, order: null });
@@ -332,37 +334,48 @@ export function TripSummaryModal({
   const controlTicketOrders = trip.orders.filter(isControlTicketOrder);
   const isControlTicketOnlyTrip = physicalOrders.length === 0 && controlTicketOrders.length > 0;
   const physicalCargoTon = physicalOrders.reduce(
-    (s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0),
+    (s, o) => s + (o.lines || []).reduce((ls, l) => ls + linePhysicalTons(l), 0),
     0,
   );
   const controlTicketTon = controlTicketOrders.reduce(
-    (s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0),
+    (s, o) => s + (o.lines || []).reduce((ls, l) => ls + linePhysicalTons(l), 0),
     0,
   );
 
   // Consolidate physical cargo items across non-control-ticket bills in this trip
-  const consolidatedItems = new Map<string, { goodName: string; goodCode: string; qtyTon: number; qtyBag: number; isGiveaway: boolean }>();
+  const consolidatedItems = new Map<string, { goodName: string; goodCode: string; qtyTon: number; qtyBag: number; isGiveaway: boolean; isFertilizerGiveaway: boolean; giveawayUnit: 'ตัน' | 'ใบ' | 'ชิ้น' }>();
   
   for (const order of physicalOrders) {
     for (const line of (order.lines || [])) {
-      const key = `${line.goodId}-${line.isGiveaway ? 'FREE' : 'NORMAL'}`;
+      const isGw = !!line.isGiveaway;
+      const isFertGw = isGw && isFertilizerGiveaway(line);
+      const key = `${line.goodId}-${isGw ? (isFertGw ? 'FREE_TON' : 'FREE') : 'NORMAL'}`;
       if (!consolidatedItems.has(key)) {
         consolidatedItems.set(key, { 
           goodName: line.goodName || '', 
           goodCode: line.goodCode || '', 
           qtyTon: 0, 
           qtyBag: 0,
-          isGiveaway: !!line.isGiveaway
+          isGiveaway: isGw,
+          isFertilizerGiveaway: isFertGw,
+          giveawayUnit: isGw ? giveawayUnitLabel(line) : 'ตัน',
         });
       }
       const existing = consolidatedItems.get(key)!;
-      existing.qtyTon += line.isGiveaway ? giveawayPieces(line) : line.qtyTon;
-      existing.qtyBag += (line.qtyBag || Math.round(line.qtyTon * 20));
+      if (isGw && !isFertGw) {
+        existing.qtyTon += giveawayPieces(line);
+        existing.qtyBag += giveawayPieces(line);
+      } else {
+        existing.qtyTon += Number(line.qtyTon || 0);
+        existing.qtyBag += (Number(line.qtyBag || 0) || Math.round(Number(line.qtyTon || 0) * 20));
+      }
     }
   }
 
   const sortedItems = Array.from(consolidatedItems.values()).sort((a, b) => {
-    if (a.isGiveaway !== b.isGiveaway) return a.isGiveaway ? 1 : -1;
+    const aPiece = a.isGiveaway && !a.isFertilizerGiveaway;
+    const bPiece = b.isGiveaway && !b.isFertilizerGiveaway;
+    if (aPiece !== bPiece) return aPiece ? 1 : -1;
     return b.qtyTon - a.qtyTon;
   });
 
@@ -374,11 +387,13 @@ export function TripSummaryModal({
       const docuNo = order.wfRef || (order as any).docuNo || (order as any).importedDocuNo || `#${order.id}`;
       (order.lines || []).forEach((line, idx) => {
         const isGw = !!line.isGiveaway;
-        const pieceQty = isGw ? giveawayPieces(line) : 0;
-        const ton = isGw ? 0 : Number(line.qtyTon || 0);
-        const bag = isGw ? pieceQty : (Number(line.qtyBag || 0) || Math.round(ton * 20));
-        const mQty = isGw ? 0 : Number(line.masterQty ?? ton);
-        const cQty = isGw ? 0 : Number(line.childQty ?? 0);
+        const isFertGw = isGw && isFertilizerGiveaway(line);
+        const isPieceGw = isGw && !isFertGw;
+        const pieceQty = isPieceGw ? giveawayPieces(line) : 0;
+        const ton = isPieceGw ? 0 : Number(line.qtyTon || 0);
+        const bag = isPieceGw ? pieceQty : (Number(line.qtyBag || 0) || Math.round(ton * 20));
+        const mQty = isPieceGw ? 0 : Number(line.masterQty ?? ton);
+        const cQty = isPieceGw ? 0 : Number(line.childQty ?? 0);
         out.push({
           step: out.length + 1,
           memberKind: kind,
@@ -394,12 +409,16 @@ export function TripSummaryModal({
           qtyBag: bag,
           qtyPiece: pieceQty,
           isGiveaway: isGw,
+          isFertilizerGiveaway: isFertGw,
+          goodGroupId: line.goodGroupId ?? null,
+          unitName: line.unitName ?? null,
+          giveawayUnit: line.giveawayUnit ?? (isGw ? giveawayUnitLabel(line) : null),
           loadSequence: line.loadSequence != null ? Number(line.loadSequence) : null,
           masterQty: mQty,
           childQty: cQty,
           preSling: !!(order as any).pSling,
           splitSpecified: Boolean((order as any).splitSpecified),
-          split: !isGw ? { masterQty: mQty, childQty: cQty } : null,
+          split: !isPieceGw ? { masterQty: mQty, childQty: cQty } : null,
         });
       });
     }
@@ -407,8 +426,10 @@ export function TripSummaryModal({
   })();
 
   const displayPlanLines: any[] = (loadPlanLines.length > 0 ? loadPlanLines : fallbackPlanLines).map((row, idx) => {
-    const ton = row.isGiveaway ? 0 : Number(row.qtyTon || 0);
-    const bag = row.isGiveaway
+    const isFertGw = Boolean(row.isGiveaway && isFertilizerGiveaway(row));
+    const isPieceGw = Boolean(row.isGiveaway && !isFertGw);
+    const ton = isPieceGw ? 0 : Number(row.qtyTon || 0);
+    const bag = isPieceGw
       ? (Number(row.qtyPiece || row.qtyBag || 0))
       : (Number(row.qtyBag || 0) || Math.round(ton * 20));
     const mQty = row.split?.masterQty != null ? Number(row.split.masterQty) : (row.masterQty != null ? Number(row.masterQty) : ton);
@@ -418,7 +439,8 @@ export function TripSummaryModal({
       step: idx + 1,
       qtyTon: ton,
       qtyBag: bag,
-      split: row.isGiveaway ? null : { masterQty: mQty, childQty: cQty },
+      isFertilizerGiveaway: isFertGw,
+      split: isPieceGw ? null : { masterQty: mQty, childQty: cQty },
     };
   });
 
@@ -1125,10 +1147,10 @@ export function TripSummaryModal({
                       <span className="font-semibold tabular-nums">{formatQty(controlTicketTon, 2)} ตัน</span>
                     </div>
                   )}
-                  {trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? l.qtyTon : 0), 0), 0) > 0 && (
-                    <div className="text-[11px] text-pink-600 flex justify-between">
-                      <span>น้ำหนักของแถม:</span>
-                      <span className="font-semibold tabular-nums">{formatQty(trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? l.qtyTon : 0), 0), 0), 2)} ตัน</span>
+                  {trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (isFertilizerGiveaway(l) ? Number(l.qtyTon || 0) : 0), 0), 0) > 0 && (
+                    <div className="text-[11px] text-emerald-700 flex justify-between">
+                      <span>รวมของแถมปุ๋ย (รวมในน้ำหนักรถแล้ว):</span>
+                      <span className="font-semibold tabular-nums">{formatQty(trip.orders.reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (isFertilizerGiveaway(l) ? Number(l.qtyTon || 0) : 0), 0), 0), 3)} ตัน</span>
                     </div>
                   )}
 
@@ -1140,7 +1162,7 @@ export function TripSummaryModal({
                       </div>
                       <div className="text-[11px] text-emerald-600 flex justify-between">
                         <span>น้ำหนักบรรทุกจริงที่เลือก:</span>
-                        <span className="font-semibold tabular-nums">{formatQty(trip.orders.filter(o => o.id != null && selectedSoIds.has(o.id) && !isControlTicketOrder(o)).reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + (l.isGiveaway ? 0 : Number(l.qtyTon || 0)), 0), 0), 2)} ตัน</span>
+                        <span className="font-semibold tabular-nums">{formatQty(trip.orders.filter(o => o.id != null && selectedSoIds.has(o.id) && !isControlTicketOrder(o)).reduce((s, o) => s + (o.lines || []).reduce((ls, l) => ls + linePhysicalTons(l), 0), 0), 2)} ตัน</span>
                       </div>
                     </div>
                   )}
@@ -1500,6 +1522,17 @@ export function TripSummaryModal({
                       <FileText size={15} /> พิมพ์ใบสั่งจอง (A4)
                     </button>
                   </div>
+                  {(trip.tripId || trip.orders[0]?.tripId) && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setIsPrintingWeighSlip(true)}
+                      data-testid="btn-print-trip-fm-wh-018"
+                      className="w-full py-2.5 rounded-xl border border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs sm:text-sm font-bold shadow-sm disabled:opacity-50 flex items-center justify-center gap-1.5 transition-colors mt-1.5"
+                    >
+                      <Scale size={15} /> พิมพ์ใบชั่ง (FM-WH-018)
+                    </button>
+                  )}
                   
                   {onAddBill && !isQuoteLocked && can('so.create') && (
                     <button
@@ -1759,7 +1792,8 @@ export function TripSummaryModal({
                     <tbody className="divide-y divide-gray-100">
                       {displayPlanLines.map((row, idx) => {
                         const rowHasExplicitSplit = Boolean(row.splitSpecified || Number(row.split?.childQty || 0) > 0);
-                        const showRowSplitNumbers = !row.isGiveaway && (isWarehouseConfirmedPlan || rowHasExplicitSplit);
+                        const isRowPieceGw = Boolean(row.isGiveaway && !row.isFertilizerGiveaway);
+                        const showRowSplitNumbers = !isRowPieceGw && (isWarehouseConfirmedPlan || rowHasExplicitSplit);
                         return (
                         <tr
                           key={`${row.memberKind || 'ROW'}-${row.memberId}-${row.listNo || idx}`}
@@ -1854,14 +1888,14 @@ export function TripSummaryModal({
                             </td>
                           )}
                           <td className="py-1.5 px-2 text-right whitespace-nowrap">
-                            {row.isGiveaway ? (
+                            {row.isGiveaway && !row.isFertilizerGiveaway ? (
                               <span className="font-mono font-bold text-amber-700 tabular-nums">
-                                {formatNumber(row.qtyPiece || row.qtyBag || 0, 0)} ชิ้น
+                                {formatGiveawayQty(row)}
                               </span>
                             ) : (
                               <div className="inline-flex items-baseline gap-1.5">
-                                <span className="font-mono font-bold text-[#0C447C] tabular-nums">
-                                  {formatQty(row.qtyTon || 0, 2)}
+                                <span className={`font-mono font-bold tabular-nums ${row.isGiveaway ? 'text-emerald-700' : 'text-[#0C447C]'}`}>
+                                  {formatQty(row.qtyTon || 0, 3)}
                                 </span>
                                 {row.qtyBag > 0 && (
                                   <span className="text-[10px] text-gray-500 font-medium tabular-nums">
@@ -1885,8 +1919,8 @@ export function TripSummaryModal({
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-gray-600">
                   <span className="font-semibold text-gray-700">
-                    รวมต้องโหลด: <strong className="text-[#0C447C]">{sortedItems.filter(i => !i.isGiveaway).reduce((s, i) => s + i.qtyTon, 0).toLocaleString('th-TH', { maximumFractionDigits: 2 })} ตัน</strong>
-                    {' '}({sortedItems.filter(i => !i.isGiveaway).reduce((s, i) => s + i.qtyBag, 0).toLocaleString()} กระสอบ)
+                    รวมต้องโหลด: <strong className="text-[#0C447C]">{sortedItems.filter(i => !i.isGiveaway || i.isFertilizerGiveaway).reduce((s, i) => s + i.qtyTon, 0).toLocaleString('th-TH', { maximumFractionDigits: 3 })} ตัน</strong>
+                    {' '}({sortedItems.filter(i => !i.isGiveaway || i.isFertilizerGiveaway).reduce((s, i) => s + i.qtyBag, 0).toLocaleString()} กระสอบ)
                   </span>
                   {controlTicketTon > 0 && (
                     <span className="text-[11px] px-2 py-0.5 rounded-md bg-purple-50 border border-purple-200 text-purple-800 font-semibold">
@@ -1895,17 +1929,20 @@ export function TripSummaryModal({
                   )}
                   {sortedItems.length < displayPlanLines.length && (
                     <div className="flex flex-wrap items-center gap-1">
-                      {sortedItems.map((item, i) => (
-                        <span
-                          key={i}
-                          className={`text-[10px] px-2 py-0.5 rounded-md border font-medium ${
-                            item.isGiveaway ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-gray-50 border-gray-200 text-gray-700'
-                          }`}
-                        >
-                          {item.goodName}: <strong>{item.qtyTon.toLocaleString('th-TH', { maximumFractionDigits: 2 })} {item.isGiveaway ? 'ชิ้น' : 'ตัน'}</strong>
-                          {!item.isGiveaway && item.qtyBag > 0 ? ` (${item.qtyBag.toLocaleString()} กระสอบ)` : ''}
-                        </span>
-                      ))}
+                      {sortedItems.map((item, i) => {
+                        const isPieceItem = item.isGiveaway && !item.isFertilizerGiveaway;
+                        return (
+                          <span
+                            key={i}
+                            className={`text-[10px] px-2 py-0.5 rounded-md border font-medium ${
+                              item.isGiveaway ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-gray-50 border-gray-200 text-gray-700'
+                            }`}
+                          >
+                            {item.goodName}: <strong>{item.qtyTon.toLocaleString('th-TH', { maximumFractionDigits: 3 })} {isPieceItem ? item.giveawayUnit : 'ตัน'}</strong>
+                            {!isPieceItem && item.qtyBag > 0 ? ` (${item.qtyBag.toLocaleString()} กระสอบ)` : ''}
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
                   {warehouseAckAt && (
@@ -1938,8 +1975,8 @@ export function TripSummaryModal({
                   const pendingReq = unlockRequests.find(r => r.SoId === order.id);
                   const isShippedOrImported = ['SHIPPED', 'IMPORTED', 'CANCELLED'].includes(order.status);
                   
-                  const totalTon = (order.lines || []).filter(l => !l.isGiveaway).reduce((sum, l) => sum + (l.qtyTon || 0), 0);
-                  const totalGiveaways = (order.lines || []).filter(l => l.isGiveaway).reduce((sum, l) => sum + giveawayPieces(l), 0);
+                  const totalTon = (order.lines || []).reduce((sum, l) => sum + linePhysicalTons(l), 0);
+                  const totalGiveaways = (order.lines || []).filter(l => l.isGiveaway && !isPhysicalCargoLine(l)).reduce((sum, l) => sum + giveawayPieces(l), 0);
                   const totalGrossAmt = (order.lines || []).reduce((sum, l) => sum + ((l.qtyTon * (l.pricePerTon != null ? l.pricePerTon : l.netPricePerTon)) || 0), 0);
                   const totalNetAmt = (order.lines || []).reduce((sum, l) => sum + ((l.qtyTon * l.netPricePerTon) || 0), 0);
                   const hasTicket = (order.lines || []).some(l => l.isControlTicketDrawn);
@@ -2250,6 +2287,14 @@ export function TripSummaryModal({
           soId={selectedBookingSoId}
           soIds={trip.orders.map(o => o.id!)}
           onClose={() => setSelectedBookingSoId(null)}
+        />
+      )}
+
+      {isPrintingWeighSlip && (trip.tripId || trip.orders[0]?.tripId) && (
+        <FmWh018WeighSlipModal
+          tripId={(trip.tripId || trip.orders[0]?.tripId)!}
+          tripCode={trip.tripCode}
+          onClose={() => setIsPrintingWeighSlip(false)}
         />
       )}
 

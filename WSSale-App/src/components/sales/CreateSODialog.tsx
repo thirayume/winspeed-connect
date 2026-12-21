@@ -31,6 +31,7 @@ import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
 import { isActiveUserOption } from '../../utils/activeRecords';
 import { findGiveawayCatalogMatch, isGiveawayCatalogGood } from '../../utils/giveawayCatalog';
+import { isFertilizerGiveaway } from '../../utils/giveaway';
 import { resolveCustomerBillType } from '../../utils/customer-bill-type';
 import { filterTruckPlates } from '../../utils/truck-picker';
 import { isControlTicketPlate, isPromoControlTicketPlate, PROMO_CONTROL_TICKET_PRESETS } from '../../utils/plate';
@@ -506,7 +507,19 @@ export function CreateSODialog({
           lines: normalizeHydratedBillLines(
             (so.lines || []).map((l: any, i: number) => {
               const isGiveaway = !!(l.isGiveaway || l.IsGiveaway);
-              const resolvedQty = isGiveaway
+              const rawGroupId = l.goodGroupId ?? l.GoodGroupID ?? null;
+              const rawUnitName = l.unitName ?? l.UnitName ?? null;
+              const rawGiveawayUnit = l.giveawayUnit ?? null;
+              const isFertGw = isGiveaway && isFertilizerGiveaway({
+                isGiveaway,
+                isFertilizerGiveaway: l.isFertilizerGiveaway,
+                goodGroupId: rawGroupId,
+                unitName: rawUnitName,
+                giveawayUnit: rawGiveawayUnit,
+                qtyTon: l.qtyTon ?? l.QtyTon,
+                qtyBag: l.qtyBag ?? l.QtyBag,
+              });
+              const resolvedQty = isGiveaway && !isFertGw
                 ? (Number(l.qtyTon || l.QtyTon) || Number(l.qtyBag || l.QtyBag) || 0)
                 : (Number(l.qtyTon || l.QtyTon) || 0);
               const rawMaster = l.masterQty ?? l.MasterQty;
@@ -517,13 +530,13 @@ export function CreateSODialog({
                 goodId: String(l.goodId || l.GoodId),
                 goodName: l.goodName || l.GoodName,
                 goodCode: l.goodCode || l.GoodCode || '',
-                // ของแถมเก็บจำนวนชิ้นไว้ใน QtyBag ตั้งแต่ U-5 (QtyTon = 0)
+                // ของแถมชิ้นเก็บใน QtyBag (QtyTon = 0) · ของแถมปุ๋ยเก็บทศนิยมใน QtyTon
                 qtyTon: resolvedQty,
                 qtyBag: Number(l.qtyBag || l.QtyBag) || 0,
                 pricePerTon: hydratedIsPromoZero && !isGiveaway ? 0 : (Number(l.pricePerTon || l.PricePerTon) || 0),
                 netPricePerTon: hydratedIsPromoZero && !isGiveaway ? 0 : (Number(l.netPricePerTon || l.NetPricePerTon) || 0),
-                masterQty: isGiveaway ? 0 : (rawMaster != null ? Number(rawMaster) : resolvedQty),
-                childQty: isGiveaway ? 0 : (rawChild != null ? Number(rawChild) : 0),
+                masterQty: (isGiveaway && !isFertGw) ? 0 : (rawMaster != null ? Number(rawMaster) : resolvedQty),
+                childQty: (isGiveaway && !isFertGw) ? 0 : (rawChild != null ? Number(rawChild) : 0),
                 loadSequence: l.loadSequence ?? l.LoadSequence,
                 rebatePricingMode: hydratedIsPromoZero
                   ? null
@@ -534,6 +547,10 @@ export function CreateSODialog({
                         : null),
                 lineNo: i + 1,
                 isGiveaway,
+                isFertilizerGiveaway: isFertGw || undefined,
+                goodGroupId: rawGroupId != null ? Number(rawGroupId) : null,
+                unitName: rawUnitName,
+                giveawayUnit: rawGiveawayUnit,
                 isControlTicketDrawn: !!(l.isControlTicketDrawn || l.IsControlTicketDrawn),
                 isCouponDrawn: !!(l.isCouponDrawn || l.IsCouponDrawn),
                 isRebateTicket: !!(l.isRebateTicket || l.IsRebateTicket),
@@ -958,6 +975,24 @@ export function CreateSODialog({
     [goods]
   );
 
+  const isFertilizerGiveawayLine = useCallback((line: Partial<DraftLine> | null | undefined, goodOverride?: EMGood | null): boolean => {
+    if (!line?.isGiveaway) return false;
+    const g = goodOverride ?? goods.find(x => String(x.GoodID) === String(line.goodId));
+    const isBagGw = Boolean(
+      line.isBagGiveaway ||
+      Number(line.goodGroupId) === 1000 ||
+      Number(g?.GoodGroupID) === 1000 ||
+      bagGiveawayGoods.some(bg => String(bg.GoodID) === String(line.goodId)),
+    );
+    if (isBagGw) return false;
+    const inPromoCatalog = giveawayGoods.some(gw => String(gw.GoodID) === String(line.goodId));
+    if (inPromoCatalog || Number(line.goodGroupId) === 1005 || Number(g?.GoodGroupID) === 1005) return false;
+    if (line.isFertilizerGiveaway === true) return true;
+    const grp = Number(line.goodGroupId ?? g?.GoodGroupID ?? 0);
+    if (grp === 1003 || grp === 1004) return true;
+    return isFertilizerGiveaway(line) || !inPromoCatalog;
+  }, [goods, giveawayGoods, bagGiveawayGoods]);
+
   const categories: string[] = [
     HISTORY_TAB,
     ALL_GOODS_TAB,
@@ -1193,10 +1228,12 @@ export function CreateSODialog({
           if (patch.qtyTon !== undefined) {
             updated.qtyTon = l.maxQtyTon !== undefined && patch.qtyTon > l.maxQtyTon ? l.maxQtyTon : patch.qtyTon;
             const good = goods.find(g => g.GoodID === updated.goodId);
-            updated.qtyBag = updated.isGiveaway
+            const isFertGw = isFertilizerGiveawayLine(updated, good);
+            const isPieceGw = Boolean(updated.isGiveaway && !isFertGw);
+            updated.qtyBag = isPieceGw
               ? Math.max(1, Math.round(updated.qtyTon))
-              : Math.round(updated.qtyTon * (good?.BagPerTon ?? 20));
-            if (updated.isGiveaway) {
+              : (updated.qtyTon > 0 ? Math.max(1, Math.round(updated.qtyTon * (good?.BagPerTon ?? 20))) : 0);
+            if (isPieceGw) {
               updated.masterQty = 0;
               updated.childQty = 0;
             } else if (!b.splitSpecified || Number(l.childQty || 0) === 0) {
@@ -1214,16 +1251,36 @@ export function CreateSODialog({
             const best = getBestPrice(updated.goodId);
             const fallbackNet = best.price || getNetPrice(updated.goodId, updated.qtyTon);
             if (patch.isGiveaway) {
-              const pcs = Math.max(1, Math.round(Number(updated.qtyTon) || 1));
-              updated.qtyTon = pcs;
-              updated.qtyBag = pcs;
-              updated.netPricePerTon = 0;
-              updated.pricePerTon = 0;
-              updated.masterQty = 0;
-              updated.childQty = 0;
+              const isFertGw = isFertilizerGiveawayLine({ ...updated, isGiveaway: true }, targetGood);
+              if (isFertGw) {
+                const nextTon = Number(updated.qtyTon) > 0 ? round3(Number(updated.qtyTon)) : 0.05;
+                updated.qtyTon = nextTon;
+                updated.qtyBag = Math.max(1, Math.round(nextTon * (targetGood?.BagPerTon ?? 20)));
+                updated.isFertilizerGiveaway = true;
+                updated.goodGroupId = updated.goodGroupId ?? targetGood?.GoodGroupID ?? null;
+                updated.unitName = targetGood?.UnitName || updated.unitName || 'ตัน';
+                updated.giveawayUnit = 'ตัน';
+                updated.netPricePerTon = 0;
+                updated.pricePerTon = 0;
+                if (!b.splitSpecified || Number(updated.childQty || 0) === 0) {
+                  updated.masterQty = nextTon;
+                  updated.childQty = 0;
+                }
+              } else {
+                const pcs = Math.max(1, Math.round(Number(updated.qtyTon) || 1));
+                updated.qtyTon = pcs;
+                updated.qtyBag = pcs;
+                updated.isFertilizerGiveaway = false;
+                updated.netPricePerTon = 0;
+                updated.pricePerTon = 0;
+                updated.masterQty = 0;
+                updated.childQty = 0;
+              }
               updated.giveawayApprovalStatus = 'PENDING';
               updated.rebatePricingMode = null;
             } else {
+              updated.isFertilizerGiveaway = false;
+              updated.giveawayUnit = null;
               updated.qtyBag = Math.round(updated.qtyTon * (targetGood?.BagPerTon ?? 20));
               updated.netPricePerTon = fallbackNet;
               updated.pricePerTon = fallbackNet;
@@ -1663,7 +1720,10 @@ export function CreateSODialog({
     };
   }, [tripExistingOrders, bills, customers, minCustThreshold]);
 
-  const totalTons = bills.reduce((s, b) => s + b.lines.reduce((ls, l) => ls + (l.isGiveaway ? 0 : (Number(l.qtyTon) || 0)), 0), 0);
+  const totalTons = bills.reduce(
+    (s, b) => s + b.lines.reduce((ls, l) => ls + (l.isGiveaway && !isFertilizerGiveawayLine(l) ? 0 : (Number(l.qtyTon) || 0)), 0),
+    0,
+  );
   const activeBillPreviewLines = useMemo(() => {
     if (!activeBill) return [];
     const rebateAmt = canSeeRebate ? (Number(activeBill.rebateDiscountAmt) || 0) : 0;
@@ -1766,9 +1826,28 @@ export function CreateSODialog({
 
     for (let billIdx = 0; billIdx < bills.length; billIdx++) {
       const bill = bills[billIdx];
+      for (const l of bill.lines) {
+        const isFertGw = isFertilizerGiveawayLine(l);
+        const qty = Number(l.qtyTon || 0);
+        if (l.isGiveaway && !isFertGw) {
+          if (!Number.isFinite(qty) || qty < 1 || !Number.isInteger(qty)) {
+            setActiveBillId(bill.id);
+            const msg = `บิลที่ ${billIdx + 1}: "${l.goodName}" จำนวนของแถมต้องเป็นจำนวนเต็มอย่างน้อย 1`;
+            setError(msg);
+            await appAlert(msg, 'warning');
+            return;
+          }
+        } else if (!Number.isFinite(qty) || qty < 0.001) {
+          setActiveBillId(bill.id);
+          const msg = `บิลที่ ${billIdx + 1}: "${l.goodName}" กรุณาระบุน้ำหนักอย่างน้อย 0.001 ตัน`;
+          setError(msg);
+          await appAlert(msg, 'warning');
+          return;
+        }
+      }
       if (!bill.splitSpecified) continue;
       const invalidLine = bill.lines.find(l => {
-        if (l.isGiveaway) return false;
+        if (l.isGiveaway && !isFertilizerGiveawayLine(l)) return false;
         const qty = Number(l.qtyTon || 0);
         const mq = Number(l.masterQty ?? qty);
         const cq = Number(l.childQty ?? 0);
@@ -1888,21 +1967,31 @@ export function CreateSODialog({
           convertFromQuoteId,
           lines: (() => {
             let saleIdx = 0;
-            return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, isBagGiveaway: _bg, goodGroupId: _gg, unitName: _un, ...l }) => {
-              const currentSaleIdx = l.isGiveaway ? 0 : ++saleIdx;
+            return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, isBagGiveaway: _bg, unitName: _un, ...l }) => {
+              const g = goods.find(x => String(x.GoodID) === String(l.goodId));
+              const isFertGw = isFertilizerGiveawayLine(l, g);
+              const isPhysical = !l.isGiveaway || isFertGw;
+              const currentSaleIdx = isPhysical ? ++saleIdx : 0;
+              const qtyTonNum = round3(Number(l.qtyTon) || 0);
+              const computedQtyBag = isFertGw
+                ? Math.max(1, Math.round(qtyTonNum * (g?.BagPerTon ?? 20)))
+                : l.qtyBag;
               return {
                 ...l,
-                qtyTon: Number(l.qtyTon) || 0,
+                qtyTon: qtyTonNum,
+                qtyBag: computedQtyBag,
                 pricePerTon: Number(l.pricePerTon) || 0,
                 isControlTicketDrawn: l.isControlTicketDrawn,
                 refControlTicketNo: l.refControlTicketNo,
                 isCouponDrawn: l.isCouponDrawn,
                 refCouponDocuNo: l.refCouponDocuNo,
                 couponReservationId: l.couponReservationId,
-                masterQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.masterQty ?? l.qtyTon ?? 0)) : round3(Number(l.qtyTon) || 0)),
-                childQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0),
-                pieceQty: l.isGiveaway ? (Number(l.qtyTon) || 0) : undefined,
-                loadSequence: (!l.isGiveaway && loadInOrder) ? (l.loadSequence ?? currentSaleIdx) : undefined
+                goodGroupId: l.goodGroupId ?? g?.GoodGroupID ?? undefined,
+                isFertilizerGiveaway: isFertGw || undefined,
+                masterQty: isPhysical ? (b.splitSpecified ? round3(Number(l.masterQty ?? qtyTonNum)) : qtyTonNum) : 0,
+                childQty: isPhysical ? (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0) : 0,
+                pieceQty: (l.isGiveaway && !isFertGw) ? (Number(l.qtyTon) || 0) : undefined,
+                loadSequence: (isPhysical && loadInOrder) ? (l.loadSequence ?? currentSaleIdx) : undefined
               };
             });
           })()
@@ -1960,21 +2049,31 @@ export function CreateSODialog({
             convertFromQuoteId,
             lines: (() => {
               let saleIdx = 0;
-              return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, isBagGiveaway: _bg, goodGroupId: _gg, unitName: _un, ...l }) => {
-                const currentSaleIdx = l.isGiveaway ? 0 : ++saleIdx;
+              return b.lines.map(({ tempId, matchedGiveawayFromName, originalGoodBeforeGiveaway, isBagGiveaway: _bg, unitName: _un, ...l }) => {
+                const g = goods.find(x => String(x.GoodID) === String(l.goodId));
+                const isFertGw = isFertilizerGiveawayLine(l, g);
+                const isPhysical = !l.isGiveaway || isFertGw;
+                const currentSaleIdx = isPhysical ? ++saleIdx : 0;
+                const qtyTonNum = round3(Number(l.qtyTon) || 0);
+                const computedQtyBag = isFertGw
+                  ? Math.max(1, Math.round(qtyTonNum * (g?.BagPerTon ?? 20)))
+                  : l.qtyBag;
                 return {
                   ...l,
-                  qtyTon: Number(l.qtyTon) || 0,
+                  qtyTon: qtyTonNum,
+                  qtyBag: computedQtyBag,
                   pricePerTon: Number(l.pricePerTon) || 0,
                   isControlTicketDrawn: l.isControlTicketDrawn,
                   refControlTicketNo: l.refControlTicketNo,
                   isCouponDrawn: l.isCouponDrawn,
                   refCouponDocuNo: l.refCouponDocuNo,
                   couponReservationId: l.couponReservationId,
-                  masterQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.masterQty ?? l.qtyTon ?? 0)) : round3(Number(l.qtyTon) || 0)),
-                  childQty: l.isGiveaway ? 0 : (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0),
-                  pieceQty: l.isGiveaway ? (Number(l.qtyTon) || 0) : undefined,
-                  loadSequence: (!l.isGiveaway && loadInOrder) ? (l.loadSequence ?? currentSaleIdx) : undefined
+                  goodGroupId: l.goodGroupId ?? g?.GoodGroupID ?? undefined,
+                  isFertilizerGiveaway: isFertGw || undefined,
+                  masterQty: isPhysical ? (b.splitSpecified ? round3(Number(l.masterQty ?? qtyTonNum)) : qtyTonNum) : 0,
+                  childQty: isPhysical ? (b.splitSpecified ? round3(Number(l.childQty ?? 0)) : 0) : 0,
+                  pieceQty: (l.isGiveaway && !isFertGw) ? (Number(l.qtyTon) || 0) : undefined,
+                  loadSequence: (isPhysical && loadInOrder) ? (l.loadSequence ?? currentSaleIdx) : undefined
                 };
               });
             })()
@@ -2965,11 +3064,13 @@ export function CreateSODialog({
                   <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1">
                     {(() => {
                       const billLines = activeBill?.lines || [];
-                      const saleLineCount = billLines.filter(x => !x.isGiveaway).length;
+                      const saleLineCount = billLines.filter(x => !x.isGiveaway || isFertilizerGiveawayLine(x)).length;
                       let saleRunningSeq = 0;
                       return billLines.map((l, lineIdx) => {
-                      const saleOrdinal = l.isGiveaway ? 0 : ++saleRunningSeq;
                       const good = goods.find(g => g.GoodID === l.goodId);
+                      const isFertGw = isFertilizerGiveawayLine(l, good);
+                      const isPieceGw = Boolean(l.isGiveaway && !isFertGw);
+                      const saleOrdinal = isPieceGw ? 0 : ++saleRunningSeq;
                       const level = priceLevels[l.tempId];
                       const priceBand = getPriceBand(level, priceStep);
                       const shortfall = l.isGiveaway ? null : stockShortfall(good);
@@ -3287,38 +3388,57 @@ export function CreateSODialog({
                               <div className="inline-flex items-center rounded-lg border border-gray-300 bg-white shadow-2xs overflow-hidden">
                                 <button
                                   type="button"
-                                  onClick={() => updateActiveLine(l.tempId, { qtyTon: l.isGiveaway ? Math.max(1, Math.round(l.qtyTon) - 1) : Math.max(0.001, l.qtyTon - 1) })}
+                                  onClick={() => updateActiveLine(l.tempId, {
+                                    qtyTon: isPieceGw
+                                      ? Math.max(1, Math.round(l.qtyTon) - 1)
+                                      : isFertGw
+                                        ? Math.max(0.05, round3(Number(l.qtyTon || 0) - 0.05))
+                                        : Math.max(0.001, round3(Number(l.qtyTon || 0) - 1)),
+                                  })}
                                   className="h-8 w-8 flex items-center justify-center bg-gray-50 hover:bg-blue-50 active:bg-blue-100 text-gray-700 hover:text-[#0C447C] border-r border-gray-200 transition-colors cursor-pointer"
-                                  title={l.isGiveaway ? `ลดจำนวน 1 ${unitLabel}` : 'ลดน้ำหนัก 1 ตัน'}
+                                  title={isPieceGw ? `ลดจำนวน 1 ${unitLabel}` : isFertGw ? 'ลดน้ำหนัก 0.05 ตัน (1 กระสอบ)' : 'ลดน้ำหนัก 1 ตัน'}
                                 >
                                   <Minus size={14} strokeWidth={2.5} />
                                 </button>
                                 <ThaiNumberInput
-                                  decimals={l.isGiveaway ? 0 : 'auto'}
-                                  maxDecimals={l.isGiveaway ? 0 : 3}
+                                  decimals={isPieceGw ? 0 : 'auto'}
+                                  maxDecimals={isPieceGw ? 0 : 3}
                                   max={l.maxQtyTon}
                                   value={l.qtyTon || ''}
-                                  onValueChange={val => updateActiveLine(l.tempId, { qtyTon: l.isGiveaway ? Math.max(1, Math.round(val ?? 1)) : (val ?? 0) })}
+                                  onValueChange={val => updateActiveLine(l.tempId, {
+                                    qtyTon: isPieceGw ? Math.max(1, Math.round(val ?? 1)) : Math.max(0, Number(val ?? 0)),
+                                  })}
                                   onChange={() => {}}
                                   className="h-8 w-20 px-1.5 text-xs sm:text-sm font-mono font-extrabold text-[#0C447C] bg-white focus:outline-none focus:bg-blue-50/30"
                                 />
                                 <button
                                   type="button"
-                                  onClick={() => updateActiveLine(l.tempId, { qtyTon: l.isGiveaway ? Math.round(l.qtyTon) + 1 : (l.qtyTon + 1) })}
+                                  onClick={() => updateActiveLine(l.tempId, {
+                                    qtyTon: isPieceGw
+                                      ? Math.round(l.qtyTon) + 1
+                                      : isFertGw
+                                        ? round3(Number(l.qtyTon || 0) + 0.05)
+                                        : round3(Number(l.qtyTon || 0) + 1),
+                                  })}
                                   disabled={l.maxQtyTon !== undefined && l.qtyTon >= l.maxQtyTon}
                                   className="h-8 w-8 flex items-center justify-center bg-gray-50 hover:bg-blue-50 active:bg-blue-100 text-gray-700 hover:text-[#0C447C] border-l border-gray-200 transition-colors cursor-pointer disabled:opacity-30"
-                                  title={l.isGiveaway ? `เพิ่มจำนวน 1 ${unitLabel}` : 'เพิ่มน้ำหนัก 1 ตัน'}
+                                  title={isPieceGw ? `เพิ่มจำนวน 1 ${unitLabel}` : isFertGw ? 'เพิ่มน้ำหนัก 0.05 ตัน (1 กระสอบ)' : 'เพิ่มน้ำหนัก 1 ตัน'}
                                 >
                                   <Plus size={14} strokeWidth={2.5} />
                                 </button>
                               </div>
                             )}
                             <span className="text-[11px] text-gray-600 font-bold">{unitLabel}</span>
+                            {isFertGw && Number(l.qtyTon) > 0 && (
+                              <span className="text-[10px] font-semibold text-emerald-700 tabular-nums">
+                                (= {Math.max(1, Math.round(Number(l.qtyTon) * (good?.BagPerTon ?? 20))).toLocaleString('th-TH')} กระสอบ · {Math.round(Number(l.qtyTon) * 1000).toLocaleString('th-TH')} กก.)
+                              </span>
+                            )}
 
                             {/* Compact Mother / Child / Sequence group */}
-                            {(Boolean(activeBill?.splitSpecified && !l.isGiveaway) || loadInOrder) && (
+                            {(Boolean(activeBill?.splitSpecified && !isPieceGw) || loadInOrder) && (
                               <div className="inline-flex items-center gap-1 flex-wrap">
-                                {Boolean(activeBill?.splitSpecified && !l.isGiveaway) && (() => {
+                                {Boolean(activeBill?.splitSpecified && !isPieceGw) && (() => {
                                   const qty = round3(Number(l.qtyTon || 0));
                                   const mq = round3(Number(l.masterQty ?? qty));
                                   const cq = round3(Number(l.childQty ?? 0));
@@ -3375,7 +3495,7 @@ export function CreateSODialog({
                                     </>
                                   );
                                 })()}
-                                {loadInOrder && !l.isGiveaway && (
+                                {loadInOrder && !isPieceGw && (
                                   <div className="flex items-center h-7 border border-amber-300 rounded-md px-1.5 bg-amber-50" title="ลำดับการขึ้นของ (พิมพ์เลขแล้วกด Enter หรือคลิกออกเพื่อย้ายลำดับ)">
                                     <span className="text-[10px] text-amber-800 font-bold mr-1">ลำดับ</span>
                                     <LoadSeqInput
@@ -3385,7 +3505,7 @@ export function CreateSODialog({
                                     />
                                   </div>
                                 )}
-                                {loadInOrder && l.isGiveaway && (
+                                {loadInOrder && isPieceGw && (
                                   <span className="inline-flex items-center h-7 px-2 rounded-md border border-green-200 bg-green-50 text-[10px] font-bold text-green-700">
                                     ของแถม · แสดงใน Description
                                   </span>
@@ -3490,8 +3610,8 @@ export function CreateSODialog({
                     </div>
                     {activeBill && activeBill.lines.length > 0 && (() => {
                       const totalAmt = activeBill.lines.reduce((s, l) => s + (l.isControlTicketDrawn ? 0 : l.qtyTon * l.pricePerTon), 0);
-                      const billMasterTotal = activeBill.lines.filter(l => !l.isGiveaway).reduce((s, l) => s + Number(l.masterQty ?? l.qtyTon ?? 0), 0);
-                      const billChildTotal = activeBill.lines.filter(l => !l.isGiveaway).reduce((s, l) => s + Number(l.childQty ?? 0), 0);
+                      const billMasterTotal = activeBill.lines.filter(l => !l.isGiveaway || isFertilizerGiveawayLine(l)).reduce((s, l) => s + Number(l.masterQty ?? l.qtyTon ?? 0), 0);
+                      const billChildTotal = activeBill.lines.filter(l => !l.isGiveaway || isFertilizerGiveawayLine(l)).reduce((s, l) => s + Number(l.childQty ?? 0), 0);
                       return (
                         <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
                           {activeBill.splitSpecified && (

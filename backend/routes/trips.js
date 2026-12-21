@@ -9,6 +9,30 @@ const {
   enrichNativeOrdersWithBookingPlateAndWghd,
   reconcileStatusWithWghd,
 } = require('../services/native-plate-and-wghd');
+const { resolveGiveawayDisplayMeta } = require('../services/giveaway-quota');
+const { fetchWeighSlipsBySoIds } = require('../services/weigh-slip-service');
+
+const giveawayQtyTonColumnCache = new Map();
+async function hasGiveawayQtyTonColumn() {
+  try {
+    const key = JSON.stringify([db.getTarget?.() || '', db.getDbName?.() || '']);
+    if (giveawayQtyTonColumnCache.has(key)) return giveawayQtyTonColumnCache.get(key);
+    const r = await wfQuery(`
+      SELECT CASE WHEN EXISTS (
+        SELECT 1
+        FROM sys.columns c
+        JOIN sys.tables t ON t.object_id = c.object_id
+        JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE s.name = N'wf' AND t.name = N'SalesOrderLineExt' AND c.name = N'GiveawayQtyTon'
+      ) THEN 1 ELSE 0 END AS HasColumns
+    `);
+    const present = Number(r.recordset?.[0]?.HasColumns || 0) === 1;
+    if (present) giveawayQtyTonColumnCache.set(key, true);
+    return present;
+  } catch {
+    return false;
+  }
+}
 
 const isStubbedDb = () =>
   typeof db.wfQuery !== 'function' ||
@@ -542,7 +566,10 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           LEFT JOIN wf.AppUser  u WITH (NOLOCK)  ON u.Id = r.RequestedBy
           WHERE r.Status = 'PENDING' AND r.TripId IN (${idList})`;
 
-      const includeExcludedCutTicketLines = await hasExcludedCutTicketColumns();
+      const [includeExcludedCutTicketLines, includeGiveawayQtyTon] = await Promise.all([
+        hasExcludedCutTicketColumns(),
+        hasGiveawayQtyTonColumn(),
+      ]);
       const [hasAttrBoardDraft, hasAttrBoardExt] = await Promise.all([
         hasAttributionColumns(readQuery, 'wf.SalesOrder'),
         hasAttributionColumns(readQuery, 'wf.SalesOrderExt'),
@@ -604,7 +631,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  l.IsGiveaway, l.LoadSequence, l.MasterQty, l.ChildQty,
                  CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
                  CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
-                 l.RefControlTicketNo, l.IsControlTicketDrawn, l.GiveawayApprovalStatus
+                 l.RefControlTicketNo, l.IsControlTicketDrawn, l.GiveawayApprovalStatus,
+                 (SELECT TOP 1 g0.GoodGroupID FROM dbo.EMGood g0 WITH (NOLOCK) WHERE CONVERT(VARCHAR(50), g0.GoodID) = l.GoodId) AS GoodGroupId
           FROM wf.SalesOrderLine l
           JOIN wf.SalesOrder o WITH (NOLOCK) ON o.Id = l.SoId
           WHERE o.TripId IN (${idList}) AND o.Status NOT IN ('CANCELLED', 'DELETED')`),
@@ -625,7 +653,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  ISNULL(le.ChildQty,  d.ChildQty)  AS ChildQty,
                  le.SalesMasterQty,
                  le.SalesChildQty,
-                 le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
+                 le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus,
+                 g.GoodGroupID AS GoodGroupId
           FROM wf.SalesOrderExt e
           JOIN dbo.SODT d WITH (NOLOCK) ON d.SOID = (
             CASE 
@@ -646,11 +675,12 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
           WHERE e.TripId IN (${idList}) AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')
           UNION ALL
           SELECT e.TripId, 'CONFIRMED', CAST(le.SOID AS VARCHAR(50)), le.ListNo, le.GiveawayGoodId, le.GiveawayGoodCode, le.GiveawayGoodName,
-                 CAST(0 AS DECIMAL(18,3)), CAST(le.GiveawayPieces AS DECIMAL(18,0)), CAST(0 AS DECIMAL(18,2)), le.NetPricePerTon,
+                 ${includeGiveawayQtyTon ? 'ISNULL(le.GiveawayQtyTon, CAST(0 AS DECIMAL(18,3)))' : 'CAST(0 AS DECIMAL(18,3))'}, CAST(le.GiveawayPieces AS DECIMAL(18,0)), CAST(0 AS DECIMAL(18,2)), le.NetPricePerTon,
                  CAST(0 AS DECIMAL(18,2)), le.IsGiveaway, le.LoadSequence, le.MasterQty, le.ChildQty,
-                 CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
-                 CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
-                 le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
+                 le.SalesMasterQty,
+                 le.SalesChildQty,
+                 le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus,
+                 (SELECT TOP 1 g2.GoodGroupID FROM dbo.EMGood g2 WITH (NOLOCK) WHERE CONVERT(VARCHAR(50), g2.GoodID) = le.GiveawayGoodId) AS GoodGroupId
           FROM wf.SalesOrderExt e WITH (NOLOCK)
           JOIN wf.SalesOrderLineExt le WITH (NOLOCK) ON le.SOID = e.SOID AND le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL
           LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeIntFromVarchar('e.SOID')} AND h.DocuType = 103
@@ -664,7 +694,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                  ISNULL(ct.MasterQty, ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(12,3)))),
                  ISNULL(ct.ChildQty, CAST(0 AS DECIMAL(12,3))),
                  ct.SalesMasterQty, ct.SalesChildQty,
-                 ct.RefControlTicketNo, ct.IsControlTicketDrawn, ct.GiveawayApprovalStatus
+                 ct.RefControlTicketNo, ct.IsControlTicketDrawn, ct.GiveawayApprovalStatus,
+                 (SELECT TOP 1 g3.GoodGroupID FROM dbo.EMGood g3 WITH (NOLOCK) WHERE CONVERT(VARCHAR(50), g3.GoodID) = ct.ExcludedGoodId) AS GoodGroupId
           FROM wf.SalesOrderExt e WITH (NOLOCK)
           JOIN wf.SalesOrderLineExt ct WITH (NOLOCK) ON ct.SOID = e.SOID
           LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeIntFromVarchar('e.SOID')} AND h.DocuType = 103
@@ -735,6 +766,10 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
 
     const linesBy = new Map();
     for (const l of allLines) {
+      const gwMeta = resolveGiveawayDisplayMeta(l);
+      l.goodGroupId = gwMeta.goodGroupId;
+      l.isFertilizerGiveaway = gwMeta.isFertilizerGiveaway;
+      l.giveawayUnit = gwMeta.giveawayUnit;
       const k = key(l.memberKind, l.memberId);
       if (!linesBy.has(k)) linesBy.set(k, []);
       linesBy.get(k).push(l);
@@ -849,8 +884,9 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
         const bookingSplitSpecified = Boolean(m.draftSplitSpecified || m.extSplitSpecified || m.splitSpecified);
         if (m.memberKind === 'DRAFT') {
           for (const l of lines) {
-            l.salesMasterQty = (bookingSplitSpecified && !l.isGiveaway) ? (l.masterQty ?? null) : null;
-            l.salesChildQty = (bookingSplitSpecified && !l.isGiveaway) ? (l.childQty ?? null) : null;
+            const physical = !l.isGiveaway || Boolean(l.isFertilizerGiveaway);
+            l.salesMasterQty = (bookingSplitSpecified && physical) ? (l.masterQty ?? null) : null;
+            l.salesChildQty = (bookingSplitSpecified && physical) ? (l.childQty ?? null) : null;
           }
         }
         const wfMeta = bookingWorkflowMeta(m, t.truckTypeId || null);
@@ -1125,7 +1161,9 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
       ...Array.from(stDeliveryToBooking.keys()).map(id => `'${id}'`),
     ])];
 
-    const includeExcludedStandaloneLines = stNativeIds.length ? await hasExcludedCutTicketColumns() : false;
+    const [includeExcludedStandaloneLines, includeGiveawayQtyTonStandalone] = stNativeIds.length
+      ? await Promise.all([hasExcludedCutTicketColumns(), hasGiveawayQtyTonColumn()])
+      : [false, false];
     const [stDraftLinesRes, stNativeLinesRes, stWeighRes, stHoldRes] = await Promise.all([
       stDraftIds.length ? readQuery(`
         SELECT 'DRAFT' AS MemberKind, CAST(l.SoId AS VARCHAR(50)) AS MemberId,
@@ -1134,7 +1172,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                l.IsGiveaway, l.LoadSequence, l.MasterQty, l.ChildQty,
                CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
                CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
-               l.RefControlTicketNo, l.IsControlTicketDrawn, l.GiveawayApprovalStatus
+               l.RefControlTicketNo, l.IsControlTicketDrawn, l.GiveawayApprovalStatus,
+               (SELECT TOP 1 g0.GoodGroupID FROM dbo.EMGood g0 WITH (NOLOCK) WHERE CONVERT(VARCHAR(50), g0.GoodID) = l.GoodId) AS GoodGroupId
         FROM wf.SalesOrderLine l WITH (NOLOCK)
         WHERE l.SoId IN (${stDraftIds.join(',')})
       `) : Promise.resolve({ recordset: [] }),
@@ -1153,18 +1192,20 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                ISNULL(le.ChildQty, d.ChildQty) AS ChildQty,
                le.SalesMasterQty,
                le.SalesChildQty,
-               le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
+               le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus,
+               g.GoodGroupID AS GoodGroupId
         FROM dbo.SODT d WITH (NOLOCK)
         LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = d.GoodID
         LEFT JOIN wf.SalesOrderLineExt le WITH (NOLOCK) ON le.SOID = CONVERT(VARCHAR(50), d.SOID) AND le.ListNo = d.ListNo
         WHERE d.DocuType = 103 AND d.SOID IN (${stNativeIds.join(',')})
         UNION ALL
         SELECT 'CONFIRMED', CAST(le.SOID AS VARCHAR(50)), le.ListNo, le.GiveawayGoodId, le.GiveawayGoodCode, le.GiveawayGoodName,
-               CAST(0 AS DECIMAL(18,3)), CAST(le.GiveawayPieces AS DECIMAL(18,0)), CAST(0 AS DECIMAL(18,2)), le.NetPricePerTon,
+               ${includeGiveawayQtyTonStandalone ? 'ISNULL(le.GiveawayQtyTon, CAST(0 AS DECIMAL(18,3)))' : 'CAST(0 AS DECIMAL(18,3))'}, CAST(le.GiveawayPieces AS DECIMAL(18,0)), CAST(0 AS DECIMAL(18,2)), le.NetPricePerTon,
                CAST(0 AS DECIMAL(18,2)), le.IsGiveaway, le.LoadSequence, le.MasterQty, le.ChildQty,
-               CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
-               CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
-               le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus
+               le.SalesMasterQty,
+               le.SalesChildQty,
+               le.RefControlTicketNo, le.IsControlTicketDrawn, le.GiveawayApprovalStatus,
+               (SELECT TOP 1 g2.GoodGroupID FROM dbo.EMGood g2 WITH (NOLOCK) WHERE CONVERT(VARCHAR(50), g2.GoodID) = le.GiveawayGoodId) AS GoodGroupId
         FROM wf.SalesOrderLineExt le WITH (NOLOCK)
         WHERE le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL AND le.SOID IN (${stNativeIds.map(id => `'${id}'`).join(',')})${includeExcludedStandaloneLines ? `
         UNION ALL
@@ -1176,7 +1217,8 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
                ISNULL(ct.MasterQty, ISNULL(ct.ExcludedQtyTon, CAST(0 AS DECIMAL(12,3)))),
                ISNULL(ct.ChildQty, CAST(0 AS DECIMAL(12,3))),
                ct.SalesMasterQty, ct.SalesChildQty,
-               ct.RefControlTicketNo, ct.IsControlTicketDrawn, ct.GiveawayApprovalStatus
+               ct.RefControlTicketNo, ct.IsControlTicketDrawn, ct.GiveawayApprovalStatus,
+               (SELECT TOP 1 g3.GoodGroupID FROM dbo.EMGood g3 WITH (NOLOCK) WHERE CONVERT(VARCHAR(50), g3.GoodID) = ct.ExcludedGoodId) AS GoodGroupId
         FROM wf.SalesOrderLineExt ct WITH (NOLOCK)
         WHERE ISNULL(ct.IsGiveaway, 0) = 0
           AND (ISNULL(ct.IsCouponDrawn, 0) = 1 OR ISNULL(ct.IsControlTicketDrawn, 0) = 1)
@@ -1213,6 +1255,10 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
     if (!canViewAllRebateAmounts(req.user)) for (const l of stLines) l.netPricePerTon = null;
     const stLinesBy = new Map();
     for (const l of stLines) {
+      const gwMeta = resolveGiveawayDisplayMeta(l);
+      l.goodGroupId = gwMeta.goodGroupId;
+      l.isFertilizerGiveaway = gwMeta.isFertilizerGiveaway;
+      l.giveawayUnit = gwMeta.giveawayUnit;
       const k = key(l.memberKind, l.memberId);
       if (!stLinesBy.has(k)) stLinesBy.set(k, []);
       stLinesBy.get(k).push(l);
@@ -1299,8 +1345,9 @@ router.get('/board', requireCapability('trip.view'), async (req, res) => {
         const bookingSplitSpecified = Boolean(m.splitSpecified);
         if (m.memberKind === 'DRAFT') {
           for (const l of lines) {
-            l.salesMasterQty = (bookingSplitSpecified && !l.isGiveaway) ? (l.masterQty ?? null) : null;
-            l.salesChildQty = (bookingSplitSpecified && !l.isGiveaway) ? (l.childQty ?? null) : null;
+            const physical = !l.isGiveaway || Boolean(l.isFertilizerGiveaway);
+            l.salesMasterQty = (bookingSplitSpecified && physical) ? (l.masterQty ?? null) : null;
+            l.salesChildQty = (bookingSplitSpecified && physical) ? (l.childQty ?? null) : null;
           }
         }
         const wfMeta = bookingWorkflowMeta(m);
@@ -1602,6 +1649,81 @@ router.get('/:id', requireCapability('trip.view'), async (req, res) => {
     res.json(data);
   } catch (error) {
     console.error('[trips]', error);
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
+// GET /api/trips/:id/weigh-slips — ใบชั่งน้ำหนัก Truckscale (FM-WH-018 Rev.00) ของเที่ยวรถ (อ่านอย่างเดียว)
+// เปิดให้ทุกบทบาทที่มีสิทธิ์ trip.view ในสายงานของตน (SALES, COUNTER_SALES, WAREHOUSE, ACCOUNTING, MANAGER, C_LEVEL, ADMIN)
+// ─────────────────────────────────────────────────────────────
+router.get('/:id/weigh-slips', requireCapability('trip.view'), async (req, res) => {
+  try {
+    const tripId = Number(req.params.id);
+    if (!Number.isSafeInteger(tripId) || tripId <= 0) {
+      return res.status(400).json({ message: 'tripId ไม่ถูกต้อง' });
+    }
+    const ds = await tripScopeSql(req.user, 'st');
+    const tripRes = await readQuery(`
+      SELECT st.TripId, st.TripCode, st.TransRegistration
+      FROM wf.SalesTrip st WITH (NOLOCK)
+      WHERE st.TripId = @id
+        AND st.Status NOT IN ('DELETED', 'CANCELLED')
+        AND ${ds.sql}
+    `, { id: { type: sql.Int, value: tripId }, ...ds.inputs });
+    const trip = tripRes.recordset?.[0];
+    if (!trip) {
+      return res.status(404).json({ message: 'ไม่พบ Trip นี้' });
+    }
+
+    const memberRes = await readQuery(`
+      SELECT DISTINCT soid.SOID
+      FROM (
+        SELECT ${safeIntFromVarchar('soe.SOID')} AS SOID
+        FROM wf.SalesOrderExt soe WITH (NOLOCK)
+        JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeIntFromVarchar('soe.SOID')}
+        WHERE soe.TripId = @id
+          AND ISNULL(soe.IsDeleted, 0) = 0
+          AND NOT (h.DocuType = 103 AND ISNULL(h.DocuStatus, '') = 'C')
+        UNION
+        SELECT o.ReservedSOID AS SOID
+        FROM wf.SalesOrder o WITH (NOLOCK)
+        WHERE o.TripId = @id
+          AND o.Status NOT IN ('CANCELLED', 'DELETED')
+          AND o.ReservedSOID IS NOT NULL
+        UNION
+        SELECT s104.SOID AS SOID
+        FROM wf.SalesOrderExt soe WITH (NOLOCK)
+        JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = ${safeIntFromVarchar('soe.SOID')} AND h.DocuType = 103
+        JOIN dbo.SOHD s104 WITH (NOLOCK)
+          ON s104.DocuType = 104
+         AND ISNULL(s104.DocuStatus, '') <> 'C'
+         AND s104.CustID = h.CustID
+         AND s104.BrchID = h.BrchID
+         AND s104.RefNo = COALESCE(NULLIF(RTRIM(h.AppvDocuNo), ''), h.DocuNo)
+        WHERE soe.TripId = @id
+          AND ISNULL(soe.IsDeleted, 0) = 0
+          AND ISNULL(h.DocuStatus, '') <> 'C'
+      ) soid
+      WHERE soid.SOID IS NOT NULL
+    `, { id: { type: sql.Int, value: tripId } });
+
+    const soIds = (memberRes.recordset || []).map(r => Number(r.SOID)).filter(n => Number.isSafeInteger(n) && n > 0);
+    const dataWindow = await readGlobalDataWindow();
+    const slips = await fetchWeighSlipsBySoIds(soIds, {
+      globalStartDate: dataWindow.businessDate,
+      queryFn: readQuery,
+    });
+
+    res.json({
+      ok: true,
+      tripId: Number(trip.TripId),
+      tripCode: trip.TripCode || null,
+      truckPlate: trip.TransRegistration ? String(trip.TransRegistration).trim() : null,
+      slips,
+    });
+  } catch (error) {
+    console.error('[trips/weigh-slips]', error);
     res.status(500).json({ message: error.message });
   }
 });
@@ -2000,10 +2122,10 @@ router.get('/:id/loading-plan', requireCapability('trip.view'), requireTripInSco
         WHERE e.TripId = @id AND ISNULL(e.IsDeleted, 0) = 0 AND NOT (s.DocuType = 103 AND ISNULL(s.DocuStatus, '') = 'C')
         UNION ALL
         SELECT 'CONFIRMED', CAST(le.SOID AS VARCHAR(50)), le.ListNo, le.GiveawayGoodCode, le.GiveawayGoodName,
-               CAST(0 AS DECIMAL(18,3)), CAST(le.GiveawayPieces AS DECIMAL(18,0)), le.IsGiveaway, le.LoadSequence,
+               ${(await hasGiveawayQtyTonColumn()) ? 'ISNULL(le.GiveawayQtyTon, CAST(0 AS DECIMAL(18,3)))' : 'CAST(0 AS DECIMAL(18,3))'}, CAST(le.GiveawayPieces AS DECIMAL(18,0)), le.IsGiveaway, le.LoadSequence,
                le.MasterQty, le.ChildQty,
-               CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
-               CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
+               le.SalesMasterQty,
+               le.SalesChildQty,
                ISNULL(e.SplitSpecified, 0) AS SplitSpecified,
                le.RefControlTicketNo, e.PSling, e.TruckRemark, NULL,
                e.SoPrefix, RTRIM(s.TransRegistration), e.NoTruckRequired
@@ -2292,7 +2414,7 @@ router.put('/:id/load-plan', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'A
         ) AND d.DocuType = 103
         WHERE e.TripId = @tripId
         UNION ALL
-        SELECT CAST(le.SOID AS VARCHAR(50)), le.ListNo, CAST(0 AS DECIMAL(18,3)), le.GiveawayGoodName
+        SELECT CAST(le.SOID AS VARCHAR(50)), le.ListNo, ${(await hasGiveawayQtyTonColumn()) ? 'ISNULL(le.GiveawayQtyTon, CAST(0 AS DECIMAL(18,3)))' : 'CAST(0 AS DECIMAL(18,3))'}, le.GiveawayGoodName
         FROM wf.SalesOrderExt e
         JOIN wf.SalesOrderLineExt le ON le.SOID = e.SOID AND le.IsGiveaway = 1 AND le.GiveawayGoodId IS NOT NULL
         WHERE e.TripId = @tripId${(await hasExcludedCutTicketColumns()) ? `

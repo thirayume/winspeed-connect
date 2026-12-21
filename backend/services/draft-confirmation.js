@@ -325,9 +325,15 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
           const bucketB = (isMixedOrder && isCutTicketLine(b)) ? 1 : 0;
           return bucketA !== bucketB ? bucketA - bucketB : Number(a.LineNum) - Number(b.LineNum);
         });
+      const giveawayDraftLines = lines
+        .filter(l => l.IsGiveaway)
+        .sort((a, b) => Number(a.LineNum) - Number(b.LineNum));
+      const allSortedDraftLines = [...normalDraftLines, ...giveawayDraftLines];
       const isSplitSpecified = Boolean(so.SplitSpecified);
-      for (let idx = 0; idx < normalDraftLines.length; idx++) {
-        const dl = normalDraftLines[idx];
+      for (let idx = 0; idx < allSortedDraftLines.length; idx++) {
+        const dl = allSortedDraftLines[idx];
+        const isFertGiveaway = Boolean(dl.IsGiveaway) && Number(dl.QtyTon || 0) > 0;
+        if (dl.IsGiveaway && !isFertGiveaway) continue;
         const listNo = idx + 1;
         const masterQty = dl.MasterQty == null && dl.ChildQty == null
           ? Number(dl.QtyTon || 0)
@@ -345,10 +351,11 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
             WHERE SOID = @soid AND ListNo = @listNo;
           ELSE
             INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, IsGiveaway, MasterQty, ChildQty, SalesMasterQty, SalesChildQty)
-            VALUES (@soid, @listNo, 0, @masterQty, @childQty, @salesMasterQty, @salesChildQty);
+            VALUES (@soid, @listNo, @isGiveaway, @masterQty, @childQty, @salesMasterQty, @salesChildQty);
         `, {
           soid: { type: sql.VarChar(50), value: String(newSoid) },
           listNo: { type: sql.Int, value: listNo },
+          isGiveaway: { type: sql.Bit, value: isFertGiveaway ? 1 : 0 },
           masterQty: { type: sql.Decimal(12, 3), value: masterQty },
           childQty: { type: sql.Decimal(12, 3), value: childQty },
           salesMasterQty: { type: sql.Decimal(12, 3), value: salesMasterQty },
@@ -633,8 +640,8 @@ async function deductGiveawayWithdrawalsAtConfirm({ confirmationQuery, lines = [
   for (const gl of giveawayLines) {
     const goodId = gl.GoodId || gl.goodId;
     const cat = await classifyGiveawayCatalogGood(confirmationQuery, goodId);
-    if (cat.found && cat.isBagGiveaway) {
-      // GoodGroupID = 1000 ("กระสอบ (แถม)") never deducts regional giveaway quota.
+    if (cat.found && (!cat.isCatalogGiveaway || cat.isBagGiveaway)) {
+      // Non-catalog giveaways (e.g., fertilizer 1003/1004) and bag giveaways (1000) never deduct regional giveaway quota.
       continue;
     }
 

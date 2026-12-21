@@ -236,6 +236,29 @@ async function hasExcludedCutTicketColumns() {
   }
 }
 
+const giveawayQtyTonColumnCache = new Map();
+async function hasGiveawayQtyTonColumn() {
+  try {
+    const db = require('../db');
+    const key = JSON.stringify([db.getTarget?.() || '', db.getDbName?.() || '']);
+    if (giveawayQtyTonColumnCache.has(key)) return giveawayQtyTonColumnCache.get(key);
+    const r = await wfQuery(`
+      SELECT CASE WHEN EXISTS (
+        SELECT 1
+        FROM sys.columns c
+        JOIN sys.tables t ON t.object_id = c.object_id
+        JOIN sys.schemas s ON s.schema_id = t.schema_id
+        WHERE s.name = N'wf' AND t.name = N'SalesOrderLineExt' AND c.name = N'GiveawayQtyTon'
+      ) THEN 1 ELSE 0 END AS HasColumns
+    `);
+    const present = Number(r.recordset?.[0]?.HasColumns || 0) === 1;
+    if (present) giveawayQtyTonColumnCache.set(key, true);
+    return present;
+  } catch {
+    return false;
+  }
+}
+
 function sortOrderLinesWithBuckets(lines, pairedItems = null) {
   if (!isMixedCutTicketLines(lines)) {
     return {
@@ -676,6 +699,9 @@ const {
   classifyGiveawayCatalogGood,
   findUncataloguedGiveawayLines,
   recordUncataloguedGiveawayIncidentsTx,
+  isFertilizerGiveawayGroup,
+  resolveGiveawayQuantities,
+  resolveGiveawayDisplayMeta,
 } = require('../services/giveaway-quota');
 
 function requireSoManagerOrAbove(req, res, next) {
@@ -709,6 +735,7 @@ async function classifyAndAuthorizeGiveawayLines(req, queryFn, lines = []) {
     }
     l._serverGoodGroupId = goodGroupId;
     l._isBagGiveaway = isBagGiveaway;
+    l._isFertilizerGiveaway = isFertilizerGood;
 
     if (isFertilizerGood) {
       const actor = actorPerspective(req.user);
@@ -726,8 +753,13 @@ function validateCompartmentSplit(lines, splitSpecified) {
   const enforceSum = Boolean(splitSpecified);
   for (const l of (lines || [])) {
     const isGw = Boolean(l?.isGiveaway);
+    const isTonGw = isGw && (
+      Boolean(l?._isFertilizerGiveaway || l?.isFertilizerGiveaway) ||
+      isFertilizerGiveawayGroup(l?._serverGoodGroupId ?? l?.goodGroupId ?? l?.GoodGroupId ?? l?.GoodGroupID)
+    );
+    const countsAsPhysical = !isGw || isTonGw;
     const master = l?.masterQty === undefined || l?.masterQty === null
-      ? (isGw ? 0 : Number(l?.qtyTon))
+      ? (countsAsPhysical ? Number(l?.qtyTon) : 0)
       : Number(l.masterQty);
     const child = l?.childQty === undefined || l?.childQty === null
       ? 0
@@ -735,7 +767,7 @@ function validateCompartmentSplit(lines, splitSpecified) {
     if (!Number.isFinite(master) || !Number.isFinite(child) || master < 0 || child < 0) {
       return 'จำนวนแม่/ลูก ต้องไม่ติดลบ';
     }
-    if (enforceSum && !isGw) {
+    if (enforceSum && countsAsPhysical) {
       const qtyTon = Number(l?.qtyTon || 0);
       if (Math.abs((master + child) - qtyTon) > 0.001) {
         const itemLabel = String(l?.goodName || l?.goodCode || l?.goodId || 'สินค้า').trim();
@@ -892,13 +924,25 @@ async function getLines(soId, { isDraft = false } = {}) {
   let r;
   if (isDraft) {
     r = await readQuery(
-      `SELECT sol.*, au.DisplayName AS GiveawayApprovedByName FROM wf.SalesOrderLine sol WITH (NOLOCK)
-       LEFT JOIN wf.AppUser au WITH (NOLOCK) ON au.Id=sol.GiveawayApprovedBy WHERE sol.SoId=@soId ORDER BY sol.LineNum`,
+      `SELECT sol.*,
+              au.DisplayName AS GiveawayApprovedByName,
+              g.GoodGroupID AS GoodGroupId,
+              RTRIM(u.GoodUnitName) AS UnitName
+       FROM wf.SalesOrderLine sol WITH (NOLOCK)
+       LEFT JOIN wf.AppUser au WITH (NOLOCK) ON au.Id=sol.GiveawayApprovedBy
+       LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = CASE
+         WHEN sol.GoodId IS NOT NULL AND LTRIM(RTRIM(sol.GoodId)) <> '' AND LTRIM(RTRIM(sol.GoodId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(sol.GoodId))) <= 10 AND CONVERT(BIGINT, LTRIM(RTRIM(sol.GoodId))) <= 2147483647
+         THEN CONVERT(INT, LTRIM(RTRIM(sol.GoodId))) ELSE NULL END
+       LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = g.MainGoodUnitID
+       WHERE sol.SoId=@soId ORDER BY sol.LineNum`,
       { soId: { type: sql.Int, value: Number(idValue) } }
     );
   } else if (!stubbed && !isString && Number.isInteger(idValue) && idValue > 0 && idValue <= 2147483647) {
     // Direct PK-seek fast path avoiding CAST(SoId AS INT) full scan of dbo.SODT in wf.v_AllSalesOrderLines
-    const includeExcluded = await hasExcludedCutTicketColumns();
+    const [includeExcluded, includeGiveawayQtyTon] = await Promise.all([
+      hasExcludedCutTicketColumns(),
+      hasGiveawayQtyTonColumn(),
+    ]);
     r = await readQuery(`
       /* SO_FAST_NATIVE_LINES */
       SELECT
@@ -926,10 +970,13 @@ async function getLines(soId, { isDraft = false } = {}) {
         ISNULL(ext.ChildQty, dt.ChildQty) AS ChildQty,
         ISNULL(ext.IsCouponDrawn, 0) AS IsCouponDrawn,
         ext.CouponReservationId,
-        ext.RefCouponDocuNo
+        ext.RefCouponDocuNo,
+        g.GoodGroupID AS GoodGroupId,
+        RTRIM(u.GoodUnitName) AS UnitName
       FROM dbo.SODT dt WITH (NOLOCK)
       JOIN dbo.SOHD hd WITH (NOLOCK) ON hd.SOID = dt.SOID
       JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = dt.GoodID
+      LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = g.MainGoodUnitID
       LEFT JOIN wf.SalesOrderLineExt ext WITH (NOLOCK) ON ext.SOID = @soIdStr AND ext.ListNo = dt.ListNo
       LEFT JOIN wf.AppUser au WITH (NOLOCK) ON au.Id = ext.GiveawayApprovedBy
       WHERE dt.SOID = @soId
@@ -942,7 +989,7 @@ async function getLines(soId, { isDraft = false } = {}) {
         ext.GiveawayGoodId AS GoodId,
         ext.GiveawayGoodCode AS GoodCode,
         ext.GiveawayGoodName AS GoodName,
-        CAST(0 AS DECIMAL(12,3)) AS QtyTon,
+        ${includeGiveawayQtyTon ? 'ISNULL(ext.GiveawayQtyTon, CAST(0 AS DECIMAL(12,3)))' : 'CAST(0 AS DECIMAL(12,3))'} AS QtyTon,
         ext.GiveawayPieces AS QtyBag,
         CAST(0 AS DECIMAL(12,2)) AS PricePerTon,
         CAST(0 AS DECIMAL(12,2)) AS NetPricePerTon,
@@ -957,13 +1004,19 @@ async function getLines(soId, { isDraft = false } = {}) {
         ext.GiveawayApprovalNote,
         au.DisplayName AS GiveawayApprovedByName,
         ext.GiveawayApprovedAt AS CreatedAt,
-        CAST(0 AS DECIMAL(12,3)) AS MasterQty,
-        CAST(0 AS DECIMAL(12,3)) AS ChildQty,
+        ISNULL(ext.MasterQty, CAST(0 AS DECIMAL(12,3))) AS MasterQty,
+        ISNULL(ext.ChildQty, CAST(0 AS DECIMAL(12,3))) AS ChildQty,
         CAST(0 AS BIT) AS IsCouponDrawn,
         CAST(NULL AS INT) AS CouponReservationId,
-        CAST(NULL AS VARCHAR(50)) AS RefCouponDocuNo
+        CAST(NULL AS VARCHAR(50)) AS RefCouponDocuNo,
+        g.GoodGroupID AS GoodGroupId,
+        RTRIM(u.GoodUnitName) AS UnitName
       FROM wf.SalesOrderLineExt ext WITH (NOLOCK)
       LEFT JOIN wf.AppUser au WITH (NOLOCK) ON au.Id = ext.GiveawayApprovedBy
+      LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = CASE
+        WHEN ext.GiveawayGoodId IS NOT NULL AND LTRIM(RTRIM(ext.GiveawayGoodId)) <> '' AND LTRIM(RTRIM(ext.GiveawayGoodId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(ext.GiveawayGoodId))) <= 10 AND CONVERT(BIGINT, LTRIM(RTRIM(ext.GiveawayGoodId))) <= 2147483647
+        THEN CONVERT(INT, LTRIM(RTRIM(ext.GiveawayGoodId))) ELSE NULL END
+      LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = g.MainGoodUnitID
       WHERE ext.SOID = @soIdStr AND ext.IsGiveaway = 1 AND ext.GiveawayGoodId IS NOT NULL${includeExcluded ? `
 
       UNION ALL
@@ -993,10 +1046,16 @@ async function getLines(soId, { isDraft = false } = {}) {
         ISNULL(ext.ChildQty, CAST(0 AS DECIMAL(12,3))) AS ChildQty,
         ISNULL(ext.IsCouponDrawn, 0) AS IsCouponDrawn,
         ext.CouponReservationId,
-        ext.RefCouponDocuNo
+        ext.RefCouponDocuNo,
+        g.GoodGroupID AS GoodGroupId,
+        RTRIM(u.GoodUnitName) AS UnitName
       FROM wf.SalesOrderLineExt ext WITH (NOLOCK)
       LEFT JOIN dbo.SOHD hd WITH (NOLOCK) ON hd.SOID = @soId
       LEFT JOIN wf.AppUser au WITH (NOLOCK) ON au.Id = ext.GiveawayApprovedBy
+      LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = CASE
+        WHEN ext.ExcludedGoodId IS NOT NULL AND LTRIM(RTRIM(ext.ExcludedGoodId)) <> '' AND LTRIM(RTRIM(ext.ExcludedGoodId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(ext.ExcludedGoodId))) <= 10 AND CONVERT(BIGINT, LTRIM(RTRIM(ext.ExcludedGoodId))) <= 2147483647
+        THEN CONVERT(INT, LTRIM(RTRIM(ext.ExcludedGoodId))) ELSE NULL END
+      LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = g.MainGoodUnitID
       WHERE ext.SOID = @soIdStr
         AND ISNULL(ext.IsGiveaway, 0) = 0
         AND (ISNULL(ext.IsCouponDrawn, 0) = 1 OR ISNULL(ext.IsControlTicketDrawn, 0) = 1)
@@ -1144,6 +1203,12 @@ async function getLines(soId, { isDraft = false } = {}) {
         }
       }
     }
+  }
+  for (const line of (r.recordset || [])) {
+    const gwMeta = resolveGiveawayDisplayMeta(line);
+    if (gwMeta.goodGroupId != null && line.GoodGroupId == null) line.GoodGroupId = gwMeta.goodGroupId;
+    line.IsFertilizerGiveaway = gwMeta.isFertilizerGiveaway;
+    line.GiveawayUnit = gwMeta.giveawayUnit;
   }
   return r.recordset || [];
 }
@@ -1679,7 +1744,10 @@ router.get('/', async (req, res) => {
         return { orders, total, page: pageNumber, limit: pageSize, ...(plateCounts ? { plateCounts } : {}) };
       }
       const idParams = ids.map((_, i) => `@id${i}`).join(',');
-      const includeExcludedCutTicketLines = await hasExcludedCutTicketColumns();
+      const [includeExcludedCutTicketLines, includeGiveawayQtyTon] = await Promise.all([
+        hasExcludedCutTicketColumns(),
+        hasGiveawayQtyTonColumn(),
+      ]);
       await Promise.all([
         (async () => {
           const lr = await readQuery(
@@ -1708,8 +1776,14 @@ router.get('/', async (req, res) => {
           sol.GiveawayApprovalNote,
           sol.RefControlTicketNo,
           sol.IsControlTicketDrawn,
-          sol.LoadSequence
+          sol.LoadSequence,
+          g.GoodGroupID AS GoodGroupId,
+          RTRIM(u.GoodUnitName) AS UnitName
         FROM wf.SalesOrderLine sol WITH (NOLOCK)
+        LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = CASE
+          WHEN sol.GoodId IS NOT NULL AND LTRIM(RTRIM(sol.GoodId)) <> '' AND LTRIM(RTRIM(sol.GoodId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(sol.GoodId))) <= 10 AND CONVERT(BIGINT, LTRIM(RTRIM(sol.GoodId))) <= 2147483647
+          THEN CONVERT(INT, LTRIM(RTRIM(sol.GoodId))) ELSE NULL END
+        LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = g.MainGoodUnitID
         WHERE sol.SoId IN (${idParams})
 
         UNION ALL
@@ -1738,9 +1812,12 @@ router.get('/', async (req, res) => {
           le.GiveawayApprovalNote,
           le.RefControlTicketNo,
           le.IsControlTicketDrawn,
-          le.LoadSequence
+          le.LoadSequence,
+          g.GoodGroupID AS GoodGroupId,
+          RTRIM(u.GoodUnitName) AS UnitName
         FROM dbo.SODT dt WITH (NOLOCK)
         LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = dt.GoodID
+        LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = g.MainGoodUnitID
         LEFT JOIN wf.SalesOrderLineExt le WITH (NOLOCK)
           ON le.SOID = CAST(dt.SOID AS VARCHAR(50))
          AND le.ListNo = dt.ListNo
@@ -1755,10 +1832,10 @@ router.get('/', async (req, res) => {
           gw.GiveawayGoodId AS GoodId,
           gw.GiveawayGoodCode AS GoodCode,
           gw.GiveawayGoodName AS GoodName,
-          CAST(0 AS DECIMAL(12,3)) AS QtyTon,
+          ${includeGiveawayQtyTon ? 'ISNULL(gw.GiveawayQtyTon, CAST(0 AS DECIMAL(12,3)))' : 'CAST(0 AS DECIMAL(12,3))'} AS QtyTon,
           gw.GiveawayPieces AS QtyBag,
-          CAST(0 AS DECIMAL(12,3)) AS MasterQty,
-          CAST(0 AS DECIMAL(12,3)) AS ChildQty,
+          ISNULL(gw.MasterQty, CAST(0 AS DECIMAL(12,3))) AS MasterQty,
+          ISNULL(gw.ChildQty, CAST(0 AS DECIMAL(12,3))) AS ChildQty,
           CAST(NULL AS DECIMAL(12,3)) AS SalesMasterQty,
           CAST(NULL AS DECIMAL(12,3)) AS SalesChildQty,
           CAST(0 AS DECIMAL(12,2)) AS PricePerTon,
@@ -1773,7 +1850,9 @@ router.get('/', async (req, res) => {
           gw.GiveawayApprovalNote,
           gw.RefControlTicketNo,
           gw.IsControlTicketDrawn,
-          gw.LoadSequence
+          gw.LoadSequence,
+          (SELECT TOP 1 g2.GoodGroupID FROM dbo.EMGood g2 WITH (NOLOCK) WHERE CONVERT(VARCHAR(50), g2.GoodID) = gw.GiveawayGoodId) AS GoodGroupId,
+          (SELECT TOP 1 RTRIM(u2.GoodUnitName) FROM dbo.EMGood g2 WITH (NOLOCK) LEFT JOIN dbo.EMGoodUnit u2 WITH (NOLOCK) ON u2.GoodUnitID = g2.MainGoodUnitID WHERE CONVERT(VARCHAR(50), g2.GoodID) = gw.GiveawayGoodId) AS UnitName
         FROM wf.SalesOrderLineExt gw WITH (NOLOCK)
         WHERE gw.IsGiveaway = 1 AND gw.GiveawayGoodId IS NOT NULL
           AND gw.SOID IN (${ids.map((_, i) => `CONVERT(VARCHAR(50), @id${i})`).join(',')})${includeExcludedCutTicketLines ? `
@@ -1805,7 +1884,9 @@ router.get('/', async (req, res) => {
           ct.GiveawayApprovalNote,
           ct.RefControlTicketNo,
           ct.IsControlTicketDrawn,
-          ct.LoadSequence
+          ct.LoadSequence,
+          (SELECT TOP 1 g3.GoodGroupID FROM dbo.EMGood g3 WITH (NOLOCK) WHERE CONVERT(VARCHAR(50), g3.GoodID) = ct.ExcludedGoodId) AS GoodGroupId,
+          (SELECT TOP 1 RTRIM(u3.GoodUnitName) FROM dbo.EMGood g3 WITH (NOLOCK) LEFT JOIN dbo.EMGoodUnit u3 WITH (NOLOCK) ON u3.GoodUnitID = g3.MainGoodUnitID WHERE CONVERT(VARCHAR(50), g3.GoodID) = ct.ExcludedGoodId) AS UnitName
         FROM wf.SalesOrderLineExt ct WITH (NOLOCK)
         WHERE ISNULL(ct.IsGiveaway, 0) = 0
           AND (ISNULL(ct.IsCouponDrawn, 0) = 1 OR ISNULL(ct.IsControlTicketDrawn, 0) = 1)
@@ -1821,6 +1902,10 @@ router.get('/', async (req, res) => {
           );
           const linesByso = {};
           for (const line of camelizeRows(lr.recordset)) {
+            const gwMeta = resolveGiveawayDisplayMeta(line);
+            line.goodGroupId = gwMeta.goodGroupId;
+            line.isFertilizerGiveaway = gwMeta.isFertilizerGiveaway;
+            line.giveawayUnit = gwMeta.giveawayUnit;
             (linesByso[line.soId] ??= []).push(line);
           }
           for (const o of orders) o.lines = linesByso[o.id] || [];
@@ -1828,8 +1913,9 @@ router.get('/', async (req, res) => {
             o.splitSpecified = Boolean(o.splitSpecified);
             if (!o.importedDocuNo) {
               for (const l of o.lines) {
-                l.salesMasterQty = (o.splitSpecified && !l.isGiveaway) ? (l.masterQty ?? null) : null;
-                l.salesChildQty = (o.splitSpecified && !l.isGiveaway) ? (l.childQty ?? null) : null;
+                const physical = !l.isGiveaway || l.isFertilizerGiveaway;
+                l.salesMasterQty = (o.splitSpecified && physical) ? (l.masterQty ?? null) : null;
+                l.salesChildQty = (o.splitSpecified && physical) ? (l.childQty ?? null) : null;
               }
             }
           }
@@ -2391,15 +2477,17 @@ router.get('/:id', async (req, res) => {
 
     if (!so.ImportedDocuNo) {
       for (const l of lines) {
-        l.SalesMasterQty = (splitSpecified && !l.IsGiveaway) ? (l.MasterQty ?? null) : null;
-        l.SalesChildQty = (splitSpecified && !l.IsGiveaway) ? (l.ChildQty ?? null) : null;
+        const physical = !l.IsGiveaway || Boolean(l.IsFertilizerGiveaway);
+        l.SalesMasterQty = (splitSpecified && physical) ? (l.MasterQty ?? null) : null;
+        l.SalesChildQty = (splitSpecified && physical) ? (l.ChildQty ?? null) : null;
       }
     } else if (lines.length > 0) {
       const salesSplitMap = new Map((salesSplitRows || []).map(sr => [Number(sr.ListNo), sr]));
       for (const l of lines) {
         const sr = salesSplitMap.get(Number(l.LineNum));
-        l.SalesMasterQty = l.IsGiveaway ? null : (sr?.SalesMasterQty ?? l.SalesMasterQty ?? null);
-        l.SalesChildQty = l.IsGiveaway ? null : (sr?.SalesChildQty ?? l.SalesChildQty ?? null);
+        const physical = !l.IsGiveaway || Boolean(l.IsFertilizerGiveaway);
+        l.SalesMasterQty = !physical ? null : (sr?.SalesMasterQty ?? l.SalesMasterQty ?? null);
+        l.SalesChildQty = !physical ? null : (sr?.SalesChildQty ?? l.SalesChildQty ?? null);
       }
     }
     const auditRows = auditR.recordset || [];
@@ -2608,19 +2696,34 @@ router.get('/giveaways/pending', requireSoManagerOrAbove, async (req, res) => {
     const sf = scopeFilter(await getVisibleScope(req.user), { userCol: 's.SalesUserId', prefix: 'gp' });
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
     const r = await wfQuery(`
-      SELECT l.SoId, l.LineNum, l.GoodName, l.QtyTon, l.QtyBag, 
-             ISNULL(l.QtyBag, CAST(l.QtyTon AS INT)) AS QtyPiece,
+      SELECT l.SoId, l.LineNum, l.GoodId, l.GoodName, l.QtyTon, l.QtyBag,
+             CASE WHEN ISNULL(l.QtyTon, 0) > 0 THEN l.QtyTon ELSE CAST(ISNULL(l.QtyBag, 0) AS DECIMAL(12,3)) END AS QtyPiece,
              l.GiveawayApprovalNote,
+             g.GoodGroupID AS GoodGroupId,
+             RTRIM(u2.GoodUnitName) AS UnitName,
              s.WfRef, s.CustName, s.CreatedAt, u.DisplayName AS CreatedByName
       FROM wf.SalesOrderLine l
       INNER JOIN wf.SalesOrder s ON s.Id = l.SoId
       LEFT JOIN wf.AppUser u ON u.Id = s.SalesUserId
+      LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = CASE
+        WHEN l.GoodId IS NOT NULL AND LTRIM(RTRIM(l.GoodId)) <> '' AND LTRIM(RTRIM(l.GoodId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(l.GoodId))) <= 10 AND CONVERT(BIGINT, LTRIM(RTRIM(l.GoodId))) <= 2147483647
+        THEN CONVERT(INT, LTRIM(RTRIM(l.GoodId))) ELSE NULL END
+      LEFT JOIN dbo.EMGoodUnit u2 WITH (NOLOCK) ON u2.GoodUnitID = g.MainGoodUnitID
       WHERE l.IsGiveaway = 1 AND ISNULL(l.GiveawayApprovalStatus, 'PENDING') = 'PENDING' AND s.Status = 'DRAFT'
         AND s.CreatedAt >= @globalStartUtc
         AND ${sf.sql}
       ORDER BY s.CreatedAt ASC
     `, { ...sf.inputs, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } });
-    res.json(r.recordset || []);
+    const rows = (r.recordset || []).map(row => {
+      const gwMeta = resolveGiveawayDisplayMeta({ ...row, IsGiveaway: 1 });
+      return {
+        ...row,
+        GoodGroupId: gwMeta.goodGroupId,
+        isFertilizerGiveaway: gwMeta.isFertilizerGiveaway,
+        giveawayUnit: gwMeta.giveawayUnit,
+      };
+    });
+    res.json(rows);
   } catch (e) {
     res.status(500).json({ message: e.message });
   }
@@ -3310,16 +3413,29 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
             } catch { /* non-fatal */ }
           }
 
-          // U-5: Giveaways are stored in pieces (QtyTon=0, MasterQty=0, QtyBag=piece count)
+          // U-5 + Migration 323:
+          // - Fertilizer giveaways (GoodGroupID 1003/1004) store decimal QtyTon, computed QtyBag,
+          //   real MasterQty/ChildQty, and LoadSequence.
+          // - Promo (1005) / bag (1000) giveaways keep QtyTon=0, MasterQty=0, ChildQty=0, QtyBag=pieces.
           const isGw = Boolean(l.isGiveaway);
-          const lineSeq = (isGw || !tripLoadInOrder)
+          const isFertGw = isGw && (
+            Boolean(l._isFertilizerGiveaway || l.isFertilizerGiveaway) ||
+            isFertilizerGiveawayGroup(l._serverGoodGroupId ?? l.goodGroupId ?? l.GoodGroupId)
+          );
+          const gwQty = isGw
+            ? resolveGiveawayQuantities(l, {
+                found: l._serverGoodGroupId !== undefined,
+                isFertilizerGood: isFertGw,
+                goodGroupId: l._serverGoodGroupId ?? l.goodGroupId ?? l.GoodGroupId ?? null,
+              })
+            : null;
+          const lineSeq = ((isGw && !isFertGw) || !tripLoadInOrder)
             ? null
             : (Number(l.loadSequence) > 0 ? Number(l.loadSequence) : ++saleSeq);
-          const pieceQty = isGw ? Math.max(0, Math.round(linePieces(l))) : 0;
-          const lineQtyTon = isGw ? 0 : Number(l.qtyTon);
-          const lineQtyBag = isGw ? pieceQty : (Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));
-          const lineMasterQty = isGw ? 0 : (l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty));
-          const lineChildQty = isGw ? 0 : (l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty));
+          const lineQtyTon = isGw ? gwQty.qtyTon : Number(l.qtyTon);
+          const lineQtyBag = isGw ? gwQty.qtyBag : (Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));
+          const lineMasterQty = (isGw && !isFertGw) ? 0 : (l.masterQty === undefined || l.masterQty === null ? lineQtyTon : Number(l.masterQty));
+          const lineChildQty = (isGw && !isFertGw) ? 0 : (l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty));
 
           const lr = tx.request();
           lr.input('soId',                 sql.Int,           soId);
@@ -3498,11 +3614,17 @@ async function checkUnlockedNativeEdit(tx, req, so, order, beforeLines, options 
     const l = lines[i];
     const name = l.goodName || l.goodCode || l.goodId;
     if (l.isGiveaway) {
-      const kept = prior.find(p => p.IsGiveaway && String(p.GoodId) === String(l.goodId)
-        && p.GiveawayApprovalStatus === 'APPROVED' && linePieces(p) >= linePieces(l));
+      const gwMeta = resolveGiveawayDisplayMeta(l);
+      const reqQty = gwMeta.isFertilizerGiveaway ? Number(Number(l.qtyTon ?? l.pieceQty ?? 0).toFixed(3)) : linePieces(l);
+      const unitLbl = gwMeta.giveawayUnit || 'ชิ้น';
+      const kept = prior.find(p => {
+        if (!p.IsGiveaway || String(p.GoodId) !== String(l.goodId) || p.GiveawayApprovalStatus !== 'APPROVED') return false;
+        const priorQty = gwMeta.isFertilizerGiveaway ? Number(p.QtyTon || 0) : linePieces(p);
+        return priorQty >= reqQty;
+      });
       if (kept) out.push({ net: 0, giveaway: { status: 'APPROVED', by: kept.GiveawayApprovedBy, at: kept.GiveawayApprovedAt, note: kept.GiveawayApprovalNote } });
       else if (giveawayApprovalStatusForLine(req, l) === 'APPROVED') out.push({ net: 0, giveaway: { status: 'APPROVED', by: req.user.sub, at: new Date(), note: l.giveawayApprovalNote || null } });
-      else problems.push(`ของแถม ${name} ${linePieces(l)} ชิ้น ยังไม่ได้รับอนุมัติ`);
+      else problems.push(`ของแถม ${name} ${reqQty} ${unitLbl} ยังไม่ได้รับอนุมัติ`);
       continue;
     }
     if (validated instanceof Set && validated.has(i)) { out.push({ net: 0 }); continue; }
@@ -3769,6 +3891,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
 
         const hasGiveawayApproval = await hasGiveawayApprovalColumns();
         const hasExcludedCols = await hasExcludedCutTicketColumns();
+        const hasGiveawayQtyTon = await hasGiveawayQtyTonColumn();
         const isMixedOrder = isMixedCutTicketLines(lines);
         // sale lines keep 1..n in dbo.SODT; excluded mixed cut-ticket lines and giveaways stay out of dbo.SODT in wf.SalesOrderLineExt
         const sodtCount = lines.filter(l => !l.isGiveaway && (!isMixedOrder || !isCutTicketLine(l))).length;
@@ -3779,6 +3902,17 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         let saleSeq = 0;
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
+          const isFertGw = Boolean(l.isGiveaway) && (
+            Boolean(l._isFertilizerGiveaway || l.isFertilizerGiveaway) ||
+            isFertilizerGiveawayGroup(l._serverGoodGroupId ?? l.goodGroupId ?? l.GoodGroupId)
+          );
+          const gwQty = l.isGiveaway
+            ? resolveGiveawayQuantities(l, {
+                found: l._serverGoodGroupId !== undefined,
+                isFertilizerGood: isFertGw,
+                goodGroupId: l._serverGoodGroupId ?? l.goodGroupId ?? l.GoodGroupId ?? null,
+              })
+            : null;
           const lineListNo = l.isGiveaway
             ? ++nextGiveawayNo
             : (isMixedOrder && isCutTicketLine(l) ? ++nextExcludedCutNo : ++nextSodtNo);
@@ -3787,14 +3921,15 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           lr.input('lineNum', sql.Int, lineListNo);
           lr.input('goodId', sql.NVarChar(20), String(l.goodId));
           lr.input('goodName', sql.NVarChar(200), l.goodName ? String(l.goodName) : '');
-          const lineMasterQty = l.isGiveaway ? 0 : (l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty));
-          const lineChildQty = l.isGiveaway ? 0 : (l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty));
-          lr.input('qtyTon', sql.Decimal(12,3), Number(l.qtyTon));
-          lr.input('qtyBag', sql.Int, Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));
+          const effQtyTon = l.isGiveaway ? gwQty.qtyTon : Number(l.qtyTon);
+          const lineMasterQty = (l.isGiveaway && !isFertGw) ? 0 : (l.masterQty === undefined || l.masterQty === null ? effQtyTon : Number(l.masterQty));
+          const lineChildQty = (l.isGiveaway && !isFertGw) ? 0 : (l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty));
+          lr.input('qtyTon', sql.Decimal(12,3), effQtyTon);
+          lr.input('qtyBag', sql.Int, l.isGiveaway ? gwQty.qtyBag : (Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20)));
           lr.input('masterQty', sql.Decimal(12,3), lineMasterQty);
           lr.input('childQty', sql.Decimal(12,3), lineChildQty);
-          lr.input('salesMasterQty', sql.Decimal(12,3), (!l.isGiveaway && splitSpecified) ? lineMasterQty : null);
-          lr.input('salesChildQty', sql.Decimal(12,3), (!l.isGiveaway && splitSpecified) ? lineChildQty : null);
+          lr.input('salesMasterQty', sql.Decimal(12,3), ((!l.isGiveaway || isFertGw) && splitSpecified) ? lineMasterQty : null);
+          lr.input('salesChildQty', sql.Decimal(12,3), ((!l.isGiveaway || isFertGw) && splitSpecified) ? lineChildQty : null);
           lr.input('pricePerTon', sql.Decimal(12,2), Number(l.pricePerTon));
           lr.input('netPricePerTon', sql.Decimal(12,2), checked[i].net);
           lr.input('isGiveaway', sql.Bit, l.isGiveaway ? 1 : 0);
@@ -3811,7 +3946,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             lr.input('giveawayApprovedAt', sql.DateTime2, g?.at ? new Date(g.at) : null);
             lr.input('giveawayApprovalNote', sql.NVarChar(300), g?.note ?? null);
           }
-          const lineLoadSeq = l.isGiveaway
+          const lineLoadSeq = (l.isGiveaway && !isFertGw)
             ? null
             : (order.loadInOrder === false
               ? null
@@ -3821,10 +3956,13 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           lr.input('loadSequence', sql.Int, lineLoadSeq);
 
           if (l.isGiveaway) {
-            lr.input('pieces', sql.Int, Math.max(0, Math.round(linePieces(l))));
+            lr.input('pieces', sql.Int, gwQty.qtyBag);
+            if (hasGiveawayQtyTon) {
+              lr.input('giveawayQtyTon', sql.Decimal(12, 3), isFertGw && gwQty.qtyTon > 0 ? gwQty.qtyTon : null);
+            }
             await lr.query(`
-              INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, LoadSequence, GiveawayGoodId, GiveawayGoodCode, GiveawayGoodName, GiveawayPieces${giveawayApprovalInsertColumns(hasGiveawayApproval)})
-              SELECT @soId, @lineNum, @netPricePerTon, 1, 0, @refControlTicketNo, @isControlTicketDrawn, 0, 0, @loadSequence, @goodId, g.GoodCode, COALESCE(NULLIF(@goodName, ''), g.GoodName1), @pieces${giveawayApprovalInsertValues(hasGiveawayApproval)}
+              INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, SalesMasterQty, SalesChildQty, LoadSequence, GiveawayGoodId, GiveawayGoodCode, GiveawayGoodName, GiveawayPieces${hasGiveawayQtyTon ? ', GiveawayQtyTon' : ''}${giveawayApprovalInsertColumns(hasGiveawayApproval)})
+              SELECT @soId, @lineNum, @netPricePerTon, 1, 0, @refControlTicketNo, @isControlTicketDrawn, @masterQty, @childQty, @salesMasterQty, @salesChildQty, @loadSequence, @goodId, g.GoodCode, COALESCE(NULLIF(@goodName, ''), g.GoodName1), @pieces${hasGiveawayQtyTon ? ', @giveawayQtyTon' : ''}${giveawayApprovalInsertValues(hasGiveawayApproval)}
               FROM dbo.EMGood g WHERE g.GoodID = @goodId;
             `);
             continue;
@@ -4248,16 +4386,29 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           } catch { /* non-fatal */ }
         }
 
-        // U-5: Giveaways are stored in pieces (QtyTon=0, MasterQty=0, QtyBag=piece count)
+        // U-5 + Migration 323:
+        // - Fertilizer giveaways (GoodGroupID 1003/1004) store decimal QtyTon, computed QtyBag,
+        //   real MasterQty/ChildQty, and LoadSequence.
+        // - Promo (1005) / bag (1000) giveaways keep QtyTon=0, MasterQty=0, ChildQty=0, QtyBag=pieces.
         const isGw = Boolean(l.isGiveaway);
-        const lineSeq = (isGw || !editTripLoadInOrder)
+        const isFertGw = isGw && (
+          Boolean(l._isFertilizerGiveaway || l.isFertilizerGiveaway) ||
+          isFertilizerGiveawayGroup(l._serverGoodGroupId ?? l.goodGroupId ?? l.GoodGroupId)
+        );
+        const gwQty = isGw
+          ? resolveGiveawayQuantities(l, {
+              found: l._serverGoodGroupId !== undefined,
+              isFertilizerGood: isFertGw,
+              goodGroupId: l._serverGoodGroupId ?? l.goodGroupId ?? l.GoodGroupId ?? null,
+            })
+          : null;
+        const lineSeq = ((isGw && !isFertGw) || !editTripLoadInOrder)
           ? null
           : (Number(l.loadSequence) > 0 ? Number(l.loadSequence) : ++saleSeq);
-        const pieceQty = isGw ? Math.max(0, Math.round(linePieces(l))) : 0;
-        const lineQtyTon = isGw ? 0 : Number(l.qtyTon);
-        const lineQtyBag = isGw ? pieceQty : (Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));
-        const lineMasterQty = isGw ? 0 : (l.masterQty === undefined || l.masterQty === null ? Number(l.qtyTon) : Number(l.masterQty));
-        const lineChildQty = isGw ? 0 : (l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty));
+        const lineQtyTon = isGw ? gwQty.qtyTon : Number(l.qtyTon);
+        const lineQtyBag = isGw ? gwQty.qtyBag : (Number(l.qtyBag) || Math.round(Number(l.qtyTon) * 20));
+        const lineMasterQty = (isGw && !isFertGw) ? 0 : (l.masterQty === undefined || l.masterQty === null ? lineQtyTon : Number(l.masterQty));
+        const lineChildQty = (isGw && !isFertGw) ? 0 : (l.childQty === undefined || l.childQty === null ? 0 : Number(l.childQty));
 
         const lr = tx.request();
         lr.input('soId',                 sql.Int,           so.Id);

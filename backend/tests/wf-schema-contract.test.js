@@ -104,7 +104,9 @@ const SCHEMA_FIXTURE = {
     'SalesMasterQty', 'SalesChildQty',
     // Added by migration 312 (excluded mixed cut-ticket lines)
     'IsCouponDrawn', 'CouponReservationId', 'RefCouponDocuNo',
-    'ExcludedGoodId', 'ExcludedGoodCode', 'ExcludedGoodName', 'ExcludedQtyTon', 'ExcludedQtyBag'
+    'ExcludedGoodId', 'ExcludedGoodCode', 'ExcludedGoodName', 'ExcludedQtyTon', 'ExcludedQtyBag',
+    // Added by migration 323 (decimal fertilizer giveaway tonnage)
+    'GiveawayQtyTon'
   ]
 };
 

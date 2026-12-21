@@ -1,9 +1,17 @@
 import { isControlTicketPlate } from './plate.ts';
+import { isFertilizerGiveaway, isBagGiveawayLine, formatTonTrimmed } from './giveaway.ts';
 
 export type OrderableBillLine = {
   tempId: string;
   lineNo: number;
   isGiveaway?: boolean;
+  isFertilizerGiveaway?: boolean;
+  isBagGiveaway?: boolean;
+  goodGroupId?: number | null;
+  unitName?: string | null;
+  giveawayUnit?: string | null;
+  qtyTon?: number | null;
+  qtyBag?: number | null;
   loadSequence?: number;
 };
 
@@ -11,6 +19,11 @@ export type BookingDescriptionPreviewLine = {
   goodName?: string | null;
   goodCode?: string | null;
   isGiveaway?: boolean;
+  isFertilizerGiveaway?: boolean;
+  isBagGiveaway?: boolean;
+  goodGroupId?: number | null;
+  unitName?: string | null;
+  giveawayUnit?: string | null;
   loadSequence?: number | null;
   qtyTon?: number | null;
   qtyBag?: number | null;
@@ -23,6 +36,19 @@ export type BookingDescriptionPreviewLine = {
   refCouponDocuNo?: string | null;
   refCouponSourceDocuNo?: string | null;
 };
+
+function isOrderableCargoLine(line: {
+  isGiveaway?: boolean;
+  isFertilizerGiveaway?: boolean;
+  isBagGiveaway?: boolean;
+  goodGroupId?: number | null;
+  unitName?: string | null;
+  giveawayUnit?: string | null;
+  qtyTon?: number | null;
+  qtyBag?: number | null;
+}): boolean {
+  return !line.isGiveaway || isFertilizerGiveaway(line);
+}
 
 export type BookingDescriptionPreviewInput = {
   truckPlate?: string | null;
@@ -268,11 +294,11 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
     secondaryParts.push(refText);
   }
 
-  // 2. Loading order (sale lines only, sorted by loadSequence then original index)
+  // 2. Loading order (sale lines + fertilizer giveaway lines, sorted by loadSequence then original index)
   if (input.loadInOrder) {
     const orderedSaleLines = lines
       .map((line, originalIndex) => ({ line, originalIndex }))
-      .filter(({ line }) => !line.isGiveaway && Number(line.loadSequence) > 0)
+      .filter(({ line }) => isOrderableCargoLine(line) && Number(line.loadSequence) > 0)
       .sort((a, b) => {
         const seqDiff = Number(a.line.loadSequence) - Number(b.line.loadSequence);
         return seqDiff !== 0 ? seqDiff : a.originalIndex - b.originalIndex;
@@ -293,10 +319,18 @@ export function buildBookingDescriptionPreview(input: BookingDescriptionPreviewI
   for (const line of lines) {
     if (!line.isGiveaway) continue;
     const name = String(line.goodName ?? '').trim();
-    const rawPieces = Number(line.pieceQty ?? line.qtyTon ?? line.qtyBag ?? 0);
-    const pieces = Number.isFinite(rawPieces) && rawPieces > 0 ? rawPieces : 0;
-    const token = `${name}${pieces > 0 ? ` ${pieces} ชิ้น` : ''}`.trim();
-    if (token) giftTokens.push(token);
+    if (isFertilizerGiveaway(line)) {
+      const rawTon = Number(line.qtyTon ?? line.pieceQty ?? 0);
+      const ton = Number.isFinite(rawTon) && rawTon > 0 ? rawTon : 0;
+      const token = `${name}${ton > 0 ? ` ${formatTonTrimmed(ton)} ตัน` : ''}`.trim();
+      if (token) giftTokens.push(token);
+    } else {
+      const rawPieces = Number(line.pieceQty ?? line.qtyTon ?? line.qtyBag ?? 0);
+      const pieces = Number.isFinite(rawPieces) && rawPieces > 0 ? rawPieces : 0;
+      const unit = isBagGiveawayLine(line) ? 'ใบ' : 'ชิ้น';
+      const token = `${name}${pieces > 0 ? ` ${pieces} ${unit}` : ''}`.trim();
+      if (token) giftTokens.push(token);
+    }
   }
   if (giftTokens.length > 0) {
     let giftBuf = '';
@@ -403,14 +437,14 @@ export function syncBillLineOrder<T extends OrderableBillLine>(
   return lines.map((line, idx) => ({
     ...line,
     lineNo: idx + 1,
-    loadSequence: !line.isGiveaway && loadInOrder ? ++saleSeq : undefined,
+    loadSequence: isOrderableCargoLine(line) && loadInOrder ? ++saleSeq : undefined,
   }));
 }
 
 /**
  * Normalizes hydrated Edit SO / Quotation lines so that when loadInOrder is true,
- * sale lines respect any existing loadSequence order and become contiguous 1..saleCount,
- * while giveaway lines always have loadSequence = undefined.
+ * sale lines (and ton-based fertilizer giveaways) respect any existing loadSequence order
+ * and become contiguous 1..count, while piece/bag giveaway lines always have loadSequence = undefined.
  */
 export function normalizeHydratedBillLines<T extends OrderableBillLine>(
   lines: T[],
@@ -421,7 +455,7 @@ export function normalizeHydratedBillLines<T extends OrderableBillLine>(
   }
   const sortedSaleLines = lines
     .map((line, originalIndex) => ({ line, originalIndex }))
-    .filter(({ line }) => !line.isGiveaway)
+    .filter(({ line }) => isOrderableCargoLine(line))
     .sort((a, b) => {
       const aSeq = Number(a.line.loadSequence);
       const bSeq = Number(b.line.loadSequence);
@@ -432,7 +466,7 @@ export function normalizeHydratedBillLines<T extends OrderableBillLine>(
     .map(({ line }) => line);
 
   let saleCursor = 0;
-  const reordered = lines.map(line => (line.isGiveaway ? line : sortedSaleLines[saleCursor++]));
+  const reordered = lines.map(line => (!isOrderableCargoLine(line) ? line : sortedSaleLines[saleCursor++]));
   return syncBillLineOrder(reordered, true);
 }
 
@@ -461,7 +495,7 @@ export function moveBillLine<T extends OrderableBillLine>(
 }
 
 /**
- * Moves a sale line (identified by tempId) to the slot of the targetSeq-th sale line
+ * Moves a sale line (identified by tempId) to the slot of the targetSeq-th orderable line
  * (clamped 1..saleCount) and re-syncs lineNo and loadSequence.
  */
 export function moveSaleLineToLoadSequence<T extends OrderableBillLine>(
@@ -471,12 +505,12 @@ export function moveSaleLineToLoadSequence<T extends OrderableBillLine>(
   loadInOrder: boolean
 ): T[] {
   const fromIndex = lines.findIndex(l => l.tempId === tempId);
-  if (fromIndex < 0 || lines[fromIndex].isGiveaway) {
+  if (fromIndex < 0 || !isOrderableCargoLine(lines[fromIndex])) {
     return syncBillLineOrder(lines, loadInOrder);
   }
   const saleIndices: number[] = [];
   for (let i = 0; i < lines.length; i++) {
-    if (!lines[i].isGiveaway) saleIndices.push(i);
+    if (isOrderableCargoLine(lines[i])) saleIndices.push(i);
   }
   if (saleIndices.length <= 1) {
     return syncBillLineOrder(lines, loadInOrder);
