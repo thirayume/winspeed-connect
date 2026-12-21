@@ -73,6 +73,7 @@ export function PaperTrailPage() {
   const canUsePaperOps = !!role && CAN_PAPER_OPS.includes(role);
   const [data, setData]       = useState<PaperBoard | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyId, setBusyId]   = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'board' | 'pickup-queue' | 'cancelled'>(() => role === 'WAREHOUSE' ? 'pickup-queue' : 'board');
   const [pickupFrom, setPickupFrom] = useState('');
@@ -151,6 +152,7 @@ export function PaperTrailPage() {
     const reqId = ++reqIdRef.current;
 
     setLoading(true);
+    setLoadError(null);
     try {
       const board = await fetchPaperBoard(
         { docDateFrom: rangeMode === '30d' ? bangkokDate(30) : undefined },
@@ -158,9 +160,11 @@ export function PaperTrailPage() {
       );
       if (reqId !== reqIdRef.current) return;
       setData(board);
+      setLoadError(null);
     } catch (e) {
       if ((e as Error)?.name === 'AbortError' || reqId !== reqIdRef.current) return;
       console.error(e);
+      setLoadError((e as Error)?.message || 'โหลดข้อมูล Paper Trail ไม่สำเร็จ กรุณาลองใหม่อีกครั้ง');
     } finally {
       if (reqId === reqIdRef.current) setLoading(false);
     }
@@ -1004,6 +1008,26 @@ export function PaperTrailPage() {
           </div>
         )}
       </div>
+
+      {loadError && !loading && (
+        <div
+          role="alert"
+          data-testid="papertrail-load-error"
+          className="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 print:hidden"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle size={14} className="shrink-0 text-red-600" />
+            <span className="font-medium break-words">{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="shrink-0 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-bold text-red-700 hover:bg-red-100"
+          >
+            ลองโหลดใหม่
+          </button>
+        </div>
+      )}
 
       {viewMode === 'pickup-queue' ? (
         <div className="flex-1 overflow-y-auto p-4 print:hidden">

@@ -214,6 +214,15 @@ router.get('/board', async (req, res) => {
     const hasTripUpdatedAt = await hasColumn(readQuery, 'wf.SalesTrip', 'UpdatedAt');
     const editReqTypeCol = hasEditReqType ? "ISNULL(er.RequestType, 'EDIT')" : "'EDIT'";
     const r = await readQuery(`
+      SET NOCOUNT ON;
+      IF OBJECT_ID('tempdb..#ActiveSO') IS NOT NULL DROP TABLE #ActiveSO;
+      IF OBJECT_ID('tempdb..#WS') IS NOT NULL DROP TABLE #WS;
+
+      SELECT ws_src.SPID, ws_src.IsOut, ws_src.IsIn
+      INTO #WS
+      FROM ${wghdStatusBySoSql('@globalStartDate')} ws_src;
+      CREATE CLUSTERED INDEX IX_tmp_WS ON #WS (SPID);
+
       WITH Orders AS (
         SELECT
           CAST(so.Id AS VARCHAR(50)) AS Id,
@@ -235,7 +244,10 @@ router.get('/board', async (req, res) => {
           so.NoTruckRequired,
           CAST(NULL AS VARCHAR(20)) AS OwnerEmpId,
           CAST(ISNULL(so.PSling, 0) AS BIT) AS PSling,
-          CAST(NULL AS INT) AS BookingSoid
+          CAST(NULL AS INT) AS NativeSoid,
+          CAST(NULL AS INT) AS CustIdInt,
+          CAST(NULL AS INT) AS BrchId,
+          CAST(NULL AS VARCHAR(50)) AS RefNo
         FROM wf.SalesOrder so WITH (NOLOCK)
         WHERE so.Status IN ('DRAFT', 'PENDING_APPROVAL', 'CONFIRMED', 'PICKING', 'LOADED', 'SHIPPED', 'IMPORTED')
           AND so.CreatedAt >= @globalStartUtc
@@ -262,13 +274,19 @@ router.get('/board', async (req, res) => {
           w.NoTruckRequired,
           w.OwnerEmpId,
           w.PSling,
-          w.BookingSoid
+          w.SOID AS NativeSoid,
+          w.CustIdInt,
+          w.BrchId,
+          w.RefNo
         FROM (
           SELECT
             hd.SOID,
             hd.DocuNo,
             ext.WfRef,
             CAST(hd.CustID AS VARCHAR(20)) AS CustId,
+            hd.CustID AS CustIdInt,
+            hd.BrchID AS BrchId,
+            hd.RefNo,
             hd.CustName,
             hd.TransRegistration AS TruckPlate,
             ext.ControlTicketNo,
@@ -283,17 +301,6 @@ router.get('/board', async (req, res) => {
             CAST(hd.EmpID AS VARCHAR(20)) AS OwnerEmpId,
             CAST(ISNULL(ext.PSling, 0) AS BIT) AS PSling,
             CASE
-              WHEN hd.DocuType = 103 THEN hd.SOID
-              ELSE COALESCE(
-                (SELECT TOP 1 d.RefSOID FROM dbo.SODT d WITH (NOLOCK) WHERE d.SOID = hd.SOID AND d.RefSOID IS NOT NULL),
-                (SELECT TOP 1 b.SOID FROM dbo.SOHD b WITH (NOLOCK)
-                  WHERE b.DocuType = 103 AND b.CustID = hd.CustID AND b.BrchID = hd.BrchID
-                    AND ISNULL(b.DocuStatus, '') <> 'C'
-                    AND COALESCE(NULLIF(RTRIM(b.AppvDocuNo), ''), RTRIM(b.DocuNo)) = RTRIM(hd.RefNo)
-                  ORDER BY b.SOID DESC)
-              )
-            END AS BookingSoid,
-            CASE
               WHEN hd.DocuStatus = 'C' THEN 'CANCELLED'
               WHEN ext.WeighOutWeight IS NOT NULL OR hd.clearflag = 'Y' OR ISNULL(ws.IsOut, 0) = 1 THEN 'SHIPPED'
               WHEN ext.IsLoaded = 1 OR ISNULL(ws.IsIn, 0) = 1 THEN 'LOADED'
@@ -307,7 +314,7 @@ router.get('/board', async (req, res) => {
           FROM dbo.SOHD hd WITH (NOLOCK)
           LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK)
             ON ext.SOID = CONVERT(VARCHAR(50), hd.SOID)
-          LEFT JOIN ${wghdStatusBySoSql('@globalStartDate')} ws ON ws.SPID = hd.SOID
+          LEFT JOIN #WS ws ON ws.SPID = hd.SOID
           WHERE hd.DocuType IN (103, 104) AND hd.DocuDate >= @globalStartDate${rawDocDateFrom ? ' AND hd.DocuDate >= @docDateFrom' : ''} AND ${legacyCutoffSql('hd')} AND ${nativeDedupSql('hd', {boundedByStartDate:true})} AND ISNULL(ext.IsDeleted, 0) = 0 AND NOT (hd.DocuType = 103 AND ISNULL(hd.DocuStatus, '') = 'C')${reservedFilterSql}
         ) w
         WHERE w.DedupRN = 1
@@ -319,32 +326,46 @@ router.get('/board', async (req, res) => {
         FROM Orders
         ${pickupFilterSql ? 'LEFT JOIN wf.SalesTrip st_f WITH (NOLOCK) ON st_f.TripId = Orders.TripId' : ''}
         WHERE ${sf.sql}${pickupFilterSql ? ` AND ${pickupFilterSql}` : ''}
-      ),
-      ActiveSO AS (
-        SELECT r.*,
-               CASE WHEN r.Id NOT LIKE '%[^0-9]%' AND LEN(r.Id) BETWEEN 1 AND 9 THEN CAST(r.Id AS INT) ELSE NULL END AS SoIdInt
-        FROM RankedSO r
-        WHERE r.RN <= 100
-      ),
-      PaperCopyAgg AS (
+      )
+      SELECT r.*,
+             CASE WHEN r.Id NOT LIKE '%[^0-9]%' AND LEN(r.Id) BETWEEN 1 AND 9 THEN CAST(r.Id AS INT) ELSE NULL END AS SoIdInt,
+             CASE
+               WHEN r.SourceType <> 'WINSPEED' THEN NULL
+               WHEN r.DocuType = 103 THEN r.NativeSoid
+               ELSE COALESCE(
+                 (SELECT TOP 1 d.RefSOID FROM dbo.SODT d WITH (NOLOCK) WHERE d.SOID = r.NativeSoid AND d.RefSOID IS NOT NULL),
+                 (SELECT TOP 1 b.SOID FROM dbo.SOHD b WITH (NOLOCK)
+                   WHERE b.DocuType = 103 AND b.CustID = r.CustIdInt AND b.BrchID = r.BrchId
+                     AND ISNULL(b.DocuStatus, '') <> 'C'
+                     AND COALESCE(NULLIF(RTRIM(b.AppvDocuNo), ''), RTRIM(b.DocuNo)) = RTRIM(r.RefNo)
+                   ORDER BY b.SOID DESC)
+               )
+             END AS BookingSoid
+      INTO #ActiveSO
+      FROM RankedSO r
+      WHERE r.RN <= 100
+      -- 18 Nov 2026: plan for the actual dates and scope; 21 Dec 2026: materialize #WS + #ActiveSO once
+      OPTION (RECOMPILE);
+
+      WITH PaperCopyAgg AS (
         SELECT pc.SoId,
                COUNT(*) AS CopyCnt,
                SUM(CASE WHEN pc.Status = 'LOST' THEN 1 ELSE 0 END) AS LostCnt
         FROM wf.PaperCopy pc WITH (NOLOCK)
-        WHERE pc.SoId IN (SELECT Id FROM ActiveSO)
+        WHERE pc.SoId IN (SELECT Id FROM #ActiveSO)
         GROUP BY pc.SoId
       ),
       CouponMatches AS (
         SELECT a.Id AS ActiveId, cr.Id AS ResId, cr.CouponNo, cr.BeneficiaryCustId, cr.OwnerCustId
-        FROM ActiveSO a
+        FROM #ActiveSO a
         JOIN wf.CouponReservation cr WITH (NOLOCK) ON CAST(cr.CarrierSoId AS VARCHAR(50)) = a.Id
         UNION ALL
         SELECT a.Id AS ActiveId, cr.Id AS ResId, cr.CouponNo, cr.BeneficiaryCustId, cr.OwnerCustId
-        FROM ActiveSO a
+        FROM #ActiveSO a
         JOIN wf.CouponReservation cr WITH (NOLOCK) ON a.WfRef IS NOT NULL AND cr.CarrierDocuNo = a.WfRef
         UNION ALL
         SELECT a.Id AS ActiveId, cr.Id AS ResId, cr.CouponNo, cr.BeneficiaryCustId, cr.OwnerCustId
-        FROM ActiveSO a
+        FROM #ActiveSO a
         JOIN wf.CouponReservation cr WITH (NOLOCK) ON a.ImportedDocuNo IS NOT NULL AND cr.CarrierDocuNo = a.ImportedDocuNo
       ),
       CouponRanked AS (
@@ -404,7 +425,7 @@ router.get('/board', async (req, res) => {
                  AND (er.SOID = so.Id OR (so.BookingSoid IS NOT NULL AND er.SOID = CONVERT(VARCHAR(50), so.BookingSoid)))
                ORDER BY er.ReviewedAt DESC, er.Id DESC
              ) END AS Approved104EditAction
-      FROM ActiveSO so
+      FROM #ActiveSO so
       LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = so.SalesUserId
       LEFT JOIN wf.SalesTrip st WITH (NOLOCK) ON st.TripId = so.TripId
       LEFT JOIN dbo.EMCust cu WITH (NOLOCK)
@@ -425,9 +446,10 @@ router.get('/board', async (req, res) => {
                so.ImportedDocuNo, so.CreatedAt,so.DocuDate, so.UpdatedAt, ${hasTripUpdatedAt ? 'st.UpdatedAt, ' : ''}so.DeliveryDate, u.DisplayName, so.DocuType,
                so.TripId, st.TripCode, st.PickupDueDate, st.TransRegistration, so.SoPrefix, so.NoTruckRequired, so.BookingSoid, so.PSling, st.PreSlingRequired,
                pca.CopyCnt, pca.LostCnt, dso.VerifiedAt, vx.VerifiedAt, ca.CouponNo, ca.BeneficiaryCustName, ca.OwnerCustCode
-      ORDER BY so.CreatedAt DESC
-      -- 18 Nov 2026: plan for the actual dates and scope; a cached plan timed out at 30 s, this one runs in 0.3 s
-      OPTION (RECOMPILE)
+      ORDER BY so.CreatedAt DESC;
+
+      DROP TABLE #ActiveSO;
+      DROP TABLE #WS;
     `, { ...sf.inputs, ...(await legacyCutoffInput()),
       ...(rawPickupFrom ? { pickupFrom: { type: sql.Date, value: rawPickupFrom } } : {}),
       ...(rawPickupTo ? { pickupTo: { type: sql.Date, value: rawPickupTo } } : {}),

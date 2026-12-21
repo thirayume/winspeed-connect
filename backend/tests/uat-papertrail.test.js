@@ -239,8 +239,30 @@ test('board classifies WGHD Status=3 in SQL before RN<=100 and validates docDate
   const boardQ = db.calls.slice(before).find(c => /WITH Orders AS/.test(c.text));
   assert.ok(boardQ);
   assert.equal(boardQ.inputs.docDateFrom, '2026-10-30');
-  assert.match(boardQ.text, /ISNULL\(ws\.IsOut, 0\) = 1[\s\S]*FROM dbo\.WGHD w WITH \(NOLOCK\)[\s\S]*w\.Status = '3'/);
+  assert.match(boardQ.text, /INTO #WS[\s\S]*FROM dbo\.WGHD w WITH \(NOLOCK\)[\s\S]*w\.Status = '3'[\s\S]*ISNULL\(ws\.IsOut, 0\) = 1[\s\S]*LEFT JOIN #WS ws ON ws\.SPID = hd\.SOID/);
   assert.match(boardQ.text, /hd\.DocuDate >= @docDateFrom/);
+});
+
+test('board materializes #WS and #ActiveSO once and computes BookingSoid after RN<=100', async () => {
+  const user = { sub: 12, role: 'ACCOUNTING' };
+  const before = db.calls.length;
+  const res = await app.call('GET', '/api/papertrail/board?fresh=1', { user });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const boardQ = db.calls.slice(before).find(c => /WITH Orders AS/.test(c.text));
+  assert.ok(boardQ);
+  const q = boardQ.text;
+  assert.match(q, /IF OBJECT_ID\('tempdb\.\.#ActiveSO'\) IS NOT NULL DROP TABLE #ActiveSO;/);
+  assert.match(q, /IF OBJECT_ID\('tempdb\.\.#WS'\) IS NOT NULL DROP TABLE #WS;/);
+  assert.match(q, /CREATE CLUSTERED INDEX IX_tmp_WS ON #WS \(SPID\);/);
+  assert.match(q, /LEFT JOIN #WS ws ON ws\.SPID = hd\.SOID/);
+  assert.match(q, /INTO #ActiveSO\s+FROM RankedSO r\s+WHERE r\.RN <= 100/);
+  assert.match(q, /FROM #ActiveSO a\s+JOIN wf\.CouponReservation/);
+  assert.match(q, /WHERE pc\.SoId IN \(SELECT Id FROM #ActiveSO\)/);
+  assert.match(q, /DROP TABLE #ActiveSO;\s+DROP TABLE #WS;/);
+  assert.equal((q.match(/OPTION \(RECOMPILE\)/g) || []).length, 1);
+  const ordersBlock = q.slice(q.indexOf('WITH Orders AS'), q.indexOf('RankedSO AS'));
+  assert.doesNotMatch(ordersBlock, /AS BookingSoid/, 'BookingSoid must be computed after RN<=100 in #ActiveSO');
+  assert.match(q.slice(q.indexOf('RankedSO AS'), q.indexOf('INTO #ActiveSO')), /AS BookingSoid/);
 });
 
 test('board attaches On-Hold state from pending EditRequest and computes latest statusUpdatedAt', async () => {
