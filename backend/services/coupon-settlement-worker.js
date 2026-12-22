@@ -104,10 +104,13 @@ function createCouponSettlementWorker({
          (NULLIF(LTRIM(RTRIM(cr.CarrierDocuNo)), '') IS NOT NULL AND RTRIM(w.DocuNo) = RTRIM(cr.CarrierDocuNo))
          OR (so.ReservedSOID IS NOT NULL AND w.SPID = so.ReservedSOID)
          OR (
-           cr.CarrierSoId IS NOT NULL AND cr.CarrierSoId <> ''
-           AND cr.CarrierSoId NOT LIKE '%[^0-9]%' AND LEN(cr.CarrierSoId) <= 10
-           AND CONVERT(BIGINT, cr.CarrierSoId) <= 2147483647
-           AND w.SPID = CONVERT(INT, cr.CarrierSoId)
+           w.SPID = CASE
+             WHEN cr.CarrierSoId IS NOT NULL
+              AND cr.CarrierSoId NOT LIKE '%[^0-9]%'
+              AND LEN(cr.CarrierSoId) BETWEEN 1 AND 9
+             THEN CONVERT(INT, cr.CarrierSoId)
+             ELSE NULL
+           END
          )
          OR EXISTS (
            SELECT 1 FROM dbo.WGDT wd WITH (NOLOCK)
@@ -115,10 +118,13 @@ function createCouponSettlementWorker({
              AND (
                (so.ReservedSOID IS NOT NULL AND wd.SPID = so.ReservedSOID)
                OR (
-                 cr.CarrierSoId IS NOT NULL AND cr.CarrierSoId <> ''
-                 AND cr.CarrierSoId NOT LIKE '%[^0-9]%' AND LEN(cr.CarrierSoId) <= 10
-                 AND CONVERT(BIGINT, cr.CarrierSoId) <= 2147483647
-                 AND wd.SPID = CONVERT(INT, cr.CarrierSoId)
+                 wd.SPID = CASE
+                   WHEN cr.CarrierSoId IS NOT NULL
+                    AND cr.CarrierSoId NOT LIKE '%[^0-9]%'
+                    AND LEN(cr.CarrierSoId) BETWEEN 1 AND 9
+                   THEN CONVERT(INT, cr.CarrierSoId)
+                   ELSE NULL
+                 END
                )
              )
          )

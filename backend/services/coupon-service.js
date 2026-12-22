@@ -4196,10 +4196,13 @@ async function releaseUnconsumedShippedReservations({ actorUserId = null, graceM
     FROM wf.CouponReservation cr WITH (NOLOCK)
     JOIN dbo.SOHD h WITH (NOLOCK)
       ON h.DocuType = 103
-     AND cr.CarrierSoId IS NOT NULL AND cr.CarrierSoId <> ''
-     AND cr.CarrierSoId NOT LIKE '%[^0-9]%' AND LEN(cr.CarrierSoId) <= 10
-     AND CONVERT(BIGINT, cr.CarrierSoId) <= 2147483647
-     AND h.SOID = CONVERT(INT, cr.CarrierSoId)
+     AND h.SOID = CASE
+       WHEN cr.CarrierSoId IS NOT NULL
+        AND cr.CarrierSoId NOT LIKE '%[^0-9]%'
+        AND LEN(cr.CarrierSoId) BETWEEN 1 AND 9
+       THEN CONVERT(INT, cr.CarrierSoId)
+       ELSE NULL
+     END
     JOIN dbo.WGHD w WITH (NOLOCK)
       ON w.WGType = 'SO'
      AND RTRIM(w.Status) = '3'
