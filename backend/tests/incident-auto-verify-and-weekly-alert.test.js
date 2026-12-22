@@ -121,6 +121,10 @@ test('evaluateWeeklyIncidentAlert respects threshold <= 30, sends 3 channels whe
           };
         }
         if (/GROUP BY i\.IncidentType/.test(text)) {
+          assert.ok(text.includes("LEFT(ISNULL(i.AckNote, N''), 16) <> N'[FALSE_POSITIVE]'"), 'Must use literal LEFT() prefix check for FALSE_POSITIVE');
+          assert.ok(text.includes("LEFT(ISNULL(i.AckNote, N''), 16) <> N'[CUTOVER_LEGACY]'"), 'Must use literal LEFT() prefix check for CUTOVER_LEGACY');
+          assert.ok(!text.includes("LIKE N'[FALSE_POSITIVE]%'"), 'Must not use T-SQL LIKE bracket wildcard');
+          assert.ok(!text.includes("LIKE N'[CUTOVER_LEGACY]%'"), 'Must not use T-SQL LIKE bracket wildcard');
           return { recordset: [{ IncidentType: 'SHIP_BEFORE_AI', Severity: 'HIGH', Status: 'OPEN', Cnt: weeklyCnt }] };
         }
         if (/AS TotalOpen/.test(text)) {

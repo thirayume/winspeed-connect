@@ -95,8 +95,8 @@ async function getWeeklyIncidentAlertStatus(deps = {}) {
     FROM wf.RuleIncident i WITH (NOLOCK)
     WHERE i.OccurredAt >= @weekStartUtc
       AND i.OccurredAt >= @globalStartUtc
-      AND ISNULL(i.AckNote, N'') NOT LIKE N'[FALSE_POSITIVE]%'
-      AND ISNULL(i.AckNote, N'') NOT LIKE N'[CUTOVER_LEGACY]%'
+      AND LEFT(ISNULL(i.AckNote, N''), 16) <> N'[FALSE_POSITIVE]'
+      AND LEFT(ISNULL(i.AckNote, N''), 16) <> N'[CUTOVER_LEGACY]'
     GROUP BY i.IncidentType, i.Severity, i.Status
   `, {
     weekStartUtc: { type: sql.DateTime2, value: bounds.weekStartUtc },
