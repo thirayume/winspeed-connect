@@ -44,6 +44,15 @@ function createCouponSettlementWorker({
   }
 
   async function executeInDatabase() {
+    let healedCarriers = { healed: [], healedCount: 0 };
+    try {
+      if (typeof couponService.healStaleDraftCarrierReservations === 'function') {
+        healedCarriers = await couponService.healStaleDraftCarrierReservations({ actorUserId: null });
+      }
+    } catch (err) {
+      logger.error('[coupon-settlement-worker] carrier healing failed:', err?.code || err?.message || err);
+    }
+
     let staleCleanup = { cancelledWinspeed103: [], expiredDrafts: [], cancelledWinSpeedCount: 0, expiredDraftCount: 0, totalCancelled: 0 };
     try {
       if (typeof couponService.cleanupStaleCouponReservations === 'function') {
@@ -147,12 +156,23 @@ function createCouponSettlementWorker({
       }
     }
 
-    if (totalSettled > 0 || (staleCleanup?.totalCancelled || 0) > 0) {
+    let releasedRemainders = { released: [], releasedCount: 0 };
+    try {
+      if (typeof couponService.releaseUnconsumedShippedReservations === 'function') {
+        releasedRemainders = await couponService.releaseUnconsumedShippedReservations({ actorUserId: null });
+      }
+    } catch (err) {
+      logger.error('[coupon-settlement-worker] auto-release remainder failed:', err?.code || err?.message || err);
+    }
+
+    if (totalSettled > 0 || (staleCleanup?.totalCancelled || 0) > 0 || (releasedRemainders?.releasedCount || 0) > 0 || (healedCarriers?.healedCount || 0) > 0) {
       try {
         require('./socket').broadcast('tickets_updated', {
           source: 'coupon_settlement_worker',
           settledCount: totalSettled,
           staleCancelled: staleCleanup?.totalCancelled || 0,
+          releasedRemainders: releasedRemainders?.releasedCount || 0,
+          healedCarriers: healedCarriers?.healedCount || 0,
         });
       } catch {
         // Socket broadcast is non-fatal

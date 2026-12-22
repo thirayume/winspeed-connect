@@ -57,10 +57,14 @@ couponSettlementWorker.start();
 // Auto-promote drifted Sale-App DRAFT bills already weighed/processed in WinSpeed (wf.* only, zero dbo.* writes).
 const draftAutoPromoteWorker = require('./services/draft-auto-promote-worker').createDraftAutoPromoteWorker();
 draftAutoPromoteWorker.start();
+// Reconciled Hybrid WinSpeed IC (703/704) giveaway sync (wf.* only, zero dbo.* writes).
+const giveawayIcSyncWorker = require('./services/giveaway-ic-sync-worker').createGiveawayIcSyncWorker();
+giveawayIcSyncWorker.start();
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.once(sig, () => {
     try { couponSettlementWorker.stop(); } catch { /* ignore */ }
     try { draftAutoPromoteWorker.stop(); } catch { /* ignore */ }
+    try { giveawayIcSyncWorker.stop(); } catch { /* ignore */ }
   });
 }
 

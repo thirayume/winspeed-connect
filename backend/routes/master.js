@@ -1507,7 +1507,7 @@ router.get('/giveaway-goods', async (req, res) => {
       return res.status(403).json({ message: 'ดูโควต้าของพนักงานขายคนอื่นได้เฉพาะคนในทีม' });
     }
 
-    // สินค้าของแถมจาก WINSpeed GoodGroupID = 1005 (ส่งเสริมการขาย)
+    // สินค้าของแถมจาก WINSpeed GoodGroupID = 1005 (ส่งเสริมการขาย) + สต็อกคลังจริงจาก ICStockDetail
     const goods = await query(`
       SELECT g.GoodID, g.GoodCode, g.GoodName1 AS GoodName,
              CASE 
@@ -1516,8 +1516,16 @@ router.get('/giveaway-goods', async (req, res) => {
                ELSE COALESCE(m.Brand, N'ส่วนกลาง')
              END AS MapBrand,
              COALESCE(m.ItemName, g.GoodName1) AS MapItem,
+             COALESCE(st.RealStockQty, g.StockQty, 0) AS StockQty,
              u.GoodUnitName AS UnitName
       FROM dbo.EMGood g WITH (NOLOCK)
+      LEFT JOIN (
+        SELECT d.GoodID,
+               CAST(SUM(CAST(d.StockFlag AS INT) * ISNULL(d.GoodStockQty, 0)) AS DECIMAL(18,2)) AS RealStockQty
+        FROM dbo.ICStockDetail d WITH (NOLOCK)
+        WHERE d.GoodID IN (SELECT GoodID FROM dbo.EMGood WITH (NOLOCK) WHERE GoodGroupID = 1005)
+        GROUP BY d.GoodID
+      ) st ON st.GoodID = g.GoodID
       OUTER APPLY (
         SELECT TOP 1 mm.Brand, mm.ItemName
         FROM wf.GiveawayItemMapping mm WITH (NOLOCK)
@@ -1548,6 +1556,7 @@ router.get('/giveaway-goods', async (req, res) => {
         Brand: q?.Brand || matched.brand,
         ItemName: q?.ItemName || matched.itemName,
         UnitName: g.UnitName,
+        StockQty: Number(g.StockQty || 0),
         Region: q?.Region || null,
         QuotaMatched: Boolean(q),
         BudgetQty: q ? Number(q.BudgetQty || 0) : 0,

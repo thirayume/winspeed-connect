@@ -7,7 +7,7 @@ async function readShipmentLots(query, { epoch, custId, scopeSql='1=0', scopeInp
   return (await query(`SELECT a.Id AS AccrualId,a.SourceSOID,a.SourceListNo,a.CouponId,a.GoodId,
       a.EvidenceId,e.RedemptionId,e.RedemptionListNo,a.QuantityTon AS OriginalTon,a.AmountBaht AS OriginalAmount,
       a.OccurredAtUtc,CONVERT(varchar(10),DATEADD(hour,7,a.OccurredAtUtc),23) AS EarnedDate,
-      a.ListPricePerTon,a.NetPricePerTon,a.RebatePerTon,a.PlanId,a.BookingSOID,a.BookingLineNo,
+      a.ListPricePerTon,a.NetPricePerTon,a.RebatePerTon,a.PlanId,a.BookingSOID,a.BookingSnapshotRevision,a.BookingLineNo,
       l.SourceDocuNo,CONVERT(varchar(10),l.SourceDocuDate,23) AS SourceDocuDate,l.CouponNo,
       l.SourceRefSOID,l.SourceRefListNo,l.SourceBookingDocuNo,l.CustCode,l.CustName,l.GoodCode,l.GoodName,
       CAST(a.QuantityTon-COALESCE(u.UsedTon,0) AS decimal(18,3)) AS RemainingTon,

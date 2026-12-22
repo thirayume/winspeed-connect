@@ -45,6 +45,14 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 1,
     description: 'จำนวนวันล่วงหน้าขั้นต่ำสำหรับการนัดหมายรถเข้ารับสินค้า (วัน)',
   },
+  BOOKING_MIN_LEAD_TIME_MINUTES: {
+    policyName: 'PICKUP_POLICY',
+    type: 'INT',
+    min: 0,
+    max: 240,
+    default: 15,
+    description: 'ระยะเวลาขั้นต่ำก่อนรถลงทะเบียนชั่งหลังเปิดใบจอง (นาที; 0 = ปิดการตรวจจับเปิดบิลกระชั้นชิดหน้าด่าน)',
+  },
   NATIVE_116_SHIPDATE_POLICY: {
     policyName: 'TICKET_EXPIRY_POLICY',
     type: 'INT',
@@ -158,6 +166,24 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     type: 'BOOL',
     default: true,
     description: 'อนุญาตให้ออกบิลของแถมได้แม้โควต้าไม่พอ (ยอดโควต้าติดลบ)',
+  },
+  GIVEAWAY_IC_SYNC_ENABLED: {
+    policyName: 'GIVEAWAY_POLICY',
+    type: 'BOOLEAN',
+    default: 'true',
+    description: 'เปิดการซิงค์ใบเบิก/รับคืนของแถม WinSpeed (DocuType 703/704) อัตโนมัติ',
+  },
+  GIVEAWAY_IC_SYNC_CUTOFF_DATE: {
+    policyName: 'GIVEAWAY_POLICY',
+    type: 'DATE',
+    default: '2026-12-03',
+    description: 'วันเริ่มต้นดึงใบเบิก WinSpeed 703/704 สำหรับของแถมทั่วไป (YYYY-MM-DD)',
+  },
+  GIVEAWAY_IC_SYNC_CALENDAR_CUTOFF_DATE: {
+    policyName: 'GIVEAWAY_POLICY',
+    type: 'DATE',
+    default: '2026-11-30',
+    description: 'วันเริ่มต้นดึงใบเบิก WinSpeed 703/704 สำหรับปฏิทิน PM00015 (YYYY-MM-DD)',
   },
   // owner 2026-10-09: the bill editor shows the salesperson only a colour for the price, never an amount
   PRICE_WARN_BELOW_PER_TON: {

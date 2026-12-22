@@ -10,9 +10,9 @@ import {
 } from '../../utils/bookingDescription';
 import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock, Info, Users, Lock, GripVertical, ArrowUp, ArrowDown } from 'lucide-react';
-import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchBagGiveawayGoods, fetchPosTabSettings, DEFAULT_POS_TAB_SETTINGS, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, getSalesAttributionPreview, type CustomerTopGood, type PriceBook, type SalesAttributionPreview, type PosTabSettingsResponse } from '../../services/api';
+import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchBagGiveawayGoods, fetchPosTabSettings, DEFAULT_POS_TAB_SETTINGS, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, getSalesAttributionPreview, checkTruckOnScale, type CustomerTopGood, type PriceBook, type SalesAttributionPreview, type PosTabSettingsResponse, type TruckOnScaleCheckResult } from '../../services/api';
 import type { EffectivePriceRow, AtpStockRow, PriceLevel } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { socketService } from '../../services/socket';
@@ -252,6 +252,9 @@ export function CreateSODialog({
   const [persistedReservationIds, setPersistedReservationIds] = useState<Set<string | number>>(new Set());
   const [isSaveCommitted, setIsSaveCommitted] = useState(false);
   const [editingNative, setEditingNative] = useState(false);
+  const [editingHasSnapshot, setEditingHasSnapshot] = useState(false);
+  const editingNativeRef = useRef(false);
+  const editingHasSnapshotRef = useRef(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [createRequestId]=useState(()=>crypto.randomUUID());
@@ -262,8 +265,10 @@ export function CreateSODialog({
   const [salesUsers, setSalesUsers] = useState<AdminUser[]>([]);
   const currentUser = useAuthStore(s => s.user);
   const can = useCan();
-  // The discount-mode choice belongs to the Rebate Pool; it stays off the form until the Pool is switched on.
+  // The discount-mode choice belongs to the Rebate Pool; for issued native 103s, it is only enabled
+  // when the booking carries a Sale-App price snapshot (non-snapshot legacy/WinSpeed 103s never send it).
   const rebatePoolOn = useFeature()('rebate-pool-103');
+  const rebateModeEnabled = rebatePoolOn && (!editingNative || editingHasSnapshot);
   const [defaultRebatePricingMode, setDefaultRebatePricingMode] = useState<'POOL' | 'CASH'>('POOL');
   const userRole = currentUser?.role;
   const canSeeRebate = canViewRebateAmounts(currentUser);
@@ -298,6 +303,21 @@ export function CreateSODialog({
   const [newTruckPlateInput, setNewTruckPlateInput] = useState('');
   const [truckTypes, setTruckTypes] = useState<TruckType[]>([]);
   const [truckTypeId, setTruckTypeId] = useState<string>('');
+  const [truckOnScaleInfo, setTruckOnScaleInfo] = useState<TruckOnScaleCheckResult | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || noTruckRequired || !truckPlate || truckPlate.trim().length < 3 || isControlTicketPlate(truckPlate)) {
+      setTruckOnScaleInfo(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      checkTruckOnScale(truckPlate.trim())
+        .then(res => { if (!cancelled) setTruckOnScaleInfo(res); })
+        .catch(() => { if (!cancelled) setTruckOnScaleInfo(null); });
+    }, 300);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [isOpen, truckPlate, noTruckRequired]);
   const selectedTruckType = useMemo(
     () => truckTypes.find(t => String(t.Id) === String(truckTypeId)) || null,
     [truckTypes, truckTypeId]
@@ -445,7 +465,12 @@ export function CreateSODialog({
     } else if (editSoId && editSoId !== 'undefined') {
       fetchSalesOrder(editSoId).then(so => {
         if (disposed) return;
-        setEditingNative(!!((so as any).importedDocuNo || (so as any).ImportedDocuNo));
+        const isNativeOrder = !!((so as any).importedDocuNo || (so as any).ImportedDocuNo);
+        const hasSnapshot = Boolean((so as any).hasBookingSnapshot ?? (so as any).HasBookingSnapshot);
+        editingNativeRef.current = isNativeOrder;
+        editingHasSnapshotRef.current = hasSnapshot;
+        setEditingNative(isNativeOrder);
+        setEditingHasSnapshot(hasSnapshot);
         const soCustId = (so as any).custId || (so as any).custID || (so as any).CustId || (so as any).CustID || '';
         const soCustCode = (so as any).custCode || (so as any).CustCode || '';
         const soCustName = (so as any).custName || (so as any).CustName || '';
@@ -533,18 +558,23 @@ export function CreateSODialog({
                 // ของแถมชิ้นเก็บใน QtyBag (QtyTon = 0) · ของแถมปุ๋ยเก็บทศนิยมใน QtyTon
                 qtyTon: resolvedQty,
                 qtyBag: Number(l.qtyBag || l.QtyBag) || 0,
-                pricePerTon: hydratedIsPromoZero && !isGiveaway ? 0 : (Number(l.pricePerTon || l.PricePerTon) || 0),
+                pricePerTon: hydratedIsPromoZero && !isGiveaway
+                  ? 0
+                  : (isNativeOrder && hasSnapshot && (l.snapshotSellingPrice ?? l.SnapshotSellingPrice) != null
+                      ? Number(l.snapshotSellingPrice ?? l.SnapshotSellingPrice)
+                      : (Number(l.pricePerTon || l.PricePerTon) || 0)),
                 netPricePerTon: hydratedIsPromoZero && !isGiveaway ? 0 : (Number(l.netPricePerTon || l.NetPricePerTon) || 0),
                 masterQty: (isGiveaway && !isFertGw) ? 0 : (rawMaster != null ? Number(rawMaster) : resolvedQty),
                 childQty: (isGiveaway && !isFertGw) ? 0 : (rawChild != null ? Number(rawChild) : 0),
                 loadSequence: l.loadSequence ?? l.LoadSequence,
-                rebatePricingMode: hydratedIsPromoZero
-                  ? null
-                  : ['POOL', 'CASH'].includes(l.rebatePricingMode || l.RebatePricingMode)
-                    ? (l.rebatePricingMode || l.RebatePricingMode)
-                    : (rebatePoolOn && !isGiveaway && !(l.isRebateTicket || l.IsRebateTicket) && !(l.isCouponDrawn || l.IsCouponDrawn) && !(l.isControlTicketDrawn || l.IsControlTicketDrawn)
-                        ? defaultRebatePricingMode
-                        : null),
+                rebatePricingMode:
+                  hydratedIsPromoZero || isGiveaway || (l.isRebateTicket || l.IsRebateTicket) || (l.isCouponDrawn || l.IsCouponDrawn) || (l.isControlTicketDrawn || l.IsControlTicketDrawn)
+                    ? null
+                    : (isNativeOrder && !hasSnapshot)
+                      ? null
+                      : ['POOL', 'CASH'].includes(l.rebatePricingMode || l.RebatePricingMode)
+                        ? (l.rebatePricingMode || l.RebatePricingMode)
+                        : (rebatePoolOn ? defaultRebatePricingMode : null),
                 lineNo: i + 1,
                 isGiveaway,
                 isFertilizerGiveaway: isFertGw || undefined,
@@ -564,6 +594,10 @@ export function CreateSODialog({
         }]);
       }).catch(failed).finally(complete);
     } else {
+      editingNativeRef.current = false;
+      editingHasSnapshotRef.current = false;
+      setEditingNative(false);
+      setEditingHasSnapshot(false);
       setPersistedReservationIds(new Set());
       setBills([{ id: 'bill-1', soPrefix: 'I', lines: [], remark: '', creditDays: 0, isControlTicket: false, pSling: false, splitSpecified: false }]);
       setActiveBillId('bill-1');
@@ -641,7 +675,7 @@ export function CreateSODialog({
         const rawRebateMode = String(res?.raw?.REBATE_DEFAULT_PRICING_MODE ?? res?.settings?.REBATE_DEFAULT_PRICING_MODE ?? 'POOL').toUpperCase();
         const resolvedMode: 'POOL' | 'CASH' = rawRebateMode === 'CASH' ? 'CASH' : 'POOL';
         setDefaultRebatePricingMode(resolvedMode);
-        if (rebatePoolOn) {
+        if (rebatePoolOn && !(editingNativeRef.current && !editingHasSnapshotRef.current)) {
           setBills(prev => prev.map(b => ({
             ...b,
             lines: b.isPromoZeroControlTicket
@@ -1092,7 +1126,7 @@ export function CreateSODialog({
         refControlTicketNo: undefined,
         masterQty: isGiveaway ? 0 : 1,
         childQty: 0,
-        rebatePricingMode: rebatePoolOn && !isGiveaway && !isPromoZero ? defaultRebatePricingMode : null
+        rebatePricingMode: rebateModeEnabled && !isGiveaway && !isPromoZero ? defaultRebatePricingMode : null
       };
       return { ...b, lines: syncBillLineOrder([...b.lines, newLine], loadInOrder) };
     }));
@@ -1240,10 +1274,13 @@ export function CreateSODialog({
               updated.masterQty = round3(Number(updated.qtyTon || 0));
               updated.childQty = 0;
             }
-            if (!updated.isControlTicketDrawn) {
+            if (!updated.isControlTicketDrawn && !updated.isCouponDrawn) {
               const netPrice = getNetPrice(updated.goodId, updated.qtyTon);
               updated.netPricePerTon = updated.isGiveaway ? 0 : netPrice;
               if (updated.isGiveaway) updated.pricePerTon = 0;
+            } else if (updated.isCouponDrawn) {
+              updated.pricePerTon = 0;
+              updated.netPricePerTon = 0;
             }
           }
           if (patch.isGiveaway !== undefined && !updated.isControlTicketDrawn) {
@@ -1287,7 +1324,7 @@ export function CreateSODialog({
               updated.masterQty = round3(Number(updated.qtyTon || 0));
               updated.childQty = 0;
               updated.giveawayApprovalStatus = null;
-              if (rebatePoolOn && !updated.rebatePricingMode) {
+              if (rebateModeEnabled && !updated.rebatePricingMode) {
                 updated.rebatePricingMode = defaultRebatePricingMode;
               }
             }
@@ -1420,7 +1457,7 @@ export function CreateSODialog({
           masterQty: round3(Number(l.qtyTon || 0)),
           childQty: 0,
           giveawayApprovalStatus: null,
-          rebatePricingMode: rebatePoolOn ? defaultRebatePricingMode : null,
+          rebatePricingMode: rebateModeEnabled ? defaultRebatePricingMode : null,
           originalGoodBeforeGiveaway: undefined,
           matchedGiveawayFromName: undefined,
         });
@@ -1631,7 +1668,7 @@ export function CreateSODialog({
             ...l,
             pricePerTon: restoredPrice,
             netPricePerTon: restoredPrice,
-            rebatePricingMode: rebatePoolOn ? (l.rebatePricingMode || defaultRebatePricingMode) : l.rebatePricingMode,
+            rebatePricingMode: rebateModeEnabled ? (l.rebatePricingMode || defaultRebatePricingMode) : (editingNative && !editingHasSnapshot ? null : l.rebatePricingMode),
           };
         });
       } else if (patch.isControlTicket === false) {
@@ -1862,7 +1899,7 @@ export function CreateSODialog({
       }
     }
 
-    if (rebatePoolOn && !editingNative) {
+    if (rebateModeEnabled) {
       const missingModeBill = bills.find(b =>
         !b.isPromoZeroControlTicket &&
         b.lines.some(l =>
@@ -1976,7 +2013,7 @@ export function CreateSODialog({
               const computedQtyBag = isFertGw
                 ? Math.max(1, Math.round(qtyTonNum * (g?.BagPerTon ?? 20)))
                 : l.qtyBag;
-              return {
+              const linePayload: any = {
                 ...l,
                 qtyTon: qtyTonNum,
                 qtyBag: computedQtyBag,
@@ -1993,6 +2030,11 @@ export function CreateSODialog({
                 pieceQty: (l.isGiveaway && !isFertGw) ? (Number(l.qtyTon) || 0) : undefined,
                 loadSequence: (isPhysical && loadInOrder) ? (l.loadSequence ?? currentSaleIdx) : undefined
               };
+              // Never send rebatePricingMode on non-snapshot native 103 edits (legacy / WinSpeed orders).
+              if (editingNative && !editingHasSnapshot) {
+                delete linePayload.rebatePricingMode;
+              }
+              return linePayload;
             });
           })()
         };
@@ -2302,6 +2344,48 @@ export function CreateSODialog({
                     {selectedTruckType ? ` · ชนิดรถ: ${selectedTruckType.Name}` : (truckPlate ? ' · ชนิดรถ: ยังไม่ระบุ (รอคลังยืนยัน)' : '')}
                   </span>
                 </div>
+
+                {truckOnScaleInfo?.onScale && !noTruckRequired && !isControlTicketPlate(truckPlate) && (
+                  <div
+                    data-testid="truck-on-scale-soft-warning"
+                    className="inline-flex items-center gap-1.5 text-[11px] font-bold rounded px-2 py-1 border border-amber-300 bg-amber-50 text-amber-900"
+                    title="เปิดบิลต่อได้ แต่ระบบจะบันทึกเหตุการณ์เปิดบิลหลังรถเข้าตาชั่งเพื่อตรวจสอบ"
+                  >
+                    <AlertTriangle size={13} className="shrink-0 text-amber-600" />
+                    <span>รถทะเบียนนี้มีรายการชั่งค้างอยู่บนตาชั่งแล้ว — สามารถเปิดบิลต่อได้ แต่จะบันทึกความผิดปกติไว้ตรวจสอบ (แนะนำให้เปิดบิลล่วงหน้าก่อนรถเข้าด่าน)</span>
+                  </div>
+                )}
+
+                {(() => {
+                  const shortages = (activeBill?.lines || [])
+                    .filter(l => l.isGiveaway && !l.isBagGiveaway && !isFertilizerGiveawayLine(l))
+                    .map(l => {
+                      const matched = giveawayGoods.find(gw => String(gw.GoodID) === String(l.goodId));
+                      if (!matched || matched.StockQty == null) return null;
+                      const stockQty = Number(matched.StockQty || 0);
+                      const reqQty = Number(l.qtyTon || 0);
+                      if (stockQty <= 0 || reqQty > stockQty) {
+                        return { name: matched.GoodName || l.goodName, stockQty, reqQty, unit: matched.UnitName || 'ชิ้น' };
+                      }
+                      return null;
+                    })
+                    .filter(Boolean) as { name: string; stockQty: number; reqQty: number; unit: string }[];
+                  if (shortages.length === 0) return null;
+                  return (
+                    <div
+                      data-testid="giveaway-stock-soft-warning"
+                      className="inline-flex items-center gap-1.5 text-[11px] font-bold rounded px-2 py-1 border border-amber-300 bg-amber-50 text-amber-900"
+                      title="ไม่บล็อกการบันทึก แต่กรุณาประสานคลังสินค้าก่อนจัดส่งของแถม"
+                    >
+                      <AlertTriangle size={13} className="shrink-0 text-amber-600" />
+                      <span>
+                        สต็อกคลัง WinSpeed ไม่พอ:{' '}
+                        {shortages.map(s => `${s.name} (คลัง ${s.stockQty.toLocaleString()} / เลือก ${s.reqQty.toLocaleString()} ${s.unit})`).join(', ')}
+                        {' '}— บันทึกต่อได้แต่กรุณาประสานคลัง
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 {multiCustSummary.requiresApproval && (
                   <div className="relative">
@@ -2640,6 +2724,11 @@ export function CreateSODialog({
                               <div className={`text-[11px] font-bold ${(g.RemainingQty || 0) > 0 ? 'text-emerald-600' : 'text-red-500'}`}>
                                 โควต้าคงเหลือ: {(g.RemainingQty || 0).toLocaleString()} {g.UnitName || 'ชิ้น'}
                               </div>
+                              {g.StockQty != null && (
+                                <div className={`text-[10px] font-semibold mt-0.5 ${Number(g.StockQty) <= 0 ? 'text-red-600' : Number(g.StockQty) < Number(g.RemainingQty || 0) ? 'text-amber-600' : 'text-slate-600'}`}>
+                                  คลัง: {Number(g.StockQty).toLocaleString()} {g.UnitName || 'ชิ้น'}
+                                </div>
+                              )}
                               <div className="text-[9px] text-gray-400 mt-0.5">หน่วยนับ: {g.UnitName || 'ชิ้น'}</div>
                             </div>
                           )}
@@ -3379,10 +3468,10 @@ export function CreateSODialog({
                         {/* ROW 3: Ergonomic Weight Stepper (Left) + Compact Mother/Child/Seq + Ergonomic Price Stepper (Right) */}
                         <div className="flex items-center justify-between gap-1.5 mt-1.5 flex-wrap">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            {l.isCouponDrawn || l.isRebateTicket ? (
+                            {l.isRebateTicket ? (
                               <div className="flex items-center h-8 border border-blue-200 rounded-lg bg-white px-2.5">
                                 <span className="text-xs font-mono font-extrabold text-blue-900">{l.qtyTon}</span>
-                                <span className="text-[10px] text-blue-500 ml-1 font-medium">{l.isRebateTicket ? '(ตั๋ว Rebate)' : '(ยอดจอง)'}</span>
+                                <span className="text-[10px] text-blue-500 ml-1 font-medium">(ตั๋ว Rebate)</span>
                               </div>
                             ) : (
                               <div className="inline-flex items-center rounded-lg border border-gray-300 bg-white shadow-2xs overflow-hidden">
@@ -3575,7 +3664,7 @@ export function CreateSODialog({
                           </div>
                         </div>
 
-                        {rebatePoolOn && !editingNative && !activeBill?.isPromoZeroControlTicket && !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && (
+                        {rebateModeEnabled && !activeBill?.isPromoZeroControlTicket && !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && !l.isGiveaway && (
                           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
                             <label className={`flex items-center gap-1.5 font-medium ${!l.rebatePricingMode ? 'text-red-700 font-bold' : 'text-gray-700'}`}>
                               {!l.rebatePricingMode ? 'รูปแบบรีเบท *' : 'รูปแบบรีเบท'}

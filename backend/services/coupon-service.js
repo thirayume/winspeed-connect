@@ -2378,7 +2378,10 @@ async function manualSettleCouponCut(params = {}, options = {}) {
  * Validates and locks coupon reservations for an order.
  * Returns Set of validated line indices.
  */
-async function validateAndLockCouponReservations(tx, lines, orderCustId, targetSoId = null, actor = null, billPrefix = null) {
+async function validateAndLockCouponReservations(tx, lines, orderCustId, targetSoId = null, actor = null, billPrefix = null, options = {}) {
+  const allowResize = Boolean(options?.allowResize);
+  const effectiveLogChangeEvent = options?.logChangeEvent || logChangeEvent;
+  const effectiveAssertCoverage = options?.assertCouponReservationCoverage || assertCouponReservationCoverage;
   const validatedIndexes = new Set();
   if (!Array.isArray(lines)) return validatedIndexes;
   const seenResIds = new Set();
@@ -2410,7 +2413,8 @@ async function validateAndLockCouponReservations(tx, lines, orderCustId, targetS
     seenResIds.add(resId);
   }
 
-  // 2. Lock and validate each reservation against the line
+  // 2. Lock and validate each reservation against the line (collect pending resizes)
+  const pendingResizes = [];
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
     if (!line.couponReservationId) continue;
@@ -2419,7 +2423,7 @@ async function validateAndLockCouponReservations(tx, lines, orderCustId, targetS
     const r = await tx.request()
       .input('resId', sql.Int, resId)
       .query(`
-        SELECT Id, CouponId, CouponNo, GoodId, GoodUnit, ReservedQty, Status,
+        SELECT Id, CouponId, CouponNo, GoodId, GoodUnit, ReservedQty, ISNULL(ConsumedQty, 0) AS ConsumedQty, Status,
                BeneficiaryCustId, OwnerCustId, CarrierSoId, ExpiresAt, CreatedBy
         FROM wf.CouponReservation WITH (UPDLOCK, ROWLOCK)
         WHERE Id = @resId
@@ -2471,8 +2475,18 @@ async function validateAndLockCouponReservations(tx, lines, orderCustId, targetS
     }
     const lineTonScaled = Math.round(numQtyTon * 1000);
     const resTonScaled = Math.round(Number(resRow.ReservedQty) * 1000);
-    if (lineTonScaled !== resTonScaled) {
-      throw Object.assign(new Error(`จำนวนตันในบิล (${line.qtyTon}) ไม่ตรงกับจำนวนที่จองตั๋วไว้ (${resRow.ReservedQty})`), { status: 400 });
+    const consumedScaled = Math.round(Number(resRow.ConsumedQty || 0) * 1000);
+    const needsResize = lineTonScaled !== resTonScaled;
+    if (needsResize) {
+      if (!allowResize) {
+        throw Object.assign(new Error(`จำนวนตันในบิล (${line.qtyTon}) ไม่ตรงกับจำนวนที่จองตั๋วไว้ (${resRow.ReservedQty})`), { status: 400 });
+      }
+      if (lineTonScaled < consumedScaled) {
+        throw Object.assign(
+          new Error(`ไม่สามารถลดจำนวนตั๋ว ${resRow.CouponNo} เป็น ${numQtyTon.toFixed(3)} ตันได้ เพราะถูกตัดใช้แล้ว ${Number(resRow.ConsumedQty).toFixed(3)} ตัน`),
+          { status: 400, code: 'COUPON_RESIZE_BELOW_CONSUMED' }
+        );
+      }
     }
 
     // Unit comparison when provided
@@ -2505,12 +2519,25 @@ async function validateAndLockCouponReservations(tx, lines, orderCustId, targetS
         throw Object.assign(new Error('สิทธิ์ใช้ตั๋วร่วมไม่พร้อมใช้งาน กรุณาตรวจสอบสิทธิ์ลูกค้า'),{status:409,code:'COUPON_BENEFICIARY_UNAVAILABLE'});
     }
 
-    await require('./coupon-authorization-hold').assertNoActiveAuthorization(tx,resId);
+    await (options?.assertNoActiveAuthorization || require('./coupon-authorization-hold').assertNoActiveAuthorization)(tx,resId);
     const ticketExpiry = await checkTicketUseExpiry(tx, Number(resRow.CouponId),
       { reservationId: resRow.Id, stage: 'ผูกตั๋วกับบิล', qty: line.qtyTon ?? null });
     if (ticketExpiry) line._ticketExpiryWarning = ticketExpiry.warning;
     await assertNoUnreservedLegacyReferences(tx, resRow.CouponNo);
-    await assertCouponReservationCoverage(tx, Number(resRow.CouponId));
+
+    if (needsResize) {
+      pendingResizes.push({
+        resId,
+        couponId: Number(resRow.CouponId),
+        couponNo: resRow.CouponNo,
+        oldQty: Number(resRow.ReservedQty),
+        newQty: Number(numQtyTon.toFixed(3)),
+        consumedQty: Number(resRow.ConsumedQty || 0),
+        deltaScaled: lineTonScaled - resTonScaled,
+      });
+    } else {
+      await effectiveAssertCoverage(tx, Number(resRow.CouponId));
+    }
 
     // D1 / R5-2: Validated reservation line is forced to price ฿0 and marked validated
     validatedIndexes.add(idx);
@@ -2519,6 +2546,89 @@ async function validateAndLockCouponReservations(tx, lines, orderCustId, targetS
     line.netPricePerTon = 0;
     line.isCouponDrawn = true;
     line.refCouponDocuNo = resRow.CouponNo;
+  }
+
+  // 3. Apply in-place resizes: lock coupons in ascending CouponId order,
+  // execute SHRINKS (delta < 0) BEFORE GROWS (delta > 0) so shrinking one line
+  // frees quota for another line on the same coupon within the same save.
+  if (pendingResizes.length > 0) {
+    const uniqueCouponIds = [...new Set(pendingResizes.map(p => p.couponId))].sort((a, b) => a - b);
+    const nativeRemainingMap = new Map();
+    for (const cid of uniqueCouponIds) {
+      const cRow = (await tx.request()
+        .input('cid', sql.Int, cid)
+        .query(`SELECT CouponID, RemaQty FROM dbo.WFCoupon WITH (UPDLOCK, ROWLOCK) WHERE CouponID = @cid`)
+      ).recordset?.[0];
+      if (!cRow) {
+        throw Object.assign(new Error(`ไม่พบข้อมูลตั๋วปุ๋ยรหัส ${cid}`), { status: 404 });
+      }
+      nativeRemainingMap.set(cid, Math.round(Number(cRow.RemaQty || 0) * 1000));
+    }
+
+    const orderedResizes = [...pendingResizes].sort((a, b) => {
+      if (a.deltaScaled < 0 && b.deltaScaled >= 0) return -1;
+      if (a.deltaScaled >= 0 && b.deltaScaled < 0) return 1;
+      return a.couponId - b.couponId || a.resId - b.resId;
+    });
+
+    for (const rz of orderedResizes) {
+      if (rz.deltaScaled > 0) {
+        const activeRow = (await tx.request()
+          .input('cid', sql.Int, rz.couponId)
+          .query(`
+            SELECT ISNULL(SUM(ReservedQty - ISNULL(ConsumedQty, 0)), 0) AS ActiveReserved
+            FROM wf.CouponReservation WITH (UPDLOCK, HOLDLOCK)
+            WHERE CouponId = @cid
+              AND Status = 'RESERVED'
+              AND (ExpiresAt IS NULL OR ExpiresAt > GETUTCDATE())
+              AND (ReservedQty - ISNULL(ConsumedQty, 0)) > 0
+          `)
+        ).recordset?.[0];
+        const activeReservedScaled = Math.round(Number(activeRow?.ActiveReserved || 0) * 1000);
+        const nativeRemScaled = nativeRemainingMap.get(rz.couponId) || 0;
+        const availableScaled = Math.max(0, nativeRemScaled - activeReservedScaled);
+        if (availableScaled < rz.deltaScaled) {
+          throw Object.assign(
+            new Error(`ตั๋ว ${rz.couponNo} คงเหลือพร้อมใช้ไม่พอสำหรับเพิ่มยอด (ต้องการเพิ่ม ${(rz.deltaScaled / 1000).toFixed(3)} ตัน · พร้อมใช้ ${(availableScaled / 1000).toFixed(3)} ตัน)`),
+            { status: 409, code: 'COUPON_INSUFFICIENT_QTY' }
+          );
+        }
+      }
+
+      const upd = await tx.request()
+        .input('resId', sql.Int, rz.resId)
+        .input('newQty', sql.Decimal(12, 3), rz.newQty)
+        .query(`
+          UPDATE wf.CouponReservation
+          SET ReservedQty = @newQty,
+              Revision = Revision + 1,
+              UpdatedAt = GETUTCDATE()
+          WHERE Id = @resId
+            AND Status = 'RESERVED'
+            AND ISNULL(ConsumedQty, 0) <= @newQty
+        `);
+      if (Number(upd.rowsAffected?.[0]) !== 1) {
+        throw Object.assign(
+          new Error(`ไม่สามารถปรับจำนวนการจองตั๋ว ${rz.couponNo} ได้ (สถานะเปลี่ยนไปแล้ว)`),
+          { status: 409, code: 'COUPON_RESERVATION_STALE' }
+        );
+      }
+
+      await effectiveLogChangeEvent(tx, {
+        entityType: 'COUPON_RESERVATION',
+        entityId: String(rz.resId),
+        action: 'RESIZE',
+        beforeJson: { reservedQty: rz.oldQty, consumedQty: rz.consumedQty },
+        afterJson: { reservedQty: rz.newQty, consumedQty: rz.consumedQty },
+        reasonCode: 'SO_LINE_QTY_EDITED',
+        reasonText: `Resized coupon ${rz.couponNo} reservation from ${rz.oldQty} to ${rz.newQty} tons`,
+        userId: String(actor?.userId || 'SYSTEM'),
+      });
+    }
+
+    for (const cid of uniqueCouponIds) {
+      await effectiveAssertCoverage(tx, cid);
+    }
   }
 
   return validatedIndexes;
@@ -3946,6 +4056,318 @@ async function updateCouponExpiry(couponId, expiryDate, userId, note = null, act
   return getCouponExpiryInfo(cId);
 }
 
+/**
+ * Step 0: Heal RESERVED rows whose CarrierSoId is a stale Draft ID (no longer in
+ * wf.SalesOrder as DRAFT and not a native SOHD SOID), ONLY when CarrierDocuNo
+ * uniquely matches a confirmed native 103 (OnHold='N').
+ * Strictly skips active unconfirmed DRAFTs (like Res #16 / I69-05657).
+ */
+async function healStaleDraftCarrierReservations({ actorUserId = null } = {}, deps = {}) {
+  const effectiveWfQuery = deps.wfQuery || wfQuery;
+  const effectiveWfTransaction = deps.wfTransaction || wfTransaction;
+  const effectiveAssertPrimary = deps.assertPrimaryDatabase || require('./coupon-manual-window-fence').assertPrimaryDatabase;
+  const effectiveAssertNoAuth = deps.assertNoActiveAuthorization || require('./coupon-authorization-hold').assertNoActiveAuthorization;
+  const effectiveLogChangeEvent = deps.logChangeEvent || logChangeEvent;
+  const uid = actorUserId != null && Number.isSafeInteger(Number(actorUserId)) && Number(actorUserId) > 0 ? Number(actorUserId) : null;
+
+  const candidates = (await effectiveWfQuery(`
+    SELECT cr.Id, cr.CarrierSoId, RTRIM(cr.CarrierDocuNo) AS CarrierDocuNo
+    FROM wf.CouponReservation cr WITH (NOLOCK)
+    WHERE cr.Status = 'RESERVED'
+      AND NULLIF(LTRIM(RTRIM(cr.CarrierDocuNo)), '') IS NOT NULL
+      AND UPPER(LTRIM(RTRIM(ISNULL(cr.CarrierSoId, '')))) <> 'DRAFT'
+      AND UPPER(LTRIM(RTRIM(ISNULL(cr.CarrierSoId, '')))) NOT LIKE 'TRIP-%-DRAFT'
+      AND NOT EXISTS (
+        SELECT 1 FROM wf.SalesOrder so WITH (NOLOCK)
+        WHERE CONVERT(VARCHAR(50), so.Id) = cr.CarrierSoId AND so.Status = 'DRAFT'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM dbo.SOHD h0 WITH (NOLOCK)
+        WHERE CONVERT(VARCHAR(50), h0.SOID) = cr.CarrierSoId AND h0.DocuType = 103
+      )
+  `))?.recordset || [];
+
+  const healed = [];
+  for (const row of candidates) {
+    const resId = Number(row.Id);
+    if (!resId) continue;
+    try {
+      const done = await effectiveWfTransaction(async (tx) => {
+        await effectiveAssertPrimary(tx);
+        await effectiveAssertNoAuth(tx, resId);
+        const lockRow = (await tx.request()
+          .input('id', sql.Int, resId)
+          .query(`SELECT Id, Status, CarrierSoId, RTRIM(CarrierDocuNo) AS CarrierDocuNo FROM wf.CouponReservation WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id`)
+        )?.recordset?.[0];
+        if (!lockRow || lockRow.Status !== 'RESERVED' || !lockRow.CarrierDocuNo) return null;
+
+        const stillDraft = (await tx.request()
+          .input('cs', sql.VarChar(50), String(lockRow.CarrierSoId || ''))
+          .query(`SELECT TOP 1 Id FROM wf.SalesOrder WITH (UPDLOCK, HOLDLOCK) WHERE CONVERT(VARCHAR(50), Id) = @cs AND Status = 'DRAFT'`)
+        )?.recordset || [];
+        if (stillDraft.length > 0) return null;
+
+        const alreadyNative = (await tx.request()
+          .input('cs', sql.VarChar(50), String(lockRow.CarrierSoId || ''))
+          .query(`SELECT TOP 1 SOID FROM dbo.SOHD WITH (HOLDLOCK) WHERE CONVERT(VARCHAR(50), SOID) = @cs AND DocuType = 103`)
+        )?.recordset || [];
+        if (alreadyNative.length > 0) return null;
+
+        const matches = (await tx.request()
+          .input('docNo', sql.NVarChar(50), lockRow.CarrierDocuNo)
+          .query(`
+            SELECT TOP 2 SOID, RTRIM(DocuNo) AS DocuNo, ISNULL(OnHold, 'N') AS OnHold
+            FROM dbo.SOHD WITH (HOLDLOCK)
+            WHERE DocuType = 103
+              AND RTRIM(DocuNo) = RTRIM(@docNo)
+              AND ISNULL(OnHold, 'N') = 'N'
+          `)
+        )?.recordset || [];
+        if (matches.length !== 1) return null;
+        const targetSoid = String(matches[0].SOID);
+
+        const upd = await tx.request()
+          .input('id', sql.Int, resId)
+          .input('soid', sql.VarChar(50), targetSoid)
+          .query(`
+            UPDATE wf.CouponReservation
+            SET CarrierSoId = @soid,
+                ExpiresAt = NULL,
+                UpdatedAt = GETUTCDATE()
+            WHERE Id = @id AND Status = 'RESERVED'
+          `);
+        if (Number(upd.rowsAffected?.[0]) !== 1) return null;
+
+        await effectiveLogChangeEvent(tx, {
+          entityType: 'COUPON_RESERVATION',
+          entityId: String(resId),
+          action: 'HEAL_CARRIER_SOID',
+          beforeJson: { carrierSoId: lockRow.CarrierSoId, carrierDocuNo: lockRow.CarrierDocuNo },
+          afterJson: { carrierSoId: targetSoid, carrierDocuNo: lockRow.CarrierDocuNo, expiresAt: null },
+          reasonCode: 'HEAL_CONFIRMED_CARRIER_SOID',
+          reasonText: `Healed stale draft CarrierSoId ${lockRow.CarrierSoId} to confirmed 103 SOID ${targetSoid} (${lockRow.CarrierDocuNo})`,
+          userId: String(uid || 'SYSTEM'),
+        });
+        return { resId, oldCarrierSoId: lockRow.CarrierSoId, newCarrierSoId: targetSoid };
+      }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
+      if (done) healed.push(done);
+    } catch (err) {
+      if (err?.code === 'MANUAL_SETTLEMENT_PRIMARY_REQUIRED') throw err;
+    }
+  }
+  return { healed, healedCount: healed.length };
+}
+
+/**
+ * Step 3 (post-Stage-0 WGHD_AUTHORITATIVE): Auto-release unconsumed remainder on
+ * reservations whose carrier 103 has ALREADY completed weigh-out (WGHD Status='3',
+ * DateOut >= 5-min grace ago, no other open WGHD on the same 103) AND has a real
+ * posted 116 (MoveBill) with zero unsettled WFRedemtionDT rows for that CouponId.
+ * - ConsumedQty = 0 -> CANCELLED (CancelReason = 'WGHD_SHIPPED_SHORT_OR_SWAPPED')
+ * - 0 < ConsumedQty < ReservedQty -> CONSUMED (CancelReason = 'WGHD_SHIPPED_SHORT_OR_SWAPPED')
+ * Records both wf.ChangeEvent and wf.RuleIncident (COUPON_SHORT_OR_SWAPPED_AT_SHIP).
+ */
+async function releaseUnconsumedShippedReservations({ actorUserId = null, graceMinutes = 5 } = {}, deps = {}) {
+  const effectiveWfQuery = deps.wfQuery || wfQuery;
+  const effectiveWfTransaction = deps.wfTransaction || wfTransaction;
+  const effectiveAssertPrimary = deps.assertPrimaryDatabase || require('./coupon-manual-window-fence').assertPrimaryDatabase;
+  const effectiveAssertNoAuth = deps.assertNoActiveAuthorization || require('./coupon-authorization-hold').assertNoActiveAuthorization;
+  const effectiveLogChangeEvent = deps.logChangeEvent || logChangeEvent;
+  const effectiveRecordIncidentTx = deps.recordIncidentTx || require('./rule-incidents').recordIncidentTx;
+  const { localToUtc } = require('./rule-incidents');
+  const effectiveGrace = Number.isFinite(Number(graceMinutes)) ? Math.max(0, Math.floor(Number(graceMinutes))) : 5;
+  const uid = actorUserId != null && Number.isSafeInteger(Number(actorUserId)) && Number(actorUserId) > 0 ? Number(actorUserId) : null;
+
+  let settlementSource = 'wf.CouponReservationSettlement';
+  try {
+    settlementSource = deps.settlementSource || await require('./coupon-recovery-readiness').assertRecoveryReadiness(effectiveWfQuery);
+  } catch (err) {
+    if (err?.code === 'MANUAL_SETTLEMENT_PRIMARY_REQUIRED') throw err;
+    return { released: [], releasedCount: 0, skippedReason: err?.code || 'RECOVERY_NOT_READY' };
+  }
+
+  const candidates = (await effectiveWfQuery(`
+    SELECT cr.Id, cr.CouponId, RTRIM(cr.CouponNo) AS CouponNo, cr.GoodId,
+           cr.ReservedQty, ISNULL(cr.ConsumedQty, 0) AS ConsumedQty,
+           cr.CarrierSoId, RTRIM(cr.CarrierDocuNo) AS CarrierDocuNo,
+           h.SOID AS BookingSOID, RTRIM(h.DocuNo) AS BookingDocuNo,
+           w.Id AS WghdId, w.DateOut, RTRIM(w.MoveBill) AS MoveBill,
+           rh.RedemtionID
+    FROM wf.CouponReservation cr WITH (NOLOCK)
+    JOIN dbo.SOHD h WITH (NOLOCK)
+      ON h.DocuType = 103
+     AND cr.CarrierSoId IS NOT NULL AND cr.CarrierSoId <> ''
+     AND cr.CarrierSoId NOT LIKE '%[^0-9]%' AND LEN(cr.CarrierSoId) <= 10
+     AND CONVERT(BIGINT, cr.CarrierSoId) <= 2147483647
+     AND h.SOID = CONVERT(INT, cr.CarrierSoId)
+    JOIN dbo.WGHD w WITH (NOLOCK)
+      ON w.WGType = 'SO'
+     AND RTRIM(w.Status) = '3'
+     AND w.DateOut IS NOT NULL
+     AND NULLIF(LTRIM(RTRIM(w.MoveBill)), '') IS NOT NULL
+     AND w.DateOut <= DATEADD(minute, -@graceMinutes, DATEADD(hour, 7, GETUTCDATE()))
+     AND (
+       w.SPID = h.SOID
+       OR EXISTS (SELECT 1 FROM dbo.WGDT wd WITH (NOLOCK) WHERE wd.WGHDId = w.Id AND wd.SPID = h.SOID)
+     )
+    JOIN dbo.WFRedemtionHD rh WITH (NOLOCK)
+      ON rh.DocuType = 116
+     AND ISNULL(LTRIM(RTRIM(rh.DocuStatus)), '') IN ('N', 'Y')
+     AND RTRIM(rh.DocuNo) = RTRIM(w.MoveBill)
+    WHERE cr.Status = 'RESERVED'
+      AND (cr.ReservedQty - ISNULL(cr.ConsumedQty, 0)) > 0
+      AND EXISTS (SELECT 1 FROM dbo.WFRedemtionDT rdx WITH (NOLOCK) WHERE rdx.RedemtionID = rh.RedemtionID)
+      AND NOT EXISTS (
+        SELECT 1 FROM dbo.WGHD w2 WITH (NOLOCK)
+        WHERE w2.WGType = 'SO'
+          AND RTRIM(w2.Status) IN ('1', '2')
+          AND (
+            w2.SPID = h.SOID
+            OR EXISTS (SELECT 1 FROM dbo.WGDT wd2 WITH (NOLOCK) WHERE wd2.WGHDId = w2.Id AND wd2.SPID = h.SOID)
+          )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM dbo.WFRedemtionDT rd WITH (NOLOCK)
+        LEFT JOIN (
+          SELECT NativeRedemptionId, CouponId, SUM(SettledQty) AS TotalSettled
+          FROM ${settlementSource} WITH (NOLOCK)
+          GROUP BY NativeRedemptionId, CouponId
+        ) st ON st.NativeRedemptionId = rd.RedemtionID AND st.CouponId = rd.CouponID
+        WHERE rd.RedemtionID = rh.RedemtionID
+          AND rd.CouponID = cr.CouponId
+          AND (rd.GoodQty - ISNULL(st.TotalSettled, 0)) > 0.0005
+      )
+    ORDER BY cr.Id
+  `, { graceMinutes: { type: sql.Int, value: effectiveGrace } }))?.recordset || [];
+
+  const released = [];
+  for (const row of candidates) {
+    const resId = Number(row.Id);
+    if (!resId) continue;
+    try {
+      const done = await effectiveWfTransaction(async (tx) => {
+        await effectiveAssertPrimary(tx);
+        await effectiveAssertNoAuth(tx, resId);
+        const lockRow = (await tx.request()
+          .input('id', sql.Int, resId)
+          .query(`
+            SELECT Id, CouponId, RTRIM(CouponNo) AS CouponNo, GoodId, ReservedQty,
+                   ISNULL(ConsumedQty, 0) AS ConsumedQty, Status, CarrierSoId, RTRIM(CarrierDocuNo) AS CarrierDocuNo
+            FROM wf.CouponReservation WITH (UPDLOCK, HOLDLOCK)
+            WHERE Id = @id
+          `)
+        )?.recordset?.[0];
+        if (!lockRow || lockRow.Status !== 'RESERVED') return null;
+        const reservedQty = Number(lockRow.ReservedQty || 0);
+        const consumedQty = Number(lockRow.ConsumedQty || 0);
+        const remainderQty = Math.round((reservedQty - consumedQty) * 1000) / 1000;
+        if (remainderQty <= 0) return null;
+
+        // Re-verify under lock: no open WGHD for same 103 & no unsettled 116 line for this coupon
+        const openScale = (await tx.request()
+          .input('soid', sql.Int, Number(row.BookingSOID))
+          .query(`
+            SELECT TOP 1 w2.Id FROM dbo.WGHD w2 WITH (HOLDLOCK)
+            WHERE w2.WGType = 'SO' AND RTRIM(w2.Status) IN ('1', '2')
+              AND (w2.SPID = @soid OR EXISTS (SELECT 1 FROM dbo.WGDT wd2 WITH (HOLDLOCK) WHERE wd2.WGHDId = w2.Id AND wd2.SPID = @soid))
+          `)
+        )?.recordset || [];
+        if (openScale.length > 0) return null;
+
+        const unsettled = (await tx.request()
+          .input('rid', sql.Int, Number(row.RedemtionID))
+          .input('cid', sql.Int, Number(lockRow.CouponId))
+          .query(`
+            SELECT TOP 1 rd.CouponID
+            FROM dbo.WFRedemtionDT rd WITH (HOLDLOCK)
+            LEFT JOIN (
+              SELECT NativeRedemptionId, CouponId, SUM(SettledQty) AS TotalSettled
+              FROM ${settlementSource} WITH (HOLDLOCK)
+              GROUP BY NativeRedemptionId, CouponId
+            ) st ON st.NativeRedemptionId = rd.RedemtionID AND st.CouponId = rd.CouponID
+            WHERE rd.RedemtionID = @rid AND rd.CouponID = @cid
+              AND (rd.GoodQty - ISNULL(st.TotalSettled, 0)) > 0.0005
+          `)
+        )?.recordset || [];
+        if (unsettled.length > 0) return null;
+
+        const actualCutLines = (await tx.request()
+          .input('rid', sql.Int, Number(row.RedemtionID))
+          .query(`
+            SELECT RTRIM(ISNULL(c.CouponNo, CONVERT(VARCHAR(20), rd.CouponID))) AS CouponNo,
+                   rd.GoodQty, rd.GoodID
+            FROM dbo.WFRedemtionDT rd WITH (HOLDLOCK)
+            LEFT JOIN dbo.WFCoupon c WITH (HOLDLOCK) ON c.CouponID = rd.CouponID
+            WHERE rd.RedemtionID = @rid
+            ORDER BY rd.Listno
+          `)
+        )?.recordset || [];
+        if (!actualCutLines.length) return null;
+
+        const sameGoodCuts = actualCutLines.filter(l => Number(l.GoodID) === Number(lockRow.GoodId));
+        const cutSummaryList = (sameGoodCuts.length ? sameGoodCuts : actualCutLines)
+          .map(l => `${l.CouponNo} ${Number(l.GoodQty).toFixed(3)}t`)
+          .join(', ');
+
+        const newStatus = consumedQty > 0 ? 'CONSUMED' : 'CANCELLED';
+        const upd = await tx.request()
+          .input('id', sql.Int, resId)
+          .input('newStatus', sql.VarChar(20), newStatus)
+          .input('uid', sql.Int, uid)
+          .query(`
+            UPDATE wf.CouponReservation
+            SET Status = @newStatus,
+                CancelledAt = CASE WHEN @newStatus = 'CANCELLED' THEN GETUTCDATE() ELSE CancelledAt END,
+                CancelledBy = CASE WHEN @newStatus = 'CANCELLED' THEN @uid ELSE CancelledBy END,
+                CancelReason = 'WGHD_SHIPPED_SHORT_OR_SWAPPED',
+                UpdatedAt = GETUTCDATE()
+            WHERE Id = @id AND Status = 'RESERVED'
+          `);
+        if (Number(upd.rowsAffected?.[0]) !== 1) return null;
+
+        const detail = `ตั๋วที่จอง ${lockRow.CouponNo} (${reservedQty.toFixed(3)} ตัน) · ตัดตรงใบนี้ ${consumedQty.toFixed(3)} ตัน · ปลดคืน ${remainderQty.toFixed(3)} ตัน · ใบ 116 ${row.MoveBill} ตัดจริง: ${cutSummaryList}`.slice(0, 500);
+
+        await effectiveLogChangeEvent(tx, {
+          entityType: 'COUPON_RESERVATION',
+          entityId: String(resId),
+          action: 'AUTO_RELEASE_SHIPPED_REMAINDER',
+          beforeJson: { status: 'RESERVED', reservedQty, consumedQty, remainderQty },
+          afterJson: { status: newStatus, cancelReason: 'WGHD_SHIPPED_SHORT_OR_SWAPPED', moveBill: row.MoveBill, wghdId: Number(row.WghdId), actualCuts: cutSummaryList },
+          reasonCode: 'WGHD_SHIPPED_SHORT_OR_SWAPPED',
+          reasonText: detail,
+          userId: String(uid || 'SYSTEM'),
+        });
+
+        await effectiveRecordIncidentTx(tx, {
+          key: `COUPON_SHORT_OR_SWAPPED_AT_SHIP:${resId}`,
+          type: 'COUPON_SHORT_OR_SWAPPED_AT_SHIP',
+          soid: Number(row.BookingSOID),
+          docuNo: row.BookingDocuNo || lockRow.CarrierDocuNo || null,
+          wghdId: Number(row.WghdId),
+          occurredAt: localToUtc(row.DateOut) || new Date(),
+          detail,
+        });
+
+        return {
+          resId,
+          couponNo: lockRow.CouponNo,
+          newStatus,
+          reservedQty,
+          consumedQty,
+          releasedQty: remainderQty,
+          moveBill: row.MoveBill,
+          actualCuts: cutSummaryList,
+        };
+      }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
+      if (done) released.push(done);
+    } catch (err) {
+      if (err?.code === 'MANUAL_SETTLEMENT_PRIMARY_REQUIRED') throw err;
+    }
+  }
+  return { released, releasedCount: released.length };
+}
+
 module.exports = {
   COUPON_NATIVE_POSTING_ENABLED,
   getCouponsForCustomer,
@@ -3965,6 +4387,8 @@ module.exports = {
   settleCouponReservations,
   previewSettlementQueue,
   cleanupStaleCouponReservations,
+  healStaleDraftCarrierReservations,
+  releaseUnconsumedShippedReservations,
   manualSettleCouponCut,
   validateAndLockCouponReservations,
   readTicketUseExpiry,

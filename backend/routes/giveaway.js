@@ -434,11 +434,20 @@ router.get('/budget-lines', async (req, res) => {
       SELECT v.*, CONVERT(varchar(16), CONVERT(varbinary(8), btoken.EditVersion), 2) AS EditVersion,
              u.DisplayName AS SalesUserName,
              u.PositionCode AS SalesPositionCode,
-             p.PositionName AS SalesPositionName
+             p.PositionName AS SalesPositionName,
+             CASE WHEN v.GoodId IS NOT NULL THEN COALESCE(st.RealStockQty, g.StockQty, 0) ELSE NULL END AS WarehouseStockQty
       FROM wf.v_GiveawayBudgetStatus v
       JOIN wf.GiveawayBudget btoken ON btoken.Id = v.Id
       LEFT JOIN wf.AppUser u ON u.Id = v.SalesUserId
       LEFT JOIN wf.OrgPosition p ON p.PositionCode = u.PositionCode
+      LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON CONVERT(VARCHAR(50), g.GoodID) = v.GoodId
+      LEFT JOIN (
+        SELECT d.GoodID,
+               CAST(SUM(CAST(d.StockFlag AS INT) * ISNULL(d.GoodStockQty, 0)) AS DECIMAL(18,2)) AS RealStockQty
+        FROM dbo.ICStockDetail d WITH (NOLOCK)
+        WHERE d.GoodID IN (SELECT GoodID FROM dbo.EMGood WITH (NOLOCK) WHERE GoodGroupID = 1005)
+        GROUP BY d.GoodID
+      ) st ON st.GoodID = g.GoodID
       WHERE ${conds.join(' AND ')}
       ORDER BY CASE WHEN v.SalesUserId IS NULL THEN 1 ELSE 0 END ASC, v.Brand, v.ItemName
     `, inputs);
@@ -451,6 +460,7 @@ router.get('/budget-lines', async (req, res) => {
 // the budget balance view still uses every withdrawal as before.
 async function listWithdrawals(req, pendingDateReview) {
     const { region, salesUserId } = req.query;
+    const hasIssueDate = await hasColumn(wfQuery, 'wf.GiveawayWithdrawal', 'IssueDate');
     const conds = ['PeriodYear = @y'];
     const inputs = { y: { type: sql.Int, value: YEAR(req.query.year) } };
     const start = (await require('../services/global-data-window-store').readGlobalDataWindow()).businessDate;
@@ -459,12 +469,31 @@ async function listWithdrawals(req, pendingDateReview) {
     const monthIndex = `(${normalizedYear} * 12 + IssueMonth)`;
     inputs.startYear = { type: sql.Int, value: startYear };
     inputs.startPeriod = { type: sql.Int, value: startYear * 12 + startMonth };
+    inputs.startDate = { type: sql.VarChar(10), value: start };
     if (pendingDateReview) {
-      conds.push(`${normalizedYear} >= @startYear AND (IssueMonth IS NULL OR IssueMonth NOT BETWEEN 1 AND 12${startDay > 1 ? ` OR ${monthIndex} = @startPeriod` : ''})`);
+      if (hasIssueDate) {
+        conds.push(`IssueDate IS NULL AND ${normalizedYear} >= @startYear AND (IssueMonth IS NULL OR IssueMonth NOT BETWEEN 1 AND 12${startDay > 1 ? ` OR ${monthIndex} = @startPeriod` : ''})`);
+      } else {
+        conds.push(`${normalizedYear} >= @startYear AND (IssueMonth IS NULL OR IssueMonth NOT BETWEEN 1 AND 12${startDay > 1 ? ` OR ${monthIndex} = @startPeriod` : ''})`);
+      }
+    } else if (hasIssueDate) {
+      conds.push(`((IssueDate IS NOT NULL AND IssueDate >= CONVERT(DATE, @startDate)) OR (IssueDate IS NULL AND IssueMonth BETWEEN 1 AND 12 AND ${monthIndex} ${startDay > 1 ? '>' : '>='} @startPeriod))`);
     } else {
       conds.push(`IssueMonth BETWEEN 1 AND 12 AND ${monthIndex} ${startDay > 1 ? '>' : '>='} @startPeriod`);
     }
-    if (region) {
+    if (salesUserId && Number.isInteger(Number(salesUserId)) && Number(salesUserId) > 0) {
+      conds.push('(SalesUserId = @suFilter OR SalesUserId IS NULL)');
+      inputs.suFilter = { type: sql.Int, value: Number(salesUserId) };
+      if (region) {
+        const aliases = getRegionAliases(region);
+        const orConds = aliases.map((alias, idx) => {
+          const key = `rg${idx}`;
+          inputs[key] = { type: sql.NVarChar(60), value: alias };
+          return `Region = @${key}`;
+        });
+        conds.push(`(SalesUserId = @suFilter OR (${orConds.join(' OR ')}))`);
+      }
+    } else if (region) {
       const aliases = getRegionAliases(region);
       const orConds = aliases.map((alias, idx) => {
         const key = `rg${idx}`;
@@ -473,19 +502,143 @@ async function listWithdrawals(req, pendingDateReview) {
       });
       conds.push(`(${orConds.join(' OR ')})`);
     }
-    if (salesUserId && Number.isInteger(Number(salesUserId)) && Number(salesUserId) > 0) {
-      conds.push('(SalesUserId = @suFilter OR SalesUserId IS NULL)');
-      inputs.suFilter = { type: sql.Int, value: Number(salesUserId) };
-    }
     const sf = scopeFilter(await getVisibleScope(req.user), { userCol: 'SalesUserId', prefix: 'gw' });
     conds.push(sf.sql); Object.assign(inputs, sf.inputs);
+    const orderBy = hasIssueDate
+      ? `COALESCE(IssueDate, CONVERT(DATE, DATEADD(hour, 7, CreatedAt))) DESC, Id DESC`
+      : `IssueMonth DESC, Id DESC`;
     const r = await wfQuery(`
       SELECT TOP 300 * FROM wf.GiveawayWithdrawal
       WHERE ${conds.join(' AND ')}
-      ORDER BY IssueMonth DESC, Id DESC
+      ORDER BY ${orderBy}
     `, inputs);
     return r.recordset || [];
 }
+
+// POST /api/giveaway/sync-winspeed-ic — กดซิงค์ใบเบิก/รับคืนของแถม WinSpeed (703/704) ทันที
+router.post('/sync-winspeed-ic', requireRole('ADMIN', 'ACCOUNTING', 'MANAGER', 'C_LEVEL'), async (req, res) => {
+  try {
+    const { syncWinSpeedGiveawayIssues } = require('../services/giveaway-ic-sync');
+    const actorId = businessIds(req.user).actor;
+    const summary = await syncWinSpeedGiveawayIssues({ actorUserId: actorId, force: true });
+    res.json({ ok: true, ...summary });
+  } catch (e) {
+    console.error('[giveaway/sync-winspeed-ic]', e);
+    res.status(e.status || 500).json({ message: e.message, code: e.code });
+  }
+});
+
+// GET /api/giveaway/stock-reconcile?year= — เทียบสต็อกคลังจริง WinSpeed กับโควตาคงเหลือรวมรายสินค้า
+router.get('/stock-reconcile', async (req, res) => {
+  try {
+    const year = YEAR(req.query.year);
+    const scope = await getVisibleScope(req.user);
+    const { readGiveawayIcSyncConfig } = require('../services/giveaway-ic-sync');
+    const cfg = await readGiveawayIcSyncConfig(wfQuery);
+    const hasSyncCols = await hasColumn(wfQuery, 'wf.GiveawayWithdrawal', 'WinSpeedDocuType');
+
+    const sf = scopeFilter(scope, { userCol: 'v.SalesUserId', prefix: 'sr' });
+    const quotaRows = (await wfQuery(`
+      SELECT v.GoodId,
+             SUM(v.BudgetQty)    AS TotalBudgetQty,
+             SUM(v.WithdrawnQty) AS TotalWithdrawnQty,
+             SUM(v.RemainingQty) AS TotalRemainingQuota
+      FROM wf.v_GiveawayBudgetStatus v
+      WHERE v.PeriodYear = @y
+        AND v.GoodId IS NOT NULL
+        AND (${sf.sql}${scope.all ? ' OR v.SalesUserId IS NULL' : ''})
+      GROUP BY v.GoodId
+    `, { y: { type: sql.Int, value: year }, ...sf.inputs }))?.recordset || [];
+    const quotaByGood = new Map(quotaRows.map(r => [String(r.GoodId), r]));
+
+    let ws703ByGood = new Map();
+    let lastSyncedAt = null;
+    if (hasSyncCols) {
+      const wsSf = scopeFilter(scope, { userCol: 'SalesUserId', prefix: 'wsr' });
+      const wsRows = (await wfQuery(`
+        SELECT GoodId,
+               SUM(Qty) AS NetWsQty,
+               MAX(COALESCE(UpdatedAt, CreatedAt)) AS LastSyncAt
+        FROM wf.GiveawayWithdrawal WITH (NOLOCK)
+        WHERE Source = 'WINSPEED_IC'
+          AND PeriodYear = @y
+          AND ISNULL(ReconciledStatus, '') <> 'CANCELLED_IN_WS'
+          AND GoodId IS NOT NULL
+          AND (${wsSf.sql}${scope.all ? ' OR SalesUserId IS NULL' : ''})
+        GROUP BY GoodId
+      `, { y: { type: sql.Int, value: year }, ...wsSf.inputs }))?.recordset || [];
+      ws703ByGood = new Map(wsRows.map(r => [String(r.GoodId), Number(r.NetWsQty || 0)]));
+      const maxSync = (await wfQuery(`
+        SELECT MAX(COALESCE(UpdatedAt, CreatedAt)) AS LastSyncAt
+        FROM wf.GiveawayWithdrawal WITH (NOLOCK)
+        WHERE Source = 'WINSPEED_IC'
+      `))?.recordset?.[0]?.LastSyncAt;
+      if (maxSync) lastSyncedAt = new Date(maxSync).toISOString();
+    }
+
+    const stockRows = await query(`
+      SELECT CONVERT(VARCHAR(50), g.GoodID) AS GoodId,
+             RTRIM(g.GoodCode) AS GoodCode,
+             RTRIM(g.GoodName1) AS GoodName,
+             ISNULL(u.GoodUnitName, N'ชิ้น') AS Unit,
+             COALESCE(st.RealStockQty, g.StockQty, 0) AS WarehouseStockQty
+      FROM dbo.EMGood g WITH (NOLOCK)
+      LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = COALESCE(g.SaleGoodUnitID, g.MainGoodUnitID)
+      LEFT JOIN (
+        SELECT d.GoodID,
+               CAST(SUM(CAST(d.StockFlag AS INT) * ISNULL(d.GoodStockQty, 0)) AS DECIMAL(18,2)) AS RealStockQty
+        FROM dbo.ICStockDetail d WITH (NOLOCK)
+        WHERE d.GoodID IN (SELECT GoodID FROM dbo.EMGood WITH (NOLOCK) WHERE GoodGroupID = 1005)
+        GROUP BY d.GoodID
+      ) st ON st.GoodID = g.GoodID
+      WHERE g.GoodGroupID = 1005
+        AND ${activeGoodSql('g')}
+        AND g.GoodName1 NOT LIKE N'%ไม่ใช้%' AND g.GoodName1 NOT LIKE N'%ยกเลิก%'
+      ORDER BY g.GoodCode ASC
+    `);
+
+    const rows = (stockRows || [])
+      .map(s => {
+        const gid = String(s.GoodId);
+        const q = quotaByGood.get(gid);
+        const warehouseStockQty = Number(s.WarehouseStockQty || 0);
+        const totalBudgetQty = Number(q?.TotalBudgetQty || 0);
+        const totalWithdrawnQty = Number(q?.TotalWithdrawnQty || 0);
+        const totalRemainingQuota = Number(q?.TotalRemainingQuota || 0);
+        const winSpeed703WithdrawnQty = Number(ws703ByGood.get(gid) || 0);
+        return {
+          GoodId: gid,
+          GoodCode: s.GoodCode,
+          GoodName: s.GoodName,
+          Unit: s.Unit || 'ชิ้น',
+          WarehouseStockQty: warehouseStockQty,
+          TotalBudgetQty: totalBudgetQty,
+          TotalWithdrawnQty: totalWithdrawnQty,
+          TotalRemainingQuota: totalRemainingQuota,
+          WinSpeed703WithdrawnQty: winSpeed703WithdrawnQty,
+          StockVsQuotaDiff: warehouseStockQty - totalRemainingQuota,
+        };
+      })
+      .filter(r =>
+        r.WarehouseStockQty !== 0
+        || r.TotalBudgetQty !== 0
+        || r.TotalWithdrawnQty !== 0
+        || r.WinSpeed703WithdrawnQty !== 0
+      );
+
+    res.json({
+      periodYear: year,
+      cutoffDate: cfg.cutoffDate,
+      calendarCutoffDate: cfg.calendarCutoffDate,
+      syncEnabled: cfg.enabled,
+      lastSyncedAt,
+      rows,
+    });
+  } catch (e) {
+    console.error('[giveaway/stock-reconcile]', e);
+    res.status(500).json({ message: e.message });
+  }
+});
 
 // GET /api/giveaway/withdrawals?region=&salesUserId=&year= — ประวัติที่วันที่ไม่ก่อน cutoff
 router.get('/withdrawals', async (req, res) => {
@@ -584,13 +737,33 @@ router.post('/withdrawals', requireRole('SALES', 'COUNTER_SALES', 'ADMIN', 'MANA
     }
 
     const hasExt = await hasExtendedBudgetSchema();
+    const hasIssueDate = await hasColumn(wfQuery, 'wf.GiveawayWithdrawal', 'IssueDate');
     const st = await wfTransaction(async tx => {
       await requireBudgetAuditIdentity(req.user);
       const txQuery = (text, inputs = {}) => budgetTxQuery(tx, text, inputs);
       // Serialize withdrawals with budget edits and quota transfers in this region/year.
       await txQuery('SELECT Id FROM wf.GiveawayBudget WITH (UPDLOCK,HOLDLOCK) WHERE Region=@rg AND PeriodYear=@y ORDER BY Id', { rg: { type: sql.NVarChar(60), value: region }, y: { type: sql.Int, value: year } });
       let inserted;
-    if (hasExt) {
+    if (hasExt && hasIssueDate) {
+      inserted = await txQuery(`
+        INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, IssueDate, Brand, ItemName, GoodId, GoodCode, GoodName, Qty, CustId, Note, Source, ReconciledStatus)
+        VALUES (@su, @ei, @ec, @rg, @y, @mo, CONVERT(DATE, DATEADD(hour, 7, GETUTCDATE())), @br, @it, @gid, @gc, @gn, @qy, @cu, @nt, 'APP', N'UNMATCHED'); SELECT CONVERT(int, SCOPE_IDENTITY()) AS Id`, {
+          su: { type: sql.Int, value: su },
+          ei: { type: sql.NVarChar(20), value: ei },
+          ec: { type: sql.NVarChar(20), value: ec },
+          rg: { type: sql.NVarChar(60), value: region },
+          y:  { type: sql.Int, value: year },
+          mo: { type: sql.Int, value: issueMonth || (new Date().getMonth() + 1) },
+          br: { type: sql.NVarChar(50), value: effBrand },
+          it: { type: sql.NVarChar(100), value: effItem },
+          gid: { type: sql.VarChar(50), value: effGoodId },
+          gc:  { type: sql.NVarChar(50), value: effGoodCode },
+          gn:  { type: sql.NVarChar(200), value: effGoodName },
+          qy: { type: sql.Decimal(12,2), value: Number(qty) },
+          cu: { type: sql.NVarChar(20), value: custId || null },
+          nt: { type: sql.NVarChar(300), value: note || null },
+        });
+    } else if (hasExt) {
       inserted = await txQuery(`
         INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, Brand, ItemName, GoodId, GoodCode, GoodName, Qty, CustId, Note, Source)
         VALUES (@su, @ei, @ec, @rg, @y, @mo, @br, @it, @gid, @gc, @gn, @qy, @cu, @nt, 'APP'); SELECT CONVERT(int, SCOPE_IDENTITY()) AS Id`, {

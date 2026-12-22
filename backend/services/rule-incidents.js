@@ -44,6 +44,10 @@ const INCIDENT_TYPES = Object.freeze({
   GIVEAWAY_UNCATALOGUED_ITEM: { label: 'แจกของแถมด้วยสินค้าที่ยังไม่มีรหัสในหมวดของแถม', severity: 'WARN' },
   // Owner, 4 Dec 2026: emergency edit/cancel request after 104 issued or during loading places truck on HOLD and logs a rule incident.
   EMERGENCY_HOLD_DURING_LOADING: { label: 'ขอแก้ไข/ยกเลิกฉุกเฉินหลังออก 104 หรือระหว่างโหลดสินค้า (HOLD)', severity: 'HIGH' },
+  // Owner, 22 Dec 2026: post-WGHD-116 coupon remainder auto-release & non-blocking truck-arrival booking anomalies.
+  COUPON_SHORT_OR_SWAPPED_AT_SHIP: { label: 'ตัดตั๋วที่หน้างานไม่ตรงหรือน้อยกว่าที่จอง (ปลดยอดคืนอัตโนมัติ)', severity: 'WARN' },
+  BOOKING_AFTER_TRUCK_ARRIVAL: { label: 'เปิดบิลหลังรถเข้าตาชั่ง', severity: 'WARN' },
+  BOOKING_SHORT_LEAD_TIME: { label: 'เปิดบิลกระชั้นชิดก่อนรถเข้าตาชั่ง', severity: 'WARN' },
 });
 
 const INSERT_INCIDENT_SQL = `
@@ -52,7 +56,7 @@ const INSERT_INCIDENT_SQL = `
       VALUES (@key, @type, @sev, @soid, @docuNo, @wghdId, @detail, @occurredAt)`;
 
 /** Records an incident inside the caller's transaction, so it is kept only if the work it describes is kept. */
-async function recordIncidentTx(tx, { key, type, soid = null, docuNo = null, detail = null, occurredAt = new Date() }) {
+async function recordIncidentTx(tx, { key, type, soid = null, docuNo = null, wghdId = null, detail = null, occurredAt = new Date() }) {
   const spec = INCIDENT_TYPES[type];
   if (!spec) throw new Error(`Unknown incident type ${type}`);
   await tx.request()
@@ -61,7 +65,7 @@ async function recordIncidentTx(tx, { key, type, soid = null, docuNo = null, det
     .input('sev', sql.VarChar(10), spec.severity)
     .input('soid', sql.Int, soid == null ? null : Number(soid))
     .input('docuNo', sql.NVarChar(30), docuNo == null ? null : String(docuNo).slice(0, 30))
-    .input('wghdId', sql.Int, null)
+    .input('wghdId', sql.Int, wghdId == null ? null : Number(wghdId))
     .input('detail', sql.NVarChar(500), detail == null ? null : String(detail).slice(0, 500))
     .input('occurredAt', sql.DateTime, occurredAt ? new Date(occurredAt) : new Date())
     .query(INSERT_INCIDENT_SQL);
@@ -102,15 +106,38 @@ const plate = v => String(v || '').replace(/[\s-]/g, '').toUpperCase();
 const NO_PLATE = new Set(['', 'ตั๋วคุม', 'ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ']);
 const plateMatches = (a, b) => NO_PLATE.has(plate(b)) || plate(a) === plate(b);
 
+async function readMinLeadTimeMinutes() {
+  try {
+    const raw = await require('./policy-contract').getSettingValue('BOOKING_MIN_LEAD_TIME_MINUTES');
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.min(240, Math.floor(n)) : 15;
+  } catch {
+    return 15;
+  }
+}
+
 /** Scale records since the start date, checked against their booking. */
-async function detectScaleIncidents(start, tolerance) {
-  const rows = (await wfQuery(`
-    SELECT w.Id AS WghdId, w.SPID, RTRIM(w.CarNo) AS CarNo, w.DateOut, w.WeightNet, w.TotalTon,
+async function detectScaleIncidents(start, tolerance, deps = {}) {
+  const queryFn = deps.query || wfQuery;
+  const recordFn = deps.record || recordIncident;
+  const minLeadMinutes = deps.readMinLeadMinutes
+    ? Number(await deps.readMinLeadMinutes())
+    : await readMinLeadTimeMinutes();
+
+  const rows = (await queryFn(`
+    SELECT w.Id AS WghdId, w.SPID, RTRIM(w.CarNo) AS CarNo, w.DateReg, w.DateIn, w.DateOut, w.WeightNet, w.TotalTon,
            RTRIM(h.DocuNo) AS DocuNo, h.AppvFlag, RTRIM(h.AppvDocuNo) AS AppvDocuNo, RTRIM(h.TransRegistration) AS BillPlate,
+           ext.CreatedAt AS SoCreatedAtUtc,
+           CASE WHEN EXISTS (
+             SELECT 1 FROM wf.SalesOrderLineExt le WITH (NOLOCK)
+             WHERE le.SOID = CONVERT(VARCHAR(50), h.SOID)
+               AND (ISNULL(le.IsCouponDrawn, 0) = 1 OR ISNULL(le.IsControlTicketDrawn, 0) = 1 OR le.CouponReservationId IS NOT NULL)
+           ) THEN 1 ELSE 0 END AS HasCouponDrawn,
            (SELECT MIN(a.audit_datetime) FROM dbo.SMAudit a WITH (NOLOCK)
              WHERE a.audit_docuno = h.DocuNo AND a.audit_screen = ${APPROVAL_SCREEN}) AS ApprovedAt
     FROM dbo.WGHD w WITH (NOLOCK)
     JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = w.SPID AND h.DocuType = 103
+    LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), h.SOID)
     WHERE w.WGType = 'SO' AND RTRIM(w.Status) = '3' AND w.DateOut >= @start
       AND w.DateOut >= DATEADD(day, -14, GETDATE())
   `, { start: { type: sql.VarChar(10), value: start } })).recordset || [];
@@ -119,7 +146,7 @@ async function detectScaleIncidents(start, tolerance) {
     const base = { soid: r.SPID, docuNo: r.DocuNo, wghdId: r.WghdId, occurredAt: localToUtc(r.DateOut) };
     const approvedLater = r.AppvFlag === 'Y' && r.ApprovedAt && new Date(r.ApprovedAt) > new Date(r.DateOut);
     if (r.AppvFlag !== 'Y' || approvedLater) {
-      await recordIncident({
+      await recordFn({
         ...base, key: `SHIP_BEFORE_AI:${r.WghdId}`, type: 'SHIP_BEFORE_AI',
         detail: r.AppvFlag === 'Y' ? `อนุมัติ ${r.AppvDocuNo || ''} หลังรถชั่งออก` : 'รถชั่งออกแล้ว แต่ใบสั่งจองยังไม่อนุมัติ',
       });
@@ -131,17 +158,42 @@ async function detectScaleIncidents(start, tolerance) {
       const max = plannedKg * (1 + tolerance.maxPct / 100);
       if (net < min || net > max) {
         const pct = (((net - plannedKg) / plannedKg) * 100).toFixed(2);
-        await recordIncident({
+        await recordFn({
           ...base, key: `WEIGHT_OUT_OF_TOLERANCE:${r.WghdId}`, type: 'WEIGHT_OUT_OF_TOLERANCE',
           detail: `ชั่งได้ ${net.toLocaleString('en-US')} กก. จากที่จะขน ${plannedKg.toLocaleString('en-US')} กก. (${pct}%)`,
         });
       }
     }
     if (!plateMatches(r.CarNo, r.BillPlate)) {
-      await recordIncident({
+      await recordFn({
         ...base, key: `PLATE_MISMATCH:${r.WghdId}`, type: 'PLATE_MISMATCH',
         detail: `ตาชั่ง ${r.CarNo || '-'} · ใบสั่งจอง ${r.BillPlate || '-'}`,
       });
+    }
+    // Non-blocking 2-tier truck arrival / short lead-time detection for Sale-App bookings.
+    // Note: ext.CreatedAt is UTC while w.DateReg / w.DateIn are Bangkok local time (UTC+7).
+    if (r.SoCreatedAtUtc && (r.DateReg || r.DateIn)) {
+      const soCreatedUtc = new Date(r.SoCreatedAtUtc);
+      const arrivalUtc = localToUtc(r.DateReg || r.DateIn);
+      if (Number.isFinite(soCreatedUtc.getTime()) && arrivalUtc && Number.isFinite(arrivalUtc.getTime())) {
+        const leadMin = Math.round((arrivalUtc.getTime() - soCreatedUtc.getTime()) / 60000);
+        const ticketTag = Number(r.HasCouponDrawn) === 1 ? ' · มีการตัดตั๋วปุ๋ย/ตั๋วคุม' : '';
+        if (leadMin < 0) {
+          await recordFn({
+            soid: r.SPID, docuNo: r.DocuNo, wghdId: r.WghdId, occurredAt: arrivalUtc,
+            key: `BOOKING_AFTER_TRUCK_ARRIVAL:${r.WghdId}`,
+            type: 'BOOKING_AFTER_TRUCK_ARRIVAL',
+            detail: `รถทะเบียน ${r.CarNo || '-'} ลงทะเบียนชั่งก่อนเปิดใบจอง ${Math.abs(leadMin)} นาที${ticketTag}`,
+          });
+        } else if (Number.isFinite(minLeadMinutes) && minLeadMinutes > 0 && leadMin <= minLeadMinutes) {
+          await recordFn({
+            soid: r.SPID, docuNo: r.DocuNo, wghdId: r.WghdId, occurredAt: arrivalUtc,
+            key: `BOOKING_SHORT_LEAD_TIME:${r.WghdId}`,
+            type: 'BOOKING_SHORT_LEAD_TIME',
+            detail: `เปิดใบจองก่อนรถทะเบียน ${r.CarNo || '-'} ลงทะเบียนชั่งเพียง ${leadMin} นาที (เกณฑ์ ${minLeadMinutes} นาที)${ticketTag}`,
+          });
+        }
+      }
     }
   }
   return rows.length;
@@ -207,7 +259,10 @@ const BOOKING_LINES_SQL = `
            bp.BasePrice, bp.CustomerPrice, bp.Ties
     FROM dbo.SOHD h WITH (NOLOCK)
     JOIN dbo.SODT d WITH (NOLOCK) ON d.SOID = h.SOID AND d.DocuType = 103
-    LEFT JOIN wf.RebateBookingPriceSnapshot s WITH (NOLOCK) ON s.BookingSOID = h.SOID AND s.[LineNo] = d.ListNo
+    LEFT JOIN wf.RebateBookingPriceSnapshot s WITH (NOLOCK)
+      ON s.BookingSOID = h.SOID
+     AND s.[LineNo] = d.ListNo
+     AND s.SnapshotRevision = (SELECT MAX(sx.SnapshotRevision) FROM wf.RebateBookingPriceSnapshot sx WITH (NOLOCK) WHERE sx.BookingSOID = h.SOID)
     OUTER APPLY (
       SELECT TOP 1 CAST(dt.GoodPriceNet AS decimal(18,2)) AS BasePrice,
              CASE WHEN hd.CustID IS NULL THEN 0 ELSE 1 END AS CustomerPrice,
@@ -290,5 +345,5 @@ async function detectIncidents() {
   await detectBookingIncidents(start);
 }
 
-module.exports = { INCIDENT_TYPES, APPROVAL_SCREEN, recordIncident, recordIncidentTx, detectIncidents, plateMatches, localToUtc,
+module.exports = { INCIDENT_TYPES, APPROVAL_SCREEN, recordIncident, recordIncidentTx, detectIncidents, detectScaleIncidents, plateMatches, localToUtc,
   BOOKING_LINES_SQL, bookingLineIncident, bookingLineIncidents, detectBookingIncidents };

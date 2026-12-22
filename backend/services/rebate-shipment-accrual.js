@@ -28,25 +28,40 @@ async function accrueVerifiedShipment(query, epoch, key, overrides = {}) {
     fail('REBATE_SHIPMENT_SOURCE_INVALID');
   const qty = units(shipment.quantityTon, 3);
   if (qty <= 0n) fail('REBATE_SHIPMENT_AMOUNT_INVALID');
+  // Check for an existing receipt before locking the snapshot so replays pin
+  // to the accrual's BookingSnapshotRevision, while new accruals lock the
+  // latest active SnapshotRevision (and may cleanly skip RebatePerTon = 0).
+  const existing = (await query(`SELECT * FROM wf.RebateShipmentAccrual WITH(UPDLOCK,HOLDLOCK)
+    WHERE EnvironmentKind=@environment AND ResetId=@resetId AND EvidenceId=@evidenceId`,
+  { environment:epoch.environment, resetId:epoch.resetId, evidenceId:shipment.evidenceId })).recordset || [];
+  if (existing.length > 1) fail('REBATE_SHIPMENT_RECEIPT_INVALID');
+  const existingRev = existing.length === 1 && existing[0].BookingSnapshotRevision != null
+    ? Number(existing[0].BookingSnapshotRevision)
+    : null;
   // Lazy import avoids a circular initialization with the exact decimal
   // helpers exported by this module.
-  const snapshot=await (overrides.lockSnapshot || require('./rebate-shipment-booking-snapshot').lockShipmentBookingSnapshot)(query,shipment);
+  const lockSnapshotFn = overrides.lockSnapshot || require('./rebate-shipment-booking-snapshot').lockShipmentBookingSnapshot;
+  const snapshot = await lockSnapshotFn(query, shipment, existing.length === 1
+    ? { snapshotRevision: existingRev }
+    : { allowZeroRebateSkip: true });
   if (!snapshot || !positive(snapshot.bookingId) || !positive(snapshot.bookingLineNo) || !positive(snapshot.customerId))
     fail('REBATE_BOOKING_SNAPSHOT_UNAVAILABLE');
+  const snapshotRevision = snapshot.snapshotRevision != null ? Number(snapshot.snapshotRevision) : 1;
+  if (!positive(snapshotRevision)) fail('REBATE_BOOKING_SNAPSHOT_UNAVAILABLE');
   const rate=units(snapshot.rebatePerTon,2);
   if(rate>30000n) fail('REBATE_SHIPMENT_AMOUNT_INVALID');
   const p = { environment:epoch.environment, resetId:epoch.resetId, generation:epoch.generation,
     evidenceId:shipment.evidenceId, sourceSOID:shipment.sourceSOID, sourceListNo:shipment.sourceListNo,
-    couponId:shipment.couponId, goodId:shipment.goodId,bookingId:snapshot.bookingId,bookingLineNo:snapshot.bookingLineNo };
-  const existing = (await query(`SELECT * FROM wf.RebateShipmentAccrual WITH(UPDLOCK,HOLDLOCK)
-    WHERE EnvironmentKind=@environment AND ResetId=@resetId AND EvidenceId=@evidenceId`, p)).recordset || [];
-  if (existing.length > 1) fail('REBATE_SHIPMENT_RECEIPT_INVALID');
+    couponId:shipment.couponId, goodId:shipment.goodId,bookingId:snapshot.bookingId,
+    bookingSnapshotRevision:snapshotRevision,bookingLineNo:snapshot.bookingLineNo };
   if (existing.length === 1) {
     const r = existing[0], id = Number(r.Id);
+    const storedRev = r.BookingSnapshotRevision != null ? Number(r.BookingSnapshotRevision) : 1;
     if (!Number.isSafeInteger(id) || id <= 0 || Number(r.Generation)!==epoch.generation ||
         Number(r.SourceSOID)!==shipment.sourceSOID || Number(r.SourceListNo)!==shipment.sourceListNo ||
         Number(r.CouponId)!==shipment.couponId || Number(r.GoodId)!==shipment.goodId ||
         Number(r.CustId)!==snapshot.customerId || r.PlanId!=null || Number(r.BookingSOID)!==snapshot.bookingId ||
+        storedRev!==snapshotRevision ||
         Number(r.BookingLineNo)!==snapshot.bookingLineNo || units(r.RebatePerTon,2)!==rate ||
         units(r.ListPricePerTon,2)!==units(snapshot.basePrice,2) || units(r.NetPricePerTon,2)!==units(snapshot.sellingPrice,2) ||
         units(r.AmountBaht,2)!==(qty*rate+500n)/1000n ||
@@ -71,9 +86,9 @@ async function accrueVerifiedShipment(query, epoch, key, overrides = {}) {
   // OUTPUT result set for such a target; use OUTPUT INTO in the same batch.
   const inserted = (await query(`DECLARE @inserted TABLE (Id bigint NOT NULL);
     INSERT wf.RebateShipmentAccrual(EnvironmentKind,ResetId,Generation,EvidenceId,SourceSOID,
-      SourceListNo,CouponId,GoodId,CustId,PlanId,BookingSOID,BookingLineNo,QuantityTon,ListPricePerTon,NetPricePerTon,RebatePerTon,AmountBaht,OccurredAtUtc)
+      SourceListNo,CouponId,GoodId,CustId,PlanId,BookingSOID,BookingSnapshotRevision,BookingLineNo,QuantityTon,ListPricePerTon,NetPricePerTon,RebatePerTon,AmountBaht,OccurredAtUtc)
     OUTPUT INSERTED.Id INTO @inserted VALUES(@environment,@resetId,@generation,@evidenceId,@sourceSOID,@sourceListNo,@couponId,@goodId,
-      @custId,NULL,@bookingId,@bookingLineNo,CAST(@quantity AS decimal(18,3)),CAST(@listPrice AS decimal(18,2)),CAST(@netPrice AS decimal(18,2)),
+      @custId,NULL,@bookingId,@bookingSnapshotRevision,@bookingLineNo,CAST(@quantity AS decimal(18,3)),CAST(@listPrice AS decimal(18,2)),CAST(@netPrice AS decimal(18,2)),
       CAST(@rate AS decimal(18,2)),CAST(@amount AS decimal(18,2)),@occurred);
     SELECT Id FROM @inserted;`,
   { ...p, custId:snapshot.customerId, quantity:shipment.quantityTon, listPrice:snapshot.basePrice, netPrice:snapshot.sellingPrice,

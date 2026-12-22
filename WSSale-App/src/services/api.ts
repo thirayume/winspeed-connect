@@ -9,6 +9,7 @@ import type {
   SalesOrder, SOStatus,
   RebatePool, RebateLedger, RebateClaim, RebateSummary,
   GiveawayRegion, GiveawayBudgetLine, GiveawayWithdrawal, GiveawayItem,
+  GiveawayIcSyncResult, GiveawayStockReconcileResponse,
   Quotation, QuotationLine, PaperBoard,
   PaginatedResult, UnlockRequest, AppUser, AdminUser, AgingRow,
   TruckStats, TruckHistoryItem, CustomerFilterOptions, CustomerRequest, CustomerRequestStatus,
@@ -680,6 +681,22 @@ export const fetchSalesOrders = (params?: {
 };
 
 export const fetchSalesOrder = (id: number | string) => req<SalesOrder>(`/so/${id}`);
+
+export type TruckOnScaleMatch = {
+  wghdId: number;
+  status: string;
+  carNo: string;
+  spid: number | null;
+  dateReg: string | null;
+  dateIn: string | null;
+};
+export type TruckOnScaleCheckResult = {
+  onScale: boolean;
+  plate: string;
+  matches: TruckOnScaleMatch[];
+};
+export const checkTruckOnScale = (plate: string) =>
+  req<TruckOnScaleCheckResult>(`/so/truck-on-scale-check?plate=${encodeURIComponent(plate)}`, { silent: true });
 
 export type SalesAttributionPreview = {
   custId: number | null;
@@ -1354,6 +1371,12 @@ export const fetchGiveawayWithdrawalsDateReview = (region?: string, year?: numbe
   if (salesUserId != null) qs.set('salesUserId', String(salesUserId));
   return req<GiveawayWithdrawal[]>(`/giveaway/withdrawals/date-review${qs.toString() ? `?${qs}` : ''}`);
 };
+
+export const syncGiveawayWinSpeedIc = () =>
+  req<GiveawayIcSyncResult>('/giveaway/sync-winspeed-ic', { method: 'POST' });
+
+export const fetchGiveawayStockReconcile = (year?: number) =>
+  req<GiveawayStockReconcileResponse>(`/giveaway/stock-reconcile${year ? `?year=${year}` : ''}`);
 
 export const fetchGiveawayItems = (params?: string | { brand?: string; includeInactive?: boolean }) => {
   const sp = new URLSearchParams();
@@ -3784,6 +3807,95 @@ export const fetchIncidents = (params?: { status?: string; type?: string; search
 export const fetchIncident = (id: number) => req<IncidentDetail>(`/incidents/${id}`);
 export const ackIncident = (id: number, note: string) =>
   req<{ id: number; status: string }>(`/incidents/${id}/ack`, { method: 'PATCH', body: JSON.stringify({ note }) });
+
+export type BookingReconcileLine = {
+  lineNo: number;
+  goodId: number;
+  goodCode: string;
+  goodName: string;
+  isNonCommercial: boolean;
+  quantityTon: number;
+  invoicePrice: number;
+  basePrice: number | null;
+  sellingPrice: number;
+  mode: 'POOL' | 'CASH' | null;
+  rebatePerTon: number | null;
+  totalRebate: number | null;
+  matchedFromPriorGood: boolean;
+  ambiguousPoolDiscount: boolean;
+  priorSellingPrice: number | null;
+  priorRebatePerTon: number | null;
+  priorLineNo?: number | null;
+  priorLineGoodId?: number | null;
+  priorLineQtyTon?: number | null;
+  priorLineInvoicePrice?: number | null;
+  priorLineRebatePerTon?: number | null;
+  standardLimitPerTon?: number;
+  maxLimitPerTon?: number;
+  status?: 'ADDED' | 'CHANGED' | 'UNCHANGED' | 'TICKET_OR_ZERO';
+  error?: string;
+};
+
+export type BookingReconcilePreview = {
+  booking: {
+    soId: number;
+    docuNo: string;
+    wfRef: string | null;
+    docuStatus: string;
+    custId: number;
+    custName: string;
+    empId: number | null;
+    salesUserId: number | null;
+    saleDate: string | null;
+    appvDocuNo: string | null;
+    appvFlag: string | null;
+  };
+  canReconcile: boolean;
+  blockReason: string | null;
+  priorSnapshotRevision: number | null;
+  nextSnapshotRevision: number | null;
+  hasSnapshotDrift: boolean;
+  hasLineExtDrift: boolean;
+  hasDocuNoDrift: boolean;
+  accrualCount: number;
+  priorLines: Array<{
+    lineNo: number;
+    goodId: number;
+    quantityTon: number;
+    basePrice: number;
+    sellingPrice: number;
+    invoicePrice: number;
+    mode: 'POOL' | 'CASH';
+    rebatePerTon: number;
+    totalRebate: number;
+    revisionSource: string;
+  }>;
+  proposedLines: BookingReconcileLine[];
+  openIncidents: Array<{ id: number; incidentType: string; severity: string; detail: string; occurredAt: string | null }>;
+};
+
+export type BookingReconcileResult = {
+  soId: number;
+  docuNo: string;
+  priorSnapshotRevision: number | null;
+  newSnapshotRevision: number | null;
+  snapshotCreated: boolean;
+  lineExtSynced: boolean;
+  wfRefUpdated: boolean;
+  ackedIncidentIds: number[];
+};
+
+export const fetchBookingReconcilePreview = (soId: number) =>
+  req<BookingReconcilePreview>(`/incidents/booking-reconcile/${soId}/preview`);
+
+export const reconcileBookingSnapshot = (
+  soId: number,
+  body: { reason: string; lineOverrides?: Record<number, { mode: 'POOL' | 'CASH'; sellingPrice?: number }> },
+) =>
+  req<BookingReconcileResult>(`/incidents/booking-reconcile/${soId}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 
 export const fetchTripBoard = (
   params?: { status?: string; search?: string; dateFrom?: string; dateTo?: string; docDateFrom?: string; includeStandalone103?: boolean; warehouseQueue?: boolean },

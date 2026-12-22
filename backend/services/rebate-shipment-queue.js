@@ -47,7 +47,8 @@ async function getShipmentCustomerQueue(query,{epoch,custId,asOfDate,cutoff,scop
     if(!isValidStartDate(earned))fail('REBATE_SOURCE_INVALID');
     const shipment=await (overrides.lockShipment||lockVerifiedShipment)(query,epoch,
       {redemptionId:Number(r.RedemptionId),listNo:Number(r.RedemptionListNo)});
-    const snapshot=await (overrides.lockSnapshot||lockShipmentBookingSnapshot)(query,shipment);
+    const snapshot=await (overrides.lockSnapshot||lockShipmentBookingSnapshot)(query,shipment,
+      r.BookingSnapshotRevision!=null?{snapshotRevision:Number(r.BookingSnapshotRevision)}:{});
     const rate=shipmentUnits(r.RebatePerTon,2),original=shipmentUnits(r.OriginalTon,3);
     const amount=shipmentUnits(r.OriginalAmount,2),remaining=shipmentUnits(r.RemainingAmountBaht,2),qty=shipmentUnits(r.RemainingTon,3);
     if(Number(r.EvidenceId)!==shipment.evidenceId || Number(r.SourceSOID)!==shipment.sourceSOID ||

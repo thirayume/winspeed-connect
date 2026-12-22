@@ -364,7 +364,7 @@ function redactRebateFields(row) {
   if (!row || canViewRebateAmounts({ role: row.__viewerRole })) return row;
   const out = { ...row };
   // the NET floor gives the rebate per ton away too (price − NET); owner 2026-10-09: salespeople see a colour only
-  for (const key of ['RebatePerTon', 'RebateAmount', 'RemainingAmt', 'RebateDiscountAmt', 'rebatePerTon', 'rebateAmount', 'remainingAmt', 'rebateDiscountAmt', 'NetPricePerTon', 'netPricePerTon']) {
+  for (const key of ['RebatePerTon', 'RebateAmount', 'RemainingAmt', 'RebateDiscountAmt', 'SnapshotRebatePerTon', 'rebatePerTon', 'rebateAmount', 'remainingAmt', 'rebateDiscountAmt', 'snapshotRebatePerTon', 'NetPricePerTon', 'netPricePerTon']) {
     if (key in out) out[key] = null;
   }
   return out;
@@ -1166,7 +1166,7 @@ async function getLines(soId, { isDraft = false } = {}) {
         }
       }
     } else {
-      const [couponLines, tickets] = await Promise.all([
+      const [couponLines, tickets, snapshotLines] = await Promise.all([
         (async () => {
           if (!(await hasExcludedCutTicketColumns())) return [];
           return (await readQuery(`
@@ -1209,6 +1209,24 @@ async function getLines(soId, { isDraft = false } = {}) {
             return [];
           }
         })(),
+        (async () => {
+          const numId = Number(idValue);
+          if (!Number.isSafeInteger(numId) || numId <= 0 || numId > 2147483647) return [];
+          try {
+            return (await readQuery(`SELECT s.[LineNo], s.SnapshotRevision, s.IsCashDiscount,
+                s.BasePrice, s.SellingPrice, s.InvoicePrice, s.RebatePerTon
+              FROM wf.RebateBookingPriceSnapshot s WITH (NOLOCK)
+              WHERE s.BookingSOID = @soid
+                AND s.SnapshotRevision = (
+                  SELECT MAX(sx.SnapshotRevision)
+                  FROM wf.RebateBookingPriceSnapshot sx WITH (NOLOCK)
+                  WHERE sx.BookingSOID = @soid
+                )`, { soid: { type: sql.Int, value: numId } })).recordset || [];
+          } catch (e) {
+            if (!/Invalid object name|Invalid column name/i.test(String(e?.message))) throw e;
+            return [];
+          }
+        })(),
       ]);
 
       if (couponLines.length > 0) {
@@ -1234,6 +1252,21 @@ async function getLines(soId, { isDraft = false } = {}) {
         for (const line of r.recordset) {
           const state = states.get(Number(line.LineNum));
           if (state && state !== 'RELEASED') { line.IsRebateTicket = true; line.RebateTicketState = state; }
+        }
+      }
+      if (snapshotLines.length > 0) {
+        const snapMap = new Map(snapshotLines.map(sl => [Number(sl.LineNo), sl]));
+        for (const line of r.recordset) {
+          if (line.IsGiveaway) continue;
+          const snap = snapMap.get(Number(line.LineNum));
+          if (snap) {
+            line.RebatePricingMode = Number(snap.IsCashDiscount) === 1 ? 'CASH' : 'POOL';
+            line.SnapshotRevision = snap.SnapshotRevision != null ? Number(snap.SnapshotRevision) : 1;
+            line.SnapshotBasePrice = snap.BasePrice != null ? Number(snap.BasePrice) : null;
+            line.SnapshotSellingPrice = snap.SellingPrice != null ? Number(snap.SellingPrice) : null;
+            line.SnapshotInvoicePrice = snap.InvoicePrice != null ? Number(snap.InvoicePrice) : null;
+            line.SnapshotRebatePerTon = snap.RebatePerTon != null ? Number(snap.RebatePerTon) : null;
+          }
         }
       }
     }
@@ -2340,6 +2373,43 @@ router.post('/:id/rebate-pricing-approval', requireCapability('rebate.approve-ov
   } catch(e) {res.status(e.status||500).json({code:e.code||'REBATE_PRICE_ERROR',message:e.message});}
 });
 
+// ── GET /api/so/truck-on-scale-check — lightweight non-blocking check for SALES/COUNTER_SALES ──
+function normalizePlateForScale(value) {
+  return String(value || '').replace(/[\s-]/g, '').toUpperCase();
+}
+async function findOpenScaleEntriesForPlate(plate) {
+  const norm = normalizePlateForScale(plate);
+  if (!norm || norm.length < 3 || isControlTicketPlate(plate) || isPlaceholderPlate(plate)) return [];
+  const rows = (await readQuery(`
+    SELECT TOP 5 w.Id AS WghdId, RTRIM(w.Status) AS Status, RTRIM(w.CarNo) AS CarNo,
+           w.SPID, w.DateReg, w.DateIn
+    FROM dbo.WGHD w WITH (NOLOCK)
+    WHERE w.WGType = 'SO'
+      AND RTRIM(w.Status) IN ('1', '2')
+      AND w.DateReg >= CAST(DATEADD(hour, 7, GETUTCDATE()) AS DATE)
+      AND REPLACE(REPLACE(UPPER(LTRIM(RTRIM(ISNULL(w.CarNo, '')))), ' ', ''), '-', '') = @normPlate
+    ORDER BY w.Id DESC
+  `, { normPlate: { type: sql.NVarChar(100), value: norm } })).recordset || [];
+  return rows.map(r => ({
+    wghdId: Number(r.WghdId),
+    status: String(r.Status || '').trim(),
+    carNo: r.CarNo || '',
+    spid: r.SPID != null ? Number(r.SPID) : null,
+    dateReg: r.DateReg || null,
+    dateIn: r.DateIn || null,
+  }));
+}
+router.get('/truck-on-scale-check', async (req, res) => {
+  try {
+    const plate = String(req.query?.plate || '').trim();
+    const matches = await findOpenScaleEntriesForPlate(plate);
+    return res.json({ onScale: matches.length > 0, plate, matches });
+  } catch (e) {
+    console.warn('[so/truck-on-scale-check]', e?.message || e);
+    return res.json({ onScale: false, plate: String(req.query?.plate || '').trim(), matches: [] });
+  }
+});
+
 // ── GET /api/so/sales-attribution-preview — 3-party sales attribution preview ──
 router.get('/sales-attribution-preview', async (req, res) => {
   try {
@@ -2668,9 +2738,18 @@ router.get('/:id', async (req, res) => {
       UpdatedAt: hdrMeta?.RecordUpdatedAt || so.UpdatedAt || fallbackAudit?.CreatedAt || null,
     });
 
+    const detailLines = camelizeRows(lines);
+    const snapshotRevRow = so.ImportedDocuNo
+      ? (lines || []).find(l => l.SnapshotRevision != null)
+      : null;
+    const hasBookingSnapshot = Boolean(snapshotRevRow);
+    const snapshotRevision = snapshotRevRow ? Number(snapshotRevRow.SnapshotRevision) : null;
+
     res.json(redactSoForRole(req, {
       ...camelizeRow(so),
       ...detailTrace,
+      hasBookingSnapshot,
+      snapshotRevision,
       tripId: resolvedTripId,
       splitSpecified,
       isPromoZeroControlTicket,
@@ -2713,7 +2792,7 @@ router.get('/:id', async (req, res) => {
       linkedQuoteRemark: quoteVisibleInWindow(pendingQuote) ? pendingQuote.Remark : null,
       linkedQuoteValidUntil: quoteVisibleInWindow(pendingQuote) ? pendingQuote.ValidUntil : null,
       quotationLockReason: pendingQuote ? quoteLockDetails(pendingQuote, 'confirm').message : null,
-      lines: camelizeRows(lines),
+      lines: detailLines,
       auditLogs: camelizeRows(auditRows),
       weighOutAt: weighTicket?.WeighOutAt || null,
       statusTimeline: camelizeRows(buildStatusTimeline(so, auditRows, weighTicket)),
@@ -3606,6 +3685,39 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         message: 'มีรายการลดราคาเกินเกณฑ์ที่ไม่ต้องขออนุมัติ ต้องได้รับการอนุมัติก่อนยืนยัน SO'
       });
     }
+    // Non-blocking check: if the selected truck already has an open WGHD entry today,
+    // record BOOKING_AFTER_TRUCK_ARRIVAL and return a soft warning (never fails/blocks POST).
+    try {
+      const { recordIncident } = require('../services/rule-incidents');
+      for (let idx = 0; idx < orders.length; idx++) {
+        const o = orders[idx];
+        const rawPlate = String(o?.truckPlate || '').trim();
+        if (!rawPlate || o?.noTruckRequired || o?.isControlTicket || isControlTicketPlate(rawPlate) || isPlaceholderPlate(rawPlate)) continue;
+        const scaleMatches = await findOpenScaleEntriesForPlate(rawPlate);
+        if (!scaleMatches.length) continue;
+        const hasCoupon = Array.isArray(o.lines) && o.lines.some(l => l && (l.isCouponDrawn || l.couponReservationId || l.isControlTicketDrawn));
+        const ticketTag = hasCoupon ? ' · มีการตัดตั๋วปุ๋ย/ตั๋วคุม' : '';
+        const sid = createdIds[idx];
+        const wfRef = createdRefs[idx];
+        for (const wg of scaleMatches) {
+          await recordIncident({
+            key: `BOOKING_AFTER_TRUCK_ARRIVAL:SO:${sid}:WG:${wg.wghdId}`,
+            type: 'BOOKING_AFTER_TRUCK_ARRIVAL',
+            soid: null,
+            docuNo: wfRef || null,
+            wghdId: wg.wghdId,
+            occurredAt: new Date(),
+            detail: `เปิดใบจอง ${wfRef || sid} หลังรถทะเบียน ${wg.carNo || rawPlate} มีรายการชั่งค้างอยู่ (WGHD #${wg.wghdId}, Status=${wg.status})${ticketTag}`,
+          });
+        }
+        warnings.push({
+          type: 'BOOKING_AFTER_TRUCK_ARRIVAL',
+          message: `ทะเบียนรถ ${rawPlate} มีรายการชั่งค้างอยู่บนตาชั่งแล้ว — ระบบบันทึกใบจองสำเร็จและเก็บเหตุการณ์ไว้ตรวจสอบ (แนะนำให้เปิดบิลจองล่วงหน้าก่อนรถเข้าด่าน)`,
+        });
+      }
+    } catch (scaleWarnErr) {
+      console.warn('[so:create] truck-on-scale anomaly check failed (non-blocking):', scaleWarnErr?.message || scaleWarnErr);
+    }
 
     // For backwards compatibility, if they sent an array, return array format. Otherwise return single object format.
     if (Array.isArray(req.body)) {
@@ -3632,7 +3744,7 @@ async function checkUnlockedNativeEdit(tx, req, so, order, beforeLines, options 
   const sameCustomer = String(order.custId) === String(so.CustId);
   const prior = sameCustomer ? (beforeLines || []) : [];
   const actor = { userId: req.user?.sub || req.user?.id, altUserIds: so.SalesUserId ? [Number(so.SalesUserId)] : [], role: req.user?.role, principal: req.user };
-  const validated = await validateAndLockCouponReservations(tx, lines, order.custId, so.Id, actor, order.soPrefix || so.SoPrefix);
+  const validated = await validateAndLockCouponReservations(tx, lines, order.custId, so.Id, actor, order.soPrefix || so.SoPrefix, { allowResize: true });
   // coupon draws already on this bill: the line keeps no reservation id, the reservation names the bill as carrier
   const held = sameCustomer ? ((await tx.request().input('so', sql.VarChar(50), String(so.Id)).query(
     `SELECT Id, GoodId, ReservedQty - ISNULL(ConsumedQty, 0) AS LeftQty FROM wf.CouponReservation WITH (UPDLOCK, ROWLOCK)
@@ -3670,9 +3782,13 @@ async function checkUnlockedNativeEdit(tx, req, so, order, beforeLines, options 
       isPromoZeroControlTicketValidated: Boolean(options.isPromoZeroControlTicketValidated),
     });
     if (ev.requiresApproval || ev.overMaxDiscount || ev.offPriceStep || ev.belowCostFloor) {
-      const keepsPrice = prior.some(p => !p.IsGiveaway && String(p.GoodId) === String(l.goodId) && Number(p.PricePerTon) > 0
-        && Number(l.pricePerTon) >= Number(p.PricePerTon)
-        && (!(Number(ev.deviationPerTon) > 0) || Number(l.qtyTon) <= Number(p.QtyTon)));
+      const keepsPrice = prior.some(p => {
+        if (p.IsGiveaway || String(p.GoodId) !== String(l.goodId)) return false;
+        const priorEffectivePrice = Number(p.SnapshotSellingPrice ?? p.PricePerTon);
+        return priorEffectivePrice > 0
+          && Number(l.pricePerTon) >= priorEffectivePrice
+          && (!(Number(ev.deviationPerTon) > 0) || Number(l.qtyTon) <= Number(p.QtyTon));
+      });
       if (!keepsPrice) problems.push(ev.reason || `ราคา ${name} ต้องขออนุมัติ`);
     }
     out.push({ net: ev.hasAnnouncedPrice && Number(ev.announcedPrice) > 0 ? Number(ev.announcedPrice) : 0 });
@@ -3685,12 +3801,18 @@ async function checkUnlockedNativeEdit(tx, req, so, order, beforeLines, options 
 }
 router.checkUnlockedNativeEdit = checkUnlockedNativeEdit;
 
-// goods, tons, price or giveaway changed between the bill before an edit and the lines being saved
-function materialChange(beforeLines, lines) {
+// goods, tons, price, rebate pricing mode or giveaway changed between the bill before an edit and the lines being saved
+function materialChange(beforeLines, lines, { snapshotBefore = null, stagedAfter = null } = {}) {
   const sig = (rows, pick) => rows.map(pick).sort().join(';');
-  const before = sig(beforeLines || [], l => [String(l.GoodId), Number(l.IsGiveaway ? linePieces(l) : l.QtyTon).toFixed(3), Number(l.PricePerTon || 0).toFixed(2), l.IsGiveaway ? 'G' : ''].join('|'));
+  const before = sig(beforeLines || [], l => [String(l.GoodId), Number(l.IsGiveaway ? linePieces(l) : l.QtyTon).toFixed(3), Number(l.SnapshotSellingPrice ?? l.PricePerTon ?? 0).toFixed(2), l.IsGiveaway ? 'G' : ''].join('|'));
   const after = sig(lines || [], l => [String(l.goodId), Number(l.isGiveaway ? linePieces(l) : l.qtyTon).toFixed(3), Number(l.pricePerTon || 0).toFixed(2), l.isGiveaway ? 'G' : ''].join('|'));
-  return before !== after;
+  if (before !== after) return true;
+  if (Array.isArray(snapshotBefore) && Array.isArray(stagedAfter)) {
+    const snapBeforeSig = sig(snapshotBefore, s => [String(s.GoodId), Number(s.QuantityTon).toFixed(3), Number(s.SellingPrice).toFixed(2), Number(s.InvoicePrice).toFixed(2), Number(s.IsCashDiscount) === 1 ? 'CASH' : 'POOL'].join('|'));
+    const snapAfterSig = sig(stagedAfter, d => [String(d.goodId), Number(d.quantity).toFixed(3), Number(d.sellingPrice).toFixed(2), Number(d.calculation.invoiceUnitPrice).toFixed(2), d.isCashDiscount ? 'CASH' : 'POOL'].join('|'));
+    if (snapBeforeSig !== snapAfterSig) return true;
+  }
+  return false;
 }
 router.materialChange = materialChange;
 
@@ -3747,18 +3869,43 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
     }
 
       if (isSohdOrder) {
-      if (order.lines.some(l => l.rebatePricingMode != null && l.rebatePricingMode !== '')) {
-        return res.status(409).json({ code: 'REBATE_NATIVE_EDIT_UNAVAILABLE', message: 'ยังไม่รองรับการเปลี่ยนประเภทรีเบทในใบจองที่ออกแล้ว' });
-      }
       await assertNoIssuedDelivery(so);
       const beforeLines = await getLines(so.Id);
       let approvalReset = null;
+      let newSnapshotRevision = null;
       await require('../services/so-rebate-transaction').withSoRebateTransaction(async tx => {
+        const rebateTxQ = require('../services/rebate-sql').transactionQuery(tx, sql);
         await assertCustomerWithinWriteScope(req.user,order.custId,txQueryFn(tx));
         await require('../services/so-rebate-transaction').assertNoRedeemedTicketForBooking(tx,so);
-        const { transactionQuery: rebateTransactionQuery } = require('../services/rebate-sql');
-        const { assertBookingSnapshotEditable } = require('../services/rebate-booking-snapshot');
-        await assertBookingSnapshotEditable(rebateTransactionQuery(tx, sql), so.Id);
+        const {
+          getLatestBookingPriceSnapshots,
+          assertBookingSnapshotRevisable,
+        } = require('../services/rebate-booking-snapshot');
+        const {
+          stageNativeEditInvoicePrices,
+          finalizeRevisedBookingPriceSnapshots,
+        } = require('../services/rebate-booking-transaction');
+
+        // Lock SOHD header inside the tx so DocuDate/CustID are authoritative for D3 re-pricing
+        const sohdLockRow = (await tx.request()
+          .input('soid', sql.Int, Number(so.Id))
+          .query(`SELECT SOID, CustID, CONVERT(varchar(10), DocuDate, 23) AS SaleDate
+                  FROM dbo.SOHD WITH (UPDLOCK, HOLDLOCK) WHERE SOID = @soid AND DocuType = 103`)).recordset?.[0];
+
+        const latestSnapshot = await getLatestBookingPriceSnapshots(rebateTxQ, so.Id, { lock: true });
+        const hasBookingSnapshot = latestSnapshot.rows.length > 0;
+
+        if (!hasBookingSnapshot) {
+          if (order.lines.some(l => l.rebatePricingMode != null && l.rebatePricingMode !== '')) {
+            throw Object.assign(new Error('ยังไม่รองรับการเปลี่ยนประเภทรีเบทในใบจองที่ออกแล้ว'), {
+              status: 409,
+              code: 'REBATE_NATIVE_EDIT_UNAVAILABLE',
+            });
+          }
+        } else {
+          await assertBookingSnapshotRevisable(rebateTxQ, so.Id, { allowDownstreamDelivery: false });
+        }
+
         let { soPrefix, custId, custName, controlTicketNo, deliveryDate, requestedAt, isOwnTruck, noTruckRequired, pSling, remark, lines, rebateDiscountAmt, creditDays, truckRemark, billRemark, transpId } = order;
         const truckPlate = order.truckPlate || null;
         stripPrivateLineFields(lines);
@@ -3775,11 +3922,48 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           isPromoZeroControlTicketValidated: isPromoZeroValidated,
         });
         ({ lines, paired: checked } = sortOrderLinesWithBuckets(lines, checked));
+
+        // D1/D2/D3/D5: For snapshot-backed 103s, compute authoritative InvoicePrice per line
+        // and stage SnapshotRevision = prevMax + 1 AFTER sorting so LineNo matches dbo.SODT.ListNo.
+        const preIsMixedOrder = isMixedCutTicketLines(lines);
+        const skipMixedCutLine = l => preIsMixedOrder && isCutTicketLine(l);
+        let stagedBooking = null;
+        if (hasBookingSnapshot) {
+          const bookingSaleDate = sohdLockRow?.SaleDate || deliveryDate || null;
+          await assertPricesAboveCost({
+            lines,
+            asOfDate: bookingSaleDate,
+            rebateDiscountAmt: canViewRebateAmounts(req.user) ? normalizeRebateDiscount(req, rebateDiscountAmt) : (Number(so.RebateDiscountAmt) || 0),
+            queryFn: txQueryFn(tx),
+            isPromoZeroControlTicketValidated: isPromoZeroValidated,
+          });
+          stagedBooking = await stageNativeEditInvoicePrices(rebateTxQ, {
+            custId,
+            saleDate: bookingSaleDate,
+            lines,
+            priorSnapshots: latestSnapshot.rows,
+            skipExcludedLine: skipMixedCutLine,
+          });
+        }
+
         // a user who cannot see rebate amounts keeps the rebate already applied to the bill (it was reset to 0)
         const safeRebateDiscountAmt = canViewRebateAmounts(req.user)
           ? normalizeRebateDiscount(req, rebateDiscountAmt)
           : Number(so.RebateDiscountAmt) || 0;
-        const totalAmnt = lines.reduce((sum, l) => sum + Math.round(Number(l.qtyTon) * Number(l.pricePerTon) * 100), 0) / 100;
+        const totalAmnt = (() => {
+          if (!stagedBooking) {
+            return lines.reduce((sum, l) => sum + Math.round(Number(l.qtyTon) * Number(l.pricePerTon) * 100), 0) / 100;
+          }
+          let sNo = 0;
+          let sumCents = 0;
+          for (const l of lines) {
+            if (l.isGiveaway || skipMixedCutLine(l)) continue;
+            sNo += 1;
+            const invPrice = stagedBooking.invoicePriceByLineNo.get(sNo) ?? Number(l.pricePerTon);
+            sumCents += Math.round(Number(l.qtyTon) * invPrice * 100);
+          }
+          return sumCents / 100;
+        })();
         if (safeRebateDiscountAmt < 0 || safeRebateDiscountAmt > totalAmnt || lines.some(l => Number(l.qtyTon) < 0 || Number(l.pricePerTon) < 0 || (l.isGiveaway && Number(l.pricePerTon) !== 0)))
           throw Object.assign(new Error('ยอดเงินหรือของแถมไม่ถูกต้อง'), { status: 400 });
 
@@ -3921,6 +4105,58 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           }
         }
 
+        // Cancel any coupon reservations removed during native 103 edit (mirrors draft PUT /:id)
+        const prevExtRes = (await tx.request()
+          .input('idStr', sql.VarChar(50), String(so.Id))
+          .query(`
+            SELECT DISTINCT CouponReservationId AS ResId
+            FROM wf.SalesOrderLineExt WITH (UPDLOCK, HOLDLOCK)
+            WHERE SOID = @idStr AND CouponReservationId IS NOT NULL
+            UNION
+            SELECT Id AS ResId
+            FROM wf.CouponReservation WITH (UPDLOCK, HOLDLOCK)
+            WHERE CarrierSoId = @idStr AND Status = 'RESERVED'
+          `)).recordset?.map(r => Number(r.ResId)).filter(n => Number.isSafeInteger(n) && n > 0) || [];
+        const keptResIds = new Set(lines.map(l => l.couponReservationId ? Number(l.couponReservationId) : null).filter(Boolean));
+        for (const prevResId of prevExtRes) {
+          if (keptResIds.has(prevResId)) continue;
+          await require('../services/coupon-authorization-hold').assertNoActiveAuthorization(tx, prevResId);
+          const curRes = (await tx.request()
+            .input('resId', sql.Int, prevResId)
+            .query(`SELECT Id, Status, ReservedQty, ISNULL(ConsumedQty, 0) AS ConsumedQty, CouponNo FROM wf.CouponReservation WITH (UPDLOCK, HOLDLOCK) WHERE Id = @resId`)
+          ).recordset?.[0];
+          if (!curRes || curRes.Status !== 'RESERVED') continue;
+          if (Number(curRes.ConsumedQty || 0) > 0) {
+            throw Object.assign(
+              new Error(`ไม่สามารถนำตั๋ว ${curRes.CouponNo} ออกจากบิลได้ เพราะมีการตัดใช้แล้ว ${Number(curRes.ConsumedQty).toFixed(3)} ตัน`),
+              { status: 409, code: 'COUPON_LINE_ALREADY_CONSUMED' }
+            );
+          }
+          await tx.request()
+            .input('resId', sql.Int, prevResId)
+            .input('uid', sql.Int, editExtStamp.userId || req.user.sub)
+            .query(`
+              UPDATE wf.CouponReservation
+              SET Status = 'CANCELLED',
+                  CancelledAt = GETUTCDATE(),
+                  CancelReason = 'SO_LINE_REMOVED_ON_EDIT',
+                  CancelledBy = @uid,
+                  UpdatedAt = GETUTCDATE()
+              WHERE Id = @resId AND Status = 'RESERVED' AND ISNULL(ConsumedQty, 0) = 0
+            `);
+          await require('../services/policy-contract').logChangeEvent(tx, {
+            entityType: 'COUPON_RESERVATION',
+            entityId: String(prevResId),
+            action: 'CANCEL',
+            beforeJson: { status: 'RESERVED', reservedQty: Number(curRes.ReservedQty || 0), couponNo: curRes.CouponNo },
+            afterJson: { status: 'CANCELLED', cancelReason: 'SO_LINE_REMOVED_ON_EDIT' },
+            reasonCode: 'SO_LINE_REMOVED_ON_EDIT',
+            reasonText: `Removed coupon line from issued 103 ${so.WfRef || so.Id}`,
+            userId: String(editExtStamp.userId || req.user.sub),
+            ipAddress: req.ip,
+          });
+        }
+
         await tx.request().input('id', sql.VarChar(50), so.Id).query(`DELETE FROM dbo.SODTRemark WHERE SOID=@id; DELETE FROM dbo.SODT WHERE SOID=@id; DELETE FROM wf.SalesOrderLineExt WHERE SOID=@id;`);
 
         const hasGiveawayApproval = await hasGiveawayApprovalColumns();
@@ -3964,7 +4200,10 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           lr.input('childQty', sql.Decimal(12,3), lineChildQty);
           lr.input('salesMasterQty', sql.Decimal(12,3), ((!l.isGiveaway || isFertGw) && splitSpecified) ? lineMasterQty : null);
           lr.input('salesChildQty', sql.Decimal(12,3), ((!l.isGiveaway || isFertGw) && splitSpecified) ? lineChildQty : null);
-          lr.input('pricePerTon', sql.Decimal(12,2), Number(l.pricePerTon));
+          const effectiveInvoicePrice = stagedBooking && !l.isGiveaway && (!isMixedOrder || !isCutTicketLine(l))
+            ? (stagedBooking.invoicePriceByLineNo.get(lineListNo) ?? Number(l.pricePerTon))
+            : Number(l.pricePerTon);
+          lr.input('pricePerTon', sql.Decimal(12,2), effectiveInvoicePrice);
           lr.input('netPricePerTon', sql.Decimal(12,2), checked[i].net);
           lr.input('isGiveaway', sql.Bit, l.isGiveaway ? 1 : 0);
           lr.input('freeFlag', sql.NVarChar(1), l.isGiveaway ? 'Y' : 'N');
@@ -4021,11 +4260,25 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               FROM dbo.EMGood g WHERE g.GoodID = @goodId;
             `);
             if (l.couponReservationId) {
-              await tx.request()
+              const bindRes = await tx.request()
                 .input('resId', sql.Int, Number(l.couponReservationId))
                 .input('soIdStr', sql.VarChar(50), String(so.Id))
+                .input('wfRefStr', sql.VarChar(50), String(so.WfRef || so.ImportedDocuNo || ''))
                 .input('lineNum', sql.Int, lineListNo)
-                .query(`UPDATE wf.CouponReservation SET LineNum = @lineNum, UpdatedAt = GETUTCDATE() WHERE Id = @resId AND CarrierSoId = @soIdStr`);
+                .input('tripIdVal', sql.Int, targetTripId || null)
+                .query(`
+                  UPDATE wf.CouponReservation
+                  SET CarrierSoId = @soIdStr,
+                      CarrierDocuNo = COALESCE(NULLIF(@wfRefStr, ''), CarrierDocuNo),
+                      LineNum = @lineNum,
+                      TripId = COALESCE(TripId, @tripIdVal),
+                      ExpiresAt = NULL,
+                      UpdatedAt = GETUTCDATE()
+                  WHERE Id = @resId AND Status = 'RESERVED'
+                `);
+              if (Number(bindRes.rowsAffected?.[0]) === 0) {
+                throw Object.assign(new Error(`ไม่สามารถผูกการจองตั๋วรหัส ${l.couponReservationId} เข้ากับบิลได้ (สถานะเปลี่ยนไปแล้ว)`), { status: 409 });
+              }
             }
             continue;
           }
@@ -4048,8 +4301,8 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
               0, h.ShipDate, 0, 0, 0, 0, 0, ROUND(@qtyTon * @pricePerTon,2),
               '103', 'N', 'N', '1', COALESCE(g.VatType, '3'), '-1', 'G',
               @qtyTon, 0, @freeFlag, 1, COALESCE(g.MainGoodUnitID, 1002), @qtyTon,
-              0, @qtyTon, 0, @qtyTon, @qtyTon, 'N', 'N',
-              0, ROUND(@qtyTon * @pricePerTon,2), 'Y', @masterQty, @childQty
+              0, @qtyTon, @qtyTon, @qtyTon, @qtyTon, 'N', 'N',
+              @qtyTon, ROUND(@qtyTon * @pricePerTon,2), 'Y', @masterQty, @childQty
             FROM dbo.EMGood g
             CROSS JOIN dbo.SOHD h
             WHERE g.GoodID = @goodId AND h.SOID = @soId;
@@ -4058,15 +4311,54 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             VALUES (@soId, @lineNum, @netPricePerTon, @isGiveaway, 0, @refControlTicketNo, @isControlTicketDrawn, @masterQty, @childQty, @salesMasterQty, @salesChildQty, @loadSequence${hasExcludedCols ? ', @isCouponDrawn, @couponReservationId, @refCouponDocuNo' : ''}${giveawayApprovalInsertValues(hasGiveawayApproval)});
           `);
           if (l.couponReservationId) {
-            await tx.request()
+            const bindRes = await tx.request()
               .input('resId', sql.Int, Number(l.couponReservationId))
               .input('soIdStr', sql.VarChar(50), String(so.Id))
+              .input('wfRefStr', sql.VarChar(50), String(so.WfRef || so.ImportedDocuNo || ''))
               .input('lineNum', sql.Int, lineListNo)
-              .query(`UPDATE wf.CouponReservation SET LineNum = @lineNum, UpdatedAt = GETUTCDATE() WHERE Id = @resId AND CarrierSoId = @soIdStr`);
+              .input('tripIdVal', sql.Int, targetTripId || null)
+              .query(`
+                UPDATE wf.CouponReservation
+                SET CarrierSoId = @soIdStr,
+                    CarrierDocuNo = COALESCE(NULLIF(@wfRefStr, ''), CarrierDocuNo),
+                    LineNum = @lineNum,
+                    TripId = COALESCE(TripId, @tripIdVal),
+                    ExpiresAt = NULL,
+                    UpdatedAt = GETUTCDATE()
+                WHERE Id = @resId AND Status = 'RESERVED'
+              `);
+            if (Number(bindRes.rowsAffected?.[0]) === 0) {
+              throw Object.assign(new Error(`ไม่สามารถผูกการจองตั๋วรหัส ${l.couponReservationId} เข้ากับบิลได้ (สถานะเปลี่ยนไปแล้ว)`), { status: 409 });
+            }
           }
         }
         await tx.request().input('SOID',sql.VarChar(50),String(so.Id)).execute('wf.usp_RefreshBookingHeader');
         await tx.request().input('SOID',sql.VarChar(50),String(so.Id)).execute('wf.usp_WriteBookingDescription');
+
+        if (stagedBooking) {
+          const savedSnap = await finalizeRevisedBookingPriceSnapshots(rebateTxQ, {
+            bookingId: so.Id,
+            snapshotRevision: stagedBooking.nextSnapshotRevision,
+            decisions: stagedBooking.stagedSnapshots,
+            ticketLineNos: stagedBooking.ticketLineNos,
+            revisionSource: 'NATIVE_EDIT',
+            revisedByUserId: editExtStamp.userId,
+            revisedActorUserId: editExtStamp.actorUserId,
+            revisionReason: 'Edited in WF-SaleApp',
+          });
+          newSnapshotRevision = savedSnap.snapshotRevision;
+          await require('../services/policy-contract').logChangeEvent(tx, {
+            entityType: 'SO_BOOKING_SNAPSHOT',
+            entityId: String(so.Id),
+            action: 'REVISE',
+            beforeJson: { snapshotRevision: stagedBooking.prevSnapshotRevision, lineCount: latestSnapshot.rows.length },
+            afterJson: { snapshotRevision: newSnapshotRevision, lineCount: stagedBooking.stagedSnapshots.length },
+            reasonCode: 'NATIVE_SO_EDIT',
+            reasonText: 'Edited in WF-SaleApp',
+            userId: String(editExtStamp.userId || req.user.sub),
+            ipAddress: req.ip,
+          });
+        }
 
         const uncataloguedNative = await findUncataloguedGiveawayLines(txQueryFn(tx), lines);
         if (uncataloguedNative.length) {
@@ -4080,7 +4372,10 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         // Owner 2026-10-09: a change in goods, tons or price voids the WinSpeed approval — the booking goes back
         // to waiting (AppvFlag W) and ships only after it is approved again (an unlock that kept AI69-06841 on a
         // bill raised from 1 t to 2 t, UAT SHP-03)
-        if (materialChange(beforeLines, lines)) {
+        if (materialChange(beforeLines, lines, {
+          snapshotBefore: hasBookingSnapshot ? latestSnapshot.rows : null,
+          stagedAfter: stagedBooking ? stagedBooking.stagedSnapshots : null,
+        })) {
           // through a wf procedure: the app login has no UPDATE on SOHD.AppvFlag (migration 148)
           const r = await tx.request().input('SOID', sql.Int, Number(so.Id)).execute('wf.usp_ResetBookingApproval');
           const row = r.recordset?.[0];
@@ -4093,7 +4388,14 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           `แก้สินค้า/จำนวน/ราคา — ยกเลิกใบอนุมัติเดิม ${approvalReset} ต้องอนุมัติใน WinSpeed ใหม่`, req.ip);
       }
       broadcast('so_updated', { id: so.Id, action: 'updated' });
-      return res.json({ id: so.Id, wfRef: so.WfRef, needsApproval: false, winspeedReapprovalRequired: Boolean(approvalReset), voidedApproval: approvalReset || null });
+      return res.json({
+        id: so.Id,
+        wfRef: so.WfRef,
+        needsApproval: false,
+        winspeedReapprovalRequired: Boolean(approvalReset),
+        voidedApproval: approvalReset || null,
+        ...(newSnapshotRevision != null ? { snapshotRevision: newSnapshotRevision } : {}),
+      });
     }
 
     await assertDraftNotDriftedInWinSpeed(so);
@@ -4127,7 +4429,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         role: req.user?.role,
         principal: req.user
       };
-      const validatedLineIndexes = await validateAndLockCouponReservations(tx, lines, order.custId, so.Id, editActor, order.soPrefix || so.SoPrefix);
+      const validatedLineIndexes = await validateAndLockCouponReservations(tx, lines, order.custId, so.Id, editActor, order.soPrefix || so.SoPrefix, { allowResize: true });
 
       // Evaluate line prices against authoritative server master (dbo.EMSetPriceDT / HD)
       let orderNeedsApproval = false;

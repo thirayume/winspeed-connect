@@ -183,6 +183,74 @@ async function buildTimeline(soid, docuNo, dataWindow) {
   };
 }
 
+// ── WinSpeed Booking Snapshot Reconciliation (D4 & D6) ──
+// Registered BEFORE /:id so Express never matches 'booking-reconcile' as an incident ID.
+async function assertReconcileScope(user, booking, queryFn) {
+  const scope = await getVisibleScope(user, queryFn);
+  const actor = actorPerspective(user);
+  const actorScope = actor === user ? scope : await getVisibleScope(actor, queryFn);
+  const target = { userId: booking.salesUserId, empId: booking.empId };
+  if (!inScope(scope, target) || !inScope(actorScope, target)) {
+    throw Object.assign(new Error('ไม่พบใบสั่งจองนี้หรือไม่มีสิทธิ์เข้าถึง'), { status: 404, code: 'BOOKING_NOT_FOUND' });
+  }
+}
+
+router.get('/booking-reconcile/:soId/preview', requireRole(...REVIEW_ROLES), async (req, res) => {
+  try {
+    const soId = Number(req.params.soId);
+    if (!Number.isSafeInteger(soId) || soId <= 0) {
+      return res.status(400).json({ message: 'เลขที่ภายในใบจองไม่ถูกต้อง' });
+    }
+    const { defaultRebateQuery } = require('../services/rebate-sql');
+    const { previewBookingReconcile, toPublicPreview } = require('../services/rebate-booking-reconcile');
+    const preview = await previewBookingReconcile(defaultRebateQuery, soId);
+    await assertReconcileScope(req.user, preview.booking);
+    return res.json(toPublicPreview(preview));
+  } catch (e) {
+    console.error(e);
+    return res.status(e.status || 500).json({ code: e.code, message: e.message });
+  }
+});
+
+router.post('/booking-reconcile/:soId', requireRole(...REVIEW_ROLES), async (req, res) => {
+  try {
+    const soId = Number(req.params.soId);
+    if (!Number.isSafeInteger(soId) || soId <= 0) {
+      return res.status(400).json({ message: 'เลขที่ภายในใบจองไม่ถูกต้อง' });
+    }
+    const reason = String(req.body?.reason || '').trim();
+    if (reason.length < 3) {
+      return res.status(400).json({ message: 'กรุณาระบุเหตุผลการซิงค์/ตรึง Snapshot อย่างน้อย 3 ตัวอักษร' });
+    }
+    const lineOverrides = req.body?.lineOverrides && typeof req.body.lineOverrides === 'object' ? req.body.lineOverrides : {};
+    const { wfTransaction } = require('../db');
+    const { transactionQuery } = require('../services/rebate-sql');
+    const { logChangeEvent } = require('../services/policy-contract');
+    const { previewBookingReconcile, executeBookingReconcile } = require('../services/rebate-booking-reconcile');
+
+    const result = await wfTransaction(async tx => {
+      const txQuery = transactionQuery(tx, sql);
+      // Verify scope for both effective user and actor inside the same transaction before modifying anything
+      const initial = await previewBookingReconcile(txQuery, soId, { lock: true });
+      await assertReconcileScope(req.user, initial.booking, txQuery);
+      return executeBookingReconcile({
+        txQuery,
+        tx,
+        bookingSoId: soId,
+        reason,
+        lineOverrides,
+        user: req.user,
+        ipAddress: req.ip,
+        logChangeEvent,
+      });
+    }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
+    return res.json(result);
+  } catch (e) {
+    console.error(e);
+    return res.status(e.status || 500).json({ code: e.code, message: e.message });
+  }
+});
+
 router.get('/:id', requireRole(...VIEW_ROLES), async (req, res) => {
   try {
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();

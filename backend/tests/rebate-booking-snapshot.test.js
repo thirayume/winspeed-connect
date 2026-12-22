@@ -36,9 +36,9 @@ async function fixture({selling='17750.00',cash=false}={}) {
 }
 test('snapshot requires matching approval and is idempotent',async()=>{
   const f=await fixture();
-  assert.deepEqual(await f.run(),{bookingId:52,lines:[{lineNo:1,replayed:false}]});
+  assert.deepEqual(await f.run(),{bookingId:52,snapshotRevision:1,lines:[{lineNo:1,replayed:false}]});
   assert.equal(f.state.snapshots[0].approvalId,4);assert.equal(f.state.snapshots[0].total,'250.00');
-  assert.deepEqual(await f.run(),{bookingId:52,lines:[{lineNo:1,replayed:true}]});
+  assert.deepEqual(await f.run(),{bookingId:52,snapshotRevision:1,lines:[{lineNo:1,replayed:true}]});
   assert.equal(f.state.snapshots.length,1);
 });
 test('missing/rejected approval or changed 103 cannot create a snapshot',async()=>{

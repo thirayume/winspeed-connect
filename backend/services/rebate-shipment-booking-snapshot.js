@@ -9,16 +9,21 @@ const { fingerprintRebateDecision, limitOptions }=require('./rebate-price-author
 function fail(code){throw Object.assign(new Error(code),{code,status:409});}
 const positive=n=>Number.isSafeInteger(n)&&n>0&&n<=2147483647;
 
-async function lockShipmentBookingSnapshot(query,shipment) {
+async function lockShipmentBookingSnapshot(query,shipment,options={}) {
   if(typeof query!=='function' || ![shipment?.sourceSOID,shipment?.sourceListNo,shipment?.goodId].every(positive))
     fail('REBATE_SHIPMENT_SOURCE_INVALID');
+  const requestedRev = options && options.snapshotRevision != null ? Number(options.snapshotRevision) : null;
+  if (requestedRev !== null && !positive(requestedRev)) fail('REBATE_BOOKING_SNAPSHOT_UNAVAILABLE');
+  const snapRevFilter = requestedRev !== null
+    ? 'AND s.SnapshotRevision=@snapshotRevision'
+    : 'AND s.SnapshotRevision=(SELECT MAX(sx.SnapshotRevision) FROM wf.RebateBookingPriceSnapshot sx WITH(UPDLOCK,HOLDLOCK) WHERE sx.BookingSOID=b.SOID)';
   const rows=(await query(`SELECT h.SOID AS DeliveryId,h.CustID AS DeliveryCustId,d.ListNo AS DeliveryLineNo,
       d.GoodID AS DeliveryGoodId,d.GoodQty2 AS DeliveryQty,d.GoodPrice2 AS DeliveryPrice,d.GoodUnitID2 AS DeliveryUnitId,
       b.SOID AS BookingId,b.CustID AS BookingCustId,RTRIM(b.DocuStatus) AS BookingStatus,
       CONVERT(varchar(10),b.DocuDate,23) AS BookingDate,bd.ListNo AS BookingLineNo,bd.GoodID AS BookingGoodId,
       bd.GoodQty2 AS BookingQty,bd.GoodPrice2 AS BookingPrice,bd.GoodUnitID2 AS BookingUnitId,
       DB_NAME() AS DatabaseName,CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')) AS ServerName,
-      s.DraftId,s.DocumentRevision,s.GoodId,CONVERT(varchar(10),s.SaleDate,23) AS SaleDate,s.SourceServer,s.SourceDatabase,s.SetPriceId,s.SetPriceListNo,
+      s.SnapshotRevision,s.DraftId,s.DocumentRevision,s.GoodId,CONVERT(varchar(10),s.SaleDate,23) AS SaleDate,s.SourceServer,s.SourceDatabase,s.SetPriceId,s.SetPriceListNo,
       CONVERT(varchar(10),s.PriceBegin,23) AS PriceBegin,CONVERT(varchar(10),s.PriceEnd,23) AS PriceEnd,
       s.BasePrice,s.SellingPrice,s.InvoicePrice,s.QuantityTon,s.IsCashDiscount,s.RebatePerTon,s.TotalRebate,
       s.RequiresManagerApproval,s.ApprovalEvidenceId,s.DecisionFingerprint,s.StandardLimitPerTon,s.MaxLimitPerTon,a.Decision AS ApprovalDecision,
@@ -27,14 +32,23 @@ async function lockShipmentBookingSnapshot(query,shipment) {
     JOIN dbo.SODT d WITH(UPDLOCK,HOLDLOCK) ON d.SOID=h.SOID AND d.DocuType=104 AND d.ListNo=@sourceListNo
     LEFT JOIN dbo.SOHD b WITH(UPDLOCK,HOLDLOCK) ON b.SOID=d.RefSOID AND b.DocuType=103
     LEFT JOIN dbo.SODT bd WITH(UPDLOCK,HOLDLOCK) ON bd.SOID=b.SOID AND bd.ListNo=d.RefListNo AND bd.DocuType=103
-    LEFT JOIN wf.RebateBookingPriceSnapshot s WITH(UPDLOCK,HOLDLOCK) ON s.BookingSOID=b.SOID AND s.[LineNo]=bd.ListNo
+    LEFT JOIN wf.RebateBookingPriceSnapshot s WITH(UPDLOCK,HOLDLOCK) ON s.BookingSOID=b.SOID AND s.[LineNo]=bd.ListNo ${snapRevFilter}
     LEFT JOIN wf.RebatePriceApprovalEvidence a WITH(UPDLOCK,HOLDLOCK) ON a.Id=s.ApprovalEvidenceId
     WHERE h.SOID=@sourceSOID AND h.DocuType=104`,
-  {sourceSOID:shipment.sourceSOID,sourceListNo:shipment.sourceListNo})).recordset || [];
+  {sourceSOID:shipment.sourceSOID,sourceListNo:shipment.sourceListNo,
+    ...(requestedRev !== null ? { snapshotRevision: requestedRev } : {})})).recordset || [];
   if(rows.length!==1) fail('REBATE_BOOKING_SOURCE_UNAVAILABLE');
   const r=rows[0];
   if(!positive(Number(r.BookingId)) || !positive(Number(r.BookingLineNo)) || !r.DecisionFingerprint)
     fail('REBATE_BOOKING_SNAPSHOT_UNAVAILABLE');
+  const snapshotRevision = r.SnapshotRevision != null ? Number(r.SnapshotRevision) : 1;
+  if(!positive(snapshotRevision)) fail('REBATE_BOOKING_SNAPSHOT_UNAVAILABLE');
+  if(options?.allowZeroRebateSkip && shipmentUnits(r.RebatePerTon,2)===0n) {
+    return {bookingId:Number(r.BookingId),snapshotRevision,bookingLineNo:Number(r.BookingLineNo),
+      customerId:Number(r.BookingCustId),quantityTon:String(shipment.quantityTon),bookingQty:String(r.BookingQty),
+      deliveryQty:String(r.DeliveryQty),basePrice:String(r.BasePrice),sellingPrice:String(r.SellingPrice),
+      rebatePerTon:'0.00',fingerprint:String(r.DecisionFingerprint).trim()};
+  }
   try {
     const saleDate=r.SaleDate instanceof Date?r.SaleDate.toISOString().slice(0,10):String(r.SaleDate||'').slice(0,10);
     const cash=Number(r.IsCashDiscount)===1;
@@ -66,7 +80,7 @@ async function lockShipmentBookingSnapshot(query,shipment) {
        (calc.requiresManagerApproval && (r.ApprovalDecision!=='APPROVED' || String(r.ApprovalFingerprint||'').trim()!==String(r.DecisionFingerprint).trim())) ||
        (!calc.requiresManagerApproval && r.ApprovalEvidenceId!=null)) fail('REBATE_BOOKING_SOURCE_CHANGED');
   } catch (_) { fail('REBATE_BOOKING_SOURCE_CHANGED'); }
-  return {bookingId:Number(r.BookingId),bookingLineNo:Number(r.BookingLineNo),customerId:Number(r.BookingCustId),
+  return {bookingId:Number(r.BookingId),snapshotRevision,bookingLineNo:Number(r.BookingLineNo),customerId:Number(r.BookingCustId),
     quantityTon:String(shipment.quantityTon),bookingQty:String(r.BookingQty),deliveryQty:String(r.DeliveryQty),
     basePrice:String(r.BasePrice),sellingPrice:String(r.SellingPrice),rebatePerTon:String(r.RebatePerTon),
     fingerprint:String(r.DecisionFingerprint).trim()};

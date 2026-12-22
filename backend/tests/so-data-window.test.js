@@ -29,6 +29,8 @@ const db = h.installDbStub(({ text, inputs }) => {
   if (rebateModeFixture && /FROM wf\.v_AllSalesOrderLines WHERE/.test(text)) return [{ LineNum: 1, GoodId: 12 }];
   if (rebateModeFixture && /FROM wf\.SalesOrderLine cl WITH/.test(text)) return [{ LineNum: 1, RebatePricingMode: 'POOL' }];
   if (sourceCollisionFixture && /SELECT TOP 1 Id FROM wf\.SalesOrder WHERE Id=@soId AND Status='DRAFT'/.test(text)) return [{ Id: 502 }];
+  if (bookingSnapshotFixture && /FROM wf\.RebateBookingPriceSnapshot s/.test(text)) return [{ BookingSOID: 502, SnapshotRevision: 1, LineNo: 1, DraftId: 1, DocumentRevision: 1, GoodId: 12, SaleDate: '2026-12-21', SourceServer: 'srv', SourceDatabase: 'db', SetPriceId: 1, SetPriceListNo: 1, PriceBegin: '2026-01-01', PriceEnd: null, BasePrice: 100, SellingPrice: 100, InvoicePrice: 100, QuantityTon: 1, IsCashDiscount: 0, RebatePerTon: 0, TotalRebate: 0, StandardLimitPerTon: 200, MaxLimitPerTon: 300 }];
+  if (bookingSnapshotFixture && /SELECT TOP 1 Id FROM wf\.RebateShipmentAccrual/.test(text)) return [{ Id: 99 }];
   if (bookingSnapshotFixture && /SELECT TOP 1 BookingSOID FROM wf\.RebateBookingPriceSnapshot/.test(text)) return [{ BookingSOID: 502 }];
   if (/SELECT \* FROM wf\.v_AllSalesOrders WHERE/.test(text) && inputs.id === 501) return [{ Id: 501, Status: 'DRAFT' }];
   if (/SELECT TOP 1 GrossScaleKg FROM wf\.WeighTicketItemLog/.test(text)) return [{ GrossScaleKg: 1000 }];
@@ -61,13 +63,14 @@ test('draft mode is loaded only from draft rows; a native ID collision fails clo
   } finally { rebateModeFixture = false; sourceCollisionFixture = false; }
 });
 
-test('native editor refuses changes after a 103 price snapshot exists', async () => {
+test('native editor refuses changes after shipment accrual exists on a snapshotted 103', async () => {
   rebateModeFixture = true; bookingSnapshotFixture = true;
   try {
     const result = await app.call('PUT', '/api/so/502', { user: admin,
       body: { custId: '12', soPrefix: 'I', lines: [{goodId:12,qtyTon:1,pricePerTon:100}] } });
     assert.equal(result.status, 409, JSON.stringify(result.body));
-    assert.match(result.body.message, /ราคาที่ตรึงแล้ว/);
+    assert.equal(result.body.code, 'REBATE_BOOKING_ACCRUED');
+    assert.match(result.body.message, /บันทึกยอดรีเบท/);
   } finally { rebateModeFixture = false; bookingSnapshotFixture = false; }
 });
 

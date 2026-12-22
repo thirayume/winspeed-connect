@@ -56,7 +56,8 @@ test('a Sale-App booking line is compared with what Sale-App saved, never with t
 });
 test('the booking query reads 103 lines only, skips cancelled bookings, chooses the list price like the price authority and never writes', () => {
   for (const part of ['h.DocuType = 103', "ISNULL(h.DocuStatus, '') <> 'C'", '(hd.CustID IS NULL OR hd.CustID = h.CustID)', 'dt.GoodPriceNet > 0',
-    'ORDER BY CASE WHEN hd.CustID = h.CustID THEN 0 ELSE 1 END, hd.BeginDate DESC, dt.SetPriceID DESC, dt.ListNo ASC', 's.BookingSOID = h.SOID AND s.[LineNo] = d.ListNo',
+    'ORDER BY CASE WHEN hd.CustID = h.CustID THEN 0 ELSE 1 END, hd.BeginDate DESC, dt.SetPriceID DESC, dt.ListNo ASC',
+    's.BookingSOID = h.SOID', 's.[LineNo] = d.ListNo', 'MAX(sx.SnapshotRevision)',
     'so.WfRef = h.DocuNo AND so.ConfirmedAt IS NOT NULL', "RTRIM(ISNULL(h.AppvFlag, '')) AS AppvFlag", 'OPTION (RECOMPILE)']) assert.ok(BOOKING_LINES_SQL.includes(part), part);
   assert.ok(!/\b(INSERT|UPDATE|DELETE|MERGE)\b/i.test(BOOKING_LINES_SQL));
 });

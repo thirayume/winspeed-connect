@@ -377,6 +377,11 @@ export type SalesOrderLine = {
   pricePerTon: number;
   netPricePerTon: number;
   rebatePricingMode?: 'POOL' | 'CASH' | null;
+  snapshotRevision?: number | null;
+  snapshotBasePrice?: number | null;
+  snapshotSellingPrice?: number | null;
+  snapshotInvoicePrice?: number | null;
+  snapshotRebatePerTon?: number | null;
   lineAmount?: number;        // computed: qtyTon * pricePerTon
   rebatePerTon?: number;      // computed: pricePerTon - netPricePerTon
   rebateAmount?: number;      // computed: rebatePerTon * qtyTon
@@ -415,6 +420,8 @@ export type SalesOrder = {
   deliveryNo?: string | null;
   deliverySoid?: number | null;
   reservedSoid?: number | null;
+  hasBookingSnapshot?: boolean;
+  snapshotRevision?: number | null;
   /** set by the bill list; null when the stage could not be read */
   docStage?: DocStage | null;
   /** WGHD evidence; populated for native 103/104 rows on the Sales Portal list. */
@@ -903,6 +910,7 @@ export type GiveawayBudgetLine = {
   BudgetQty: number;
   WithdrawnQty: number;
   RemainingQty: number;
+  WarehouseStockQty?: number | null;
   EmpId: string | null;
   EmpCode: string | null;
 };
@@ -913,6 +921,7 @@ export type GiveawayWithdrawal = {
   Region: string;
   PeriodYear: number;
   IssueMonth: number | null;
+  IssueDate?: string | null;
   Brand: string;
   ItemName: string;
   GoodId?: string | null;
@@ -921,8 +930,51 @@ export type GiveawayWithdrawal = {
   Qty: number;
   CustId: string | null;
   Note: string | null;
-  Source: 'IMPORT' | 'APP';
+  Source: 'IMPORT' | 'APP' | 'WINSPEED_IC';
+  WinSpeedDocuId?: number | null;
+  WinSpeedDocuNo?: string | null;
+  WinSpeedDocuType?: number | null;
+  WinSpeedListNo?: number | null;
+  ReconciledStatus?: 'UNMATCHED' | 'SETTLED' | 'MATCHED_APP' | 'CANCELLED_IN_WS' | string | null;
+  MatchedWithdrawalId?: number | null;
   CreatedAt: string;
+};
+
+export type GiveawayIcSyncResult = {
+  ok: boolean;
+  skipped?: boolean;
+  reason?: string;
+  inserted: number;
+  updated: number;
+  settledApp: number;
+  cancelled: number;
+  skippedRows: number;
+  totalScanned: number;
+  cutoffDate?: string;
+  calendarCutoffDate?: string;
+  syncedAt: string;
+};
+
+export type GiveawayStockReconcileRow = {
+  GoodId: string;
+  GoodCode: string;
+  GoodName: string;
+  Unit: string;
+  WarehouseStockQty: number;
+  TotalBudgetQty: number;
+  TotalWithdrawnQty: number;
+  TotalRemainingQuota: number;
+  WinSpeed703WithdrawnQty: number;
+  StockVsQuotaDiff: number;
+};
+
+export type GiveawayStockReconcileResponse = {
+  periodYear: number;
+  cutoffDate: string;
+  calendarCutoffDate: string;
+  syncEnabled: boolean;
+  lastSyncedAt: string | null;
+  rows: GiveawayStockReconcileRow[];
 };
 
 export type GiveawayOrgRoster = {

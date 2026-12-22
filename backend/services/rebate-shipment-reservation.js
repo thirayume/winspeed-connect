@@ -23,7 +23,7 @@ async function reserveShipmentAccrual(query, epoch, input = {}, overrides = {}) 
   // Pre-read is not trusted: all values are checked again after locking the
   // customer, native source, evidence and accrual, in that order.
   const p = { environment:epoch.environment, resetId:epoch.resetId, accrualId, custId, documentId };
-  const initial = (await query(`SELECT a.CustId,e.RedemptionId,e.RedemptionListNo FROM wf.RebateShipmentAccrual a
+  const initial = (await query(`SELECT a.CustId,a.BookingSnapshotRevision,e.RedemptionId,e.RedemptionListNo FROM wf.RebateShipmentAccrual a
     JOIN wf.RebateShipmentEvidence e ON e.Id=a.EvidenceId
     WHERE a.Id=@accrualId AND a.EnvironmentKind=@environment AND a.ResetId=@resetId`,p)).recordset?.[0];
   if (!initial || Number(initial.CustId)!==custId || !positive(Number(initial.RedemptionId)) || !positive(Number(initial.RedemptionListNo))) fail('REBATE_RESERVATION_NOT_FOUND');
@@ -33,7 +33,8 @@ async function reserveShipmentAccrual(query, epoch, input = {}, overrides = {}) 
   if (!Number.isInteger(lock) || lock<0) fail('REBATE_RESERVATION_LOCK_UNAVAILABLE');
   const shipment = await (overrides.lockShipment || lockVerifiedShipment)(query,epoch,
     {redemptionId:Number(initial.RedemptionId),listNo:Number(initial.RedemptionListNo)});
-  const snapshot=await (overrides.lockSnapshot || require('./rebate-shipment-booking-snapshot').lockShipmentBookingSnapshot)(query,shipment);
+  const snapshot=await (overrides.lockSnapshot || require('./rebate-shipment-booking-snapshot').lockShipmentBookingSnapshot)(query,shipment,
+    initial.BookingSnapshotRevision!=null?{snapshotRevision:Number(initial.BookingSnapshotRevision)}:{});
   const a = (await query(`SELECT * FROM wf.RebateShipmentAccrual WITH(UPDLOCK,HOLDLOCK)
     WHERE Id=@accrualId AND EnvironmentKind=@environment AND ResetId=@resetId`,p)).recordset?.[0];
   if (!a || Number(a.CustId)!==custId || Number(a.Generation)!==epoch.generation || Number(a.EvidenceId)!==shipment.evidenceId ||

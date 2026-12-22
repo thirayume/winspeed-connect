@@ -82,6 +82,7 @@ export function SystemSettingsModal({
   const [pickupDueOptions, setPickupDueOptions] = useState<string>('7,15,30,45');
   const [pickupStrictMode, setPickupStrictMode] = useState<boolean>(false);
   const [pickupLeadTimeDays, setPickupLeadTimeDays] = useState<string>('1');
+  const [bookingMinLeadMinutes, setBookingMinLeadMinutes] = useState<string>('15');
 
   const [ticketLifeDays, setTicketLifeDays] = useState<string>('180');
   const [ticketAlertDays, setTicketAlertDays] = useState<string>('30');
@@ -230,6 +231,7 @@ export function SystemSettingsModal({
             setPickupDueOptions(String(raw.PICKUP_DUE_OPTIONS ?? set.PICKUP_DUE_OPTIONS ?? '7,15,30,45'));
             setPickupStrictMode(String(raw.PICKUP_STRICT_MODE ?? set.PICKUP_STRICT_MODE) === 'true');
             setPickupLeadTimeDays(String(raw.PICKUP_LEAD_TIME_DAYS ?? set.PICKUP_LEAD_TIME_DAYS ?? '1'));
+            setBookingMinLeadMinutes(String(raw.BOOKING_MIN_LEAD_TIME_MINUTES ?? set.BOOKING_MIN_LEAD_TIME_MINUTES ?? '15'));
 
             setTicketLifeDays(String(raw.TICKET_EXPIRY_DEFAULT_DAYS ?? set.TICKET_EXPIRY_DEFAULT_DAYS ?? '180'));
             setTicketAlertDays(String(raw.CONTROL_TICKET_ALERT_DAYS ?? set.CONTROL_TICKET_ALERT_DAYS ?? '30'));
@@ -352,6 +354,10 @@ export function SystemSettingsModal({
       if (leadTime < 0) {
         throw new Error('Lead Time การนัดหมายรถต้องไม่ติดลบ');
       }
+      const minLeadMin = parseStrictInt(bookingMinLeadMinutes, 15);
+      if (minLeadMin < 0 || minLeadMin > 240) {
+        throw new Error('ระยะเวลาขั้นต่ำก่อนรถลงทะเบียนชั่งต้องอยู่ระหว่าง 0 ถึง 240 นาที');
+      }
       const lifeDays = parseStrictInt(ticketLifeDays, 180);
       if (lifeDays < 1 || lifeDays > 3650) {
         throw new Error('อายุมาตรฐานตั๋วปุ๋ยต้องอยู่ระหว่าง 1 ถึง 3,650 วัน');
@@ -439,6 +445,7 @@ export function SystemSettingsModal({
         PICKUP_DUE_OPTIONS: pickupDueOptions.trim(),
         PICKUP_STRICT_MODE: pickupStrictMode ? 'true' : 'false',
         PICKUP_LEAD_TIME_DAYS: leadTime,
+        BOOKING_MIN_LEAD_TIME_MINUTES: minLeadMin,
         TICKET_EXPIRY_DEFAULT_DAYS: lifeDays,
         CONTROL_TICKET_ALERT_DAYS: alertDays,
         NATIVE_116_SHIPDATE_POLICY: parseStrictInt(shipDatePolicy, 1),
@@ -1391,6 +1398,21 @@ export function SystemSettingsModal({
                           className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none"
                         />
                         <p className="text-[11px] text-gray-500 mt-1">ค่าเริ่มต้น 1 วันสำหรับการจัดคิวโรงงาน</p>
+                      </div>
+
+                      <div>
+                        <label className="block font-bold text-gray-700 mb-1">
+                          ระยะเวลาขั้นต่ำก่อนรถลงทะเบียนชั่ง (นาที)
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          max="240"
+                          value={bookingMinLeadMinutes}
+                          onChange={e => setBookingMinLeadMinutes(e.target.value)}
+                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none"
+                        />
+                        <p className="text-[11px] text-gray-500 mt-1">ตรวจจับเหตุการณ์เปิดบิลกระชั้นชิดหน้าด่าน (0 = ปิด, ค่าเริ่มต้น 15 นาที)</p>
                       </div>
 
                       <div>

@@ -389,6 +389,7 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         UPDATE wf.CouponReservation
         SET CarrierSoId = @newSoid,
             CarrierDocuNo = @wfRef,
+            ExpiresAt = NULL,
             UpdatedAt = GETUTCDATE()
         WHERE CarrierSoId = @oldSoId
       `, {
@@ -710,7 +711,31 @@ async function deductGiveawayWithdrawalsAtConfirm({ confirmationQuery, lines = [
       const hasWdGoodCol = Boolean((await confirmationQuery(
         `SELECT COL_LENGTH('wf.GiveawayWithdrawal', 'GoodId') AS Len`
       )).recordset?.[0]?.Len);
-      if (hasWdGoodCol) {
+      const hasWdIssueDateCol = Boolean((await confirmationQuery(
+        `SELECT COL_LENGTH('wf.GiveawayWithdrawal', 'IssueDate') AS Len`
+      )).recordset?.[0]?.Len);
+      if (hasWdGoodCol && hasWdIssueDateCol) {
+        await confirmationQuery(`
+          INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, IssueDate, Brand, ItemName, GoodId, GoodCode, GoodName, Qty, CustId, SoId, Note, Source, ReconciledStatus)
+          VALUES (@su, @ei, @ec, @rg, @y, @mo, CONVERT(DATE, DATEADD(hour, 7, GETUTCDATE())), @br, @it, @gid, @gc, @gn, @qy, @cu, @so, @nt, 'APP', N'UNMATCHED')
+        `, {
+          su: { type: sql.Int, value: targetSalesUserId },
+          ei: { type: sql.NVarChar(20), value: regRow.EmpId || null },
+          ec: { type: sql.NVarChar(20), value: regRow.EmpCode || null },
+          rg: { type: sql.NVarChar(60), value: regRow.Region },
+          y: { type: sql.Int, value: y },
+          mo: { type: sql.Int, value: new Date().getMonth() + 1 },
+          br: { type: sql.NVarChar(50), value: matched.brand },
+          it: { type: sql.NVarChar(100), value: matched.itemName },
+          gid: { type: sql.VarChar(50), value: goodIdVal != null ? String(goodIdVal) : null },
+          gc: { type: sql.NVarChar(50), value: goodCodeVal || null },
+          gn: { type: sql.NVarChar(200), value: goodNameVal || null },
+          qy: { type: sql.Decimal(12,2), value: pieceQty },
+          cu: { type: sql.NVarChar(20), value: so.CustId ? String(so.CustId) : null },
+          so: { type: sql.Int, value: Number(newSoid) },
+          nt: { type: sql.NVarChar(300), value: `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}` },
+        });
+      } else if (hasWdGoodCol) {
         await confirmationQuery(`
           INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, Brand, ItemName, GoodId, GoodCode, GoodName, Qty, CustId, SoId, Note, Source)
           VALUES (@su, @ei, @ec, @rg, @y, @mo, @br, @it, @gid, @gc, @gn, @qy, @cu, @so, @nt, 'APP')

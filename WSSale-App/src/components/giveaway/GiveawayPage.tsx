@@ -2,7 +2,8 @@ import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { Gift, RefreshCw, Plus, X, AlertTriangle, Package, ChevronLeft, Search, Link2, UserCheck } from 'lucide-react';
 import {
   fetchGiveawayRegions, fetchGiveawayBudgetLines, fetchGiveawayWithdrawals, fetchGiveawayWithdrawalsDateReview,
-  fetchGiveawayItems, createGiveawayWithdrawal, fetchGiveawayBorrowRequests, resolveGiveawayBorrowRequest
+  fetchGiveawayItems, createGiveawayWithdrawal, fetchGiveawayBorrowRequests, resolveGiveawayBorrowRequest,
+  syncGiveawayWinSpeedIc, fetchGiveawayStockReconcile
 } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { useCan } from '../../utils/capabilities';
@@ -12,7 +13,7 @@ import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableS
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { formatThaiDate } from '../../utils/date';
 import { appAlert, appPrompt, appConfirm } from '../ui/AppAlert';
-import type { GiveawayRegion, GiveawayBudgetLine, GiveawayWithdrawal, GiveawayItem } from '../../types';
+import type { GiveawayRegion, GiveawayBudgetLine, GiveawayWithdrawal, GiveawayItem, GiveawayStockReconcileResponse } from '../../types';
 
 const TH_MONTHS = ['', 'ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
 const TYPE_LABEL: Record<string, string> = { BAG: 'กระเป๋า(สูตร)', SHIRT: 'เสื้อ', BANNER: 'แบนเนอร์', OTHER: 'อื่นๆ' };
@@ -20,6 +21,7 @@ const TYPE_LABEL: Record<string, string> = { BAG: 'กระเป๋า(สู�
 export function GiveawayPage() {
   const role = useAuthStore(s => s.user?.role);
   const canWithdraw = ['SALES', 'COUNTER_SALES', 'ADMIN', 'MANAGER', 'APPROVER', 'C_LEVEL'].includes(role || '');
+  const canSyncIc = ['ADMIN', 'ACCOUNTING', 'MANAGER', 'C_LEVEL'].includes(role || '');
   const [regions, setRegions]   = useState<GiveawayRegion[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [selected, setSelected] = useState<GiveawayRegion | null>(null);
@@ -29,10 +31,26 @@ export function GiveawayPage() {
   const detailRequest = useRef(0);
   const [requests, setRequests] = useState<any[]>([]);
   const [loading, setLoading]   = useState(true);
+  const [syncingIc, setSyncingIc] = useState(false);
+  const [showReconcile, setShowReconcile] = useState(false);
+  const [reconcileData, setReconcileData] = useState<GiveawayStockReconcileResponse | null>(null);
+  const [reconcileLoading, setReconcileLoading] = useState(false);
+  const [reconcileSearch, setReconcileSearch] = useState('');
   const [tab, setTab]           = useState<'budget' | 'log' | 'requests' | 'settings'>('budget');
   const can = useCan();
   const [showWd, setShowWd]     = useState(false);
   const [showLoans,setShowLoans] = useState(false);
+
+  const loadReconcile = useCallback(async () => {
+    setReconcileLoading(true);
+    try {
+      setReconcileData(await fetchGiveawayStockReconcile());
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setReconcileLoading(false);
+    }
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -104,11 +122,125 @@ export function GiveawayPage() {
           </h1>
           <p className="text-xs sm:text-sm text-gray-500 mt-1 truncate">งบส่งเสริมการขายรายเขต & พนักงานขายตามผังองค์กร ปี 2569 · ผูกข้อมูลหลัก 98 รายการ</p>
         </div>
-        {can('giveaway.borrow')&&<button onClick={()=>setShowLoans(true)} className="rounded border border-blue-200 px-3 py-2 text-sm font-semibold text-[#0C447C]">ยืม/คืนระหว่างเซลล์</button>}
-        <button onClick={load} className="h-10 w-10 flex items-center justify-center rounded-xl border border-gray-200 bg-white">
-          <RefreshCw size={16} className={loading ? 'animate-spin text-gray-400' : 'text-gray-500'} />
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !showReconcile;
+              setShowReconcile(next);
+              if (next) void loadReconcile();
+            }}
+            className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${showReconcile ? 'bg-[#0C447C] text-white border-[#0C447C]' : 'border-blue-200 bg-white text-[#0C447C] hover:bg-blue-50'}`}
+          >
+            เทียบสต็อกคลัง vs โควตา
+          </button>
+          {canSyncIc && (
+            <button
+              type="button"
+              disabled={syncingIc}
+              onClick={async () => {
+                setSyncingIc(true);
+                try {
+                  const res = await syncGiveawayWinSpeedIc();
+                  await appAlert(
+                    `ซิงค์ใบเบิก WinSpeed (703/704) สำเร็จ\n• เพิ่มใหม่: ${res.inserted} รายการ\n• จับคู่หักล้าง SaleApp: ${res.settledApp} รายการ\n• อัปเดต: ${res.updated} รายการ\n• ยกเลิกใน WinSpeed: ${res.cancelled} รายการ\n• ข้าม (ไม่เปลี่ยน): ${res.skippedRows} รายการ`,
+                    'success'
+                  );
+                  await load();
+                  if (selected) await openRegion(selected);
+                  if (showReconcile) await loadReconcile();
+                } catch (e) {
+                  await appAlert((e as Error).message || 'ซิงค์ใบเบิกไม่สำเร็จ', 'error');
+                } finally {
+                  setSyncingIc(false);
+                }
+              }}
+              className="flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+            >
+              <RefreshCw size={13} className={syncingIc ? 'animate-spin' : ''} />
+              {syncingIc ? 'กำลังซิงค์...' : 'ซิงค์ใบเบิก WinSpeed'}
+            </button>
+          )}
+          {can('giveaway.borrow')&&<button onClick={()=>setShowLoans(true)} className="rounded border border-blue-200 px-3 py-2 text-sm font-semibold text-[#0C447C]">ยืม/คืนระหว่างเซลล์</button>}
+          <button onClick={() => { void load(); if (showReconcile) void loadReconcile(); }} className="h-10 w-10 flex items-center justify-center rounded-xl border border-gray-200 bg-white">
+            <RefreshCw size={16} className={loading ? 'animate-spin text-gray-400' : 'text-gray-500'} />
+          </button>
+        </div>
       </div>
+
+      {showReconcile && (
+        <div className="border-b border-gray-200 bg-white px-4 py-3 sm:px-6 max-h-[45vh] overflow-y-auto shadow-inner">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 className="text-sm font-bold text-[#0C447C]">เทียบสต็อกคลังจริง WinSpeed vs โควตาคงเหลือรวม (ปี {reconcileData?.periodYear || 2569})</h2>
+              <p className="text-[11px] text-gray-500">
+                จุดตัดใบเบิกทั่วไป: {reconcileData?.cutoffDate || '-'} · ปฏิทิน PM00015: {reconcileData?.calendarCutoffDate || '-'}
+                {reconcileData?.lastSyncedAt ? ` · ซิงค์ล่าสุด: ${formatThaiDate(reconcileData.lastSyncedAt, true)}` : ''}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="relative">
+                <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
+                <input
+                  type="text"
+                  value={reconcileSearch}
+                  onChange={e => setReconcileSearch(e.target.value)}
+                  placeholder="ค้นหารหัส/ชื่อสินค้า..."
+                  className="pl-8 pr-3 py-1 text-xs border border-gray-200 rounded-lg focus:outline-none focus:border-[#0C447C]"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowReconcile(false)}
+                className="p-1 text-gray-400 hover:text-gray-600 rounded"
+              >
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+          {reconcileLoading ? (
+            <p className="text-xs text-gray-400 py-4 text-center">กำลังโหลดข้อมูล...</p>
+          ) : (
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-gray-400 border-b border-gray-100 whitespace-nowrap">
+                  <th className="text-left py-1.5">รหัส / รายการสินค้า</th>
+                  <th className="text-right py-1.5">สต็อกคลัง WinSpeed</th>
+                  <th className="text-right py-1.5">โควตาตั้งต้นรวม</th>
+                  <th className="text-right py-1.5">เบิกแล้วรวม</th>
+                  <th className="text-right py-1.5">ใบเบิก WS 703</th>
+                  <th className="text-right py-1.5">โควตาคงเหลือรวม</th>
+                  <th className="text-right py-1.5">ผลต่าง (คลัง - โควตา)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-50">
+                {(reconcileData?.rows || [])
+                  .filter(r => !reconcileSearch.trim() || `${r.GoodCode} ${r.GoodName}`.toLowerCase().includes(reconcileSearch.trim().toLowerCase()))
+                  .map(r => (
+                    <tr key={r.GoodId} className={r.WarehouseStockQty < r.TotalRemainingQuota ? 'bg-amber-50/40' : ''}>
+                      <td className="py-1.5 text-gray-700">
+                        <span className="font-mono text-[10px] mr-1.5 text-[#0C447C]">{r.GoodCode}</span>
+                        {r.GoodName}
+                      </td>
+                      <td className={`py-1.5 text-right tabular-nums font-bold ${r.WarehouseStockQty <= 0 ? 'text-red-600' : 'text-emerald-700'}`}>
+                        {Number(r.WarehouseStockQty).toLocaleString()}
+                      </td>
+                      <td className="py-1.5 text-right tabular-nums text-gray-600">{Number(r.TotalBudgetQty).toLocaleString()}</td>
+                      <td className="py-1.5 text-right tabular-nums text-gray-600">{Number(r.TotalWithdrawnQty).toLocaleString()}</td>
+                      <td className="py-1.5 text-right tabular-nums text-blue-700">{Number(r.WinSpeed703WithdrawnQty).toLocaleString()}</td>
+                      <td className={`py-1.5 text-right tabular-nums font-semibold ${r.TotalRemainingQuota < 0 ? 'text-red-600' : 'text-gray-800'}`}>
+                        {Number(r.TotalRemainingQuota).toLocaleString()}
+                      </td>
+                      <td className={`py-1.5 text-right tabular-nums font-bold ${r.StockVsQuotaDiff < 0 ? 'text-amber-700' : r.StockVsQuotaDiff === 0 ? 'text-emerald-600' : 'text-slate-600'}`}>
+                        {r.StockVsQuotaDiff > 0 ? `+${Number(r.StockVsQuotaDiff).toLocaleString()}` : Number(r.StockVsQuotaDiff).toLocaleString()}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
 
       {showLoans&&<div role="dialog" aria-modal="true" aria-label="ยืมคืนโควต้าของแถม" className="fixed inset-0 z-50 overflow-y-auto bg-white p-4">
         <button onClick={()=>{setShowLoans(false);void load();if(selected)void openRegion(selected);}} className="rounded border px-3 py-2">ปิดยืม/คืน</button>
@@ -239,11 +371,15 @@ export function GiveawayPage() {
                         <th className="text-right py-2 whitespace-nowrap">งบ</th>
                         <th className="text-right py-2 whitespace-nowrap">เบิกแล้ว</th>
                         <th className="text-right py-2 whitespace-nowrap">คงเหลือ</th>
+                        <th className="text-right py-2 whitespace-nowrap">สต็อกคลัง (WinSpeed)</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-50">
                       {lines.map(l => {
                         const over = Number(l.RemainingQty) < 0;
+                        const wsStock = l.WarehouseStockQty != null ? Number(l.WarehouseStockQty) : null;
+                        const wsLow = wsStock != null && wsStock < Number(l.RemainingQty);
+                        const wsEmpty = wsStock != null && wsStock <= 0;
                         const labelName = l.GoodName || l.ItemName;
                         return (
                           <tr key={l.Id} className={over ? 'bg-red-50/40' : ''}>
@@ -264,10 +400,13 @@ export function GiveawayPage() {
                             <td className="py-2 text-right tabular-nums text-gray-600 whitespace-nowrap">{Number(l.BudgetQty).toLocaleString()}</td>
                             <td className="py-2 text-right tabular-nums text-gray-600 whitespace-nowrap">{Number(l.WithdrawnQty).toLocaleString()}</td>
                             <td className={`py-2 text-right tabular-nums font-bold whitespace-nowrap ${over ? 'text-red-600' : 'text-green-600'}`}>{Number(l.RemainingQty).toLocaleString()}</td>
+                            <td className={`py-2 text-right tabular-nums font-semibold whitespace-nowrap ${wsStock == null ? 'text-gray-300' : wsEmpty ? 'text-red-600' : wsLow ? 'text-amber-600' : 'text-emerald-700'}`}>
+                              {wsStock == null ? '-' : wsStock.toLocaleString()}
+                            </td>
                           </tr>
                         );
                       })}
-                      {lines.length === 0 && <tr><td colSpan={6} className="py-8 text-center text-gray-300 whitespace-nowrap">ยังไม่มีรายการโควต้า — ไปที่แท็บ &quot;ตั้งค่าโควต้า&quot; เพื่อเพิ่มจากรายการของแถมหลัก 98 รายการ</td></tr>}
+                      {lines.length === 0 && <tr><td colSpan={7} className="py-8 text-center text-gray-300 whitespace-nowrap">ยังไม่มีรายการโควต้า — ไปที่แท็บ &quot;ตั้งค่าโควต้า&quot; เพื่อเพิ่มจากรายการของแถมหลัก 98 รายการ</td></tr>}
                     </tbody>
                   </table>
                 ) : tab === 'log' ? (
@@ -276,29 +415,66 @@ export function GiveawayPage() {
                   <table className="w-full text-xs min-w-full">
                     <thead className="whitespace-nowrap">
                       <tr className="text-gray-400 border-b border-gray-100">
-                        <th className="text-left py-2 whitespace-nowrap">เดือน</th>
+                        <th className="text-left py-2 whitespace-nowrap">วันที่</th>
+                        <th className="text-left py-2 whitespace-nowrap">เลขที่เอกสาร / หมายเหตุ</th>
                         <th className="text-left py-2 whitespace-nowrap">ตรา</th>
                         <th className="text-left py-2 whitespace-nowrap">รายการ</th>
                         <th className="text-right py-2 whitespace-nowrap">จ่ายออก</th>
-                        <th className="text-center py-2 whitespace-nowrap">ที่มา</th>
+                        <th className="text-center py-2 whitespace-nowrap">ที่มา / สถานะ</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-50">
-                      {log.map(w => (
-                        <tr key={w.Id}>
-                          <td className="py-2 text-gray-500 whitespace-nowrap">{w.IssueMonth ? TH_MONTHS[w.IssueMonth] : '-'}</td>
-                          <td className="py-2 text-gray-500 whitespace-nowrap">{w.Brand}</td>
-                          <td className="py-2 text-gray-700 whitespace-nowrap">
-                            {w.GoodCode && <span className="font-mono text-[10px] mr-1.5 text-[#0C447C]">[{w.GoodCode}]</span>}
-                            {w.GoodName || w.ItemName}
-                          </td>
-                          <td className="py-2 text-right tabular-nums text-gray-700 whitespace-nowrap">{Number(w.Qty).toLocaleString()}</td>
-                          <td className="py-2 text-center whitespace-nowrap">
-                            <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${w.Source==='IMPORT'?'bg-gray-100 text-gray-500':'bg-blue-50 text-blue-700'}`}>{w.Source}</span>
-                          </td>
-                        </tr>
-                      ))}
-                      {log.length === 0 && <tr><td colSpan={5} className="py-8 text-center text-gray-300 whitespace-nowrap">ยังไม่มีการเบิก</td></tr>}
+                      {log.map(w => {
+                        const isSettledApp = w.Source === 'APP' && w.ReconciledStatus === 'SETTLED';
+                        const isCancelledWs = w.ReconciledStatus === 'CANCELLED_IN_WS';
+                        const isWsReturn = w.Source === 'WINSPEED_IC' && Number(w.WinSpeedDocuType) === 704;
+                        const isWsIssue = w.Source === 'WINSPEED_IC' && !isWsReturn;
+                        const isMatchedWs = isWsIssue && w.ReconciledStatus === 'MATCHED_APP';
+                        const rowCls = isCancelledWs ? 'opacity-50 line-through' : isSettledApp ? 'opacity-65 bg-slate-50/70' : '';
+                        const dateLabel = w.IssueDate
+                          ? formatThaiDate(w.IssueDate)
+                          : (w.IssueMonth ? TH_MONTHS[w.IssueMonth] : '-');
+                        return (
+                          <tr key={w.Id} className={rowCls}>
+                            <td className="py-2 text-gray-500 whitespace-nowrap">{dateLabel}</td>
+                            <td className="py-2 text-gray-500 whitespace-nowrap">
+                              {w.WinSpeedDocuNo ? (
+                                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 mr-1">{w.WinSpeedDocuNo}</span>
+                              ) : null}
+                              <span className="text-[11px]">{w.Note || '-'}</span>
+                            </td>
+                            <td className="py-2 text-gray-500 whitespace-nowrap">{w.Brand}</td>
+                            <td className="py-2 text-gray-700 whitespace-nowrap">
+                              {w.GoodCode && <span className="font-mono text-[10px] mr-1.5 text-[#0C447C]">[{w.GoodCode}]</span>}
+                              {w.GoodName || w.ItemName}
+                            </td>
+                            <td className={`py-2 text-right tabular-nums whitespace-nowrap font-semibold ${isWsReturn ? 'text-emerald-700' : 'text-gray-700'}`}>
+                              {Number(w.Qty).toLocaleString()}
+                            </td>
+                            <td className="py-2 text-center whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                {isCancelledWs ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 font-semibold">ยกเลิกใน WinSpeed</span>
+                                ) : isWsReturn ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">รับคืน WinSpeed (704)</span>
+                                ) : isWsIssue ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-800 font-semibold">ใบเบิก WinSpeed (703)</span>
+                                ) : isSettledApp ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-200 text-slate-700 font-semibold">SaleApp (จับคู่ 703 แล้ว · ไม่หักซ้ำ)</span>
+                                ) : w.Source === 'IMPORT' ? (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-gray-100 text-gray-500">IMPORT</span>
+                                ) : (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-800 font-semibold">SaleApp</span>
+                                )}
+                                {isMatchedWs && !isCancelledWs && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">จับคู่ SaleApp</span>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {log.length === 0 && <tr><td colSpan={6} className="py-8 text-center text-gray-300 whitespace-nowrap">ยังไม่มีการเบิก</td></tr>}
                     </tbody>
                   </table>
                   {dateReview && dateReview.length > 0 && <div className="mt-5 rounded-lg border border-amber-200 bg-amber-50 p-3">
