@@ -41,6 +41,17 @@ router.get('/types', requireRole(...VIEW_ROLES), (_req, res) => {
   res.json(Object.entries(INCIDENT_TYPES).map(([type, v]) => ({ type, ...v })));
 });
 
+router.get('/weekly-alert', requireRole('ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES'), async (_req, res) => {
+  try {
+    const { getWeeklyIncidentAlertStatus } = require('../services/incident-weekly-alert');
+    const status = await getWeeklyIncidentAlertStatus();
+    return res.json(status);
+  } catch (e) {
+    console.error(e);
+    return res.status(e.status || 500).json({ message: e.message });
+  }
+});
+
 router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
   try {
     const { status, type, severity, sales, from, to, search, paged, page: rawPage, limit: rawLimit } = req.query;

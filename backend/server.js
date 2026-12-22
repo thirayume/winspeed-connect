@@ -60,11 +60,15 @@ draftAutoPromoteWorker.start();
 // Reconciled Hybrid WinSpeed IC (703/704) giveaway sync (wf.* only, zero dbo.* writes).
 const giveawayIcSyncWorker = require('./services/giveaway-ic-sync-worker').createGiveawayIcSyncWorker();
 giveawayIcSyncWorker.start();
+// Strict Incident Auto-Verify + Weekly (>30) Threshold Alert (wf.* only, zero dbo.* writes).
+const incidentMonitorWorker = require('./services/incident-monitor-worker').createIncidentMonitorWorker();
+incidentMonitorWorker.start();
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.once(sig, () => {
     try { couponSettlementWorker.stop(); } catch { /* ignore */ }
     try { draftAutoPromoteWorker.stop(); } catch { /* ignore */ }
     try { giveawayIcSyncWorker.stop(); } catch { /* ignore */ }
+    try { incidentMonitorWorker.stop(); } catch { /* ignore */ }
   });
 }
 

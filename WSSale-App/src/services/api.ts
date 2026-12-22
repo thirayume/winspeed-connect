@@ -3832,6 +3832,25 @@ export const ackIncident = (id: number, note: string) =>
   req<{ id: number; status: string }>(`/incidents/${id}/ack`, { method: 'PATCH', body: JSON.stringify({ note }) });
 export const bulkAckIncidents = (ids: number[], note: string) =>
   req<BulkAckResponse>('/incidents/bulk-ack', { method: 'POST', body: JSON.stringify({ ids, note }) });
+export type WeeklyIncidentAlertStatus = {
+  triggered: boolean;
+  threshold: number;
+  lineEnabled?: boolean;
+  weekKey: string;
+  todayBkk: string;
+  weekStartBkkDate: string;
+  weeklyNetCount: number;
+  weeklyOpenCount: number;
+  weeklyHighCount: number;
+  totalOpenCount: number;
+  totalHighOpenCount: number;
+  topTypes: Array<{ type: string; label: string; count: number; openCount: number }>;
+  lastSentWeekKey?: string | null;
+  lastSentDateBkk?: string | null;
+  lastSentAt?: string | null;
+};
+export const fetchWeeklyIncidentAlert = () =>
+  req<WeeklyIncidentAlertStatus>('/incidents/weekly-alert', { silent: true });
 
 export type BookingReconcileLine = {
   lineNo: number;

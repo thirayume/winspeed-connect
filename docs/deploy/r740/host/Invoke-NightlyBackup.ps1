@@ -1,6 +1,7 @@
 <#
   R740 local full backups and guarded UAT refresh. Plan-only unless -Apply.
   Windows integrated SQL authentication only. No retention deletion or PROD restore.
+  Backs up ONLY dbwins_worldfert9 and dbwins_worldfert2 (no dbwins_worldfert9_uat backup).
   -BackupOnly rehearses backups under the scheduled identity without stopping apps.
   -CopyOnly preserves the regular full-backup base during a manual rehearsal.
   An optional approved UNC receives verified copies; failure is recorded and fails
@@ -47,13 +48,13 @@ function Get-BackupRevisions {
   return $result
 }
 function New-VerifiedBackup([string]$Database,[string]$Suffix='full') {
-  if($Database-notin@('dbwins_worldfert9','dbwins_worldfert2','dbwins_worldfert9_uat')){throw 'BACKUP_TARGET_REJECTED'}
+  if($Database-notin@('dbwins_worldfert9','dbwins_worldfert2')){throw 'BACKUP_TARGET_REJECTED'}
   $file=Join-Path $script:backupDir ($Database+'_'+$script:run+'_'+$Suffix+'.bak')
   if(Test-Path -LiteralPath $file){throw 'BACKUP_FILE_ALREADY_EXISTS'}
-  $option=if($CopyOnly-or$Suffix-eq'recovery'){'COPY_ONLY,'}else{''}
+  $option=if($CopyOnly){'COPY_ONLY,'}else{''}
   Invoke-BackupSql ("BACKUP DATABASE ["+$Database+"] TO DISK=@file WITH "+$option+"CHECKSUM,INIT,NAME='SaleApp verified nightly backup'; RESTORE VERIFYONLY FROM DISK=@file WITH CHECKSUM;") @{file=$file}
   $hash=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-  $row=[ordered]@{database=$Database;file=$file;bytes=(Get-Item -LiteralPath $file).Length;sha256=$hash;checksumVerified=$true;copyOnly=[bool]($CopyOnly-or$Suffix-eq'recovery');offHostVerified=$false}
+  $row=[ordered]@{database=$Database;file=$file;bytes=(Get-Item -LiteralPath $file).Length;sha256=$hash;checksumVerified=$true;copyOnly=[bool]$CopyOnly;offHostVerified=$false}
   $script:manifest.backups+=,$row;Save-BackupManifest
   Write-BackupLog ('BACKUP_CHECKSUM_VERIFIED '+$Database)
   return $row
@@ -89,7 +90,7 @@ function Invoke-BackupChild([string]$File,[string[]]$Arguments=@()) {
   if($code-ne0){throw ('CHILD_PROCESS_FAILED_'+$code)}
 }
 function Invoke-VerifiedUatRefresh($Source) {
-  $stopped=$false;$restoreStarted=$false;$recovery=$null
+  $stopped=$false;$restoreStarted=$false
   $config='D:\SaleApp\uat\config\.env'
   $savedConfig=$config+'.'+$script:run+'-recovery'
   $savedApiState=$null;$apiStateRestored=$false
@@ -101,7 +102,6 @@ function Invoke-VerifiedUatRefresh($Source) {
     if($LASTEXITCODE-ne0){throw 'UAT_BACKEND_STOP_FAILED'};$stopped=$true
     $sessions=Invoke-BackupSql "SELECT COUNT(*) FROM sys.sysprocesses WHERE dbid=10 AND spid<>@@SPID AND spid>50" @{} -Scalar
     if($sessions-ne0){throw 'UAT_EXTERNAL_SESSIONS_PRESENT'}
-    $recovery=New-VerifiedBackup 'dbwins_worldfert9_uat' 'recovery'
     Copy-Item -LiteralPath $config -Destination $savedConfig
     if((Get-Command Test-UatApiTablesPresent -ErrorAction SilentlyContinue) -and (Test-UatApiTablesPresent)) {
       $savedApiState=Join-Path 'D:\SaleApp\uat\api-state' ('api-state-'+$script:run+'.bin')
@@ -129,19 +129,17 @@ function Invoke-VerifiedUatRefresh($Source) {
     if($health.db.sqlserver-ne'up'){throw 'UAT_HEALTH_FAILED'}
     $ready=Invoke-BackupSql "USE [dbwins_worldfert9_uat];SELECT CASE WHEN wf.fn_IsNativeDocumentTarget()=1 AND EXISTS(SELECT 1 FROM wf.RebateResetParticipant WHERE EnvironmentKind='uat' AND Phase='READY') AND NOT EXISTS(SELECT 1 FROM wf.RebateResetParticipant WHERE EnvironmentKind='production') THEN 1 ELSE 0 END" @{} -Scalar
     if($ready-ne1){throw 'UAT_REFRESH_STATE_FAILED'}
+    if(Test-Path -LiteralPath $savedConfig){Remove-Item -LiteralPath $savedConfig -Force}
     $script:manifest.refresh='passed';Write-BackupLog 'UAT_REFRESH_VERIFIED'
   } catch {
     $failure=$_.Exception.Message;$script:manifest.refresh='failed'
-    if($restoreStarted-and$recovery) {
+    if($restoreStarted-and(Test-Path -LiteralPath $savedConfig)) {
       try {
-        $null|& wsl.exe -d Ubuntu -u root -- docker stop saleapp-uat-backend-1
-        if($LASTEXITCODE-ne0){throw 'RECOVERY_BACKEND_STOP_FAILED'}
-        Restore-BackupToUat $recovery.file
         Copy-Item -LiteralPath $savedConfig -Destination $config -Force
-        Invoke-BackupChild 'D:\SaleApp\uat\app\docs\deploy\r740\deploy-r740.ps1' @('-Environment','uat','-OnServer','-Auto')
-        $script:manifest.recovery='passed';Write-BackupLog 'UAT_PRE_REFRESH_RECOVERY_RESTORED'
-      } catch {$script:manifest.recovery='needs-review';Write-BackupLog ('RECOVERY_NEEDS_REVIEW '+$_.Exception.Message)}
+        Remove-Item -LiteralPath $savedConfig -Force
+      } catch {Write-BackupLog ('UAT_CONFIG_RESTORE_FAILED '+$_.Exception.Message)}
     }
+    $script:manifest.recovery='not-needed'
     throw $failure
   } finally {
     if($stopped) {

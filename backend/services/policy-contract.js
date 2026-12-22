@@ -53,6 +53,26 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 15,
     description: 'ระยะเวลาขั้นต่ำก่อนรถลงทะเบียนชั่งหลังเปิดใบจอง (นาที; 0 = ปิดการตรวจจับเปิดบิลกระชั้นชิดหน้าด่าน)',
   },
+  INCIDENT_WEEKLY_ALERT_THRESHOLD: {
+    policyName: 'INCIDENT_MONITOR',
+    type: 'INT',
+    min: 1,
+    max: 1000,
+    default: 30,
+    description: 'เกณฑ์จำนวนเหตุการณ์ผิดกฎปฏิบัติการจริงรายสัปดาห์เพื่อแจ้งเตือนผู้ดูแล (เคส/สัปดาห์)',
+  },
+  INCIDENT_AUTO_VERIFY_ENABLED: {
+    policyName: 'INCIDENT_MONITOR',
+    type: 'BOOLEAN',
+    default: 'true',
+    description: 'เปิดระบบยืนยัน/ปิดเหตุการณ์ผิดกฎอัตโนมัติเมื่อเอกสาร WinSpeed (116/107/AI) จบสมบูรณ์',
+  },
+  INCIDENT_WEEKLY_ALERT_LINE_ENABLED: {
+    policyName: 'INCIDENT_MONITOR',
+    type: 'BOOLEAN',
+    default: 'true',
+    description: 'เปิดส่งแจ้งเตือนผ่าน LINE OA เมื่อเหตุการณ์ผิดกฎรายสัปดาห์เกินเกณฑ์',
+  },
   NATIVE_116_SHIPDATE_POLICY: {
     policyName: 'TICKET_EXPIRY_POLICY',
     type: 'INT',

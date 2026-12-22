@@ -83,6 +83,9 @@ export function SystemSettingsModal({
   const [pickupStrictMode, setPickupStrictMode] = useState<boolean>(false);
   const [pickupLeadTimeDays, setPickupLeadTimeDays] = useState<string>('1');
   const [bookingMinLeadMinutes, setBookingMinLeadMinutes] = useState<string>('15');
+  const [incidentWeeklyThreshold, setIncidentWeeklyThreshold] = useState<string>('30');
+  const [incidentAutoVerifyEnabled, setIncidentAutoVerifyEnabled] = useState<boolean>(true);
+  const [incidentWeeklyLineEnabled, setIncidentWeeklyLineEnabled] = useState<boolean>(true);
 
   const [ticketLifeDays, setTicketLifeDays] = useState<string>('180');
   const [ticketAlertDays, setTicketAlertDays] = useState<string>('30');
@@ -232,6 +235,9 @@ export function SystemSettingsModal({
             setPickupStrictMode(String(raw.PICKUP_STRICT_MODE ?? set.PICKUP_STRICT_MODE) === 'true');
             setPickupLeadTimeDays(String(raw.PICKUP_LEAD_TIME_DAYS ?? set.PICKUP_LEAD_TIME_DAYS ?? '1'));
             setBookingMinLeadMinutes(String(raw.BOOKING_MIN_LEAD_TIME_MINUTES ?? set.BOOKING_MIN_LEAD_TIME_MINUTES ?? '15'));
+            setIncidentWeeklyThreshold(String(raw.INCIDENT_WEEKLY_ALERT_THRESHOLD ?? set.INCIDENT_WEEKLY_ALERT_THRESHOLD ?? '30'));
+            setIncidentAutoVerifyEnabled(String(raw.INCIDENT_AUTO_VERIFY_ENABLED ?? set.INCIDENT_AUTO_VERIFY_ENABLED ?? 'true') !== 'false');
+            setIncidentWeeklyLineEnabled(String(raw.INCIDENT_WEEKLY_ALERT_LINE_ENABLED ?? set.INCIDENT_WEEKLY_ALERT_LINE_ENABLED ?? 'true') !== 'false');
 
             setTicketLifeDays(String(raw.TICKET_EXPIRY_DEFAULT_DAYS ?? set.TICKET_EXPIRY_DEFAULT_DAYS ?? '180'));
             setTicketAlertDays(String(raw.CONTROL_TICKET_ALERT_DAYS ?? set.CONTROL_TICKET_ALERT_DAYS ?? '30'));
@@ -358,6 +364,10 @@ export function SystemSettingsModal({
       if (minLeadMin < 0 || minLeadMin > 240) {
         throw new Error('ระยะเวลาขั้นต่ำก่อนรถลงทะเบียนชั่งต้องอยู่ระหว่าง 0 ถึง 240 นาที');
       }
+      const incWeeklyThr = parseStrictInt(incidentWeeklyThreshold, 30);
+      if (incWeeklyThr < 1 || incWeeklyThr > 1000) {
+        throw new Error('เกณฑ์แจ้งเตือนเหตุการณ์ผิดกฎรายสัปดาห์ต้องอยู่ระหว่าง 1 ถึง 1,000 เคส');
+      }
       const lifeDays = parseStrictInt(ticketLifeDays, 180);
       if (lifeDays < 1 || lifeDays > 3650) {
         throw new Error('อายุมาตรฐานตั๋วปุ๋ยต้องอยู่ระหว่าง 1 ถึง 3,650 วัน');
@@ -446,6 +456,9 @@ export function SystemSettingsModal({
         PICKUP_STRICT_MODE: pickupStrictMode ? 'true' : 'false',
         PICKUP_LEAD_TIME_DAYS: leadTime,
         BOOKING_MIN_LEAD_TIME_MINUTES: minLeadMin,
+        INCIDENT_WEEKLY_ALERT_THRESHOLD: incWeeklyThr,
+        INCIDENT_AUTO_VERIFY_ENABLED: incidentAutoVerifyEnabled ? 'true' : 'false',
+        INCIDENT_WEEKLY_ALERT_LINE_ENABLED: incidentWeeklyLineEnabled ? 'true' : 'false',
         TICKET_EXPIRY_DEFAULT_DAYS: lifeDays,
         CONTROL_TICKET_ALERT_DAYS: alertDays,
         NATIVE_116_SHIPDATE_POLICY: parseStrictInt(shipDatePolicy, 1),
@@ -1413,6 +1426,40 @@ export function SystemSettingsModal({
                           className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none"
                         />
                         <p className="text-[11px] text-gray-500 mt-1">ตรวจจับเหตุการณ์เปิดบิลกระชั้นชิดหน้าด่าน (0 = ปิด, ค่าเริ่มต้น 15 นาที)</p>
+                      </div>
+
+                      <div>
+                        <label className="block font-bold text-gray-700 mb-1">
+                          เกณฑ์แจ้งเตือนเหตุการณ์ผิดกฎรายสัปดาห์ (เคส)
+                        </label>
+                        <input
+                          type="number"
+                          min="1"
+                          max="1000"
+                          value={incidentWeeklyThreshold}
+                          onChange={e => setIncidentWeeklyThreshold(e.target.value)}
+                          className="w-full p-2.5 rounded-xl border border-gray-300 font-bold text-gray-800 focus:border-[#0C447C] outline-none"
+                        />
+                        <p className="text-[11px] text-gray-500 mt-1">แจ้งเตือน ADMIN / MANAGER / ACCOUNTING / COUNTER_SALES เมื่อเกินเกณฑ์ (ค่าเริ่มต้น 30)</p>
+                      </div>
+
+                      <div className="sm:col-span-2 flex flex-wrap gap-4 pt-1">
+                        <label className="inline-flex items-center gap-2 text-xs font-bold text-gray-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={incidentAutoVerifyEnabled}
+                            onChange={e => setIncidentAutoVerifyEnabled(e.target.checked)}
+                          />
+                          เปิดระบบ Auto-Verify ปิดเหตุการณ์ผิดกฎอัตโนมัติ (เมื่อ WinSpeed 116/107/AI จบสมบูรณ์)
+                        </label>
+                        <label className="inline-flex items-center gap-2 text-xs font-bold text-gray-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={incidentWeeklyLineEnabled}
+                            onChange={e => setIncidentWeeklyLineEnabled(e.target.checked)}
+                          />
+                          ส่งแจ้งเตือน LINE OA เมื่อเหตุการณ์ผิดกฎรายสัปดาห์เกินเกณฑ์
+                        </label>
                       </div>
 
                       <div>

@@ -9,7 +9,8 @@ import { useCompanyStore } from './store/company-store';
 import {
   getMe, listAccessAsCandidates, listUnlockRequests, listPendingGiveaways,
   fetchEditRequests, fetchPriceApprovals, fetchTripApprovals, fetchPendingRebateBookingPricing,
-  fetchApprovalCounts, startAccessAs, stopAccessAs,
+  fetchApprovalCounts, fetchWeeklyIncidentAlert, startAccessAs, stopAccessAs,
+  type WeeklyIncidentAlertStatus,
 } from './services/api';
 import type { AdminUser, UserRole } from './types';
 import LoginPage from './pages/LoginPage';
@@ -229,9 +230,12 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
   const setUnlockRequests = useErpStore(s => s.setUnlockRequests);
   const setPendingGiveaways = useErpStore(s => s.setPendingGiveaways);
   const [approvalTotal, setApprovalTotal] = useState(0);
+  const [weeklyAlert, setWeeklyAlert] = useState<WeeklyIncidentAlertStatus | null>(null);
+  const [showIncidentBell, setShowIncidentBell] = useState(false);
   const pendingApprovals = approvalTotal;
   const role = user?.role;
   const actorRole = user?.actorRole || role;
+  const canSeeIncidentBell = hasAnyRole(user, ['ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES']);
   const canApproveStrict = isManagerOrAbove(user);
   const canReviewUnlocks = hasAnyRole(user, ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL']);
   // Strict RBAC (Migration 322): giveaways, price, trip, credit queues are MANAGER / C_LEVEL / ADMIN only
@@ -297,6 +301,24 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
   useEffect(() => {
     void refreshApprovalCounts();
   }, [refreshApprovalCounts, orgBranch]);
+
+  const refreshWeeklyAlert = useCallback(async () => {
+    if (!canSeeIncidentBell) { setWeeklyAlert(null); return; }
+    try {
+      const st = await fetchWeeklyIncidentAlert();
+      setWeeklyAlert(st);
+    } catch { /* silent fail */ }
+  }, [canSeeIncidentBell]);
+
+  useEffect(() => {
+    void refreshWeeklyAlert();
+  }, [refreshWeeklyAlert]);
+
+  useSocketEvents(
+    ['incident_weekly_alert', 'incident_updated'],
+    refreshWeeklyAlert,
+    { minJitterMs: 1000, maxJitterMs: 3000 },
+  );
 
   useSocketEvents(
     ['so_updated', 'edit_request', 'price_approval', 'trip_multi_cust_approval'],
@@ -538,9 +560,97 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
           <div className="flex items-center gap-3">
             <DatabaseSwitcher />
             <OrganizationScopeSelector />
-            <button className="relative rounded-lg p-2 text-muted-foreground hover:bg-accent transition-colors" onClick={() => navigate('store')} title="แจ้งเตือน">
-              <Bell className="h-5 w-5" />
-            </button>
+            <div className="relative">
+              <button
+                className="relative rounded-lg p-2 text-muted-foreground hover:bg-accent transition-colors"
+                onClick={() => {
+                  if (canSeeIncidentBell) setShowIncidentBell(v => !v);
+                  else navigate('store');
+                }}
+                title={canSeeIncidentBell ? 'แจ้งเตือนเหตุการณ์ผิดกฎรายสัปดาห์' : 'แจ้งเตือน'}
+              >
+                <Bell className="h-5 w-5" />
+                {canSeeIncidentBell && weeklyAlert && (weeklyAlert.triggered || weeklyAlert.totalHighOpenCount > 0) && (
+                  <span className={`absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white ${
+                    weeklyAlert.triggered ? 'bg-destructive' : 'bg-amber-600'
+                  }`}>
+                    {weeklyAlert.triggered ? weeklyAlert.weeklyNetCount : weeklyAlert.totalHighOpenCount}
+                  </span>
+                )}
+              </button>
+              {canSeeIncidentBell && showIncidentBell && (
+                <div className="absolute right-0 mt-2 w-80 rounded-2xl border border-gray-200 bg-white shadow-xl z-50 p-4 space-y-3 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-black text-gray-900 text-sm">แจ้งเตือนเหตุการณ์ผิดกฎ</div>
+                      <div className="text-[11px] text-gray-500">
+                        {weeklyAlert ? `สัปดาห์ ${weeklyAlert.weekKey} (เริ่ม ${weeklyAlert.weekStartBkkDate})` : 'กำลังโหลด...'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowIncidentBell(false)}
+                      className="text-gray-400 hover:text-gray-700 font-bold px-1"
+                      aria-label="ปิด"
+                    >✕</button>
+                  </div>
+                  {weeklyAlert && (
+                    <>
+                      <div className={`rounded-xl p-2.5 border ${
+                        weeklyAlert.triggered
+                          ? 'bg-rose-50 border-rose-200 text-rose-900'
+                          : 'bg-green-50 border-green-200 text-green-900'
+                      }`}>
+                        {weeklyAlert.triggered ? (
+                          <div className="font-bold">⚠️ เกินเกณฑ์รายสัปดาห์: {weeklyAlert.weeklyNetCount} / {weeklyAlert.threshold} เคส</div>
+                        ) : (
+                          <div className="font-bold">✓ อยู่ในเกณฑ์ปกติ: {weeklyAlert.weeklyNetCount} / {weeklyAlert.threshold} เคส</div>
+                        )}
+                        <div className="text-[11px] mt-0.5 opacity-90">
+                          รอตรวจสัปดาห์นี้ {weeklyAlert.weeklyOpenCount} เคส · HIGH {weeklyAlert.weeklyHighCount} เคส
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
+                        <span className="text-gray-600">ค้างสะสมทั้งระบบ</span>
+                        <span className="font-bold text-gray-900 tabular-nums">
+                          {weeklyAlert.totalOpenCount} เคส
+                          {weeklyAlert.totalHighOpenCount > 0 && (
+                            <span className="ml-1.5 text-rose-700">(HIGH {weeklyAlert.totalHighOpenCount})</span>
+                          )}
+                        </span>
+                      </div>
+                      {weeklyAlert.topTypes.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="font-bold text-gray-600 text-[11px]">Top 3 สัปดาห์นี้</div>
+                          {weeklyAlert.topTypes.map(t => (
+                            <div key={t.type} className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="truncate text-gray-700" title={t.label}>{t.label}</span>
+                              <span className="shrink-0 font-bold text-[#0C447C] tabular-nums">{t.count} (ค้าง {t.openCount})</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => { setShowIncidentBell(false); navigate('incidents'); }}
+                      className="px-2.5 py-2 rounded-lg bg-[#0C447C] hover:bg-[#093561] text-white font-bold text-[11px]"
+                    >
+                      หน้าเหตุการณ์ผิดกฎ
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setShowIncidentBell(false); navigate('reports', { reportKey: 'rule-incidents' }); }}
+                      className="px-2.5 py-2 rounded-lg border border-[#0C447C] text-[#0C447C] hover:bg-blue-50 font-bold text-[11px]"
+                    >
+                      รายงานผู้บริหาร
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
             {canOpenApprovalCenter && (
               <button className="relative rounded-lg p-2 text-muted-foreground hover:bg-amber-50 hover:text-amber-700 transition-colors" onClick={() => setShowUnlockReview(true)} title="ศูนย์รวมการอนุมัติ (Approval Center)">
                 <Unlock className="h-5 w-5" />

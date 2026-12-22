@@ -548,12 +548,13 @@ No existing backups are deleted. Under the selected SIMPLE recovery model, the r
 point is the completed full backup, not point-in-time recovery between backups.
 
 The full cycle requires matching UAT/PROD source revisions. It pauses only the UAT
-backend after checking active writes, refuses external sessions, creates a verified
-pre-refresh UAT recovery file, restores only UAT ID 10, then invokes the official
-checked-out `Refresh-UAT.ps1` and its deploy wrapper. It checks health/native target
-and the relabelled UAT Rebate state. Failure after restore attempts recovery of the
-pre-refresh UAT file/config through the official wrapper. No session KILL, forced
-rollback, PROD restore, Rebate Reset or secondary business write is performed.
+backend after checking active writes, refuses external sessions, saves UAT config and
+API state, restores only UAT ID 10 from the verified `dbwins_worldfert9` full backup,
+then invokes the official checked-out `Refresh-UAT.ps1` and its deploy wrapper. It
+checks health/native target and the relabelled UAT Rebate state. No `dbwins_worldfert9_uat`
+`.bak` recovery backup is created (owner policy, 18 December 2026); on failure it restores
+the saved UAT config. No session KILL, forced rollback, PROD restore, Rebate Reset or
+secondary business write is performed.
 
 Host logs/manifests: `D:\SaleApp\backup-logs\verified-*.log` / `*.json`.
 Backups: `D:\MSSQL\MSSQL10_50.SQL2008\Backup`. A successful local manifest explicitly
@@ -575,9 +576,12 @@ removes the SQL password from the active legacy entrypoint. Do not print/export
 that rollback material. Credential rotation requires an IT dependency inventory;
 replacing this batch does not rotate a shared SQL login.
 
-The owner selected local D: retention on24November: daily21:00 backups and
-Friday21:00 cleanup of files older than15days, without an extra weekly backup.
-That policy is already configured; this release does not change its schedule.
+The owner updated local D: retention on 18 December 2026: daily 21:00 backups of only
+`dbwins_worldfert9` and `dbwins_worldfert2` (no `_uat` `.bak` recovery backup) and daily
+21:00 cleanup (`\SaleApp\SaleApp Backup Retention` via `host/Invoke-WeeklyBackupRetention.ps1`)
+keeping only the latest 7 days of verified backups for `dbwins_worldfert9` and
+`dbwins_worldfert2` (protecting at least the newest 2 per DB) while automatically removing
+finished deploy temp backups (`*_predeploy_*.bak`) and legacy `_uat` recovery backups.
 Off-host copies are not configured under that local policy. If later requested,
 provision and test a separate approved destination; the older network share denied
 access during the24November audit. S4U does not carry reusable network credentials.

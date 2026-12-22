@@ -216,3 +216,7 @@ docs/api/*
 # Host-local database connection secrets must never enter Git.
 *.connections.enc
 *.connection-key.bin
+
+# Local workspace assets — never commit business pricing files or product photos
+Products/
+pricelist.xlsx

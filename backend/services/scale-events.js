@@ -113,19 +113,17 @@ async function findPendingScaleEvents(limit = 50) {
                      AND (ISNULL(le.IsCouponDrawn, 0) = 1 OR ISNULL(le.IsControlTicketDrawn, 0) = 1 OR le.CouponReservationId IS NOT NULL)
                      AND ISNULL(le.ExcludedQtyTon, 0) > 0
                  ), 0)
-                 WHEN NOT EXISTS (
-                   SELECT 1 FROM dbo.SODT l2 WITH (NOLOCK)
-                   LEFT JOIN dbo.EMGood g2 WITH (NOLOCK) ON g2.GoodID = l2.GoodID
-                   WHERE l2.SOID = wb.SoId
-                     AND ISNULL(g2.GoodGroupID, 0) <> 1005
-                 )
-                 THEN ISNULL((
+                 ELSE ISNULL((
                    SELECT SUM(ISNULL(cr.ReservedQty, 0))
                    FROM wf.CouponReservation cr WITH (NOLOCK)
                    WHERE cr.CarrierSoId = CONVERT(VARCHAR(50), wb.SoId)
                      AND cr.Status IN ('RESERVED', 'CONSUMED')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM dbo.SODT ls WITH (NOLOCK)
+                       WHERE ls.SOID = wb.SoId
+                         AND ls.GoodID = cr.GoodId
+                     )
                  ), 0)
-                 ELSE 0
                END AS SoBillTon
       FROM WeighBySo wb
     ),
