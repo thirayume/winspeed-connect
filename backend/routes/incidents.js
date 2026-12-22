@@ -6,7 +6,7 @@
 const router = require('express').Router();
 const { sql, wfQuery } = require('../db');
 const { requireAuth, requireRole } = require('../middleware/auth');
-const { getVisibleScope, inScope } = require('../services/visible-scope');
+const { getVisibleScope, inScope, scopeFilter } = require('../services/visible-scope');
 const { actorPerspective } = require('../services/business-identity');
 const { INCIDENT_TYPES, localToUtc } = require('../services/rule-incidents');
 const { MENUS } = require('../services/role-capabilities');
@@ -43,19 +43,97 @@ router.get('/types', requireRole(...VIEW_ROLES), (_req, res) => {
 
 router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
   try {
-    const { status, type, from, to, search } = req.query;
+    const { status, type, severity, sales, from, to, search, paged, page: rawPage, limit: rawLimit } = req.query;
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
     const where = ['i.OccurredAt >= @globalStartUtc'];
     const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
       globalStartDate: { type: sql.Date, value: dataWindow.businessDate } };
     const sourceVisible = "((i.SOID IS NULL AND i.DocuNo IS NULL AND i.WghdId IS NULL) OR (i.SOID IS NOT NULL AND h.SOID IS NOT NULL AND h.DocuDate >= @globalStartDate))";
-    if (status && ['OPEN', 'ACK'].includes(status)) { where.push('i.Status = @status'); inputs.status = { type: sql.VarChar(12), value: status }; }
-    if (type && INCIDENT_TYPES[type]) { where.push('i.IncidentType = @type'); inputs.type = { type: sql.VarChar(40), value: type }; }
-    if (isValidStartDate(from)) { where.push('i.OccurredAt >= @from'); inputs.from = { type: sql.DateTime2, value: boundaries(from).utcInstant }; }
-    if (isValidStartDate(to)) { where.push('i.OccurredAt < @toExclusive'); inputs.toExclusive = { type: sql.DateTime2, value: new Date(boundaries(to).utcInstant.getTime() + 86400000) }; }
-    if (search) { where.push(`((${sourceVisible} AND (i.DocuNo LIKE @search OR i.Detail LIKE @search)) OR h.CustName LIKE @search)`); inputs.search = { type: sql.NVarChar(80), value: `%${String(search).slice(0, 60)}%` }; }
+
+    // Push org/actor scope directly into SQL so TOP/pagination never drops visible rows.
+    const scope = await getVisibleScope(req.user);
+    const actor = actorPerspective(req.user);
+    const actorScope = actor === req.user ? scope : await getVisibleScope(actor);
+    const effFilter = scopeFilter(scope, { userCol: 'e.SalesUserId', empCol: 'h.EmpID', prefix: 'incEff' });
+    const actFilter = scopeFilter(actorScope, { userCol: 'e.SalesUserId', empCol: 'h.EmpID', prefix: 'incAct' });
+    Object.assign(inputs, effFilter.inputs, actFilter.inputs);
+    const scopeSql = `(i.SOID IS NULL OR (${effFilter.sql} AND ${actFilter.sql}))`;
+
+    const baseWhere = [...where, scopeSql];
+    if (type && INCIDENT_TYPES[type]) { baseWhere.push('i.IncidentType = @type'); inputs.type = { type: sql.VarChar(40), value: type }; }
+    if (severity && ['HIGH', 'WARN', 'INFO'].includes(String(severity).toUpperCase())) {
+      baseWhere.push('i.Severity = @severity');
+      inputs.severity = { type: sql.VarChar(10), value: String(severity).toUpperCase() };
+    }
+    if (sales && /^\d+$/.test(String(sales).trim())) {
+      baseWhere.push('h.EmpID = @salesEmpId');
+      inputs.salesEmpId = { type: sql.Int, value: Number(String(sales).trim()) };
+    }
+    if (isValidStartDate(from)) { baseWhere.push('i.OccurredAt >= @from'); inputs.from = { type: sql.DateTime2, value: boundaries(from).utcInstant }; }
+    if (isValidStartDate(to)) { baseWhere.push('i.OccurredAt < @toExclusive'); inputs.toExclusive = { type: sql.DateTime2, value: new Date(boundaries(to).utcInstant.getTime() + 86400000) }; }
+    if (search) { baseWhere.push(`((${sourceVisible} AND (i.DocuNo LIKE @search OR i.Detail LIKE @search)) OR h.CustName LIKE @search OR emp.EmpName LIKE @search)`); inputs.search = { type: sql.NVarChar(80), value: `%${String(search).slice(0, 60)}%` }; }
+
+    const filteredWhere = [...baseWhere];
+    if (status && ['OPEN', 'ACK'].includes(status)) { filteredWhere.push('i.Status = @status'); inputs.status = { type: sql.VarChar(12), value: status }; }
+
+    const isPaged = String(paged || '') === '1';
+    if (isPaged) {
+      const page = Math.max(1, parseInt(rawPage, 10) || 1);
+      const limit = Math.min(1000, Math.max(1, parseInt(rawLimit, 10) || 200));
+      const startRow = (page - 1) * limit + 1;
+      const endRow = page * limit;
+      inputs.startRow = { type: sql.Int, value: startRow };
+      inputs.endRow = { type: sql.Int, value: endRow };
+
+      const rows = (await wfQuery(`
+        ;WITH RankedIncidents AS (
+          SELECT i.Id, i.IncidentType, i.Severity, i.SOID, i.DocuNo, i.WghdId, i.Detail, i.OccurredAt, i.Status,
+                 i.AckAt, i.AckNote, ack.DisplayName AS AckByName,
+                 RTRIM(h.CustName) AS CustName, RTRIM(emp.EmpName) AS SalesName, h.EmpID, e.SalesUserId,
+                 CASE WHEN ${sourceVisible} THEN 1 ELSE 0 END AS SourceVisible,
+                 ROW_NUMBER() OVER (ORDER BY i.OccurredAt DESC, i.Id DESC) AS rn
+          FROM wf.RuleIncident i WITH (NOLOCK)
+          LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = i.SOID
+          LEFT JOIN dbo.EMEmp emp WITH (NOLOCK) ON emp.EmpID = h.EmpID
+          LEFT JOIN wf.SalesOrderExt e WITH (NOLOCK) ON e.SOID = CONVERT(VARCHAR(50), i.SOID)
+          LEFT JOIN wf.AppUser ack WITH (NOLOCK) ON ack.Id = i.AckBy
+          WHERE ${filteredWhere.join(' AND ')}
+        )
+        SELECT * FROM RankedIncidents
+        WHERE rn BETWEEN @startRow AND @endRow
+        ORDER BY rn
+      `, inputs)).recordset || [];
+
+      const countsRow = (await wfQuery(`
+        SELECT COUNT(*) AS TotalCount,
+               SUM(CASE WHEN i.Status = 'OPEN' THEN 1 ELSE 0 END) AS OpenCount,
+               SUM(CASE WHEN i.Status = 'ACK' THEN 1 ELSE 0 END) AS AckCount
+        FROM wf.RuleIncident i WITH (NOLOCK)
+        LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = i.SOID
+        LEFT JOIN dbo.EMEmp emp WITH (NOLOCK) ON emp.EmpID = h.EmpID
+        LEFT JOIN wf.SalesOrderExt e WITH (NOLOCK) ON e.SOID = CONVERT(VARCHAR(50), i.SOID)
+        WHERE ${baseWhere.join(' AND ')}
+      `, inputs)).recordset?.[0] || {};
+
+      const openCount = Number(countsRow.OpenCount || 0);
+      const ackCount = Number(countsRow.AckCount || 0);
+      const allCount = Number(countsRow.TotalCount || 0);
+      const totalCount = status === 'OPEN' ? openCount : status === 'ACK' ? ackCount : allCount;
+
+      return res.json({
+        rows: rows.map(({ EmpID, SalesUserId, SourceVisible, rn, ...r }) => ({
+          ...(Number(SourceVisible) === 1 ? r : hideSource(r)),
+          TypeLabel: typeLabel(r.IncidentType),
+        })),
+        totalCount,
+        page,
+        limit,
+        countsByStatus: { open: openCount, ack: ackCount, total: allCount },
+      });
+    }
+
     const rows = (await wfQuery(`
-      SELECT TOP 500 i.Id, i.IncidentType, i.Severity, i.SOID, i.DocuNo, i.WghdId, i.Detail, i.OccurredAt, i.Status,
+      SELECT TOP 2000 i.Id, i.IncidentType, i.Severity, i.SOID, i.DocuNo, i.WghdId, i.Detail, i.OccurredAt, i.Status,
              i.AckAt, i.AckNote, ack.DisplayName AS AckByName,
              RTRIM(h.CustName) AS CustName, RTRIM(emp.EmpName) AS SalesName, h.EmpID, e.SalesUserId,
              CASE WHEN ${sourceVisible} THEN 1 ELSE 0 END AS SourceVisible
@@ -64,16 +142,46 @@ router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
       LEFT JOIN dbo.EMEmp emp WITH (NOLOCK) ON emp.EmpID = h.EmpID
       LEFT JOIN wf.SalesOrderExt e WITH (NOLOCK) ON e.SOID = CONVERT(VARCHAR(50), i.SOID)
       LEFT JOIN wf.AppUser ack WITH (NOLOCK) ON ack.Id = i.AckBy
-      WHERE ${where.join(' AND ')}
+      WHERE ${filteredWhere.join(' AND ')}
       ORDER BY i.OccurredAt DESC, i.Id DESC
     `, inputs)).recordset || [];
-    const scope = await getVisibleScope(req.user);
-    const actor = actorPerspective(req.user);
-    const actorScope = actor === req.user ? scope : await getVisibleScope(actor);
     const visible = rows.filter(r => r.SOID == null ||
       (inScope(scope, { userId: r.SalesUserId, empId: r.EmpID }) && inScope(actorScope, { userId: r.SalesUserId, empId: r.EmpID })));
     res.json(visible.map(({ EmpID, SalesUserId, SourceVisible, ...r }) => ({ ...(Number(SourceVisible) === 1 ? r : hideSource(r)), TypeLabel: typeLabel(r.IncidentType) })));
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
+});
+
+router.post('/bulk-ack', requireRole(...REVIEW_ROLES), async (req, res) => {
+  try {
+    const rawIds = req.body?.ids;
+    const note = String(req.body?.note || '').trim();
+    if (!Array.isArray(rawIds) || !rawIds.length) {
+      return res.status(400).json({ message: 'กรุณาเลือกรายการเหตุการณ์ที่ต้องการตรวจรับอย่างน้อย 1 รายการ' });
+    }
+    if (note.length < 5) {
+      return res.status(400).json({ message: 'กรุณาระบุผลการตรวจสอบอย่างน้อย 5 ตัวอักษร' });
+    }
+    const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
+    const { acknowledgeIncidentsBulk } = require('../services/incident-ack');
+    const result = await acknowledgeIncidentsBulk({
+      ids: rawIds,
+      note,
+      user: req.user,
+      startUtc: dataWindow.utcInstant,
+      ipAddress: req.ip,
+    });
+    if (result.ackedCount === 0 && result.skippedReconcileRequired > 0) {
+      return res.status(400).json({
+        code: 'RECONCILE_REQUIRED',
+        message: 'ไม่สามารถตรวจรับแบบกลุ่มสำหรับเรื่อง "ใบสั่งจองถูกแก้ไขใน WinSpeed" ได้ กรุณากดเปิดรายละเอียดแล้วใช้ปุ่ม "ซิงค์/ตรึง Snapshot จาก WinSpeed" แทน',
+        ...result,
+      });
+    }
+    return res.json({ ok: true, ...result });
+  } catch (e) {
+    console.error(e);
+    return res.status(e.status || 500).json({ code: e.code, message: e.message });
+  }
 });
 
 async function loadIncident(id, dataWindow) {

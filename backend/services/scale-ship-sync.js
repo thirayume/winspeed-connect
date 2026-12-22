@@ -18,20 +18,25 @@ const STOCK_INTERVAL_MS = 30 * 60 * 1000;
 function scaleProblems(row, tolerance) {
   const problems = [];
   const billTon = Number(row.BillTon) || 0;
-  const plannedTon = Number(row.PlannedTon) || billTon;
+  const truckBillCount = Number(row.TruckBillCount) || 1;
+  const truckTotalBillTon = Number(row.TruckTotalBillTon) || 0;
+  const isMultiBill = truckBillCount > 1 && truckTotalBillTon > 0;
+  const compareTon = isMultiBill ? truckTotalBillTon : billTon;
+  const plannedTon = Number(row.PlannedTon) || compareTon;
   const plannedKg = plannedTon * 1000;
   const net = Number(row.NetKg) || 0;
+  const multiNote = isMultiBill ? ` (รถหลายบิล ${truckBillCount} ใบ)` : '';
   if (!plateMatches(row.TruckPlate, row.BillPlate)) {
     problems.push({ type: 'PLATE_MISMATCH', detail: `ตาชั่ง ${row.TruckPlate || '-'} · บิล ${row.BillPlate || '-'}` });
   }
   if (plannedKg > 0 && (net < plannedKg * (1 + tolerance.minPct / 100) || net > plannedKg * (1 + tolerance.maxPct / 100))) {
     problems.push({
       type: 'WEIGHT_OUT_OF_TOLERANCE',
-      detail: `ชั่งได้ ${net.toLocaleString('en-US')} กก. จากที่จะขน ${plannedKg.toLocaleString('en-US')} กก.`,
+      detail: `ชั่งได้ ${net.toLocaleString('en-US')} กก. จากที่จะขน ${plannedKg.toLocaleString('en-US')} กก.${multiNote}`,
     });
   }
-  if (billTon > 0 && Math.abs(plannedTon - billTon) > billTon * 0.02) {
-    problems.push({ type: 'SCALE_TONS_MISMATCH', detail: `บันทึกชั่ง ${plannedTon} ตัน · บิล ${billTon} ตัน` });
+  if (compareTon > 0 && Math.abs(plannedTon - compareTon) > compareTon * 0.02) {
+    problems.push({ type: 'SCALE_TONS_MISMATCH', detail: `บันทึกชั่ง ${plannedTon} ตัน · บิล ${compareTon} ตัน${multiNote}` });
   }
   return problems;
 }

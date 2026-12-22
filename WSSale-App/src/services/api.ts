@@ -3799,14 +3799,39 @@ export type IncidentDetail = IncidentRow & {
     steps: IncidentStep[];
   };
 };
+export type IncidentPagedResponse = {
+  rows: IncidentRow[];
+  totalCount: number;
+  page: number;
+  limit: number;
+  countsByStatus: { open: number; ack: number; total: number };
+};
+export type BulkAckResponse = {
+  ok: boolean;
+  ackedCount: number;
+  ackedIds: number[];
+  skippedReconcileRequired: number;
+  skippedAlreadyAcked?: number;
+  skippedOutOfScope?: number;
+  skippedCount: number;
+};
 export const fetchIncidentTypes = () => req<IncidentType[]>('/incidents/types', { silent: true });
-export const fetchIncidents = (params?: { status?: string; type?: string; search?: string; from?: string; to?: string }) => {
-  const qs = new URLSearchParams(Object.fromEntries(Object.entries(params || {}).filter(([, v]) => v !== undefined) as [string, string][])).toString();
+export const fetchIncidents = (params?: { status?: string; type?: string; severity?: string; sales?: string; search?: string; from?: string; to?: string }) => {
+  const qs = new URLSearchParams(Object.fromEntries(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== '') as [string, string][])).toString();
   return req<IncidentRow[]>(`/incidents${qs ? `?${qs}` : ''}`);
+};
+export const fetchIncidentsPaged = (params?: { status?: string; type?: string; severity?: string; sales?: string; search?: string; from?: string; to?: string; page?: number; limit?: number }) => {
+  const entries = Object.entries({ ...(params || {}), paged: '1' })
+    .filter(([, v]) => v !== undefined && v !== '')
+    .map(([k, v]) => [k, String(v)]);
+  const qs = new URLSearchParams(entries).toString();
+  return req<IncidentPagedResponse>(`/incidents?${qs}`);
 };
 export const fetchIncident = (id: number) => req<IncidentDetail>(`/incidents/${id}`);
 export const ackIncident = (id: number, note: string) =>
   req<{ id: number; status: string }>(`/incidents/${id}/ack`, { method: 'PATCH', body: JSON.stringify({ note }) });
+export const bulkAckIncidents = (ids: number[], note: string) =>
+  req<BulkAckResponse>('/incidents/bulk-ack', { method: 'POST', body: JSON.stringify({ ids, note }) });
 
 export type BookingReconcileLine = {
   lineNo: number;

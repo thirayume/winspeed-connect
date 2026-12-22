@@ -22,6 +22,13 @@ import {
   DEFAULT_UNIFIED_SALES_FILTERS,
   type UnifiedSalesFilterState,
 } from './UnifiedSalesReportView';
+import {
+  IncidentExecutiveFiltersBar,
+  IncidentExecutiveReportView,
+  DEFAULT_INCIDENT_EXEC_FILTERS,
+  type IncidentExecFilterState,
+} from './IncidentExecutiveReportView';
+import { openIncidentExecutivePrint } from '../../utils/incidentExecutivePrint';
 import {ReportContext} from './ReportContext';
 import {ReportGroupHeading} from './ReportGroupHeading';
 import { useAuthStore } from '../../store/auth-store';
@@ -496,8 +503,10 @@ export function ReportsPage() {
   const isRemainDeliveryReport = active === 'remain-delivery-as-of';
   const isFinanceReport = ['ar-receipt-history','cq-cheque-register'].includes(active);
   const isUnifiedSalesReport = active === 'sales-performance';
+  const isIncidentExecReport = active === 'rule-incidents';
   const isProductProfitReport = active === 'product-profit-analysis';
   const [unifiedSalesFilters, setUnifiedSalesFilters] = useState<UnifiedSalesFilterState>(DEFAULT_UNIFIED_SALES_FILTERS);
+  const [incidentExecFilters, setIncidentExecFilters] = useState<IncidentExecFilterState>(DEFAULT_INCIDENT_EXEC_FILTERS);
   const [profitFilters, setProfitFilters] = useState<ProductProfitFilterState>(DEFAULT_PROFIT_FILTERS);
   const canEditProfitExpenses = Boolean(
     currentUser && (
@@ -742,6 +751,17 @@ export function ReportsPage() {
       if (unifiedSalesFilters.empCode.trim()) p.empCode = unifiedSalesFilters.empCode.trim();
       if (unifiedSalesFilters.customerSearch.trim()) p.customerSearch = unifiedSalesFilters.customerSearch.trim();
     }
+    if (isIncidentExecReport) {
+      if (incidentExecFilters.allDates) p.allDates = 'true';
+      if (incidentExecFilters.status) p.status = incidentExecFilters.status;
+      if (incidentExecFilters.incidentType) p.incidentType = incidentExecFilters.incidentType;
+      if (incidentExecFilters.severity) p.severity = incidentExecFilters.severity;
+      if (incidentExecFilters.empId) p.empId = incidentExecFilters.empId;
+      if (incidentExecFilters.regionCode) p.regionCode = incidentExecFilters.regionCode;
+      if (incidentExecFilters.groupBy) p.groupBy = incidentExecFilters.groupBy;
+      if (incidentExecFilters.excludeNoise) p.excludeNoise = 'true';
+      if (incidentExecFilters.search.trim()) p.search = incidentExecFilters.search.trim();
+    }
     if (isBudgetReport){Object.assign(p,budgetFilters);p.year=String(budgetYear);if(active==='budget-plan-approval'&&budgetPlanId)p.planId=budgetPlanId;}
     if (isProductProfitReport) {
       Object.entries(profitFilters).forEach(([k, v]) => {
@@ -749,7 +769,7 @@ export function ReportsPage() {
       });
     }
     return Object.keys(p).length ? p : undefined;
-  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isRemainDeliveryReport, remainAsOfDate, remainFilters, isInvoiceReport, isNetSalesReport, invoiceFilters,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,financeFilters, isUnifiedSalesReport, unifiedSalesFilters, isProductProfitReport, profitFilters, filterSalespeople]);
+  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isRemainDeliveryReport, remainAsOfDate, remainFilters, isInvoiceReport, isNetSalesReport, invoiceFilters,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,financeFilters, isUnifiedSalesReport, unifiedSalesFilters, isIncidentExecReport, incidentExecFilters, isProductProfitReport, profitFilters, filterSalespeople]);
 
   const load = useCallback(async (type: string, range?: Record<string, string>) => {
     if (!type) return;
@@ -988,7 +1008,13 @@ export function ReportsPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={() => setShowPdfModal(true)}
+            onClick={() => {
+              if (isIncidentExecReport && data) {
+                openIncidentExecutivePrint(data, activeTemplate, true);
+              } else {
+                setShowPdfModal(true);
+              }
+            }}
             disabled={!data || !matchesCurrentRequest || data.type!==active || (active==='budget-plan-approval'&&!budgetPlanId) || loading || exporting || !activeTemplate}
             className="px-3 py-2 rounded-lg text-white text-sm font-semibold flex items-center gap-1.5 disabled:opacity-50 hover:bg-red-700 transition-colors shadow-sm cursor-pointer disabled:cursor-not-allowed"
             style={{ background: '#E53935' }}
@@ -1626,6 +1652,14 @@ export function ReportsPage() {
                 </div>
               )}
 
+              {isIncidentExecReport && (
+                <IncidentExecutiveFiltersBar
+                  filters={incidentExecFilters}
+                  onChange={setIncidentExecFilters}
+                  filterOptions={((data?.meta as Record<string, unknown> | undefined)?.executiveSummary as { filterOptions?: Record<string, unknown> } | undefined)?.filterOptions as never}
+                />
+              )}
+
               {isProductProfitReport && (
                 <ProductProfitFiltersBar
                   from={from}
@@ -1653,6 +1687,8 @@ export function ReportsPage() {
                   onChangeFilters={setUnifiedSalesFilters}
                   onReload={() => { void load(active, reportParams()); }}
                 />
+              ) : dataMatchesActive && isIncidentExecReport ? (
+                <IncidentExecutiveReportView data={data} template={activeTemplate} />
               ) : dataMatchesActive && isProductProfitReport ? (
                 <ProductProfitTable data={data} />
               ) : (

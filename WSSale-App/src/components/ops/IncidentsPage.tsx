@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Download, RefreshCw, Search, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, BarChart3, CheckCircle2, ChevronLeft, ChevronRight, Download, RefreshCw, Search, X } from 'lucide-react';
 import {
   ackIncident,
+  bulkAckIncidents,
   fetchBookingReconcilePreview,
+  fetchEmployees,
   fetchIncident,
   fetchIncidentTypes,
-  fetchIncidents,
+  fetchIncidentsPaged,
   reconcileBookingSnapshot,
   shipSO,
   type BookingReconcilePreview,
@@ -14,9 +16,11 @@ import {
   type IncidentType,
 } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
+import { useAppStore } from '../../store/app-store';
 import { exportToCsv } from '../../utils/exportUtils';
 import { formatThaiDate } from '../../utils/date';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
+import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 
 const REVIEW_ROLES = ['MANAGER', 'ACCOUNTING', 'C_LEVEL', 'ADMIN'];
 const MANAGER_ROLES = ['MANAGER', 'C_LEVEL', 'ADMIN'];
@@ -28,16 +32,31 @@ const when = (v?: string | null) => (v ? formatThaiDate(v, true) : '-');
 
 export function IncidentsPage() {
   const role = useAuthStore(s => s.user?.role) || '';
+  const canReview = REVIEW_ROLES.includes(role);
   const [rows, setRows] = useState<IncidentRow[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [countsByStatus, setCountsByStatus] = useState({ open: 0, ack: 0, total: 0 });
+  const [page, setPage] = useState(1);
+  const pageSize = 200;
   const [types, setTypes] = useState<IncidentType[]>([]);
+  const [salesOptions, setSalesOptions] = useState<Array<{ empId: string; label: string }>>([]);
   const [status, setStatus] = useState('OPEN');
   const [type, setType] = useState('');
+  const [severity, setSeverity] = useState('');
+  const [sales, setSales] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const [detail, setDetail] = useState<IncidentDetail | null>(null);
   const [note, setNote] = useState('');
   const [manual, setManual] = useState({ gross: '', tare: '', reason: '', photo: '' });
   const [message, setMessage] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [bulkModalOpen, setBulkModalOpen] = useState(false);
+  const [bulkNote, setBulkNote] = useState('');
+  const [bulkError, setBulkError] = useState('');
+  const [bulkSubmitting, setBulkSubmitting] = useState(false);
   const [reconcilePreview, setReconcilePreview] = useState<BookingReconcilePreview | null>(null);
   const [reconcileLoading, setReconcileLoading] = useState(false);
   const [reconcileSubmitting, setReconcileSubmitting] = useState(false);
@@ -47,13 +66,103 @@ export function IncidentsPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
-    try { setRows(await fetchIncidents({ status: status || undefined, type: type || undefined, search: search.trim() || undefined })); }
-    catch (e) { setMessage((e as Error).message); }
+    try {
+      const resp = await fetchIncidentsPaged({
+        status: status || undefined,
+        type: type || undefined,
+        severity: severity || undefined,
+        sales: sales || undefined,
+        from: from || undefined,
+        to: to || undefined,
+        search: search.trim() || undefined,
+        page,
+        limit: pageSize,
+      });
+      setRows(resp.rows || []);
+      setTotalCount(Number(resp.totalCount || 0));
+      setCountsByStatus(resp.countsByStatus || { open: 0, ack: 0, total: 0 });
+      setSelectedIds(new Set());
+    } catch (e) {
+      setMessage((e as Error).message);
+    }
     setLoading(false);
-  }, [status, type, search]);
+  }, [status, type, severity, sales, from, to, search, page]);
 
-  useEffect(() => { fetchIncidentTypes().then(setTypes).catch(console.error); }, []);
+  useEffect(() => {
+    fetchIncidentTypes().then(setTypes).catch(console.error);
+    fetchEmployees()
+      .then(list => setSalesOptions(
+        list
+          .filter(e => e.EmpID)
+          .map(e => ({ empId: String(e.EmpID), label: String((e as unknown as { EmpName?: string }).EmpName || e.EmpCode || e.EmpID).trim() }))
+          .sort((a, b) => a.label.localeCompare(b.label, 'th'))
+      ))
+      .catch(() => {});
+  }, []);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => { setPage(1); }, [status, type, severity, sales, from, to, search]);
+
+  const selectableRows = useMemo(
+    () => rows.filter(r => r.Status === 'OPEN' && r.IncidentType !== 'BOOKING_CHANGED_IN_WINSPEED'),
+    [rows],
+  );
+  const allOnPageSelected = selectableRows.length > 0 && selectableRows.every(r => selectedIds.has(r.Id));
+
+  function toggleRow(id: number) {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAllOnPage() {
+    if (allOnPageSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(selectableRows.map(r => r.Id)));
+    }
+  }
+
+  const selectedBreakdown = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of rows) {
+      if (selectedIds.has(r.Id)) {
+        counts.set(r.TypeLabel, (counts.get(r.TypeLabel) || 0) + 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [rows, selectedIds]);
+
+  async function submitBulkAck() {
+    const clean = bulkNote.trim();
+    if (clean.length < 5) {
+      setBulkError('กรุณาระบุผลการตรวจสอบอย่างน้อย 5 ตัวอักษร');
+      return;
+    }
+    setBulkError('');
+    setBulkSubmitting(true);
+    try {
+      const res = await bulkAckIncidents([...selectedIds], clean);
+      setBulkModalOpen(false);
+      setBulkNote('');
+      setSelectedIds(new Set());
+      const extra = res.skippedReconcileRequired > 0
+        ? ` (ข้ามเคสแก้ใน WinSpeed ${res.skippedReconcileRequired} รายการ)`
+        : '';
+      setMessage(`ตรวจรับแบบกลุ่มสำเร็จ ${res.ackedCount} รายการ${extra}`);
+      await load();
+    } catch (e) {
+      setBulkError((e as Error).message);
+    } finally {
+      setBulkSubmitting(false);
+    }
+  }
+
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const startIdx = totalCount === 0 ? 0 : (page - 1) * pageSize + 1;
+  const endIdx = Math.min(totalCount, page * pageSize);
 
   async function open(id: number) {
     setMessage(''); setNote(''); setManual({ gross: '', tare: '', reason: '', photo: '' });
@@ -147,7 +256,14 @@ export function IncidentsPage() {
           </h1>
           <p className="text-xs sm:text-sm text-gray-500 mt-1">งานที่ไม่เป็นไปตามขั้นตอน ไม่ได้หยุดงาน แต่บันทึกไว้เพื่อตรวจสอบและป้องกัน</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => useAppStore.getState().navigate('reports', { reportKey: 'rule-incidents' })}
+            className="px-3 py-2 rounded-xl bg-[#0C447C] hover:bg-[#093561] text-white text-xs font-bold flex items-center gap-1.5"
+          >
+            <BarChart3 size={14} /> รายงานผู้บริหาร (PDF / Excel)
+          </button>
           <button onClick={exportRows} disabled={!rows.length} className="px-3 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-bold text-[#0C447C] flex items-center gap-1.5 disabled:opacity-50">
             <Download size={14} /> Export (Excel)
           </button>
@@ -157,38 +273,149 @@ export function IncidentsPage() {
         </div>
       </div>
 
-      <div className="px-4 py-3 sm:px-6 grid grid-cols-1 sm:grid-cols-[10rem_minmax(0,18rem)_minmax(0,1fr)] gap-2">
-        <select value={status} onChange={e => setStatus(e.target.value)} aria-label="สถานะ" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
-          <option value="OPEN">รอตรวจ</option>
-          <option value="ACK">ตรวจแล้ว</option>
-          <option value="">ทั้งหมด</option>
-        </select>
-        <select value={type} onChange={e => setType(e.target.value)} aria-label="เรื่อง" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
-          <option value="">ทุกเรื่อง</option>
-          {types.map(t => <option key={t.type} value={t.type}>{t.label}</option>)}
-        </select>
-        <div className="relative">
-          <Search size={15} className="absolute left-3 top-3 text-gray-400" />
-          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="ค้นหาเลขเอกสาร ลูกค้า หรือรายละเอียด" className="h-10 w-full rounded-xl border border-gray-200 bg-white pl-9 pr-3 text-sm" />
+      <div className="px-4 py-3 sm:px-6 space-y-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[8.5rem_minmax(0,16rem)_9.5rem_11rem_minmax(0,1fr)] gap-2">
+          <select value={status} onChange={e => setStatus(e.target.value)} aria-label="สถานะ" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
+            <option value="OPEN">รอตรวจ ({countsByStatus.open})</option>
+            <option value="ACK">ตรวจแล้ว ({countsByStatus.ack})</option>
+            <option value="">ทั้งหมด ({countsByStatus.total})</option>
+          </select>
+          <select value={type} onChange={e => setType(e.target.value)} aria-label="เรื่อง" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
+            <option value="">ทุกเรื่อง</option>
+            {types.map(t => <option key={t.type} value={t.type}>{t.label}</option>)}
+          </select>
+          <select value={severity} onChange={e => setSeverity(e.target.value)} aria-label="ระดับความรุนแรง" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
+            <option value="">ทุกระดับ</option>
+            <option value="HIGH">สูง (HIGH)</option>
+            <option value="WARN">เตือน (WARN)</option>
+            <option value="INFO">แจ้งทราบ (INFO)</option>
+          </select>
+          <select value={sales} onChange={e => setSales(e.target.value)} aria-label="พนักงานขาย" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
+            <option value="">พนักงานขายทั้งหมด</option>
+            {salesOptions.map(s => <option key={s.empId} value={s.empId}>{s.label}</option>)}
+          </select>
+          <div className="relative">
+            <Search size={15} className="absolute left-3 top-3 text-gray-400" />
+            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="ค้นหาเลขเอกสาร ลูกค้า พนักงาน หรือรายละเอียด" className="h-10 w-full rounded-xl border border-gray-200 bg-white pl-9 pr-3 text-sm" />
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600">
+          <div className="flex flex-wrap items-center gap-2">
+            <span>ช่วงวันที่:</span>
+            <ThaiDatePicker value={from} onChange={setFrom} placeholder="จากวันที่" className="h-8 w-36" />
+            <span>ถึง</span>
+            <ThaiDatePicker value={to} onChange={setTo} placeholder="ถึงวันที่" className="h-8 w-36" />
+            {(from || to || severity || sales || type || search) && (
+              <button
+                type="button"
+                onClick={() => { setFrom(''); setTo(''); setSeverity(''); setSales(''); setType(''); setSearch(''); }}
+                className="px-2 py-1 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-xs text-gray-600"
+              >
+                ล้างตัวกรอง
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="tabular-nums">แสดง <strong>{startIdx}–{endIdx}</strong> จากทั้งหมด <strong>{totalCount.toLocaleString('en-US')}</strong> รายการ</span>
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                disabled={page <= 1 || loading}
+                onClick={() => setPage(p => Math.max(1, p - 1))}
+                className="h-8 w-8 rounded-lg border border-gray-200 bg-white flex items-center justify-center disabled:opacity-40"
+                aria-label="หน้าก่อนหน้า"
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <span className="px-2 tabular-nums font-bold">{page} / {totalPages}</span>
+              <button
+                type="button"
+                disabled={page >= totalPages || loading}
+                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                className="h-8 w-8 rounded-lg border border-gray-200 bg-white flex items-center justify-center disabled:opacity-40"
+                aria-label="หน้าถัดไป"
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
         </div>
       </div>
+
+      {canReview && selectedIds.size > 0 && (
+        <div className="mx-4 sm:mx-6 mb-2 rounded-xl bg-blue-50 border border-blue-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-bold text-[#0C447C]">
+            เลือกแล้ว {selectedIds.size} รายการ
+            <span className="ml-2 text-xs font-normal text-blue-800">(เคสแก้ใบจองใน WinSpeed จะไม่ถูกเลือก ต้องกดซิงค์ Snapshot รายใบ)</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="px-3 py-1.5 rounded-lg border border-blue-200 bg-white text-xs font-bold text-gray-700"
+            >
+              ยกเลิกการเลือก
+            </button>
+            <button
+              type="button"
+              data-testid="open-bulk-ack-btn"
+              onClick={() => { setBulkError(''); setBulkNote(''); setBulkModalOpen(true); }}
+              className="px-3 py-1.5 rounded-lg bg-green-700 hover:bg-green-800 text-white text-xs font-bold"
+            >
+              ตรวจรับที่เลือก ({selectedIds.size})
+            </button>
+          </div>
+        </div>
+      )}
 
       {message && !detail && <div className="mx-4 sm:mx-6 mb-2 rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-sm text-amber-800">{message}</div>}
 
       <div className="flex-1 overflow-auto px-4 sm:px-6 pb-4">
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-x-auto">
-          <table className="w-full text-sm min-w-[52rem]">
+          <table className="w-full text-sm min-w-[56rem]">
             <thead className="bg-gray-50 text-gray-500 text-xs text-left whitespace-nowrap">
               <tr>
-                <th className="px-3 py-2">เกิดเมื่อ</th><th className="px-3 py-2">เรื่อง</th><th className="px-3 py-2">เอกสาร</th>
+                {canReview && (
+                  <th className="px-3 py-2 w-10">
+                    <input
+                      type="checkbox"
+                      aria-label="เลือกทั้งหมดในหน้านี้"
+                      checked={allOnPageSelected}
+                      disabled={!selectableRows.length}
+                      onChange={toggleAllOnPage}
+                    />
+                  </th>
+                )}
+                <th className="px-3 py-2">เกิดเมื่อ</th><th className="px-3 py-2">ระดับ</th><th className="px-3 py-2">เรื่อง</th><th className="px-3 py-2">เอกสาร</th>
                 <th className="px-3 py-2">ลูกค้า</th><th className="px-3 py-2">พนักงานขาย</th><th className="px-3 py-2">รายละเอียด</th><th className="px-3 py-2">สถานะ</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-50">
-              {rows.length === 0 && <tr><td colSpan={7} className="px-4 py-10 text-center text-gray-400">{loading ? 'กำลังโหลด...' : 'ไม่มีรายการ'}</td></tr>}
-              {rows.map(r => (
+              {rows.length === 0 && <tr><td colSpan={canReview ? 9 : 8} className="px-4 py-10 text-center text-gray-400">{loading ? 'กำลังโหลด...' : 'ไม่มีรายการ'}</td></tr>}
+              {rows.map(r => {
+                const isReconcileOnly = r.IncidentType === 'BOOKING_CHANGED_IN_WINSPEED';
+                const canSelect = canReview && r.Status === 'OPEN' && !isReconcileOnly;
+                return (
                 <tr key={r.Id} data-testid={`incident-${r.Id}`} onClick={() => open(r.Id)} className="cursor-pointer hover:bg-blue-50/40">
+                  {canReview && (
+                    <td className="px-3 py-2" onClick={e => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        aria-label={`เลือกเหตุการณ์ ${r.Id}`}
+                        checked={selectedIds.has(r.Id)}
+                        disabled={!canSelect}
+                        title={isReconcileOnly ? 'ต้องซิงค์/ตรึง Snapshot ในรายละเอียด' : undefined}
+                        onChange={() => toggleRow(r.Id)}
+                      />
+                    </td>
+                  )}
                   <td className="px-3 py-2 whitespace-nowrap text-gray-600">{when(r.OccurredAt)}</td>
+                  <td className="px-3 py-2 whitespace-nowrap">
+                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                      r.Severity === 'HIGH' ? 'bg-rose-100 text-rose-800' :
+                      r.Severity === 'WARN' ? 'bg-amber-100 text-amber-800' : 'bg-blue-100 text-blue-800'
+                    }`}>{r.Severity}</span>
+                  </td>
                   <td className="px-3 py-2 font-medium text-gray-800">{r.TypeLabel}</td>
                   <td className="px-3 py-2 text-[#0C447C] whitespace-nowrap">{r.SourceHidden ? 'ซ่อนข้อมูลต้นทาง' : (r.DocuNo || '-')}</td>
                   <td className="px-3 py-2 text-gray-700">{r.CustName || '-'}</td>
@@ -200,11 +427,57 @@ export function IncidentsPage() {
                       : <span className="text-xs font-bold text-amber-700">รอตรวจ</span>}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
       </div>
+
+      {bulkModalOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4" onClick={() => !bulkSubmitting && setBulkModalOpen(false)}>
+          <div role="dialog" aria-label="ยืนยันตรวจรับเหตุการณ์แบบกลุ่ม" className="bg-white rounded-2xl shadow-2xl w-full max-w-lg p-5 space-y-4" onClick={e => e.stopPropagation()}>
+            <div className="flex items-start justify-between">
+              <div>
+                <div className="text-base font-black text-gray-900">ยืนยันตรวจรับพร้อมกัน {selectedIds.size} รายการ</div>
+                <div className="text-xs text-gray-500 mt-0.5">ระบบจะบันทึก ChangeEvent ตรวจสอบย้อนหลังได้ทุกรายการ</div>
+              </div>
+              <button type="button" onClick={() => !bulkSubmitting && setBulkModalOpen(false)} aria-label="ปิด" className="p-1 text-gray-500 hover:bg-gray-100 rounded-lg"><X size={18} /></button>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 max-h-40 overflow-auto space-y-1 text-xs">
+              {selectedBreakdown.map(([label, cnt]) => (
+                <div key={label} className="flex justify-between gap-2">
+                  <span className="text-gray-700">{label}</span>
+                  <strong className="tabular-nums text-[#0C447C]">{cnt} รายการ</strong>
+                </div>
+              ))}
+            </div>
+            <label className="text-xs font-bold text-gray-700 block">
+              เหตุผล/ผลการตรวจสอบ (บังคับอย่างน้อย 5 ตัวอักษร)
+              <textarea
+                value={bulkNote}
+                onChange={e => setBulkNote(e.target.value)}
+                rows={3}
+                placeholder="เช่น ตรวจสอบย้อนหลังเรียบร้อยแล้ว เอกสารส่งมอบจบครบถ้วน"
+                className="mt-1 w-full rounded-xl border border-gray-300 px-3 py-2 text-sm font-normal text-gray-800"
+              />
+            </label>
+            {bulkError && <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800">{bulkError}</div>}
+            <div className="flex justify-end gap-2">
+              <button type="button" disabled={bulkSubmitting} onClick={() => setBulkModalOpen(false)} className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-bold text-gray-700">ยกเลิก</button>
+              <button
+                type="button"
+                disabled={bulkSubmitting}
+                data-testid="confirm-bulk-ack-btn"
+                onClick={submitBulkAck}
+                className="px-4 py-2 rounded-xl bg-green-700 hover:bg-green-800 text-white text-xs font-bold disabled:opacity-50"
+              >
+                {bulkSubmitting ? 'กำลังบันทึก...' : `ยืนยันตรวจรับ (${selectedIds.size} รายการ)`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {detail && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-2 sm:p-4" onClick={() => setDetail(null)}>

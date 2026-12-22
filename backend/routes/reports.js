@@ -14,6 +14,7 @@ const { hasPermission, ROLES } = require('../services/role-capabilities');
 const { businessIds } = require('../services/business-identity');
 const nativeFinanceReports = require('../services/native-finance-reports');
 const unifiedSalesReport = require('../services/unified-sales-report');
+const incidentExecutiveReport = require('../services/incident-executive-report');
 const reportAccess = require('../services/report-access');
 const costAccess = require('../services/costlist-access');
 const { buildUnifiedSalesExcelWorkbook } = require('../services/report-excel-formulas');
@@ -37,37 +38,13 @@ router.use(requireAuth);
  */
 const REPORTS = {
   'rule-incidents': {
-    title: 'เหตุการณ์ผิดกฎ (รถชั่งออกก่อนอนุมัติ น้ำหนัก ทะเบียน เล่มเอกสาร)',
-    category: 'ops',
-    columns: [
-      { key: 'OccurredAt', label: 'เกิดเมื่อ', type: 'datetime' },
-      { key: 'IncidentType', label: 'เรื่อง', type: 'text' },
-      { key: 'DocuNo', label: 'เอกสาร', type: 'identifier' },
-      { key: 'CustName', label: 'ลูกค้า', type: 'text' },
-      { key: 'Detail', label: 'รายละเอียด', type: 'text' },
-      { key: 'Status', label: 'สถานะ', type: 'text' },
-      { key: 'AckByName', label: 'ผู้ตรวจ', type: 'text' },
-      { key: 'AckNote', label: 'ผลการตรวจ', type: 'text' },
-    ],
-    sql: `SELECT TOP 10000 CONVERT(VARCHAR(16), DATEADD(hour, 7, i.OccurredAt), 120) AS OccurredAt,
-            CASE i.IncidentType
-              WHEN 'SHIP_BEFORE_AI' THEN N'รถชั่งออกก่อนอนุมัติใบสั่งจอง (AI)'
-              WHEN 'SHIP_MANUAL_EXCEPTION' THEN N'ส่งออกโดยไม่มีบันทึกชั่ง'
-              WHEN 'SHIP_BEFORE_LOAD_ACK' THEN N'รถชั่งออกก่อนคลังรับทราบแผน'
-              WHEN 'WEIGHT_OUT_OF_TOLERANCE' THEN N'น้ำหนักต่างเกินเกณฑ์'
-              WHEN 'PLATE_MISMATCH' THEN N'ทะเบียนรถไม่ตรง'
-              WHEN 'SCALE_TONS_MISMATCH' THEN N'ตันในบันทึกชั่งไม่ตรงบิล'
-              WHEN 'DELIVERY_ON_CANCELLED_BOOKING' THEN N'ออกใบสั่งขาย (104) จากใบที่ยกเลิก'
-              WHEN 'INVOICE_BOOK_MISMATCH' THEN N'เล่มใบส่งของ (107) ไม่ตรงสายใบสั่งขาย (104)'
-              ELSE i.IncidentType END AS IncidentType,
-            i.DocuNo, RTRIM(h.CustName) AS CustName, i.Detail,
-            CASE i.Status WHEN 'ACK' THEN N'ตรวจแล้ว' ELSE N'รอตรวจ' END AS Status,
-            u.DisplayName AS AckByName, i.AckNote
-          FROM wf.RuleIncident i WITH (NOLOCK)
-          LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = i.SOID
-          LEFT JOIN wf.AppUser u WITH (NOLOCK) ON u.Id = i.AckBy
-          WHERE i.OccurredAt >= @globalStartUtc
-          ORDER BY i.OccurredAt DESC`,
+    title: incidentExecutiveReport.REPORT_NAME,
+    category: 'audit',
+    organizationScope: true,
+    defaultDays: incidentExecutiveReport.DEFAULT_DAYS,
+    defaultOrientation: 'landscape',
+    columns: incidentExecutiveReport.EXECUTIVE_COLUMNS,
+    run: (params, options) => incidentExecutiveReport.run(params, options),
   },
   'so-status': {
     title: 'สรุปใบสั่งขายตามสถานะ',
@@ -1557,7 +1534,7 @@ router.get('/:type/export', async (req, res) => {
     if (config.visibility[req.params.type] === false && !isUserAdmin(req.user)) {
       return res.status(403).json({ message: 'รายงานนี้ถูกปิดการแสดงผลโดยผู้ดูแลระบบ' });
     }
-    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-performance','unbilled-103-by-trip','product-profit-analysis','remain-delivery-as-of'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes,user:req.user});
+    const data = await runReport(req.params.type, ['daily-invoice','net-sales-detail','cn-returns','ar-receipt-history','cq-cheque-register','sales-performance','unbilled-103-by-trip','product-profit-analysis','remain-delivery-as-of','rule-incidents'].includes(req.params.type)?{...req.query,exportAll:'true'}:req.query,{scopes:req.reportScopes,user:req.user});
     if (!data) return res.status(404).json({ message: 'ไม่พบรายงาน' });
     data.isoStamp = resolveIsoStamp(req.params.type, config);
 
@@ -1731,7 +1708,9 @@ router.get('/:type/export', async (req, res) => {
       ? buildSheetWorkbook({ reportData: data })
       : req.params.type === 'sales-performance'
         ? buildUnifiedSalesExcelWorkbook(data, header)
-        : req.params.type === 'product-profit-analysis'
+        : req.params.type === 'rule-incidents'
+          ? incidentExecutiveReport.buildIncidentExecutiveWorkbook(data, header, data.isoStamp)
+          : req.params.type === 'product-profit-analysis'
           ? buildProfitAnalysisWorkbook(data, header)
           : data.type.startsWith('budget-') ? require('../services/promotion-budget-workbook').workbook(data)
           : (() => {

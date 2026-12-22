@@ -102,7 +102,10 @@ async function incidentStartDate() {
 // WinSpeed and the scale store Bangkok time, and the driver hands it over as if it were UTC.
 const localToUtc = v => (v ? new Date(new Date(v).getTime() - 7 * 3600 * 1000) : null);
 
-const plate = v => String(v || '').replace(/[\s-]/g, '').toUpperCase();
+const plate = v => String(v || '')
+  .replace(/\([^)]*\)/g, '')
+  .replace(/[\s\-_,\\/.]+/g, '')
+  .toUpperCase();
 const NO_PLATE = new Set(['', 'ตั๋วคุม', 'ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ']);
 const plateMatches = (a, b) => NO_PLATE.has(plate(b)) || plate(a) === plate(b);
 
@@ -134,7 +137,8 @@ async function detectScaleIncidents(start, tolerance, deps = {}) {
                AND (ISNULL(le.IsCouponDrawn, 0) = 1 OR ISNULL(le.IsControlTicketDrawn, 0) = 1 OR le.CouponReservationId IS NOT NULL)
            ) THEN 1 ELSE 0 END AS HasCouponDrawn,
            (SELECT MIN(a.audit_datetime) FROM dbo.SMAudit a WITH (NOLOCK)
-             WHERE a.audit_docuno = h.DocuNo AND a.audit_screen = ${APPROVAL_SCREEN}) AS ApprovedAt
+             WHERE a.audit_docuno = h.DocuNo AND a.audit_screen = ${APPROVAL_SCREEN}
+               AND a.audit_action IN ('I','U')) AS ApprovedAt
     FROM dbo.WGHD w WITH (NOLOCK)
     JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = w.SPID AND h.DocuType = 103
     LEFT JOIN wf.SalesOrderExt ext WITH (NOLOCK) ON ext.SOID = CONVERT(VARCHAR(50), h.SOID)
@@ -144,8 +148,9 @@ async function detectScaleIncidents(start, tolerance, deps = {}) {
 
   for (const r of rows) {
     const base = { soid: r.SPID, docuNo: r.DocuNo, wghdId: r.WghdId, occurredAt: localToUtc(r.DateOut) };
+    const approvedBeforeWeighOut = Boolean(r.ApprovedAt && new Date(r.ApprovedAt) <= new Date(r.DateOut));
     const approvedLater = r.AppvFlag === 'Y' && r.ApprovedAt && new Date(r.ApprovedAt) > new Date(r.DateOut);
-    if (r.AppvFlag !== 'Y' || approvedLater) {
+    if ((r.AppvFlag !== 'Y' && !approvedBeforeWeighOut) || approvedLater) {
       await recordFn({
         ...base, key: `SHIP_BEFORE_AI:${r.WghdId}`, type: 'SHIP_BEFORE_AI',
         detail: r.AppvFlag === 'Y' ? `อนุมัติ ${r.AppvDocuNo || ''} หลังรถชั่งออก` : 'รถชั่งออกแล้ว แต่ใบสั่งจองยังไม่อนุมัติ',
