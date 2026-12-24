@@ -12,6 +12,7 @@ import {
   ChevronRight,
   RotateCcw,
   Shield,
+  Lock,
 } from 'lucide-react';
 import type {
   ReportData,
@@ -60,6 +61,29 @@ function getAchievedBadgeClass(pct: number | null | undefined): string {
   return 'bg-rose-100 text-rose-800 border-rose-200';
 }
 
+const UNASSIGNED_SALES_NAME = 'ไม่ระบุพนักงานขาย';
+const DEFAULT_UNASSIGNED_NOTE = 'รายการที่คีย์ตรงใน WinSpeed โดยไม่ได้ระบุพนักงานขาย';
+
+function isRowUnassigned(row: Record<string, unknown>): boolean {
+  return Boolean(row.isUnassigned) || String(row.SalesName || '') === UNASSIGNED_SALES_NAME;
+}
+
+function isPersonUnassigned(person: UnifiedSalesPersonPage): boolean {
+  return Boolean(person.isUnassigned) || String(person.salesName || '') === UNASSIGNED_SALES_NAME;
+}
+
+function formatHeadcount(
+  realCount: number,
+  hasUnassigned: boolean,
+  unit = 'คน',
+  compactUnassigned = false,
+): string {
+  const unassignedLabel = compactUnassigned ? 'ไม่ระบุ' : UNASSIGNED_SALES_NAME;
+  if (hasUnassigned && realCount > 0) return `${realCount} ${unit} + ${unassignedLabel}`;
+  if (hasUnassigned && realCount === 0) return UNASSIGNED_SALES_NAME;
+  return `${realCount} ${unit}`;
+}
+
 function resolveScope(scope: ReportData['meta'] extends infer M ? M extends { scope?: infer S } ? S : unknown : unknown): UnifiedSalesScope | null {
   if (scope && typeof scope === 'object' && 'scopeLabel' in scope) {
     return scope as UnifiedSalesScope;
@@ -78,11 +102,67 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
   const targetSummary = meta?.targetSummary;
   const filterOptions = meta?.filterOptions;
   const orgGroups = Array.isArray(filterOptions?.orgGroups) ? filterOptions.orgGroups : [];
-  const allSalespeople = Array.isArray(filterOptions?.salespeople) ? filterOptions.salespeople : [];
-  const salespersonPages: UnifiedSalesPersonPage[] = Array.isArray(meta?.salespersonPages) ? meta.salespersonPages : [];
+  const allSalespeople = useMemo(
+    () => (Array.isArray(filterOptions?.salespeople) ? filterOptions.salespeople : []),
+    [filterOptions?.salespeople],
+  );
+  const salespersonPages: UnifiedSalesPersonPage[] = useMemo(
+    () => (Array.isArray(meta?.salespersonPages) ? meta.salespersonPages : []),
+    [meta?.salespersonPages],
+  );
 
   const isSingleTeamLocked = orgGroups.length === 1;
+  const isSelfOnly = Boolean(scopeInfo?.isSelfOnly) || (!scopeInfo?.seesAll && allSalespeople.length === 1);
   const effectiveOrgGroup = isSingleTeamLocked ? orgGroups[0].code : filters.orgGroup;
+
+  const selfSalespersonDisplay = useMemo(() => {
+    const sp = allSalespeople[0];
+    if (sp) {
+      return {
+        salesName: sp.salesName,
+        empCode: sp.empCode || '',
+        positionName: sp.positionName || '',
+      };
+    }
+    const page = salespersonPages[0];
+    if (page && !isPersonUnassigned(page)) {
+      return {
+        salesName: page.salesName,
+        empCode: page.empCode || '',
+        positionName: page.positionName || '',
+      };
+    }
+    const row = safeRows.find(r => !isRowUnassigned(r));
+    if (row) {
+      return {
+        salesName: String(row.SalesName || ''),
+        empCode: String(row.EmpCode || ''),
+        positionName: String(row.PositionName || ''),
+      };
+    }
+    return {
+      salesName: 'ข้อมูลพนักงานขายของคุณ',
+      empCode: '',
+      positionName: scopeInfo?.viewerPositionName || '',
+    };
+  }, [allSalespeople, salespersonPages, safeRows, scopeInfo?.viewerPositionName]);
+
+  const rowUnassignedCount = useMemo(() => safeRows.filter(isRowUnassigned).length, [safeRows]);
+  const totalRealSalesCount =
+    meta?.salespersonCount != null
+      ? Number(meta.salespersonCount)
+      : Math.max(0, safeRows.length - rowUnassignedCount);
+  const totalHasUnassigned =
+    meta?.unassignedRowCount != null
+      ? Number(meta.unassignedRowCount) > 0
+      : rowUnassignedCount > 0;
+
+  const detailUnassignedCount = useMemo(
+    () => salespersonPages.filter(isPersonUnassigned).length,
+    [salespersonPages],
+  );
+  const detailRealSalesCount = Math.max(0, salespersonPages.length - detailUnassignedCount);
+  const detailHasUnassigned = detailUnassignedCount > 0;
 
   // Cascade salespeople options to selected orgGroup
   const salespersonOptions = useMemo(() => {
@@ -114,6 +194,8 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
       headPositionCode?: string | null;
       tier?: number | null;
       rows: Record<string, unknown>[];
+      salespersonCount: number;
+      hasUnassigned: boolean;
       subtotal?: UnifiedSalesMetrics;
     }> = [];
 
@@ -123,27 +205,35 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
       const rows = rowsByGroup.get(k) || [];
       if (rows.length === 0) continue;
       seen.add(k);
+      const secUnassigned = rows.filter(isRowUnassigned).length;
       sections.push({
         groupKey: k,
         groupName: g.groupName || k,
         headPositionCode: g.headPositionCode,
         tier: g.tier,
         rows,
+        salespersonCount: g.salespersonCount != null ? Number(g.salespersonCount) : Math.max(0, rows.length - secUnassigned),
+        hasUnassigned: g.hasUnassigned != null ? Boolean(g.hasUnassigned) : secUnassigned > 0,
         subtotal: g.subtotal,
       });
     }
 
     for (const [k, rows] of rowsByGroup.entries()) {
       if (seen.has(k) || rows.length === 0) continue;
+      const secUnassigned = rows.filter(isRowUnassigned).length;
       sections.push({
         groupKey: k,
         groupName: String(rows[0]?.OrgGroupName || k),
         rows,
+        salespersonCount: Math.max(0, rows.length - secUnassigned),
+        hasUnassigned: secUnassigned > 0,
       });
     }
 
     return sections;
   }, [safeRows, meta?.groups]);
+
+  const isSingleSelfSummary = isSelfOnly && groupedSections.length === 1 && safeRows.length === 1;
 
   // Compute grand total fallback if meta.grandTotal absent
   const grandTotal = useMemo<UnifiedSalesMetrics>(() => {
@@ -198,14 +288,14 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
   }, [viewMode, focusedPersonKey]);
 
   const jumpToSalesperson = (row: Record<string, unknown>) => {
-    const key = String(row.EmpCode || row.SalesName || '');
+    const key = isRowUnassigned(row) ? 'UNASSIGNED' : String(row.EmpCode || row.SalesName || '');
     setFocusedPersonKey(key);
     setViewMode('detail');
   };
 
   const hasActiveFilters = Boolean(
-    (!isSingleTeamLocked && filters.orgGroup) ||
-    filters.empCode ||
+    (!isSingleTeamLocked && !isSelfOnly && filters.orgGroup) ||
+    (!isSelfOnly && filters.empCode) ||
     filters.customerSearch.trim()
   );
 
@@ -271,7 +361,7 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
               }`}
             >
               <ListChecks size={14} />
-              <span>รายละเอียดรายบุคคล ({salespersonPages.length} คน)</span>
+              <span>รายละเอียดรายบุคคล ({formatHeadcount(detailRealSalesCount, detailHasUnassigned, 'คน', true)})</span>
             </button>
           </div>
         </div>
@@ -288,7 +378,7 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
               <select
                 aria-label="กรองตามสายงาน / ทีม"
                 value={effectiveOrgGroup}
-                disabled={isSingleTeamLocked}
+                disabled={isSingleTeamLocked || isSelfOnly}
                 onChange={e => {
                   const nextOrg = e.target.value;
                   // Reset empCode if currently selected salesperson is not in the newly chosen orgGroup
@@ -313,20 +403,35 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
             </div>
           </div>
 
-          {/* Salesperson Searchable Dropdown */}
+          {/* Salesperson Searchable Dropdown (or read-only locked box when self-only) */}
           <div className="sm:col-span-4">
             <label className="block text-[11px] font-semibold text-gray-500 mb-1">
-              พนักงานขาย ({salespersonOptions.length} คน)
+              {isSelfOnly ? 'พนักงานขาย (เฉพาะตนเอง)' : `พนักงานขาย (${salespersonOptions.length} คน)`}
             </label>
-            <SearchableSelect
-              options={salespersonOptions}
-              value={filters.empCode}
-              onChange={val => onChangeFilters({ ...filters, empCode: val })}
-              placeholder="พนักงานขายทั้งหมดในสายงาน"
-              searchPlaceholder="พิมพ์ชื่อหรือรหัสพนักงาน..."
-              allowClear
-              className="h-9 text-xs"
-            />
+            {isSelfOnly ? (
+              <div
+                aria-label="พนักงานขายเฉพาะตนเอง"
+                className="w-full h-9 px-3 rounded-xl border border-gray-200 bg-slate-50 text-xs text-slate-700 flex items-center gap-2"
+              >
+                <Lock size={13} className="text-slate-400 shrink-0" />
+                <span className="font-semibold truncate">{selfSalespersonDisplay.salesName}</span>
+                {selfSalespersonDisplay.empCode && (
+                  <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                    ({selfSalespersonDisplay.empCode})
+                  </span>
+                )}
+              </div>
+            ) : (
+              <SearchableSelect
+                options={salespersonOptions}
+                value={filters.empCode}
+                onChange={val => onChangeFilters({ ...filters, empCode: val })}
+                placeholder="พนักงานขายทั้งหมดในสายงาน"
+                searchPlaceholder="พิมพ์ชื่อหรือรหัสพนักงาน..."
+                allowClear
+                className="h-9 text-xs"
+              />
+            )}
           </div>
 
           {/* Customer Search Input */}
@@ -447,7 +552,7 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
           <div className="px-4 py-3 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2 bg-white">
             <div className="flex items-center gap-2 text-sm font-bold text-[#0C447C]">
               <Users size={16} />
-              <span>ตารางสรุปยอดขายและเทียบเป้าหมายตามผังองค์กร ({safeRows.length} พนักงานขาย)</span>
+              <span>ตารางสรุปยอดขายและเทียบเป้าหมายตามผังองค์กร ({formatHeadcount(totalRealSalesCount, totalHasUnassigned, 'พนักงานขาย')})</span>
             </div>
             <span className="text-[11px] text-gray-500">
               คลิกที่ชื่อพนักงานขายเพื่อเปิดดูรายละเอียดแยกรายลูกค้า
@@ -495,7 +600,7 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
                               )}
                             </span>
                             <span className="text-[11px] font-semibold text-slate-500">
-                              {section.rows.length} พนักงาน
+                              {formatHeadcount(section.salespersonCount, section.hasUnassigned, 'พนักงาน')}
                             </span>
                           </div>
                         </td>
@@ -505,23 +610,38 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
                       {section.rows.map((row, idx) => {
                         const pct = row.AchievedPct != null && row.AchievedPct !== '' ? Number(row.AchievedPct) : null;
                         const targetAmt = row.TargetAmt != null && row.TargetAmt !== '' ? Number(row.TargetAmt) : null;
+                        const unassigned = isRowUnassigned(row);
+                        const empCodeText = String(row.EmpCode || '').trim();
+                        const showEmpCode = !unassigned && Boolean(empCodeText) && empCodeText !== 'UNASSIGNED';
+                        const unassignedNote = typeof row.unassignedNote === 'string' && row.unassignedNote.trim()
+                          ? row.unassignedNote.trim()
+                          : DEFAULT_UNASSIGNED_NOTE;
                         return (
                           <tr
-                            key={`${section.groupKey}_${String(row.EmpCode || idx)}`}
+                            key={`${section.groupKey}_${unassigned ? 'UNASSIGNED' : (empCodeText || idx)}`}
                             onClick={() => jumpToSalesperson(row)}
                             className="hover:bg-blue-50/50 transition-colors cursor-pointer group"
                           >
                             <td className="px-3 py-2.5">
-                              <div className="font-semibold text-gray-900 group-hover:text-[#0C447C] flex items-center gap-1.5">
+                              <div className="font-semibold text-gray-900 group-hover:text-[#0C447C] flex flex-wrap items-center gap-1.5">
                                 <span>{String(row.SalesName || '-')}</span>
-                                {Boolean(row.EmpCode) && (
+                                {showEmpCode && (
                                   <span className="text-[10px] font-mono text-gray-400">
-                                    ({String(row.EmpCode)})
+                                    ({empCodeText})
+                                  </span>
+                                )}
+                                {unassigned && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200">
+                                    WinSpeed โดยตรง · ไม่ระบุเซลล์
                                   </span>
                                 )}
                               </div>
-                              {Boolean(row.PositionName) && (
-                                <div className="text-[11px] text-gray-500">{String(row.PositionName)}</div>
+                              {unassigned ? (
+                                <div className="text-[11px] text-amber-800/90 mt-0.5">{unassignedNote}</div>
+                              ) : (
+                                Boolean(row.PositionName) && (
+                                  <div className="text-[11px] text-gray-500">{String(row.PositionName)}</div>
+                                )
                               )}
                             </td>
                             <td className="px-2.5 py-2.5 text-right tabular-nums text-gray-700">
@@ -561,10 +681,10 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
                       })}
 
                       {/* Team Subtotal Row */}
-                      {section.subtotal && (
+                      {section.subtotal && !isSingleSelfSummary && (
                         <tr className="bg-blue-50/60 font-bold text-gray-900 border-t border-blue-200">
                           <td className="px-3 py-2 text-[#0C447C]">
-                            รวมทีม {section.groupName} ({section.rows.length} คน)
+                            รวมทีม {section.groupName} ({formatHeadcount(section.salespersonCount, section.hasUnassigned, 'คน')})
                           </td>
                           <td className="px-2.5 py-2 text-right tabular-nums">
                             {formatNumber(section.subtotal.InvoiceCount)}
@@ -603,10 +723,10 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
                 )}
               </tbody>
 
-              {safeRows.length > 0 && (
+              {safeRows.length > 0 && !isSingleSelfSummary && (
                 <tfoot className="bg-amber-50 border-t-2 border-amber-300 font-bold text-amber-950">
                   <tr>
-                    <td className="px-3 py-3 text-sm">รวมทั้งสิ้น ({safeRows.length} พนักงานขาย)</td>
+                    <td className="px-3 py-3 text-sm">รวมทั้งสิ้น ({formatHeadcount(totalRealSalesCount, totalHasUnassigned, 'พนักงานขาย')})</td>
                     <td className="px-2.5 py-3 text-right tabular-nums">{formatNumber(grandTotal.InvoiceCount)}</td>
                     <td className="px-2.5 py-3 text-right tabular-nums">{formatQty(grandTotal.ActualTon, 3)}</td>
                     <td className="px-2.5 py-3 text-right tabular-nums">{formatNumber(grandTotal.ActualBag)}</td>
@@ -638,7 +758,12 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
             </div>
           ) : (
             salespersonPages.map((person, pIdx) => {
-              const pKey = String(person.empCode || person.salesName || pIdx);
+              const unassigned = isPersonUnassigned(person);
+              const pKey = unassigned ? 'UNASSIGNED' : String(person.empCode || person.salesName || pIdx);
+              const showPersonEmpCode = !unassigned && Boolean(person.empCode) && person.empCode !== 'UNASSIGNED';
+              const unassignedNote = typeof person.unassignedNote === 'string' && person.unassignedNote.trim()
+                ? person.unassignedNote.trim()
+                : DEFAULT_UNASSIGNED_NOTE;
               const isFocused = focusedPersonKey === pKey;
               const personCustomers = Array.isArray(person.customers) ? person.customers : [];
               const personSummary = person.summary || {
@@ -656,23 +781,31 @@ export function UnifiedSalesReportView({ data, filters, onChangeFilters }: Props
                   {/* Salesperson Card Header */}
                   <div className="px-4 py-3 bg-gradient-to-r from-slate-50 to-blue-50/40 border-b border-gray-200 flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-3">
-                      <div className="h-9 w-9 rounded-xl bg-[#0C447C] text-white flex items-center justify-center font-bold text-sm shrink-0">
+                      <div className={`h-9 w-9 rounded-xl text-white flex items-center justify-center font-bold text-sm shrink-0 ${unassigned ? 'bg-amber-600' : 'bg-[#0C447C]'}`}>
                         <UserCheck size={17} />
                       </div>
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="text-sm font-bold text-gray-900">{person.salesName}</h3>
-                          {person.empCode && (
+                          {showPersonEmpCode && (
                             <span className="text-[11px] font-mono text-gray-500">({person.empCode})</span>
+                          )}
+                          {unassigned && (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-200">
+                              WinSpeed โดยตรง · ไม่ระบุเซลล์
+                            </span>
                           )}
                           <span className="px-2 py-0.5 rounded-full bg-blue-100 text-[#0C447C] text-[10px] font-bold">
                             {person.orgGroupName}
                           </span>
-                          {person.positionName && (
+                          {!unassigned && person.positionName && (
                             <span className="text-[11px] text-gray-500">{person.positionName}</span>
                           )}
                         </div>
                         <div className="text-[11px] text-gray-500 mt-0.5">
+                          {unassigned ? (
+                            <span className="text-amber-800">{unassignedNote} · </span>
+                          ) : null}
                           ลูกค้าที่มีรายการ {personCustomers.length} ราย · กดพิมพ์ PDF จะแยกหน้า A4 แนวนอนให้พนักงานแต่ละคนอัตโนมัติ
                         </div>
                       </div>

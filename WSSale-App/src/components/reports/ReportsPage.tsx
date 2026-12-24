@@ -922,7 +922,14 @@ export function ReportsPage() {
     return '';
   }, [isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters.sales, isInvoiceReport, invoiceFilters.empCode, isFinanceReport, financeFilters.empCode, isUnifiedSalesReport, unifiedSalesFilters.empCode]);
 
+  const unifiedScope = useMemo(() => {
+    const s = data?.meta?.scope;
+    return s && typeof s === 'object' ? s : null;
+  }, [data?.meta?.scope]);
+  const isSelfOnlySales = isUnifiedSalesReport && Boolean(unifiedScope?.isSelfOnly);
+
   const resolvedSalespersonName = useMemo(() => {
+    if (isSelfOnlySales) return '';
     const fromMeta = String(data?.meta?.salespersonName || '').trim();
     if (fromMeta) return fromMeta;
     const raw = activeSalesFilterRaw || String(data?.meta?.filters?.sales || data?.meta?.filters?.empCode || '').trim();
@@ -939,7 +946,33 @@ export function ReportsPage() {
     if (distinctRows.length === 1) return distinctRows[0];
     if (!/^EMP[-_]?\d+$/i.test(raw) && !/^\d+$/.test(raw)) return raw;
     return '';
-  }, [data, activeSalesFilterRaw, filterSalespeople]);
+  }, [data, activeSalesFilterRaw, filterSalespeople, isSelfOnlySales]);
+
+  const headerCountBadgeText = useMemo(() => {
+    if (!isUnifiedSalesReport) {
+      return `${safeRows.length.toLocaleString('th-TH')} แถว`;
+    }
+    const fallbackUnassigned = safeRows.filter(
+      r => Boolean(r.isUnassigned) || String(r.SalesName || '') === 'ไม่ระบุพนักงานขาย'
+    ).length;
+    const salespersonCount =
+      data?.meta?.salespersonCount != null
+        ? Number(data.meta.salespersonCount)
+        : Math.max(0, safeRows.length - fallbackUnassigned);
+    const unassignedRowCount =
+      data?.meta?.unassignedRowCount != null
+        ? Number(data.meta.unassignedRowCount)
+        : fallbackUnassigned;
+    if (unassignedRowCount > 0) {
+      return salespersonCount > 0
+        ? `${salespersonCount.toLocaleString('th-TH')} คน + ไม่ระบุ`
+        : 'ไม่ระบุพนักงานขาย';
+    }
+    if (unifiedScope?.isSelfOnly && salespersonCount === 1) {
+      return '1 คน (เฉพาะตนเอง)';
+    }
+    return `${salespersonCount.toLocaleString('th-TH')} คน`;
+  }, [isUnifiedSalesReport, safeRows, data?.meta?.salespersonCount, data?.meta?.unassignedRowCount, unifiedScope?.isSelfOnly]);
 
   const filterLabels = useMemo(() => {
     const out: Record<string, string> = {};
@@ -1470,12 +1503,12 @@ export function ReportsPage() {
                     </span>
                   )}
                   <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-blue-50 text-blue-800 border border-blue-100">
-                    {safeRows.length.toLocaleString('th-TH')} แถว
+                    {headerCountBadgeText}
                   </span>
                 </div>
               </div>
               <div className="px-5 pt-3 empty:hidden">
-                <ReportContext data={data} hideSalesFilter={Boolean(resolvedSalespersonName)} filterLabels={filterLabels} />
+                <ReportContext data={data} hideSalesFilter={Boolean(resolvedSalespersonName) || isSelfOnlySales} filterLabels={filterLabels} />
               </div>
 
               {/* Truncation Warning Banner */}

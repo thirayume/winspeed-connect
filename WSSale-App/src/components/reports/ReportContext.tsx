@@ -27,6 +27,8 @@ export function ReportContext({
     custCode: 'ลูกค้า',
     empCode: 'ฝ่ายขาย',
     sales: 'พนักงานขาย',
+    orgGroup: 'สายงาน / ทีม',
+    customerSearch: 'ค้นหาลูกค้า',
     goodCode: 'สินค้า',
     trip: 'Sale Trip',
     plate: 'ทะเบียน',

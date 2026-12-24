@@ -33,7 +33,13 @@ for(const key of keys)test(key+' JSON and Excel preserve native basis, ISO and n
  if(key==='sales-performance'){assert.equal(data.rows[0].TargetAmt,null);assert.equal(data.rows[0].AchievedPct,null);assert.equal(wb.SheetNames.length,2);assert.ok(rows.some(r=>r.includes('ยังไม่กำหนดงวดเป้า')));}
 });
 test('restricted SALES cannot read company-wide report data or export',async()=>{
- const before=db.calls.filter(c=>/NATIVE_RECEIPT|NATIVE_CHEQUE|UNIFIED_SALES_/.test(c.text)).length;
- for(const key of keys)for(const suffix of ['','/export']){const r=await call('/api/reports/'+key+suffix,{sub:2,role:'SALES'});assert.equal(r.status,403);}
- assert.equal(db.calls.filter(c=>/NATIVE_RECEIPT|NATIVE_CHEQUE|UNIFIED_SALES_/.test(c.text)).length,before);
+ const before=db.calls.filter(c=>/NATIVE_RECEIPT|NATIVE_CHEQUE|UNIFIED_SALES_NET_INVOICES/.test(c.text)).length;
+ for(const key of ['ar-receipt-history','cq-cheque-register'])for(const suffix of ['','/export']){const r=await call('/api/reports/'+key+suffix,{sub:2,role:'SALES'});assert.equal(r.status,403);}
+ const sp=await call('/api/reports/sales-performance?from=2026-10-01&to=2026-10-31',{sub:2,role:'SALES'});
+ assert.equal(sp.status,200);
+ const spData=await sp.json();
+ assert.equal(spData.meta.scope.seesAll,false);
+ assert.equal(spData.rows.length,0);
+ assert.equal((await call('/api/reports/sales-performance/export?from=2026-10-01&to=2026-10-31',{sub:2,role:'SALES'})).status,200);
+ assert.equal(db.calls.filter(c=>/NATIVE_RECEIPT|NATIVE_CHEQUE|UNIFIED_SALES_NET_INVOICES/.test(c.text)).length,before);
 });

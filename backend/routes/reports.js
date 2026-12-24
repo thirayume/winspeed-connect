@@ -962,6 +962,7 @@ router.use(async (req, _res, next) => {
     req.scopeSeesAll=req.reportScopes.length>0&&req.reportScopes.every(s=>s.all===true);
   } catch (e) {
     console.error('[reports] scope lookup failed:', e.message);
+    req.reportScopes = [{ all: false, basis: 'ERROR', userIds: [], empIds: [] }];
     req.scopeSeesAll = false;
   }
   next();

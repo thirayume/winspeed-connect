@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSummaryPrintItems,
+  formatPrintHeadcount,
+  isSalesRowUnassigned,
   paginateSummaryItems,
   paginateSalespersonPages,
   buildUnifiedSalesPrintPlan,
@@ -200,4 +202,78 @@ test('column width specs sum to 100.00% for A4 landscape horizontal fit', () => 
   assert.equal(UNIFIED_CUSTOMER_PRINT_COL_WIDTHS.length, 9);
   assert.equal(sumPct(UNIFIED_CUSTOMER_PRINT_COL_WIDTHS), 100);
   assert.equal(sumPct(computeWeightedWidthsPct([1, 2, 3, 4])), 100);
+});
+
+test('isSelfOnly with single row omits redundant group-subtotal item', () => {
+  const rows = [
+    {
+      _groupKey: 'SMGR-NCES',
+      OrgGroupName: 'Team North',
+      EmpCode: 'E1',
+      SalesName: 'Rep A',
+      InvoiceCount: 3,
+      ActualTon: 20,
+      ActualBag: 400,
+      ActualAmt: 250000,
+      SoCount: 2,
+      SoTon: 8,
+      SoBag: 160,
+      SoAmt: 100000,
+      TargetAmt: 200000,
+      AchievedPct: 125,
+    },
+  ];
+  const groups = [{ groupKey: 'SMGR-NCES', groupName: 'Team North', rowCount: 1, salespersonCount: 1, hasUnassigned: false }];
+
+  const selfItems = buildSummaryPrintItems(rows, groups, { isSelfOnly: true });
+  assert.deepEqual(
+    selfItems.map(i => i.kind),
+    ['group-header', 'sales-row'],
+  );
+
+  const plan = buildUnifiedSalesPrintPlan({ rows, groups, scope: 'summary', isSelfOnly: true });
+  assert.equal(plan.summaryPageCount, 1);
+  assert.equal(plan.pages[0].kind, 'summary');
+  if (plan.pages[0].kind === 'summary') {
+    assert.ok(plan.pages[0].items.every(i => i.kind !== 'group-subtotal'));
+  }
+
+  // Non-self single row keeps group-subtotal
+  const regularItems = buildSummaryPrintItems(rows, groups, { isSelfOnly: false });
+  assert.deepEqual(
+    regularItems.map(i => i.kind),
+    ['group-header', 'sales-row', 'group-subtotal'],
+  );
+});
+
+test('unassigned rows are excluded from salespersonCount headcount on group headers and subtotals', () => {
+  const rows = [
+    { _groupKey: 'TEAM_A', OrgGroupName: 'Team A', EmpCode: 'E1', SalesName: 'Rep A', InvoiceCount: 2, ActualTon: 10, ActualBag: 200, ActualAmt: 100000, SoCount: 0, SoTon: 0, SoBag: 0, SoAmt: 0 },
+    { _groupKey: 'TEAM_A', OrgGroupName: 'Team A', EmpCode: 'E2', SalesName: 'Rep B', InvoiceCount: 1, ActualTon: 5, ActualBag: 100, ActualAmt: 50000, SoCount: 0, SoTon: 0, SoBag: 0, SoAmt: 0 },
+    { _groupKey: 'TEAM_A', OrgGroupName: 'Team A', EmpCode: 'UNASSIGNED', SalesName: 'ไม่ระบุพนักงานขาย', isUnassigned: true, InvoiceCount: 1, ActualTon: 3, ActualBag: 60, ActualAmt: 30000, SoCount: 0, SoTon: 0, SoBag: 0, SoAmt: 0 },
+    { _groupKey: 'UNASSIGNED', OrgGroupName: 'ไม่ระบุทีม', EmpCode: '', SalesName: 'ไม่ระบุพนักงานขาย', InvoiceCount: 2, ActualTon: 4, ActualBag: 80, ActualAmt: 40000, SoCount: 0, SoTon: 0, SoBag: 0, SoAmt: 0 },
+  ];
+
+  assert.equal(isSalesRowUnassigned(rows[0]), false);
+  assert.equal(isSalesRowUnassigned(rows[2]), true);
+  assert.equal(isSalesRowUnassigned(rows[3]), true);
+
+  const items = buildSummaryPrintItems(rows);
+  const teamAHeader = items.find(i => i.kind === 'group-header' && i.groupKey === 'TEAM_A');
+  const teamASubtotal = items.find(i => i.kind === 'group-subtotal' && i.groupKey === 'TEAM_A');
+  assert.ok(teamAHeader && teamAHeader.kind === 'group-header');
+  assert.equal(teamAHeader.rowCount, 3);
+  assert.equal(teamAHeader.salespersonCount, 2);
+  assert.equal(teamAHeader.hasUnassigned, true);
+  assert.equal(formatPrintHeadcount(teamAHeader.salespersonCount, teamAHeader.hasUnassigned, 'คน'), '2 คน + ไม่ระบุ');
+
+  assert.ok(teamASubtotal && teamASubtotal.kind === 'group-subtotal');
+  assert.equal(teamASubtotal.salespersonCount, 2);
+  assert.equal(teamASubtotal.hasUnassigned, true);
+
+  const unassignedHeader = items.find(i => i.kind === 'group-header' && i.groupKey === 'UNASSIGNED');
+  assert.ok(unassignedHeader && unassignedHeader.kind === 'group-header');
+  assert.equal(unassignedHeader.salespersonCount, 0);
+  assert.equal(unassignedHeader.hasUnassigned, true);
+  assert.equal(formatPrintHeadcount(unassignedHeader.salespersonCount, unassignedHeader.hasUnassigned, 'คน'), 'ไม่ระบุพนักงานขาย');
 });

@@ -145,6 +145,42 @@ const db = h.installDbStub(({ text, inputs }) => {
   if (/FROM wf\.CostBookLine\s+WITH \(NOLOCK\)/i.test(text)) {
     return [{ GoodId: '1094', GoodCode: '7-12044000BB', CostPrice: 15000 }];
   }
+  if (/FROM wf\.ReportTemplateAssignment a/.test(text) || /FROM wf\.ReportTemplate t/.test(text)) {
+    return [{
+      TemplateId: 1,
+      TemplateCode: 'TPL_STANDARD_TABLE',
+      TemplateName: 'Standard Table',
+      ReportCategory: 'sales',
+      Orientation: 'landscape',
+      PaperSize: 'A4',
+      ShowPageNumber: 1,
+      ShowSignatures: 0,
+      TemplateVersion: 1,
+      HeaderId: 1,
+      HeaderCode: 'HDR_DEFAULT',
+      HeaderName: 'Default Header',
+      CompanyNameTh: 'QA Company',
+      CompanyNameEn: 'QA Company Ltd.',
+      AddressTh: 'Bangkok',
+      TaxId: '0000000000000',
+      HeaderVersion: 1,
+    }];
+  }
+  if (/UNIFIED_SALES_ORG_POSITIONS/.test(text)) {
+    return ORG_POSITIONS;
+  }
+  if (/UNIFIED_SALES_APP_USERS/.test(text)) {
+    return Object.values(USERS).map(u => ({
+      Id: u.Id,
+      Username: u.Username,
+      DisplayName: u.DisplayName,
+      EmpId: u.Id === 10 ? '1010' : (u.Id === 20 ? '1020' : null),
+      EmpCode: u.Id === 10 ? 'E1010' : (u.Id === 20 ? 'E1020' : ''),
+      PositionCode: u.PositionCode,
+      Role: u.Role,
+      IsActive: u.IsActive,
+    }));
+  }
   if (/SELECT COL_LENGTH\('wf\.CostBook', 'SubmittedBy'\)/.test(text)) {
     return [{ HasSub: 1 }];
   }
@@ -327,14 +363,18 @@ test('report-access.js enforces default SALES-only pricelist rule, non-SALES def
   };
   const ctx = { rulesMap, costlistPositions: costPositions };
 
-  // 1. SALES-only user -> ONLY pricelist_sheet by default
+  // 1. SALES-only user -> pricelist_sheet and sales-performance by default
   const salesOnly = { id: 10, role: 'SALES', roles: ['SALES'], positionCode: 'SALE-NORTH' };
   assert.equal(reportAccess.isSalesOnlyUser(salesOnly), true);
   assert.equal(reportAccess.canUserAccessReport(salesOnly, 'pricelist_sheet', ctx), true);
   assert.equal(reportAccess.canUserAccessReport(salesOnly, 'ar-aging', ctx), false);
   assert.equal(reportAccess.canUserAccessReport(salesOnly, 'remain-delivery-as-of', ctx), false);
   assert.equal(reportAccess.canUserAccessReport(salesOnly, 'costlist_sheet', ctx), false);
+  // sales-performance has RESTRICTED override in rulesMap above -> SALES revoked!
   assert.equal(reportAccess.canUserAccessReport(salesOnly, 'sales-performance', ctx), false);
+  // In DEFAULT mode (no RESTRICTED rule), SALES-only CAN access sales-performance
+  assert.equal(reportAccess.canUserAccessReport(salesOnly, 'sales-performance', { rulesMap: {}, costlistPositions: costPositions }), true);
+  assert.deepEqual([...reportAccess.DEFAULT_SALES_ONLY_REPORT_KEYS], ['pricelist_sheet', 'sales-performance']);
 
   // 2. Multi-role SALES + MANAGER is NOT sales-only -> sees all non-Costlist default reports
   const multiRole = { id: 25, role: 'SALES', roles: ['SALES', 'MANAGER'], positionCode: 'SMGR-NCES' };
@@ -460,13 +500,23 @@ test('Reports routes enforce #1 remain-delivery-as-of, #2 sales-performance, SAL
   assert.equal(adminTypes.body[1].defaultOrientation, 'landscape');
   assert.ok(!adminTypes.body.some(r => r.key === 'sales-target-comparison'));
 
-  // 2. SALES-only sees ONLY pricelist_sheet, can load /pricelist-periods, blocked on /costlist-periods & sales-performance
+  // 2. SALES-only sees sales-performance and pricelist_sheet, gets 200 on JSON/template/export(xlsx+csv) for sales-performance,
+  //    blocked on /costlist-periods and all other reports, and RESTRICTED override still revokes SALES
   const salesTypes = await app.call('GET', '/api/reports/types', { user: { sub: 10, role: 'SALES' } });
   assert.equal(salesTypes.status, 200);
-  assert.deepEqual(salesTypes.body.map(r => r.key), ['pricelist_sheet']);
+  assert.deepEqual(salesTypes.body.map(r => r.key), ['sales-performance', 'pricelist_sheet']);
   assert.equal((await app.call('GET', '/api/reports/pricelist-periods', { user: { sub: 10, role: 'SALES' } })).status, 200);
   assert.equal((await app.call('GET', '/api/reports/costlist-periods', { user: { sub: 10, role: 'SALES' } })).status, 403);
-  assert.equal((await app.call('GET', '/api/reports/sales-performance', { user: { sub: 10, role: 'SALES' } })).status, 403);
+  assert.equal((await app.call('GET', '/api/reports/remain-delivery-as-of', { user: { sub: 10, role: 'SALES' } })).status, 403);
+  assert.equal((await app.call('GET', '/api/reports/ar-aging-summary', { user: { sub: 10, role: 'SALES' } })).status, 403);
+  assert.equal((await app.call('GET', '/api/reports/daily-invoice', { user: { sub: 10, role: 'SALES' } })).status, 403);
+  const salesPerfJson = await app.call('GET', '/api/reports/sales-performance', { user: { sub: 10, role: 'SALES' } });
+  assert.equal(salesPerfJson.status, 200);
+  assert.equal(salesPerfJson.body.meta.scope.seesAll, false);
+  assert.equal(salesPerfJson.body.meta.scope.isSelfOnly, true);
+  assert.equal((await app.call('GET', '/api/reports/sales-performance/template', { user: { sub: 10, role: 'SALES' } })).status, 200);
+  assert.equal((await app.call('GET', '/api/reports/sales-performance/export', { user: { sub: 10, role: 'SALES' } })).status, 200);
+  assert.equal((await app.call('GET', '/api/reports/sales-performance/export?format=csv', { user: { sub: 10, role: 'SALES' } })).status, 200);
 
   // 3. Costlist report & /costlist-periods strictly enforce COSTLIST_ACCESS positions
   assert.equal((await app.call('GET', '/api/reports/costlist-periods', { user: { sub: 18, role: 'ACCOUNTING' } })).status, 403);
@@ -496,6 +546,7 @@ test('Reports routes enforce #1 remain-delivery-as-of, #2 sales-performance, SAL
   assert.equal(putRes.body.ok, true);
 
   assert.equal((await app.call('GET', '/api/reports/sales-performance', { user: { sub: 18, role: 'ACCOUNTING' } })).status, 403);
+  assert.equal((await app.call('GET', '/api/reports/sales-performance', { user: { sub: 10, role: 'SALES' } })).status, 403);
   const smgrRes = await app.call('GET', '/api/reports/sales-performance', { user: { sub: 20, role: 'MANAGER' } });
   assert.equal(smgrRes.status, 200);
   assert.equal(smgrRes.body.type, 'sales-performance');

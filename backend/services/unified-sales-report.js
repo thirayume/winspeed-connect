@@ -21,6 +21,7 @@ const {
   isValidDateString,
 } = require('./so-pickup-policy');
 const { formatThaiBeDate } = require('./thai-format');
+const { businessIds } = require('./business-identity');
 
 const REPORT_TYPE = 'sales-performance';
 const REPORT_NAME = 'รายงานสรุปยอดขายและเทียบเป้าหมายตามผังองค์กร (Sales Performance & Target)';
@@ -28,6 +29,7 @@ const DEFAULT_DAYS = 30;
 const SALES_ROOT_POSITION = 'AMD-MKT';
 const COUNTER_HEAD_POSITION = 'COUNTER-HEAD';
 const SALES_ORG_UNIT = 'ขาย-การตลาด';
+const UNASSIGNED_SALES_NOTE = 'รายการคีย์ตรงใน WinSpeed โดยไม่ระบุพนักงานขาย (เช่น ค่าผ่านท่า / รายได้อื่น / ซากปุ๋ย)';
 
 const UNIFIED_SALES_COLUMNS = Object.freeze([
   { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
@@ -245,6 +247,7 @@ function buildOrgHierarchyIndex(positions = [], users = []) {
       Username: cleanText(raw.Username ?? raw.username),
       DisplayName: displayName,
       EmpId: empIdNorm,
+      EmpCode: cleanText(raw.EmpCode ?? raw.empCode),
       PositionCode: posCode,
       Role: role,
       IsActive: isActive,
@@ -409,7 +412,16 @@ function resolveViewerSalesScope(viewer, orgIndex, options = {}) {
     if (singleRole) roles.add(singleRole);
   }
 
-  const viewerIdNum = Number(viewer?.id ?? viewer?.userId ?? viewer?.Id);
+  let effectiveViewerId = null;
+  if (viewer) {
+    try {
+      effectiveViewerId = businessIds(viewer).effective;
+    } catch (err) {
+      if (err?.code === 'IDENTITY_BINDING_INVALID') throw err;
+      effectiveViewerId = null;
+    }
+  }
+  const viewerIdNum = Number(effectiveViewerId ?? viewer?.id ?? viewer?.userId ?? viewer?.Id);
   const dbUser = Number.isFinite(viewerIdNum) && viewerIdNum > 0
     ? orgIndex.userById.get(viewerIdNum) || null
     : null;
@@ -485,12 +497,18 @@ function resolveViewerSalesScope(viewer, orgIndex, options = {}) {
     }
   }
 
-  // Intersect with global X-Org-Branch narrowed scopes (if provided and !scope.all)
+  // Intersect with global X-Org-Branch narrowed scopes (if provided and !scope.all).
+  // When viewer already has seesAll === true, skip plain basis='ORG' entries so global
+  // roles/positions (e.g. AMD-MKT, EXEC-SALE, EXEC, EXEC-FIN-HR, MGR-FIN) retain seesAll
+  // when no explicit X-Org-Branch was chosen, while still intersecting BRANCH, ERROR, etc.
   let isBranchNarrowed = false;
-  const narrowedScopes = scopesList.filter((s) => s && s.all !== true);
-  if (narrowedScopes.length > 0) {
+  const rawNarrowedScopes = scopesList.filter((s) => s && s.all !== true);
+  const effectiveNarrowedScopes = seesAll
+    ? rawNarrowedScopes.filter((s) => String(s.basis || '').trim().toUpperCase() !== 'ORG')
+    : rawNarrowedScopes;
+  if (effectiveNarrowedScopes.length > 0) {
     isBranchNarrowed = true;
-    for (const sc of narrowedScopes) {
+    for (const sc of effectiveNarrowedScopes) {
       const scEmpSet = new Set();
       for (const rawEmp of Array.isArray(sc.empIds) ? sc.empIds : []) {
         const norm = normalizeEmpId(rawEmp);
@@ -514,7 +532,7 @@ function resolveViewerSalesScope(viewer, orgIndex, options = {}) {
       if (u?.PositionCode) narrowedPosSet.add(u.PositionCode);
     }
     allowedPositionCodes = [...narrowedPosSet];
-    if (narrowedScopes.some((s) => s.basis === 'BRANCH')) {
+    if (effectiveNarrowedScopes.some((s) => s.basis === 'BRANCH')) {
       scopeLabel = 'ขอบเขตสายงานที่เลือก (Org Branch)';
     }
   }
@@ -534,8 +552,19 @@ function resolveViewerSalesScope(viewer, orgIndex, options = {}) {
     allowedGroupKeys = [...groupSet];
   }
 
+  const isSelfOnly = Boolean(
+    !seesAll &&
+    viewerEmpId &&
+    Array.isArray(allowedEmpIds) &&
+    allowedEmpIds.length === 1 &&
+    allowedEmpIds[0] === viewerEmpId &&
+    (!viewerPositionCode || descendants.length === 0)
+  );
+
   return {
     seesAll,
+    isSelfOnly,
+    viewerEmpId,
     allowedPositionCodes,
     allowedEmpIds,
     allowedEmpSet: allowedEmpIds ? new Set(allowedEmpIds) : null,
@@ -786,6 +815,7 @@ function assembleUnifiedSalesReport({
   soRows = [],
   targetResult = null,
   filters = {},
+  skipSelfZeroRow = false,
 }) {
   const safeTarget = targetResult || {
     summary: {
@@ -799,7 +829,7 @@ function assembleUnifiedSalesReport({
   };
 
   const isEmpAllowed = (empKey) => {
-    if (viewerScope.seesAll) return true;
+    if (viewerScope.seesAll === true) return true;
     if (!empKey || empKey === 'UNASSIGNED') return false;
     return Boolean(viewerScope.allowedEmpSet && viewerScope.allowedEmpSet.has(empKey));
   };
@@ -820,7 +850,7 @@ function assembleUnifiedSalesReport({
     const positionCode = appUser?.PositionCode || null;
     const pos = positionCode ? orgIndex.posByCode.get(positionCode) || null : null;
     const group = orgIndex.resolveOrgGroup(positionCode);
-    const empCode = cleanText(rawEmpCode) || (empKey === 'UNASSIGNED' ? '' : empKey);
+    const empCode = cleanText(rawEmpCode) || cleanText(appUser?.EmpCode) || (empKey === 'UNASSIGNED' ? '' : empKey);
     const salesName =
       cleanText(appUser?.DisplayName) ||
       cleanText(rawEmpName) ||
@@ -1024,6 +1054,20 @@ function assembleUnifiedSalesReport({
     }
   }
 
+  // Zero-activity self-only row: ensure a leaf self-only viewer sees their own 0-metric row
+  if (
+    !skipSelfZeroRow &&
+    viewerScope.isSelfOnly &&
+    viewerScope.viewerEmpId &&
+    !custSearchLower &&
+    isEmpAllowed(viewerScope.viewerEmpId)
+  ) {
+    const selfInfo = resolveEmpMeta(viewerScope.viewerEmpId);
+    if (matchesEmpAndOrgFilter(selfInfo) && !salesMap.has(viewerScope.viewerEmpId)) {
+      ensureSalesBucket(viewerScope.viewerEmpId);
+    }
+  }
+
   // 5. Finalize per-salesperson summaries & group into Org Teams
   const groupBuckets = new Map();
 
@@ -1137,6 +1181,8 @@ function assembleUnifiedSalesReport({
 
     const groupRows = [];
     for (const m of gb.members) {
+      const isUnassigned = m.info.empKey === 'UNASSIGNED';
+      const unassignedNote = isUnassigned ? UNASSIGNED_SALES_NOTE : null;
       const row = {
         _groupKey: gb.groupKey,
         OrgGroupName: gb.groupName,
@@ -1145,6 +1191,8 @@ function assembleUnifiedSalesReport({
         EmpId: m.info.empId,
         EmpCode: m.info.empCode,
         SalesName: m.info.salesName,
+        isUnassigned,
+        unassignedNote,
         ...m.summary,
       };
       groupRows.push(row);
@@ -1158,6 +1206,8 @@ function assembleUnifiedSalesReport({
         orgGroupName: gb.groupName,
         positionCode: m.info.positionCode,
         positionName: m.info.positionName,
+        isUnassigned,
+        unassignedNote,
         summary: { ...m.summary },
         customers: m.customers,
       });
@@ -1169,11 +1219,15 @@ function assembleUnifiedSalesReport({
       headPositionCode: gb.headPositionCode,
       tier: gb.tier,
       rowCount: groupRows.length,
+      salespersonCount: groupRows.filter((r) => !r.isUnassigned).length,
+      hasUnassigned: groupRows.some((r) => r.isUnassigned),
       subtotal: computeTotalsFromItems(groupRows),
     });
   }
 
   const grandTotal = rows.length > 0 ? computeTotalsFromItems(rows) : emptyTotals();
+  const salespersonCount = rows.filter((r) => !r.isUnassigned).length;
+  const unassignedRowCount = rows.filter((r) => r.isUnassigned).length;
 
   const notes = [
     'ยอดขายสุทธิจริงคำนวณจาก 107/108 หักลดหนี้/รับคืน 109 และบวกเพิ่มหนี้ 110 (ไม่รวม VAT) ตรงกับรายงานยอดขายสุทธิ',
@@ -1185,6 +1239,9 @@ function assembleUnifiedSalesReport({
   }
   if (custSearchRaw) {
     notes.push(`กำลังกรองเฉพาะลูกค้าที่ตรงกับ "${custSearchRaw}" (ยอดรวมและรายละเอียดถูกคำนวณใหม่ตามลูกค้าที่กรอง)`);
+  }
+  if (unassignedRowCount > 0) {
+    notes.push('หมายเหตุ: แถว "ไม่ระบุพนักงานขาย" คือรายการที่คีย์ตรงใน WinSpeed โดยเว้นช่องพนักงานขายว่าง (เช่น ค่าผ่านท่า / รายได้อื่น / ซากปุ๋ย) และไม่นับรวมในจำนวนพนักงานขาย');
   }
 
   return {
@@ -1213,10 +1270,13 @@ function assembleUnifiedSalesReport({
       targetSummary: safeTarget.summary,
       scope: {
         seesAll: viewerScope.seesAll,
+        isSelfOnly: Boolean(viewerScope.isSelfOnly),
         scopeLabel: viewerScope.scopeLabel,
         viewerPositionCode: viewerScope.viewerPositionCode,
         viewerPositionName: viewerScope.viewerPositionName,
       },
+      salespersonCount,
+      unassignedRowCount,
       filterOptions: {
         orgGroups: filterOrgGroups,
         salespeople: filterSalespeople,
@@ -1282,8 +1342,9 @@ async function runUnifiedSalesReport(queryFn, options = {}) {
 
   const usersRes = await q(
     `/* UNIFIED_SALES_APP_USERS */
-     SELECT Id, Username, DisplayName, EmpId, PositionCode, Role, IsActive
-     FROM wf.AppUser WITH (NOLOCK)`
+     SELECT u.Id, u.Username, u.DisplayName, u.EmpId, RTRIM(ISNULL(e.EmpCode, N'')) AS EmpCode, u.PositionCode, u.Role, u.IsActive
+     FROM wf.AppUser u WITH (NOLOCK)
+     LEFT JOIN dbo.EMEmp e WITH (NOLOCK) ON e.EmpID = u.EmpId`
   );
   const users = usersRes?.recordset || [];
 
@@ -1308,6 +1369,7 @@ async function runUnifiedSalesReport(queryFn, options = {}) {
       soRows: [],
       targetResult: computeTargetForRange([], [], effectiveFrom, filters.to),
       filters,
+      skipSelfZeroRow: isBeforeGlobalStart,
     });
     if (isBeforeGlobalStart) {
       emptyReport.meta.notes.push(
@@ -1514,6 +1576,7 @@ module.exports = {
   REPORT_TYPE,
   REPORT_NAME,
   DEFAULT_DAYS,
+  UNASSIGNED_SALES_NOTE,
   columns: UNIFIED_SALES_COLUMNS,
   columnLabels: UNIFIED_SALES_COLUMN_LABELS,
   runUnifiedSalesReport,

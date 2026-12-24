@@ -21,6 +21,8 @@ export interface UnifiedSalesGroupLike {
   headPositionCode?: string | null;
   tier?: number | null;
   rowCount?: number;
+  salespersonCount?: number;
+  hasUnassigned?: boolean;
   subtotal?: UnifiedSalesMetricsLike;
 }
 
@@ -46,8 +48,26 @@ export interface UnifiedSalesPersonPageLike {
   orgGroupName: string;
   positionCode?: string | null;
   positionName?: string | null;
+  isUnassigned?: boolean;
+  unassignedNote?: string | null;
   summary: UnifiedSalesMetricsLike;
   customers: UnifiedSalesCustomerLike[];
+}
+
+export const UNASSIGNED_SALES_LABEL = 'ไม่ระบุพนักงานขาย';
+
+export function isSalesRowUnassigned(row: Record<string, unknown>): boolean {
+  return Boolean(row.isUnassigned) || String(row.SalesName || '') === UNASSIGNED_SALES_LABEL;
+}
+
+export function formatPrintHeadcount(
+  realCount: number,
+  hasUnassigned: boolean,
+  unit = 'คน',
+): string {
+  if (hasUnassigned && realCount > 0) return `${realCount} ${unit} + ไม่ระบุ`;
+  if (hasUnassigned && realCount === 0) return UNASSIGNED_SALES_LABEL;
+  return `${realCount} ${unit}`;
 }
 
 export type UnifiedSummaryPrintItem =
@@ -56,6 +76,8 @@ export type UnifiedSummaryPrintItem =
       groupKey: string;
       groupName: string;
       rowCount: number;
+      salespersonCount: number;
+      hasUnassigned: boolean;
       continued?: boolean;
     }
   | {
@@ -70,6 +92,8 @@ export type UnifiedSummaryPrintItem =
       groupKey: string;
       groupName: string;
       rowCount: number;
+      salespersonCount: number;
+      hasUnassigned: boolean;
       subtotal: UnifiedSalesMetricsLike;
     };
 
@@ -162,10 +186,20 @@ function sumRowsToMetrics(rows: Record<string, unknown>[]): UnifiedSalesMetricsL
 export function buildSummaryPrintItems(
   rows: Record<string, unknown>[],
   groups?: UnifiedSalesGroupLike[] | null,
+  options?: { isSelfOnly?: boolean },
 ): UnifiedSummaryPrintItem[] {
   if (!Array.isArray(rows) || rows.length === 0) return [];
+  const isSelfOnly = Boolean(options?.isSelfOnly);
 
-  const groupMetaByKey = new Map<string, { groupName: string; subtotal?: UnifiedSalesMetricsLike }>();
+  const groupMetaByKey = new Map<
+    string,
+    {
+      groupName: string;
+      subtotal?: UnifiedSalesMetricsLike;
+      salespersonCount?: number;
+      hasUnassigned?: boolean;
+    }
+  >();
   const orderedKeys: string[] = [];
 
   if (Array.isArray(groups)) {
@@ -178,6 +212,8 @@ export function buildSummaryPrintItems(
       groupMetaByKey.set(k, {
         groupName: String(g.groupName || g.name || k),
         subtotal: g.subtotal,
+        salespersonCount: g.salespersonCount,
+        hasUnassigned: g.hasUnassigned,
       });
     }
   }
@@ -202,11 +238,21 @@ export function buildSummaryPrintItems(
     const groupRows = rowsByGroup.get(groupKey);
     if (!groupRows || groupRows.length === 0) continue;
     const meta = groupMetaByKey.get(groupKey)!;
+    const unassignedInGroup = groupRows.filter(isSalesRowUnassigned).length;
+    const salespersonCount =
+      meta.salespersonCount != null
+        ? meta.salespersonCount
+        : Math.max(0, groupRows.length - unassignedInGroup);
+    const hasUnassigned =
+      meta.hasUnassigned != null ? meta.hasUnassigned : unassignedInGroup > 0;
+
     items.push({
       kind: 'group-header',
       groupKey,
       groupName: meta.groupName,
       rowCount: groupRows.length,
+      salespersonCount,
+      hasUnassigned,
     });
     for (const r of groupRows) {
       rowNo += 1;
@@ -218,13 +264,17 @@ export function buildSummaryPrintItems(
         rowNo,
       });
     }
-    items.push({
-      kind: 'group-subtotal',
-      groupKey,
-      groupName: meta.groupName,
-      rowCount: groupRows.length,
-      subtotal: meta.subtotal || sumRowsToMetrics(groupRows),
-    });
+    if (!(isSelfOnly && rows.length === 1)) {
+      items.push({
+        kind: 'group-subtotal',
+        groupKey,
+        groupName: meta.groupName,
+        rowCount: groupRows.length,
+        salespersonCount,
+        hasUnassigned,
+        subtotal: meta.subtotal || sumRowsToMetrics(groupRows),
+      });
+    }
   }
 
   return items;
@@ -257,6 +307,8 @@ export function paginateSummaryItems(
           groupKey: item.groupKey,
           groupName: item.groupName,
           rowCount: 0,
+          salespersonCount: 0,
+          hasUnassigned: false,
           continued: true,
         });
       }
@@ -323,6 +375,7 @@ export function buildUnifiedSalesPrintPlan(options: {
   groups?: UnifiedSalesGroupLike[] | null;
   salespersonPages?: UnifiedSalesPersonPageLike[] | null;
   scope?: UnifiedSalesPrintScope;
+  isSelfOnly?: boolean;
   summaryRowsPerPage?: number;
   customerRowsPerPage?: number;
 }): {
@@ -336,7 +389,9 @@ export function buildUnifiedSalesPrintPlan(options: {
     scope === 'detail'
       ? []
       : paginateSummaryItems(
-          buildSummaryPrintItems(options.rows, options.groups),
+          buildSummaryPrintItems(options.rows, options.groups, {
+            isSelfOnly: Boolean(options.isSelfOnly),
+          }),
           options.summaryRowsPerPage ?? SUMMARY_ROWS_PER_LANDSCAPE_PAGE,
         );
 

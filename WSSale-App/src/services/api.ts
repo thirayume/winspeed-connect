@@ -2564,6 +2564,7 @@ export interface UnifiedSalesTargetSummary {
 
 export interface UnifiedSalesScope {
   seesAll: boolean;
+  isSelfOnly?: boolean;
   scopeLabel: string;
   viewerPositionCode?: string | null;
   viewerPositionName?: string | null;
@@ -2587,6 +2588,8 @@ export interface UnifiedSalesGroup {
   headPositionCode?: string | null;
   tier?: number | null;
   rowCount: number;
+  salespersonCount?: number;
+  hasUnassigned?: boolean;
   subtotal: UnifiedSalesMetrics;
 }
 
@@ -2612,6 +2615,8 @@ export interface UnifiedSalesPersonPage {
   orgGroupName: string;
   positionCode?: string | null;
   positionName?: string | null;
+  isUnassigned?: boolean;
+  unassignedNote?: string | null;
   summary: UnifiedSalesMetrics;
   customers: UnifiedSalesCustomerRow[];
 }
@@ -2630,6 +2635,8 @@ export type ReportMeta = {
   targetSummary?: UnifiedSalesTargetSummary;
   filterOptions?: UnifiedSalesFilterOptions;
   salespersonPages?: UnifiedSalesPersonPage[];
+  salespersonCount?: number;
+  unassignedRowCount?: number;
   periodFrom?: string;
   periodTo?: string;
   basis?: string;

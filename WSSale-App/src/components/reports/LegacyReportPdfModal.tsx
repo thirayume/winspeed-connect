@@ -16,6 +16,9 @@ import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import { DEFAULT_WF_LOGO_DATA_URL } from '../../utils/docHeaderSettings';
 import {
   buildUnifiedSalesPrintPlan,
+  formatPrintHeadcount,
+  isSalesRowUnassigned,
+  UNASSIGNED_SALES_LABEL,
   UNIFIED_CUSTOMER_PRINT_COL_WIDTHS,
   UNIFIED_SUMMARY_PRINT_COL_WIDTHS,
   type UnifiedSalesPrintScope,
@@ -417,6 +420,21 @@ export function LegacyReportPdfModal({
     document.title = prevTitle;
   };
 
+  const unifiedScope = data.meta?.scope && typeof data.meta.scope === 'object' ? data.meta.scope : null;
+  const isUnifiedSelfOnly = Boolean(unifiedScope?.isSelfOnly);
+  const unifiedFallbackUnassigned = useMemo(
+    () => (isUnifiedSalesReport ? safeRows.filter(isSalesRowUnassigned).length : 0),
+    [isUnifiedSalesReport, safeRows],
+  );
+  const unifiedTotalSalespersonCount =
+    data.meta?.salespersonCount != null
+      ? Number(data.meta.salespersonCount)
+      : Math.max(0, safeRows.length - unifiedFallbackUnassigned);
+  const unifiedTotalHasUnassigned =
+    data.meta?.unassignedRowCount != null
+      ? Number(data.meta.unassignedRowCount) > 0
+      : unifiedFallbackUnassigned > 0;
+
   const unifiedPrintPlan = useMemo(() => {
     if (!isUnifiedSalesReport) {
       return { pages: [], summaryPageCount: 0, detailPageCount: 0, totalPages: 0 };
@@ -426,8 +444,9 @@ export function LegacyReportPdfModal({
       groups: (Array.isArray(data.meta?.groups) ? data.meta.groups : []) as UnifiedSalesGroup[],
       salespersonPages: Array.isArray(data.meta?.salespersonPages) ? data.meta.salespersonPages : [],
       scope: unifiedPrintScope,
+      isSelfOnly: isUnifiedSelfOnly,
     });
-  }, [isUnifiedSalesReport, data?.rows, data.meta?.groups, data.meta?.salespersonPages, unifiedPrintScope]);
+  }, [isUnifiedSalesReport, data?.rows, data.meta?.groups, data.meta?.salespersonPages, unifiedPrintScope, isUnifiedSelfOnly]);
 
   const appendix=budgetDetailPages(data.meta?.projects||[],Boolean(isLandscape),pageHeight);
   const totalPages = isUnifiedSalesReport ? unifiedPrintPlan.totalPages : pages.length+appendix.length;
@@ -592,8 +611,15 @@ export function LegacyReportPdfModal({
                                 <span>{uPage.person.orgGroupName}</span>
                                 <span>·</span>
                                 <span>{uPage.person.salesName}</span>
-                                {uPage.person.positionName && <span className="font-normal text-gray-700">({uPage.person.positionName})</span>}
+                                {!(uPage.person.isUnassigned || uPage.person.salesName === UNASSIGNED_SALES_LABEL) && uPage.person.positionName && (
+                                  <span className="font-normal text-gray-700">({uPage.person.positionName})</span>
+                                )}
                               </div>
+                              {(uPage.person.isUnassigned || uPage.person.salesName === UNASSIGNED_SALES_LABEL) && (
+                                <div className="text-[10px] text-amber-800 font-medium mt-0.5">
+                                  คีย์ตรงใน WinSpeed · ไม่ระบุเซลล์
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -637,7 +663,7 @@ export function LegacyReportPdfModal({
                                     return (
                                       <tr key={`gh_${idx}`} className="bg-slate-200 font-bold text-gray-900">
                                         <td colSpan={12} className="border border-gray-300">
-                                          สายงาน: {item.groupName}{item.continued ? ' (ต่อ)' : ` (${item.rowCount} คน)`}
+                                          สายงาน: {item.groupName}{item.continued ? ' (ต่อ)' : ` (${formatPrintHeadcount(item.salespersonCount, item.hasUnassigned, 'คน')})`}
                                         </td>
                                       </tr>
                                     );
@@ -646,7 +672,7 @@ export function LegacyReportPdfModal({
                                     return (
                                       <tr key={`gs_${idx}`} className="bg-blue-50 font-bold text-gray-900 border-b-2 border-gray-400">
                                         <td colSpan={3} className="border border-gray-300 text-blue-950">
-                                          รวมทีม {item.groupName} ({item.rowCount} คน)
+                                          รวมทีม {item.groupName} ({formatPrintHeadcount(item.salespersonCount, item.hasUnassigned, 'คน')})
                                         </td>
                                         <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(item.subtotal.InvoiceCount)}</td>
                                         <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(item.subtotal.ActualTon, 3)}</td>
@@ -663,12 +689,18 @@ export function LegacyReportPdfModal({
                                     );
                                   }
                                   const r = item.row;
+                                  const rowUnassigned = isSalesRowUnassigned(r);
                                   const targetAmt = r.TargetAmt != null && r.TargetAmt !== '' ? Number(r.TargetAmt) : null;
                                   const pct = r.AchievedPct != null && r.AchievedPct !== '' ? Number(r.AchievedPct) : null;
                                   return (
                                     <tr key={`sr_${item.rowNo}`} className={item.rowNo % 2 === 0 ? 'bg-gray-50/60' : 'bg-white'}>
                                       <td className="border border-gray-300 text-center text-gray-500">{item.rowNo}</td>
-                                      <td className="border border-gray-300 font-semibold text-gray-900">{String(r.SalesName || '-')}</td>
+                                      <td className="border border-gray-300 font-semibold text-gray-900">
+                                        <div>{String(r.SalesName || '-')}</div>
+                                        {rowUnassigned && (
+                                          <div className="text-[9px] font-normal text-amber-800">คีย์ตรงใน WinSpeed · ไม่ระบุเซลล์</div>
+                                        )}
+                                      </td>
                                       <td className="border border-gray-300 text-gray-700">{String(r.PositionName || '-')}</td>
                                       <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(Number(r.InvoiceCount || 0))}</td>
                                       <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(Number(r.ActualTon || 0), 3)}</td>
@@ -684,10 +716,10 @@ export function LegacyReportPdfModal({
                                 })
                               )}
                             </tbody>
-                            {uPage.isLastSummaryPage && safeRows.length > 0 && gt && (
+                            {uPage.isLastSummaryPage && safeRows.length > 0 && gt && !(isUnifiedSelfOnly && safeRows.length === 1) && (
                               <tfoot>
                                 <tr className="bg-amber-100 font-bold border-t-2 border-gray-500 text-gray-950">
-                                  <td colSpan={3} className="border border-gray-300">รวมทั้งสิ้น ({safeRows.length} พนักงานขาย)</td>
+                                  <td colSpan={3} className="border border-gray-300">รวมทั้งสิ้น ({formatPrintHeadcount(unifiedTotalSalespersonCount, unifiedTotalHasUnassigned, 'พนักงานขาย')})</td>
                                   <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(gt.InvoiceCount ?? 0)}</td>
                                   <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatQty(gt.ActualTon ?? 0, 3)}</td>
                                   <td className="border border-gray-300 text-right font-mono tabular-nums whitespace-nowrap">{formatNumber(gt.ActualBag ?? 0)}</td>

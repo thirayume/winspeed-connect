@@ -50,13 +50,13 @@ test('Report Catalog - canRunReport validates per-report role, position, and SAL
   const mgrAccReq = { user: { role: 'ACCOUNTING', positionCode: 'MGR-ACC' } };
   const accChiefReq = { user: { role: 'ACCOUNTING', positionCode: 'ACC-CHIEF' } };
 
-  // Default: non-SALES roles access non-Costlist reports; SALES-only sees ONLY pricelist_sheet
+  // Default: non-SALES roles access non-Costlist reports; SALES-only sees pricelist_sheet and self-scoped sales-performance
   assert.equal(canRunReport(adminReq, 'so-status'), true);
   assert.equal(canRunReport(warehouseReq, 'so-status'), true);
   assert.equal(canRunReport(multiRoleReq, 'rule-incidents'), true);
   assert.equal(canRunReport(salesReq, 'pricelist_sheet'), true);
   assert.equal(canRunReport(salesReq, 'so-status'), false);
-  assert.equal(canRunReport(salesReq, 'sales-performance'), false);
+  assert.equal(canRunReport(salesReq, 'sales-performance'), true);
 
   // Costlist strictly follows allowed Org Positions (+ ADMIN)
   assert.equal(canRunReport(adminReq, 'costlist_sheet'), true);

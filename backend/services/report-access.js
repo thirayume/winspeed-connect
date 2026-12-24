@@ -9,7 +9,7 @@
  *      to `costlist-access.js` (`hasCostlistAccess` — Org Position + `ADMIN`).
  *   3. `accessMode === 'RESTRICTED'`: OR (Union) of `allowedRoles` and `allowedPositions`.
  *   4. `DEFAULT` (or no persisted rule):
- *      - `SALES`-only users see ONLY `pricelist_sheet`.
+ *      - `SALES`-only users see ONLY `pricelist_sheet` and `sales-performance` (self-scoped).
  *      - All other active non-SEPARATION roles see all non-Costlist reports by default.
  *   5. Access As / secondary DB: every perspective via `resolveAccessPerspectives` must pass.
  */
@@ -28,6 +28,11 @@ const ACCESS_MODES = Object.freeze(['DEFAULT', 'RESTRICTED', 'COSTLIST_POLICY'])
 const ACCESS_MODE_SET = new Set(ACCESS_MODES);
 const COSTLIST_REPORT_KEY = 'costlist_sheet';
 const PRICELIST_REPORT_KEY = 'pricelist_sheet';
+const SALES_PERFORMANCE_REPORT_KEY = 'sales-performance';
+const DEFAULT_SALES_ONLY_REPORT_KEYS = Object.freeze([
+  PRICELIST_REPORT_KEY,
+  SALES_PERFORMANCE_REPORT_KEY,
+]);
 
 const rulesCache = createReadCache(32);
 
@@ -151,7 +156,7 @@ function canUserAccessReport(user, reportKey, { rulesMap = {}, costlistPositions
 
   // 4. DEFAULT mode (or no explicit rule).
   if (isSalesOnlyUser(user)) {
-    return reportKey === PRICELIST_REPORT_KEY;
+    return DEFAULT_SALES_ONLY_REPORT_KEYS.includes(reportKey);
   }
   return true;
 }
@@ -353,6 +358,8 @@ module.exports = {
   ACCESS_MODES,
   COSTLIST_REPORT_KEY,
   PRICELIST_REPORT_KEY,
+  SALES_PERFORMANCE_REPORT_KEY,
+  DEFAULT_SALES_ONLY_REPORT_KEYS,
   getReportAccessRules,
   saveReportAccessRules,
   isSalesOnlyUser,

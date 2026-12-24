@@ -528,6 +528,7 @@ function buildUnifiedSalesExcelWorkbook(arg1, arg2, arg3) {
   const fromTh = meta.from ? (formatThaiBeDate(meta.from, false) || meta.from) : '';
   const toTh = meta.to ? (formatThaiBeDate(meta.to, false) || meta.to) : '';
   const scopeLabel = meta.scope?.scopeLabel || '';
+  const isSelfOnly = Boolean(meta.scope?.isSelfOnly);
   const targetLabel = meta.targetSummary?.label || '';
   const stamp = reportData.isoStamp
     ? `${reportData.isoStamp.code} Rev.${reportData.isoStamp.revision} ${formatThaiBeDate(reportData.isoStamp.effectiveDate, false) || ''}`.trim()
@@ -556,6 +557,7 @@ function buildUnifiedSalesExcelWorkbook(arg1, arg2, arg3) {
     : (rows.length > 0
         ? [{ groupKey: rows[0]._groupKey || 'ALL', groupName: rows[0].OrgGroupName || 'ทั้งหมด', rowCount: rows.length, subtotal: grandTotal }]
         : []);
+  const skipDuplicateTotals = isSelfOnly && summaryGroups.length === 1 && rows.length === 1;
 
   for (const grp of summaryGroups) {
     const grpRows = groups.length > 0
@@ -563,16 +565,25 @@ function buildUnifiedSalesExcelWorkbook(arg1, arg2, arg3) {
       : rows;
     if (grpRows.length === 0) continue;
 
+    const realCount = grpRows.filter((r) => !r.isUnassigned).length;
+    const hasUnassigned = grpRows.some((r) => r.isUnassigned);
+    const countLabel = hasUnassigned
+      ? (realCount > 0 ? `(${realCount} คน + ไม่ระบุพนักงานขาย)` : '(รายการไม่ระบุพนักงานขาย)')
+      : `(${realCount} คน)`;
+
     const bannerIdx = aoa1.length;
-    aoa1.push([`สายงาน / ทีม: ${grp.groupName} (${grpRows.length} คน)`]);
+    aoa1.push([`สายงาน / ทีม: ${grp.groupName} ${countLabel}`]);
     merges1.push({ s: { r: bannerIdx, c: 0 }, e: { r: bannerIdx, c: UNIFIED_SUMMARY_COLS.length - 1 } });
 
     const firstDataIdx = aoa1.length;
     for (const r of grpRows) {
       const rowIdx = aoa1.length;
+      const positionDisplay = r.isUnassigned
+        ? 'ไม่ระบุตำแหน่ง — คีย์ตรงใน WinSpeed (ไม่ระบุเซลล์)'
+        : String(r.PositionName || '');
       aoa1.push([
         String(r.SalesName || ''),
-        String(r.PositionName || ''),
+        positionDisplay,
         Number(r.InvoiceCount || 0),
         Number(r.ActualTon || 0),
         Number(r.ActualBag || 0),
@@ -588,34 +599,36 @@ function buildUnifiedSalesExcelWorkbook(arg1, arg2, arg3) {
     }
     const lastDataIdx = aoa1.length - 1;
 
-    const subIdx = aoa1.length;
-    const sub = grp.subtotal || {};
-    const hasGrpTarget = sub.TargetAmt != null && Number.isFinite(Number(sub.TargetAmt));
-    aoa1.push([
-      `รวมทีม: ${grp.groupName}`,
-      '',
-      Number(sub.InvoiceCount || 0),
-      Number(sub.ActualTon || 0),
-      Number(sub.ActualBag || 0),
-      Number(sub.ActualAmt || 0),
-      Number(sub.SoCount || 0),
-      Number(sub.SoTon || 0),
-      Number(sub.SoAmt || 0),
-      hasGrpTarget ? Number(sub.TargetAmt) : '',
-      sub.AchievedPct != null && Number.isFinite(Number(sub.AchievedPct)) ? Number(sub.AchievedPct) : '',
-      '',
-    ]);
-    subtotalRowMeta1.push({
-      rowIdx: subIdx,
-      firstDataIdx,
-      lastDataIdx,
-      subtotal: sub,
-      hasTarget: hasGrpTarget,
-    });
+    if (!skipDuplicateTotals) {
+      const subIdx = aoa1.length;
+      const sub = grp.subtotal || {};
+      const hasGrpTarget = sub.TargetAmt != null && Number.isFinite(Number(sub.TargetAmt));
+      aoa1.push([
+        `รวมทีม: ${grp.groupName}`,
+        '',
+        Number(sub.InvoiceCount || 0),
+        Number(sub.ActualTon || 0),
+        Number(sub.ActualBag || 0),
+        Number(sub.ActualAmt || 0),
+        Number(sub.SoCount || 0),
+        Number(sub.SoTon || 0),
+        Number(sub.SoAmt || 0),
+        hasGrpTarget ? Number(sub.TargetAmt) : '',
+        sub.AchievedPct != null && Number.isFinite(Number(sub.AchievedPct)) ? Number(sub.AchievedPct) : '',
+        '',
+      ]);
+      subtotalRowMeta1.push({
+        rowIdx: subIdx,
+        firstDataIdx,
+        lastDataIdx,
+        subtotal: sub,
+        hasTarget: hasGrpTarget,
+      });
+    }
   }
 
   let grandTotalRowIdx1 = null;
-  if (subtotalRowMeta1.length > 0) {
+  if (!skipDuplicateTotals && subtotalRowMeta1.length > 0) {
     grandTotalRowIdx1 = aoa1.length;
     const hasGrandTarget = grandTotal.TargetAmt != null && Number.isFinite(Number(grandTotal.TargetAmt));
     aoa1.push([
@@ -760,8 +773,11 @@ function buildUnifiedSalesExcelWorkbook(arg1, arg2, arg3) {
     const targetNote = sp.summary?.TargetAmt != null
       ? `  |  เป้า: ${Number(sp.summary.TargetAmt).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท (${sp.summary.AchievedPct != null ? `${sp.summary.AchievedPct}%` : '-'})`
       : '';
+    const unassignedNote = sp.isUnassigned
+      ? `  |  ${sp.unassignedNote || 'รายการคีย์ตรงใน WinSpeed โดยไม่ระบุพนักงานขาย'}`
+      : '';
     aoa2.push([
-      `พนักงานขาย: ${sp.salesName || ''} (${sp.positionName || ''}) — ${sp.orgGroupName || ''}${targetNote}`,
+      `พนักงานขาย: ${sp.salesName || ''} (${sp.positionName || ''}) — ${sp.orgGroupName || ''}${targetNote}${unassignedNote}`,
     ]);
     merges2.push({ s: { r: bannerIdx, c: 0 }, e: { r: bannerIdx, c: UNIFIED_DETAIL_COLS.length - 1 } });
 

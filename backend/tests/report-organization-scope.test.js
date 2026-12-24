@@ -16,9 +16,10 @@ test('scoped managers and non-SALES roles follow per-report access rules while C
  for(const key of ['so-status','sales-order-detail','so-backlog','sales-performance','daily-invoice','net-sales-detail','customer-dispatch','budget-annual-estimate','remain-delivery-as-of'])assert.equal(reports.canRunReport(req,key),true,key);
  assert.equal(reports.canRunReport(req,'costlist_sheet'),false);
 });
-test('shared product price catalog allows SALES on pricelist_sheet while Costlist stays strictly position-based',()=>{
+test('shared product price catalog allows SALES on pricelist_sheet and self-scoped sales-performance while Costlist stays strictly position-based',()=>{
  assert.equal(reports.canRunReport({user:{sub:10,role:'SALES',permissions:[]},scopeSeesAll:false},'costlist_sheet'),false);
  assert.equal(reports.canRunReport({user:{sub:10,role:'SALES',permissions:[]},scopeSeesAll:false},'pricelist_sheet'),true);
- assert.equal(reports.canRunReport({user:{sub:10,role:'SALES',permissions:[]},scopeSeesAll:false},'sales-performance'),false);
+ assert.equal(reports.canRunReport({user:{sub:10,role:'SALES',permissions:[]},scopeSeesAll:false},'sales-performance'),true);
+ assert.equal(reports.canRunReport({user:{sub:10,role:'SALES',permissions:[]},scopeSeesAll:false},'daily-invoice'),false);
  assert.equal(reports.canRunReport({user:{sub:10,role:'ACCOUNTING',positionCode:'MGR-ACC'},scopeSeesAll:false},'costlist_sheet'),true);
 });

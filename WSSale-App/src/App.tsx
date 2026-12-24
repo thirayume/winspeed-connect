@@ -106,7 +106,7 @@ const NAV_GROUPS: NavGroup[] = [
       { key: 'accounting', label: 'บัญชี',       sub: 'Sync WINSpeed · อนุมัติ CN', icon: FileCheck, roles: ['C_LEVEL', 'ACCOUNTING', 'ADMIN', 'MANAGER'] },
       { key: 'recon',      label: 'กระทบยอด',    sub: 'ตรวจบิล ↔ ชั่ง ↔ บัญชี', icon: ShieldCheck, roles: ['C_LEVEL', 'ACCOUNTING', 'ADMIN', 'MANAGER'] },
       { key: 'incidents',  label: 'เหตุการณ์ผิดกฎ', sub: 'งานที่ไม่เป็นไปตามขั้นตอน · ผู้เกี่ยวข้อง', icon: AlertTriangle, roles: ['C_LEVEL', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'WAREHOUSE'] },
-      { key: 'reports',    label: 'รายงาน',      sub: 'ศูนย์รายงาน · Export', icon: BarChart3, roles: ['C_LEVEL', 'ADMIN', 'ACCOUNTING', 'APPROVER', 'MANAGER'] },
+      { key: 'reports',    label: 'รายงาน',      sub: 'ศูนย์รายงาน · Export', icon: BarChart3, roles: ['C_LEVEL', 'ADMIN', 'ACCOUNTING', 'APPROVER', 'MANAGER', 'SALES'] },
     ],
   },
   {

@@ -11,6 +11,7 @@ const {
   buildOrgHierarchyIndex,
   resolveViewerSalesScope,
   assembleUnifiedSalesReport,
+  UNASSIGNED_SALES_NOTE,
 } = require('../services/unified-sales-report');
 const {
   applyReportFormulas,
@@ -610,4 +611,321 @@ test('applyReportFormulas supports updated sales-performance spec and removes sa
   applyReportFormulas(wsOld, { type: 'sales-target-comparison', columns, rows: [rows[0]] }, 1, 2);
   assert.equal(wsOld['F2'].f, undefined);
   assert.equal(wsOld['F3'].f, undefined);
+});
+
+test('SALES self-only isolation includes 2 users sharing PROMO-STAFF and uses businessIds.effective', () => {
+  const positions = [
+    ...SAMPLE_POSITIONS,
+    { PositionCode: 'PROMO-STAFF', PositionName: 'เจ้าหน้าที่ส่งเสริมการขาย', ReportsTo: 'AMD-MKT', OrgUnit: 'ขาย-การตลาด', Tier: 5, DefaultRole: 'SALES', IsActive: 1 },
+  ];
+  const users = [
+    ...SAMPLE_USERS,
+    { Id: 61, Username: 'qa_promo_a', DisplayName: 'QA Promo A', EmpId: '601', EmpCode: 'E601', PositionCode: 'PROMO-STAFF', Role: 'SALES', IsActive: 1 },
+    { Id: 62, Username: 'qa_promo_b', DisplayName: 'QA Promo B', EmpId: '602', EmpCode: 'E602', PositionCode: 'PROMO-STAFF', Role: 'SALES', IsActive: 1 },
+  ];
+  const orgIndex = buildOrgHierarchyIndex(positions, users);
+
+  const scopeA = resolveViewerSalesScope({ sub: 61, role: 'SALES' }, orgIndex);
+  assert.equal(scopeA.seesAll, false);
+  assert.equal(scopeA.isSelfOnly, true);
+  assert.equal(scopeA.viewerEmpId, '601');
+  assert.deepEqual(scopeA.allowedEmpIds, ['601']);
+
+  // Access-As identity mapping resolves businessEffectiveUserId (62), never actor (1) or primary (61)
+  const mappedScope = resolveViewerSalesScope(
+    {
+      sub: 61,
+      actorSub: 1,
+      role: 'SALES',
+      actorRole: 'ADMIN',
+      identityMapping: {
+        primaryEffectiveUserId: 61,
+        primaryActorUserId: 1,
+        businessEffectiveUserId: 62,
+        businessActorUserId: 99,
+      },
+    },
+    orgIndex
+  );
+  assert.equal(mappedScope.seesAll, false);
+  assert.equal(mappedScope.isSelfOnly, true);
+  assert.equal(mappedScope.viewerEmpId, '602');
+  assert.deepEqual(mappedScope.allowedEmpIds, ['602']);
+
+  const report = assembleUnifiedSalesReport({
+    from: '2026-11-01',
+    to: '2026-11-30',
+    orgIndex,
+    viewerScope: scopeA,
+    invoiceRows: [
+      { EmpID: 601, EmpCode: 'E601', EmpName: 'Promo A', CustID: 1, CustCode: 'C1', CustName: 'Cust A', InvoiceCount: 1, ActualTon: 5, ActualAmt: 70000 },
+      { EmpID: 602, EmpCode: 'E602', EmpName: 'Promo B', CustID: 2, CustCode: 'C2', CustName: 'Cust B', InvoiceCount: 2, ActualTon: 10, ActualAmt: 140000 },
+      { EmpID: null, EmpCode: '', EmpName: '', CustID: 3, CustCode: 'C3', CustName: 'Direct WS', InvoiceCount: 1, ActualTon: 1, ActualAmt: 15000 },
+    ],
+  });
+  assert.equal(report.rows.length, 1);
+  assert.equal(report.rows[0].SalesName, 'QA Promo A');
+  assert.equal(report.rows[0].EmpCode, 'E601');
+  assert.equal(report.meta.scope.isSelfOnly, true);
+  assert.equal(report.meta.unassignedRowCount, 0);
+});
+
+test('SALES zero-activity self-only row shows real EmpCode in rows and salespersonPages, omitted on customerSearch miss or before global start', async () => {
+  const usersWithEmpCode = SAMPLE_USERS.map((u) => ({
+    ...u,
+    EmpCode: u.EmpId ? `EMP-${u.EmpId}` : '',
+  }));
+  const orgIndex = buildOrgHierarchyIndex(SAMPLE_POSITIONS, usersWithEmpCode);
+  const leafScope = resolveViewerSalesScope({ id: 11, role: 'SALES', positionCode: 'SALE-NORTH', empId: '101' }, orgIndex);
+  assert.equal(leafScope.isSelfOnly, true);
+
+  const zeroReport = assembleUnifiedSalesReport({
+    from: '2026-11-01',
+    to: '2026-11-30',
+    orgIndex,
+    viewerScope: leafScope,
+    invoiceRows: [],
+    soRows: [],
+  });
+  assert.equal(zeroReport.rows.length, 1);
+  assert.equal(zeroReport.rows[0].EmpCode, 'EMP-101');
+  assert.equal(zeroReport.rows[0].ActualAmt, 0);
+  assert.equal(zeroReport.rows[0].InvoiceCount, 0);
+  assert.equal(zeroReport.rows[0].SoAmt, 0);
+  assert.equal(zeroReport.meta.salespersonPages.length, 1);
+  assert.equal(zeroReport.meta.salespersonPages[0].empCode, 'EMP-101');
+  assert.deepEqual(zeroReport.meta.salespersonPages[0].customers, []);
+
+  // Omitted when customerSearch yields no match
+  const zeroFiltered = assembleUnifiedSalesReport({
+    from: '2026-11-01',
+    to: '2026-11-30',
+    orgIndex,
+    viewerScope: leafScope,
+    invoiceRows: [],
+    soRows: [],
+    filters: { customerSearch: 'ไม่มีลูกค้ารายนี้' },
+  });
+  assert.equal(zeroFiltered.rows.length, 0);
+  assert.equal(zeroFiltered.meta.salespersonPages.length, 0);
+
+  // Skipped when range is entirely before globalStartDate; verify UNIFIED_SALES_APP_USERS joins dbo.EMEmp
+  let usersSql = '';
+  const beforeRes = await runUnifiedSalesReport(
+    async (sqlText) => {
+      if (sqlText.includes('UNIFIED_SALES_ORG_POSITIONS')) return { recordset: SAMPLE_POSITIONS };
+      if (sqlText.includes('UNIFIED_SALES_APP_USERS')) {
+        usersSql = sqlText;
+        return { recordset: usersWithEmpCode };
+      }
+      throw new Error('Unexpected query before globalStartDate');
+    },
+    {
+      from: '2025-01-01',
+      to: '2025-01-31',
+      user: { id: 11, role: 'SALES', positionCode: 'SALE-NORTH', empId: '101' },
+      readGlobalDataWindow: async () => ({ businessDate: '2026-01-01' }),
+    }
+  );
+  assert.match(usersSql, /LEFT JOIN dbo\.EMEmp e WITH \(NOLOCK\) ON e\.EmpID = u\.EmpId/);
+  assert.match(usersSql, /RTRIM\(ISNULL\(e\.EmpCode, N''\)\) AS EmpCode/);
+  assert.equal(beforeRes.rows.length, 0);
+});
+
+test('query param tampering (empCode, orgGroup, salesEmpId) cannot bypass SALES or SMGR scope', () => {
+  const orgIndex = buildOrgHierarchyIndex(SAMPLE_POSITIONS, SAMPLE_USERS);
+  const invoices = [
+    { EmpID: 101, EmpCode: 'E101', EmpName: 'North A', CustID: 1, CustCode: 'C1', CustName: 'Cust 1', InvoiceCount: 1, ActualTon: 10, ActualAmt: 100000 },
+    { EmpID: 201, EmpCode: 'E201', EmpName: 'Isan U', CustID: 2, CustCode: 'C2', CustName: 'Cust 2', InvoiceCount: 2, ActualTon: 20, ActualAmt: 200000 },
+  ];
+
+  const salesScope = resolveViewerSalesScope({ id: 11, role: 'SALES', positionCode: 'SALE-NORTH' }, orgIndex);
+  for (const filters of [{ empCode: 'E201' }, { salesEmpId: '201' }, { orgGroup: 'SMGR-ISAN' }]) {
+    const res = assembleUnifiedSalesReport({
+      from: '2026-11-01',
+      to: '2026-11-30',
+      orgIndex,
+      viewerScope: salesScope,
+      invoiceRows: invoices,
+      filters,
+    });
+    assert.equal(res.rows.length, 0);
+  }
+
+  const smgrScope = resolveViewerSalesScope({ id: 10, role: 'APPROVER', positionCode: 'SMGR-NCES' }, orgIndex);
+  for (const filters of [{ empCode: 'E201' }, { salesEmpId: '201' }, { orgGroup: 'SMGR-ISAN' }]) {
+    const res = assembleUnifiedSalesReport({
+      from: '2026-11-01',
+      to: '2026-11-30',
+      orgIndex,
+      viewerScope: smgrScope,
+      invoiceRows: invoices,
+      filters,
+    });
+    assert.equal(res.rows.length, 0);
+  }
+});
+
+test('global roles retain seesAll with basis=ORG scopes, while BRANCH/ACTOR_INTERSECTION/ERROR narrow or fail closed', () => {
+  const positions = [
+    ...SAMPLE_POSITIONS,
+    { PositionCode: 'EXEC-FIN-HR', PositionName: 'กรรมการบริหาร การเงิน/HR', ReportsTo: 'EXEC', OrgUnit: 'การเงิน', Tier: 2, DefaultRole: 'C_LEVEL', IsActive: 1 },
+    { PositionCode: 'MGR-FIN', PositionName: 'ผู้จัดการฝ่ายการเงิน', ReportsTo: 'EXEC-FIN-HR', OrgUnit: 'การเงิน', Tier: 3, DefaultRole: 'ACCOUNTING', IsActive: 1 },
+  ];
+  const users = [
+    ...SAMPLE_USERS,
+    { Id: 70, Username: 'qa_fin_mgr', DisplayName: 'QA Fin Mgr', EmpId: null, PositionCode: 'MGR-FIN', Role: 'ACCOUNTING', IsActive: 1 },
+  ];
+  const orgIndex = buildOrgHierarchyIndex(positions, users);
+  const orgScope = [{ all: false, basis: 'ORG', userIds: [11], empIds: ['101'] }];
+
+  const globalViewers = [
+    { id: 2, role: 'MANAGER', positionCode: 'AMD-MKT' },
+    { role: 'C_LEVEL', positionCode: 'EXEC-SALE' },
+    { role: 'C_LEVEL', positionCode: 'EXEC' },
+    { role: 'C_LEVEL', positionCode: 'EXEC-FIN-HR' },
+    { id: 70, role: 'ACCOUNTING', positionCode: 'MGR-FIN' },
+  ];
+  for (const viewer of globalViewers) {
+    const sc = resolveViewerSalesScope(viewer, orgIndex, { scopes: orgScope });
+    assert.equal(sc.seesAll, true, `Expected seesAll for ${viewer.positionCode || viewer.role}`);
+    assert.equal(sc.isSelfOnly, false);
+  }
+
+  // BRANCH, ACTOR_INTERSECTION, and ERROR still narrow/block global viewers
+  const branchNarrowed = resolveViewerSalesScope(
+    { id: 2, role: 'MANAGER', positionCode: 'AMD-MKT' },
+    orgIndex,
+    { scopes: [{ all: false, basis: 'BRANCH', empIds: ['201'] }] }
+  );
+  assert.equal(branchNarrowed.seesAll, false);
+  assert.deepEqual(branchNarrowed.allowedEmpIds, ['201']);
+
+  const actorNarrowed = resolveViewerSalesScope(
+    { id: 2, role: 'MANAGER', positionCode: 'AMD-MKT' },
+    orgIndex,
+    { scopes: [{ all: false, basis: 'ACTOR_INTERSECTION', empIds: ['101'] }] }
+  );
+  assert.equal(actorNarrowed.seesAll, false);
+  assert.deepEqual(actorNarrowed.allowedEmpIds, ['101']);
+
+  const errorBlocked = resolveViewerSalesScope(
+    { id: 2, role: 'MANAGER', positionCode: 'AMD-MKT' },
+    orgIndex,
+    { scopes: [{ all: false, basis: 'ERROR', userIds: [], empIds: [] }] }
+  );
+  assert.equal(errorBlocked.seesAll, false);
+  assert.deepEqual(errorBlocked.allowedEmpIds, []);
+
+  // Unassigned row visible when seesAll with basis='ORG'
+  const amdScope = resolveViewerSalesScope({ id: 2, role: 'MANAGER', positionCode: 'AMD-MKT' }, orgIndex, { scopes: orgScope });
+  const rpt = assembleUnifiedSalesReport({
+    from: '2026-11-01',
+    to: '2026-11-30',
+    orgIndex,
+    viewerScope: amdScope,
+    invoiceRows: [
+      { EmpID: null, EmpCode: '', EmpName: '', CustID: 9, CustCode: 'C9', CustName: 'Port Fee Cust', InvoiceCount: 1, ActualTon: 0, ActualAmt: 5000 },
+    ],
+  });
+  assert.equal(rpt.rows.length, 1);
+  assert.equal(rpt.rows[0].isUnassigned, true);
+  assert.equal(rpt.rows[0].unassignedNote, UNASSIGNED_SALES_NOTE);
+});
+
+test('unassigned row metadata excludes unassigned from salespersonCount and adds note only when seesAll', () => {
+  const orgIndex = buildOrgHierarchyIndex(SAMPLE_POSITIONS, SAMPLE_USERS);
+  const amdScope = resolveViewerSalesScope({ id: 2, role: 'MANAGER', positionCode: 'AMD-MKT' }, orgIndex);
+  const report = assembleUnifiedSalesReport({
+    from: '2026-11-01',
+    to: '2026-11-30',
+    orgIndex,
+    viewerScope: amdScope,
+    invoiceRows: [
+      { EmpID: 999, EmpCode: 'E999', EmpName: 'External Rep', CustID: 8, CustCode: 'C8', CustName: 'Cust 8', InvoiceCount: 1, ActualTon: 2, ActualAmt: 20000 },
+      { EmpID: null, EmpCode: '', EmpName: '', CustID: 9, CustCode: 'C9', CustName: 'Direct WS', InvoiceCount: 1, ActualTon: 1, ActualAmt: 10000 },
+    ],
+  });
+  assert.equal(report.meta.salespersonCount, 1);
+  assert.equal(report.meta.unassignedRowCount, 1);
+  const unGrp = report.meta.groups.find((g) => g.groupKey === 'UNASSIGNED');
+  assert.equal(unGrp.rowCount, 2);
+  assert.equal(unGrp.salespersonCount, 1);
+  assert.equal(unGrp.hasUnassigned, true);
+  const unRow = report.rows.find((r) => r.isUnassigned);
+  assert.equal(unRow.unassignedNote, UNASSIGNED_SALES_NOTE);
+  const unPage = report.meta.salespersonPages.find((p) => p.isUnassigned);
+  assert.ok(unPage);
+  assert.equal(unPage.unassignedNote, UNASSIGNED_SALES_NOTE);
+  assert.ok(report.meta.notes.some((n) => n.includes('หมายเหตุ: แถว "ไม่ระบุพนักงานขาย"')));
+
+  // Never visible when !seesAll
+  const ncesScope = resolveViewerSalesScope({ id: 10, role: 'APPROVER', positionCode: 'SMGR-NCES' }, orgIndex);
+  const scopedReport = assembleUnifiedSalesReport({
+    from: '2026-11-01',
+    to: '2026-11-30',
+    orgIndex,
+    viewerScope: ncesScope,
+    invoiceRows: [
+      { EmpID: null, EmpCode: '', EmpName: '', CustID: 9, CustCode: 'C9', CustName: 'Direct WS', InvoiceCount: 1, ActualTon: 1, ActualAmt: 10000 },
+    ],
+  });
+  assert.equal(scopedReport.rows.length, 0);
+  assert.equal(scopedReport.meta.unassignedRowCount, 0);
+  assert.equal(scopedReport.meta.salespersonCount, 0);
+  assert.ok(!scopedReport.meta.notes.some((n) => n.includes('หมายเหตุ: แถว "ไม่ระบุพนักงานขาย"')));
+});
+
+test('buildUnifiedSalesExcelWorkbook handles isSelfOnly (no duplicate totals, live formulas) and unassigned labels/notes', () => {
+  const orgIndex = buildOrgHierarchyIndex(SAMPLE_POSITIONS, SAMPLE_USERS);
+
+  // 1. Self-only 1-row workbook: skip team subtotal & grand total, preserve live formulas
+  const leafScope = resolveViewerSalesScope({ id: 11, role: 'SALES', positionCode: 'SALE-NORTH', empId: '101' }, orgIndex);
+  const selfReport = assembleUnifiedSalesReport({
+    from: '2026-11-01',
+    to: '2026-11-30',
+    orgIndex,
+    viewerScope: leafScope,
+    invoiceRows: [
+      { EmpID: 101, EmpCode: 'E101', EmpName: 'North A', CustID: 1, CustCode: 'C1', CustName: 'Cust 1', InvoiceCount: 2, ActualTon: 10, ActualAmt: 150000 },
+    ],
+    targetResult: computeTargetForRange(
+      [{ PeriodID: 11, BeginDate: '2026-11-01', EndDate: '2026-11-30' }],
+      [{ PeriodID: 11, EmpID: 101, EmpCode: 'E101', EmpName: 'North A', TargetAmt: 200000 }],
+      '2026-11-01',
+      '2026-11-30'
+    ),
+  });
+  const selfWb = roundtrip(buildUnifiedSalesExcelWorkbook(selfReport, { companyNameTh: 'QA Co' }));
+  const selfWs1 = selfWb.Sheets[UNIFIED_SUMMARY_SHEET_NAME];
+  assert.equal(findRowByFirstCell(selfWs1, 'รวมทีม:'), null);
+  assert.equal(findRowByFirstCell(selfWs1, 'รวมทั้งสิ้น (Grand Total)'), null);
+  const selfRow = findRowByFirstCell(selfWs1, 'QA Rep North A');
+  assert.ok(selfRow);
+  assert.equal(selfWs1[XLSX.utils.encode_cell({ r: selfRow.r, c: 4 })].f, `ROUND(D${selfRow.r + 1}*20,0)`);
+  assert.equal(selfWs1[XLSX.utils.encode_cell({ r: selfRow.r, c: 10 })].f, `IF(J${selfRow.r + 1}>0,ROUND(F${selfRow.r + 1}/J${selfRow.r + 1}*100,2),0)`);
+
+  // 2. seesAll workbook with unassigned row: banner excludes unassigned from headcount, Sheet 1 position & Sheet 2 banner show note
+  const amdScope = resolveViewerSalesScope({ id: 2, role: 'MANAGER', positionCode: 'AMD-MKT' }, orgIndex);
+  const unReport = assembleUnifiedSalesReport({
+    from: '2026-11-01',
+    to: '2026-11-30',
+    orgIndex,
+    viewerScope: amdScope,
+    invoiceRows: [
+      { EmpID: 999, EmpCode: 'E999', EmpName: 'Ext Rep', CustID: 8, CustCode: 'C8', CustName: 'Cust 8', InvoiceCount: 1, ActualTon: 2, ActualAmt: 20000 },
+      { EmpID: null, EmpCode: '', EmpName: '', CustID: 9, CustCode: 'C9', CustName: 'Direct WS', InvoiceCount: 1, ActualTon: 1, ActualAmt: 10000 },
+    ],
+  });
+  const unWb = roundtrip(buildUnifiedSalesExcelWorkbook(unReport, { companyNameTh: 'QA Co' }));
+  const unWs1 = unWb.Sheets[UNIFIED_SUMMARY_SHEET_NAME];
+  const unWs2 = unWb.Sheets[UNIFIED_DETAIL_SHEET_NAME];
+  assert.ok(findRowByFirstCell(unWs1, '(1 คน + ไม่ระบุพนักงานขาย)'));
+  const unSheet1Row = findRowByFirstCell(unWs1, 'ไม่ระบุพนักงานขาย');
+  assert.ok(unSheet1Row);
+  const unSheet1Data = unSheet1Row.rows.find((row) => String(row[0] || '') === 'ไม่ระบุพนักงานขาย');
+  assert.ok(unSheet1Data);
+  assert.equal(unSheet1Data[1], 'ไม่ระบุตำแหน่ง — คีย์ตรงใน WinSpeed (ไม่ระบุเซลล์)');
+  const unSheet2Banner = findRowByFirstCell(unWs2, 'รายการคีย์ตรงใน WinSpeed โดยไม่ระบุพนักงานขาย');
+  assert.ok(unSheet2Banner);
 });

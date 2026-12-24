@@ -1003,7 +1003,7 @@ export const AdminReportCatalogModal: React.FC<AdminReportCatalogModalProps> = (
                 >
                   <div className="font-bold text-gray-900">ค่าเริ่มต้น (Default)</div>
                   <div className="text-[11px] text-gray-500 mt-0.5">
-                    ใช้สิทธิ์ตามระบบ (ฝ่ายขายเฉพาะบทบาท SALES เห็นเฉพาะ Pricelist · บทบาทอื่นเข้าดูได้ตามปกติ)
+                    ค่าเริ่มต้นระบบ (บทบาท SALES เห็นตารางราคาขายและรายงานสรุปยอดขายฯ เฉพาะข้อมูลตนเอง; บทบาทอื่นเข้าถึงได้ตามผังองค์กร)
                   </div>
                 </button>
                 <button
