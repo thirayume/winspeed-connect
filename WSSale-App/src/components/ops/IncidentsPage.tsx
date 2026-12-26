@@ -211,9 +211,15 @@ export function IncidentsPage() {
         .filter(([, cnt]) => cnt > 0)
         .map(([k, cnt]) => `- ${k}: ${cnt}`)
         .join('\n');
+      const checked = res.autoVerify?.checked ?? 0;
+      const closedCount = res.autoVerify?.closedCount ?? 0;
+      const remaining = Math.max(0, checked - closedCount);
       const lines = [
         `รัน Auto-Verify เรียบร้อยแล้ว`,
-        `ตรวจแล้ว: ${res.autoVerify?.checked ?? 0} รายการ · ปิดอัตโนมัติ: ${res.autoVerify?.closedCount ?? 0} รายการ`,
+        `ตรวจสอบเงื่อนไข: ${checked} รายการ · ปิดอัตโนมัติได้: ${closedCount} รายการ`,
+        ...(remaining > 0
+          ? [`ยังไม่ครบเงื่อนไขปิดอัตโนมัติ: ${remaining} รายการ (รอเอกสารครบ Flow: AI / 104 / 116 / 107 หรือรอกำหนดวันนัดรับก่อนเข้าชั่ง)`]
+          : []),
         `ซ่อม SOID ว่าง: ${res.repairedNullSoid ?? 0} · ลบซ้ำ: ${res.dedupedDuplicates ?? 0}`,
         `ปรับ FP 990000005: ${res.reclassifiedFalsePositive990000005 ?? 0} · เติม Origin: ${res.backfilledOriginSource ?? 0}`,
         ...(byRuleText ? [`\nแยกตามกฎ:\n${byRuleText}`] : []),
