@@ -3311,6 +3311,9 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
       const nextPickupDueDate = hasExplicitPickupDue
         ? (targetDate ? new Date(targetDate) : null)
         : (targetDate ? new Date(targetDate) : (trip.PickupDueDate || null));
+      if (trip.Status === 'CONFIRMED' && hasExplicitPickupDue && !targetDate && trip.PickupDueDate != null) {
+        throw Object.assign(new Error('ไม่สามารถล้างวันนัดรับสินค้าของเที่ยวรถที่ยืนยันแล้วได้'), { status: 400 });
+      }
       const requestedTypeId = body.truckTypeId === undefined ? trip.TruckTypeId : (body.truckTypeId || null);
       const cap = await resolveVehicleCapacity(cleanPlate, requestedTypeId, body.truckCapacityTon ?? trip.TruckCapacityTon);
       const resolvedTypeId = body.truckTypeId === '' ? null : (cap.truckTypeId || requestedTypeId || null);
@@ -3383,12 +3386,17 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
             .input('plate', sql.NVarChar(100), cleanPlate)
             .query(`UPDATE dbo.SOHD SET TransRegistration=@plate WHERE CONVERT(VARCHAR(50), SOID)=@soid AND DocuType=103`);
         }
-        await tx.request()
+        const cmReq = tx.request()
           .input('soid', sql.VarChar(50), String(cm.SOID))
           .input('ps', sql.Bit, body.pSling === undefined ? null : !!body.pSling)
           .input('updatedBy', sql.Int, editStamp.userId)
-          .input('updatedActor', sql.Int, editStamp.actorUserId)
-          .query(`UPDATE wf.SalesOrderExt SET PSling=COALESCE(@ps,PSling), UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE SOID=@soid`);
+          .input('updatedActor', sql.Int, editStamp.actorUserId);
+        let pickupSetSql = '';
+        if (nextPickupDueDate) {
+          cmReq.input('pDate', sql.Date, nextPickupDueDate);
+          pickupSetSql = `, PickupDueDate=@pDate, PickupDueType='EXPLICIT'`;
+        }
+        await cmReq.query(`UPDATE wf.SalesOrderExt SET PSling=COALESCE(@ps,PSling)${pickupSetSql}, UpdatedBy=@updatedBy, UpdatedActorUserId=@updatedActor, UpdatedAt=GETUTCDATE() WHERE SOID=@soid`);
         if (body.loadInOrder !== undefined) {
           await tx.request()
             .input('soid', sql.VarChar(50), String(cm.SOID))
@@ -3397,11 +3405,38 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
         }
         await refreshBookingDescription(tx, cm.SOID, null);
       }
+      let resolvedIncidentCount = 0;
+      if (trip.Status === 'CONFIRMED' && nextPickupDueDate) {
+        const pickupDueDateStr = new Date(nextPickupDueDate).toISOString().slice(0, 10);
+        const resolveNote = `[RESOLVED_BEFORE_WEIGH] กำหนดวันนัดรับสินค้า ${pickupDueDateStr} ทันก่อนรถเข้าตาชั่ง (ผ่านเกณฑ์)`;
+        const hasResCol = await hasColumn((t) => tx.request().query(t), 'wf.RuleIncident', 'ResolutionCode');
+        const resColSet = hasResCol ? `, ResolutionCode = 'RESOLVED_BEFORE_WEIGH'` : '';
+        const memberSoids = confirmedMembers.map(cm => Number(cm.SOID)).filter(n => Number.isSafeInteger(n) && n > 0);
+        const resReq = tx.request()
+          .input('by', sql.Int, editStamp.userId)
+          .input('note', sql.NVarChar(500), resolveNote)
+          .input('keyLike', sql.NVarChar(120), `CONFIRM_WITHOUT_PICKUP_DATE:TRIP:${tripId}:%`);
+        let soidClause = '';
+        if (memberSoids.length > 0) {
+          const spNames = memberSoids.map((sid, idx) => { const k = `rs${idx}`; resReq.input(k, sql.Int, sid); return `@${k}`; });
+          soidClause = ` OR SOID IN (${spNames.join(', ')})`;
+        }
+        const resUpd = await resReq.query(`
+          UPDATE wf.RuleIncident
+          SET Status = 'ACK', AckBy = @by, AckAt = SYSUTCDATETIME(), AckNote = @note${resColSet}
+          WHERE Status = 'OPEN'
+            AND IncidentType = 'CONFIRM_WITHOUT_PICKUP_DATE'
+            AND (IncidentKey LIKE @keyLike${soidClause});
+          SELECT @@ROWCOUNT AS Affected;
+        `);
+        resolvedIncidentCount = Number(resUpd.recordset?.[0]?.Affected || 0);
+      }
       return {
         tripId,
         tripCode: trip.TripCode,
         documentRevision: trip.DocumentRevision + 1,
         pickupDueDate: nextPickupDueDate ? new Date(nextPickupDueDate).toISOString().slice(0, 10) : null,
+        resolvedIncidentCount,
         _plate: cleanPlate,
         _truckTypeId: resolvedTypeId,
       };
@@ -3414,9 +3449,198 @@ router.put('/:id', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_
         userId: req.user?.sub || null,
       }).catch(() => {});
     }
+    if (result.resolvedIncidentCount > 0) {
+      try { broadcast('incident_updated', { source: 'trip_pickup_date_put', tripId }); } catch { /* non-fatal */ }
+    }
     const { _plate, _truckTypeId, ...publicResult } = result;
     res.json({...publicResult,warning:check?.warning || null});
   } catch (error) { res.status(error.status || 500).json({message:error.message, ...(error.code ? { code: error.code } : {})}); }
+});
+
+// PATCH /api/trips/:id/pickup-date — Dedicated lightweight pickup date setter (allowed even after 104 issued, blocked once weighing starts)
+router.patch('/:id/pickup-date', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LEVEL'), requireTripInScope, async (req, res) => {
+  try {
+    const tripId = Number(req.params.id);
+    if (!Number.isInteger(tripId) || tripId <= 0) {
+      return res.status(400).json({ message: 'รหัสเที่ยวรถไม่ถูกต้อง' });
+    }
+    const rawDate = req.body?.pickupDueDate;
+    const pickupDueDateStr = typeof rawDate === 'string' ? rawDate.trim() : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(pickupDueDateStr) || Number.isNaN(new Date(`${pickupDueDateStr}T00:00:00Z`).getTime())) {
+      return res.status(400).json({ message: 'กรุณาระบุวันนัดรับสินค้าในรูปแบบ YYYY-MM-DD' });
+    }
+    const { resolvePickupPolicy, evaluateTripLeadTime } = require('../services/so-pickup-policy');
+    const policy = await resolvePickupPolicy();
+    const check = evaluateTripLeadTime(pickupDueDateStr, policy.leadTimeDays, policy.strictMode);
+    if (check?.blocked) return res.status(400).json({ message: check.error });
+
+    const { hasColumn } = require('../services/request-context');
+    const { resolveTraceStamp } = require('../services/record-trace');
+    const { logChangeEvent } = require('../services/policy-contract');
+
+    const result = await wfTransaction(async tx => {
+      const { lockConfirmationResource } = require('../services/draft-confirmation');
+      await lockConfirmationResource(tx, 'ConfirmTrip_' + tripId);
+      const trip = (await tx.request().input('id', sql.Int, tripId).query(
+        'SELECT * FROM wf.SalesTrip WITH (UPDLOCK, HOLDLOCK) WHERE TripId = @id'
+      )).recordset?.[0];
+      if (!trip) throw Object.assign(new Error('ไม่พบเที่ยวรถ'), { status: 404 });
+      await assertTripScopeInTransaction(tx, req.user, tripId);
+
+      if (!['DRAFT', 'CONFIRMED'].includes(trip.Status)) {
+        throw Object.assign(new Error('สามารถกำหนดวันนัดรับได้เฉพาะเที่ยวรถสถานะ DRAFT หรือ CONFIRMED เท่านั้น'), { status: 409 });
+      }
+
+      const draftMembers = (await tx.request().input('id', sql.Int, tripId).query(`
+        SELECT Id, SalesUserId,
+               CASE WHEN COL_LENGTH('wf.SalesOrder', 'ReservedSOID') IS NOT NULL THEN ReservedSOID ELSE NULL END AS ReservedSOID
+        FROM wf.SalesOrder WITH (UPDLOCK, HOLDLOCK)
+        WHERE TripId = @id AND Status NOT IN ('CANCELLED', 'DELETED')
+      `)).recordset || [];
+
+      const confirmedMembers = (await tx.request().input('id', sql.Int, tripId).query(`
+        SELECT e.SOID, e.SalesUserId
+        FROM wf.SalesOrderExt e WITH (UPDLOCK, HOLDLOCK)
+        LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON CONVERT(VARCHAR(50), h.SOID) = e.SOID
+        WHERE e.TripId = @id
+          AND ISNULL(e.IsDeleted, 0) = 0
+          AND ISNULL(h.DocuStatus, 'N') <> 'C'
+      `)).recordset || [];
+
+      const isElevated = hasRole(req.user, 'ADMIN', 'C_LEVEL', 'MANAGER', 'COUNTER_SALES');
+      if (!isElevated) {
+        const meId = Number(req.user.sub);
+        const ownsTrip = Number(trip.CreatedBy) === meId
+          || draftMembers.some(m => Number(m.SalesUserId) === meId)
+          || confirmedMembers.some(m => Number(m.SalesUserId) === meId);
+        if (!ownsTrip) {
+          throw Object.assign(new Error('ไม่มีสิทธิ์แก้ไขวันนัดรับสินค้าของเที่ยวรถผู้อื่น'), { status: 403 });
+        }
+      }
+
+      const activeSoids = [
+        ...new Set([
+          ...confirmedMembers.map(cm => Number(cm.SOID)),
+          ...draftMembers.map(dm => Number(dm.ReservedSOID)),
+        ].filter(n => Number.isSafeInteger(n) && n > 0)),
+      ];
+
+      for (const soid of activeSoids) {
+        const scaleRow = (await tx.request().input('soid', sql.Int, soid).query(`
+          SELECT TOP 1 w.Id
+          FROM dbo.WGHD w WITH (NOLOCK)
+          WHERE w.WGType = 'SO'
+            AND RTRIM(ISNULL(w.Status, '')) IN ('1', '2', '3')
+            AND (
+              w.SPID = @soid
+              OR EXISTS (SELECT 1 FROM dbo.WGDT d WITH (NOLOCK) WHERE d.WGHDId = w.Id AND d.SPID = @soid)
+            )
+        `)).recordset?.[0];
+        if (scaleRow) {
+          throw Object.assign(new Error('มีบิลในเที่ยวรถเข้าตาชั่งแล้ว ไม่สามารถแก้ไขวันนัดรับสินค้าได้'), {
+            status: 409,
+            code: 'WINSPEED_WEIGHING_STARTED',
+          });
+        }
+      }
+
+      const editStamp = resolveTraceStamp(req.user);
+      const nextDateObj = new Date(pickupDueDateStr);
+      // Do NOT reset WarehouseAckAt or LoadPlanStatus when only setting pickupDueDate!
+      await tx.request()
+        .input('id', sql.Int, tripId)
+        .input('pickupDueDate', sql.Date, nextDateObj)
+        .input('updatedBy', sql.Int, editStamp.userId)
+        .input('updatedActor', sql.Int, editStamp.actorUserId)
+        .query(`
+          UPDATE wf.SalesTrip
+          SET PickupDueDate = @pickupDueDate,
+              DocumentRevision = DocumentRevision + 1,
+              UpdatedBy = @updatedBy,
+              UpdatedActorUserId = @updatedActor,
+              UpdatedAt = GETUTCDATE()
+          WHERE TripId = @id
+        `);
+
+      for (const dm of draftMembers) {
+        await tx.request()
+          .input('id', sql.Int, Number(dm.Id))
+          .input('pickupDueDate', sql.Date, nextDateObj)
+          .input('updatedBy', sql.Int, editStamp.userId)
+          .input('updatedActor', sql.Int, editStamp.actorUserId)
+          .query(`
+            UPDATE wf.SalesOrder
+            SET PickupDueDate = @pickupDueDate,
+                PickupDueType = 'EXPLICIT',
+                UpdatedBy = @updatedBy,
+                UpdatedActorUserId = @updatedActor,
+                UpdatedAt = GETUTCDATE()
+            WHERE Id = @id
+          `);
+      }
+
+      for (const cm of confirmedMembers) {
+        await tx.request()
+          .input('soid', sql.VarChar(50), String(cm.SOID))
+          .input('pickupDueDate', sql.Date, nextDateObj)
+          .input('updatedBy', sql.Int, editStamp.userId)
+          .input('updatedActor', sql.Int, editStamp.actorUserId)
+          .query(`
+            UPDATE wf.SalesOrderExt
+            SET PickupDueDate = @pickupDueDate,
+                PickupDueType = 'EXPLICIT',
+                UpdatedBy = @updatedBy,
+                UpdatedActorUserId = @updatedActor,
+                UpdatedAt = GETUTCDATE()
+            WHERE SOID = @soid
+          `);
+      }
+
+      const resolveNote = `[RESOLVED_BEFORE_WEIGH] กำหนดวันนัดรับสินค้า ${pickupDueDateStr} ทันก่อนรถเข้าตาชั่ง (ผ่านเกณฑ์)`;
+      const hasResCol = await hasColumn((t) => tx.request().query(t), 'wf.RuleIncident', 'ResolutionCode');
+      const resColSet = hasResCol ? `, ResolutionCode = 'RESOLVED_BEFORE_WEIGH'` : '';
+      const resReq = tx.request()
+        .input('by', sql.Int, editStamp.userId)
+        .input('note', sql.NVarChar(500), resolveNote)
+        .input('keyLike', sql.NVarChar(120), `CONFIRM_WITHOUT_PICKUP_DATE:TRIP:${tripId}:%`);
+      let soidClause = '';
+      if (activeSoids.length > 0) {
+        const spNames = activeSoids.map((sid, idx) => { const k = `ps${idx}`; resReq.input(k, sql.Int, sid); return `@${k}`; });
+        soidClause = ` OR SOID IN (${spNames.join(', ')})`;
+      }
+      const resUpd = await resReq.query(`
+        UPDATE wf.RuleIncident
+        SET Status = 'ACK', AckBy = @by, AckAt = SYSUTCDATETIME(), AckNote = @note${resColSet}
+        WHERE Status = 'OPEN'
+          AND IncidentType = 'CONFIRM_WITHOUT_PICKUP_DATE'
+          AND (IncidentKey LIKE @keyLike${soidClause});
+        SELECT @@ROWCOUNT AS Affected;
+      `);
+      const resolvedIncidentCount = Number(resUpd.recordset?.[0]?.Affected || 0);
+
+      await logChangeEvent(tx, {
+        entityType: 'SALES_TRIP',
+        entityId: String(tripId),
+        action: 'TRIP_PICKUP_DATE_SET',
+        beforeJson: { pickupDueDate: trip.PickupDueDate ? new Date(trip.PickupDueDate).toISOString().slice(0, 10) : null },
+        afterJson: { pickupDueDate: pickupDueDateStr, resolvedIncidentCount },
+        reasonCode: 'TRIP_PICKUP_DATE_SET',
+        reasonText: `Set pickup due date to ${pickupDueDateStr} (resolved ${resolvedIncidentCount} open missing-pickup incident(s))`,
+        userId: String(editStamp.userId || req.user.sub),
+        ipAddress: req.ip,
+      });
+
+      return { ok: true, tripId, pickupDueDate: pickupDueDateStr, resolvedIncidentCount };
+    });
+
+    invalidateBoardCache();
+    try { broadcast('trip_updated', { tripId, action: 'pickup_date_set', pickupDueDate: result.pickupDueDate }); } catch { /* non-fatal */ }
+    try { broadcast('incident_updated', { source: 'trip_pickup_date_set', tripId, resolvedIncidentCount: result.resolvedIncidentCount }); } catch { /* non-fatal */ }
+
+    return res.json({ ...result, warning: check?.warning || null });
+  } catch (error) {
+    return res.status(error.status || 500).json({ message: error.message, ...(error.code ? { code: error.code } : {}) });
+  }
 });
 
 // POST /api/trips/:id/confirm — Atomic Trip Confirmation and Residual Split (SO-05)

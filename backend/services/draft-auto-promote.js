@@ -678,6 +678,110 @@ async function promoteDriftedDraftInTx({
     ipAddress: ip || null,
   });
 
+  // Auto-AI on draft promote: ONLY when booking is still unapproved & open in WinSpeed (AppvFlag<>'Y', DocuStatus='N').
+  // Strictly read-only price compliance check first; block Auto-AI and log price incidents if any breach exists.
+  let autoAiOutcome = null;
+  if (state.appvFlag !== 'Y' && state.docuStatus === 'N') {
+    const readAutoAiEnabled = deps.isAutoAiOnPromoteEnabled || (async () => {
+      try {
+        const raw = await require('./policy-contract').getSettingValue('AUTO_AI_ON_DRAFT_PROMOTE_ENABLED');
+        return String(raw ?? 'true').trim().toLowerCase() !== 'false';
+      } catch {
+        return true;
+      }
+    });
+    const autoAiEnabled = Boolean(await readAutoAiEnabled());
+    const readLimitsFn = deps.readDiscountLimits || (async () => {
+      try {
+        return await require('./price-authority').readDiscountLimits();
+      } catch {
+        return { standard: 200, max: 300, step: 100 };
+      }
+    });
+    const limits = await readLimitsFn();
+    const compliance = await evaluateDraftPriceCompliance(queryTx, reservedSoid, limits);
+
+    if (compliance.violations.length > 0) {
+      const { recordIncidentTx, ORIGIN_SOURCES } = require('./rule-incidents');
+      const recFn = deps.recordIncidentTx || recordIncidentTx;
+      const prefix = '[ร่าง Sale-App ไม่กดยืนยัน — หลุดด่านอนุมัติราคา] ';
+      for (const v of compliance.violations) {
+        await recFn(tx, {
+          key: v.key,
+          type: v.type,
+          soid: reservedSoid,
+          docuNo: resolvedDocuNo,
+          detail: `${prefix}${v.detail}`,
+          occurredAt: v.occurredAt || now,
+          originSource: ORIGIN_SOURCES.SALE_APP_UNCONFIRMED_DRAFT,
+        });
+      }
+      await logEvent(tx, {
+        entityType: 'SALES_ORDER',
+        entityId: newSoidStr,
+        action: 'AUTO_AI_BLOCKED_PRICE_VIOLATION',
+        beforeJson: { appvFlag: state.appvFlag, docuStatus: state.docuStatus },
+        afterJson: {
+          blocked: true,
+          violationCount: compliance.violations.length,
+          violationTypes: [...new Set(compliance.violations.map(v => v.type))],
+        },
+        reasonCode: 'PRICE_VIOLATION_BLOCKED_AUTO_AI',
+        reasonText: `Blocked Auto-AI on promoted draft ${id} (${resolvedDocuNo}): ${compliance.violations.length} price violation(s)`,
+        userId: String(traceStamp.userId || 'SYSTEM'),
+        ipAddress: ip || null,
+      });
+      autoAiOutcome = { issued: false, blocked: true, violationCount: compliance.violations.length };
+    } else if (autoAiEnabled) {
+      let isNativeTarget = false;
+      if (typeof deps.isNativeTarget === 'function') {
+        isNativeTarget = Number(await deps.isNativeTarget()) === 1;
+      } else {
+        try {
+          const tgtRes = await queryTx(`SELECT wf.fn_IsNativeDocumentTarget() AS IsTarget`);
+          const tgtRow = (Array.isArray(tgtRes) ? tgtRes[0] : tgtRes?.recordset?.[0]) || null;
+          isNativeTarget = Number(tgtRow?.IsTarget || 0) === 1;
+        } catch {
+          isNativeTarget = false;
+        }
+      }
+      if (isNativeTarget) {
+        let savepointCreated = false;
+        try {
+          await queryTx(`SAVE TRANSACTION sp_auto_ai_promote`);
+          savepointCreated = true;
+          const aiReq = tx.request();
+          aiReq.input('SOID', sql.Int, reservedSoid);
+          aiReq.input('UserId', sql.Int, auditUid || 0);
+          aiReq.input('AuditUser', sql.NVarChar(100), user?.username ? String(user.username).slice(0, 100) : 'auto-promote');
+          aiReq.output('AiNo', sql.VarChar(30));
+          const aiRes = await aiReq.execute('wf.usp_AutoIssueBookingAI');
+          const issuedAiNo = trimStr(aiRes?.output?.AiNo || aiRes?.recordset?.[0]?.AiNo) || null;
+          await logEvent(tx, {
+            entityType: 'SALES_ORDER',
+            entityId: newSoidStr,
+            action: 'AUTO_AI_ON_DRAFT_PROMOTE',
+            beforeJson: { appvFlag: state.appvFlag, docuStatus: state.docuStatus },
+            afterJson: { issued: Boolean(issuedAiNo), aiNo: issuedAiNo },
+            reasonCode: 'AUTO_AI_ON_DRAFT_PROMOTE',
+            reasonText: `Auto-issued AI (${issuedAiNo || '-'}) for compliant promoted draft ${id}`,
+            userId: String(traceStamp.userId || 'SYSTEM'),
+            ipAddress: ip || null,
+          });
+          autoAiOutcome = { issued: Boolean(issuedAiNo), aiNo: issuedAiNo, blocked: false };
+        } catch (aiErr) {
+          if (savepointCreated) {
+            try {
+              await queryTx(`IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION sp_auto_ai_promote`);
+            } catch { /* ignore savepoint rollback error */ }
+          }
+          (deps.logger || console).warn(`[draft-auto-promote] Auto-AI failed for SOID ${reservedSoid} (non-fatal):`, aiErr?.message || aiErr);
+          autoAiOutcome = { issued: false, blocked: false, error: String(aiErr?.message || aiErr) };
+        }
+      }
+    }
+  }
+
   return {
     promoted: true,
     draftId: id,
@@ -686,6 +790,7 @@ async function promoteDriftedDraftInTx({
     tripId,
     reasonCode: state.reasonCode,
     wghdMoveBill: state.wghdMoveBill,
+    autoAi: autoAiOutcome,
   };
 }
 
@@ -766,10 +871,113 @@ async function sweepDriftedDrafts({ limit = 100, db = defaultDb, deps = {} } = {
   };
 }
 
+/**
+ * Strictly READ-ONLY check of a native 103 booking's lines (dbo.SODT where GoodPrice2 > 0)
+ * against dbo.EMSetPriceHD/DT matching rule-incidents.js priority & tie rule.
+ * Zero-price / cut-ticket lines pass automatically.
+ */
+async function evaluateDraftPriceCompliance(queryTx, reservedSOID, limits = { standard: 200, max: 300, step: 100 }) {
+  const soid = toSafePositiveInt(reservedSOID);
+  if (!soid || typeof queryTx !== 'function') return { checked: false, violations: [] };
+  const standard = Number(limits?.standard ?? 200);
+  const max = Number(limits?.max ?? 300);
+  const step = Math.max(1, Math.trunc(Number(limits?.step) || 100));
+
+  const res = await queryTx(`
+    SELECT h.SOID, RTRIM(ISNULL(h.DocuNo, '')) AS DocuNo, h.DocuDate, d.ListNo, d.GoodID,
+           CAST(d.GoodPrice2 AS decimal(18,2)) AS Price,
+           CAST(d.GoodQty2 AS decimal(18,3)) AS Qty,
+           bp.BasePrice, bp.CustomerPrice, bp.Ties
+    FROM dbo.SOHD h WITH (NOLOCK)
+    JOIN dbo.SODT d WITH (NOLOCK) ON d.SOID = h.SOID AND d.DocuType = 103
+    OUTER APPLY (
+      SELECT TOP 1 CAST(dt.GoodPriceNet AS decimal(18,2)) AS BasePrice,
+             CASE WHEN hd.CustID IS NULL THEN 0 ELSE 1 END AS CustomerPrice,
+             (SELECT COUNT(*) FROM dbo.EMSetPriceHD h2 WITH (NOLOCK)
+                JOIN dbo.EMSetPriceDT d2 WITH (NOLOCK) ON d2.SetPriceID = h2.SetPriceID
+               WHERE ((hd.CustID IS NULL AND h2.CustID IS NULL) OR h2.CustID = hd.CustID)
+                 AND d2.ListID = d.GoodID AND d2.GoodPriceNet > 0 AND h2.BeginDate = hd.BeginDate
+                 AND (h2.EndDate IS NULL OR h2.EndDate >= h.DocuDate)) AS Ties
+      FROM dbo.EMSetPriceHD hd WITH (NOLOCK)
+      JOIN dbo.EMSetPriceDT dt WITH (NOLOCK) ON dt.SetPriceID = hd.SetPriceID
+      WHERE (hd.CustID IS NULL OR hd.CustID = h.CustID)
+        AND dt.ListID = d.GoodID
+        AND dt.GoodPriceNet > 0
+        AND hd.BeginDate <= h.DocuDate
+        AND (hd.EndDate IS NULL OR hd.EndDate >= h.DocuDate)
+      ORDER BY CASE WHEN hd.CustID = h.CustID THEN 0 ELSE 1 END,
+               hd.BeginDate DESC,
+               dt.SetPriceID DESC,
+               dt.ListNo ASC
+    ) bp
+    WHERE h.SOID = @soid
+      AND h.DocuType = 103
+      AND ISNULL(h.DocuStatus, '') <> 'C'
+      AND d.GoodPrice2 > 0
+    ORDER BY d.ListNo
+  `, { soid: { type: sql.Int, value: soid } });
+
+  const rows = Array.isArray(res) ? res : (res?.recordset || []);
+  if (!rows.length) return { checked: false, violations: [] };
+
+  const fmtBaht = n => Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtTons = n => Number(n).toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+  const { localToUtc } = require('./rule-incidents');
+  const violations = [];
+
+  for (const r of rows) {
+    const price = Number(r.Price);
+    const qty = Number(r.Qty);
+    if (!(price > 0) || r.BasePrice == null || Number(r.Ties) !== 1) continue;
+    const basePrice = Number(r.BasePrice);
+    const diff = Math.round((basePrice - price) * 100) / 100;
+    const priceName = Number(r.CustomerPrice) === 1 ? 'ราคาประกาศของลูกค้า' : 'ราคากลาง';
+    const occurredAt = r.DocuDate ? localToUtc(r.DocuDate) : new Date();
+    const docuNo = trimStr(r.DocuNo) || String(soid);
+
+    if (Math.round(diff * 100) % (step * 100) !== 0) {
+      violations.push({
+        key: `BOOKING_PRICE_OFF_STEP:${soid}:${r.ListNo}`,
+        type: 'BOOKING_PRICE_OFF_STEP',
+        soid,
+        docuNo,
+        listNo: Number(r.ListNo),
+        goodId: r.GoodID,
+        price,
+        qty,
+        basePrice,
+        diff,
+        occurredAt,
+        detail: `บรรทัด ${r.ListNo}: ${priceName} ${fmtBaht(basePrice)} ขาย ${fmtBaht(price)} บาท/ตัน ต่างกัน ${fmtBaht(Math.abs(diff))} บาท/ตัน ไม่ลง step ${step} บาท/ตัน · ${fmtTons(qty)} ตัน`,
+      });
+    }
+    if (diff > standard) {
+      const type = diff > max ? 'BOOKING_PRICE_OVER_MAX' : 'BOOKING_PRICE_NEEDS_APPROVAL';
+      violations.push({
+        key: `${type}:${soid}:${r.ListNo}`,
+        type,
+        soid,
+        docuNo,
+        listNo: Number(r.ListNo),
+        goodId: r.GoodID,
+        price,
+        qty,
+        basePrice,
+        diff,
+        occurredAt,
+        detail: `บรรทัด ${r.ListNo}: ${priceName} ${fmtBaht(basePrice)} ขาย ${fmtBaht(price)} บาท/ตัน ต่ำกว่า ${fmtBaht(diff)} บาท/ตัน ${fmtTons(qty)} ตัน · เกณฑ์ ${standard}/${max} บาท/ตัน`,
+      });
+    }
+  }
+
+  return { checked: true, violations };
+}
+
 module.exports = {
   DRAFT_DRIFTED_ERROR_CODE,
   DRAFT_DRIFTED_MESSAGE,
   inspectReservedNativeState,
+  evaluateDraftPriceCompliance,
   promoteDriftedDraftInTx,
   sweepDriftedDrafts,
 };

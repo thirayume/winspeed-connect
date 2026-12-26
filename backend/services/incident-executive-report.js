@@ -13,6 +13,7 @@
 const XLSX = require('xlsx');
 const db = require('../db');
 const { INCIDENT_TYPES } = require('./rule-incidents');
+const { hasColumn } = require('./request-context');
 const { predicate: buildScopePredicate } = require('./report-organization-scope');
 const { isValidStartDate, boundaries } = require('./data-window');
 const { formatThaiBeDate, bangkokDateIso } = require('./thai-format');
@@ -63,14 +64,44 @@ const AUDIT_CATEGORY_LABELS = Object.freeze({
   COMPLETED_HISTORY: 'ย้อนหลังจบงานแล้ว',
   FALSE_POSITIVE: 'False Positive',
   CUTOVER_LEGACY: 'ช่วง Cutover เดิม',
+  RESOLVED_BEFORE_WEIGH: 'แก้ทันก่อนชั่ง',
+  CANCELLED_DOC: 'ยกเลิกก่อนชั่ง',
+  AUTO_CONFIRMED_VIOLATION: 'ยืนยันผิดกฎอัตโนมัติ',
+  AUTO_RECORDED_STAT: 'บันทึกสถิติอัตโนมัติ',
+  AUTO_VERIFIED_DOC_FLOW: 'เอกสารครบอัตโนมัติ',
 });
 
-function classifyAuditCategory(ackNote) {
+const KNOWN_RESOLUTION_CATEGORIES = new Set([
+  'FALSE_POSITIVE',
+  'CUTOVER_LEGACY',
+  'RESOLVED_BEFORE_WEIGH',
+  'CANCELLED_DOC',
+  'AUTO_CONFIRMED_VIOLATION',
+  'AUTO_RECORDED_STAT',
+  'AUTO_VERIFIED_DOC_FLOW',
+  'COMPLETED_HISTORY',
+]);
+
+function classifyAuditCategory(ackNote, resolutionCode = null) {
+  const code = String(resolutionCode || '').trim().toUpperCase();
+  if (KNOWN_RESOLUTION_CATEGORIES.has(code)) return code;
   const s = String(ackNote || '').trim();
   if (s.startsWith('[FALSE_POSITIVE]')) return 'FALSE_POSITIVE';
   if (s.startsWith('[CUTOVER_LEGACY]')) return 'CUTOVER_LEGACY';
+  if (s.startsWith('[RESOLVED_BEFORE_WEIGH]')) return 'RESOLVED_BEFORE_WEIGH';
+  if (s.startsWith('[CANCELLED_DOC]')) return 'CANCELLED_DOC';
+  if (s.startsWith('[AUTO_CONFIRMED_VIOLATION]')) return 'AUTO_CONFIRMED_VIOLATION';
+  if (s.startsWith('[AUTO_RECORDED_STAT]')) return 'AUTO_RECORDED_STAT';
+  if (s.startsWith('[AUTO-VERIFY]')) return 'AUTO_VERIFIED_DOC_FLOW';
   if (s.startsWith('[COMPLETED_HISTORY]')) return 'COMPLETED_HISTORY';
   return 'OPERATIONAL';
+}
+
+function isExcludedFromSalesViolations(cat) {
+  return cat === 'FALSE_POSITIVE'
+    || cat === 'CUTOVER_LEGACY'
+    || cat === 'RESOLVED_BEFORE_WEIGH'
+    || cat === 'CANCELLED_DOC';
 }
 
 function isNoiseCategory(cat) {
@@ -240,12 +271,20 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
     where.push(`(i.SOID IS NULL OR (${scopePred.sql}))`);
   }
 
+  const colCheck = options.hasColumn || hasColumn;
+  const hasResCol = await colCheck(queryFn, 'wf.RuleIncident', 'ResolutionCode');
+  const hasOriginCol = await colCheck(queryFn, 'wf.RuleIncident', 'OriginSource');
+  const resColSelect = hasResCol ? 'i.ResolutionCode,' : 'CAST(NULL AS VARCHAR(40)) AS ResolutionCode,';
+  const originColSelect = hasOriginCol ? 'i.OriginSource,' : 'CAST(NULL AS VARCHAR(30)) AS OriginSource,';
+
   const sourceVisible = "((i.SOID IS NULL AND i.DocuNo IS NULL AND i.WghdId IS NULL) OR (i.SOID IS NOT NULL AND h.SOID IS NOT NULL AND h.DocuDate >= @globalStartDate))";
 
   const sqlText = `
     SELECT TOP 10000
            i.Id, i.IncidentType, i.Severity, i.SOID, i.DocuNo, i.WghdId, i.Detail,
            i.OccurredAt, i.Status, i.AckAt, i.AckNote,
+           ${resColSelect}
+           ${originColSelect}
            u.DisplayName AS AckByName,
            RTRIM(h.CustName) AS CustName,
            h.EmpID,
@@ -282,7 +321,7 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
   for (const r of rawRows) {
     const spec = INCIDENT_TYPES[r.IncidentType];
     const severity = String(r.Severity || spec?.severity || 'WARN').toUpperCase();
-    const auditCategory = classifyAuditCategory(r.AckNote);
+    const auditCategory = classifyAuditCategory(r.AckNote, r.ResolutionCode);
     const isNoise = isNoiseCategory(auditCategory);
     const srcVisible = r.SourceVisible === undefined ? true : Number(r.SourceVisible) === 1;
     const occParts = toBangkokParts(r.OccurredAt);
@@ -323,6 +362,8 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
       StatusLabel: r.Status === 'ACK' ? 'ตรวจแล้ว' : 'รอตรวจ',
       AuditCategory: auditCategory,
       AuditCategoryLabel: AUDIT_CATEGORY_LABELS[auditCategory],
+      ResolutionCode: r.ResolutionCode || null,
+      OriginSource: r.OriginSource || null,
       IsNoise: isNoise,
       AckByName: r.AckByName || '',
       AckAtRaw: r.AckAt || null,
@@ -357,6 +398,8 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
   let noiseTotal = 0;
   let falsePositiveCount = 0;
   let cutoverCount = 0;
+  let resolvedBeforeWeighCount = 0;
+  let cancelledDocCount = 0;
   let openOver7Days = 0;
   let openOver30Days = 0;
   let ackHoursSum = 0;
@@ -402,6 +445,8 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
       infoTotal += 1;
     }
 
+    if (r.AuditCategory === 'RESOLVED_BEFORE_WEIGH') resolvedBeforeWeighCount += 1;
+    if (r.AuditCategory === 'CANCELLED_DOC') cancelledDocCount += 1;
     if (r.IsNoise) {
       noiseTotal += 1;
       if (r.AuditCategory === 'FALSE_POSITIVE') falsePositiveCount += 1;
@@ -470,11 +515,119 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
     noiseTotal: excludeNoise ? preNoiseCount : noiseTotal,
     falsePositiveCount,
     cutoverCount,
+    resolvedBeforeWeighCount,
+    cancelledDocCount,
     excludedNoiseActive: excludeNoise,
     avgAckHours: ackHoursCnt > 0 ? round1(ackHoursSum / ackHoursCnt) : null,
     openOver7Days,
     openOver30Days,
   };
+
+  // Sales Compliance Leaderboard: total non-cancelled 103 bookings per EmpID in same date range & org scope
+  const bookingsByEmp = new Map();
+  try {
+    const bkInputs = {
+      globalStartDate: { type: sql.Date, value: dataWindow.businessDate },
+    };
+    const bkWhere = ["h.DocuType = 103", "ISNULL(h.DocuStatus, 'N') <> 'C'", "h.DocuDate >= @globalStartDate"];
+    if (from) {
+      bkWhere.push('h.DocuDate >= @bkFrom');
+      bkInputs.bkFrom = { type: sql.Date, value: from };
+    }
+    if (to) {
+      bkWhere.push('h.DocuDate <= @bkTo');
+      bkInputs.bkTo = { type: sql.Date, value: to };
+    }
+    if (empIdFilter != null) {
+      bkWhere.push('h.EmpID = @bkEmpId');
+      bkInputs.bkEmpId = { type: sql.Int, value: empIdFilter };
+    }
+    const bkScopePred = buildScopePredicate(options.scopes, { userCol: 'e.SalesUserId', empCol: 'h.EmpID' }, 'incBkScope');
+    Object.assign(bkInputs, bkScopePred.inputs);
+    if (options.scopes !== undefined) {
+      bkWhere.push(`(${bkScopePred.sql})`);
+    }
+    const bkRes = await queryFn(`
+      SELECT h.EmpID, COUNT(*) AS TotalBookings
+      FROM dbo.SOHD h WITH (NOLOCK)
+      LEFT JOIN wf.SalesOrderExt e WITH (NOLOCK) ON e.SOID = CONVERT(VARCHAR(50), h.SOID)
+      WHERE ${bkWhere.join(' AND ')}
+        AND h.EmpID IS NOT NULL
+      GROUP BY h.EmpID
+    `, bkInputs);
+    for (const br of (bkRes?.recordset || [])) {
+      if (br.EmpID != null && br.TotalBookings != null) {
+        bookingsByEmp.set(Number(br.EmpID), Number(br.TotalBookings || 0));
+      }
+    }
+  } catch { /* non-fatal when mocked DB doesn't provide booking totals */ }
+
+  const leaderboardMap = new Map();
+  const ensureLeader = (r) => {
+    const key = r.SalesKey;
+    if (!leaderboardMap.has(key)) {
+      leaderboardMap.set(key, {
+        empId: r.EmpID,
+        empCode: r.EmpCode || '',
+        salesName: r.SalesName,
+        regionName: r.RegionName,
+        totalBookings: r.EmpID != null ? (bookingsByEmp.get(r.EmpID) || 0) : 0,
+        totalViolations: 0,
+        violationRatePct: 0,
+        missingPickupViolationCount: 0,
+        missingPickupFixedInTimeCount: 0,
+        shortLeadTimeCount: 0,
+        afterArrivalCount: 0,
+        draftBypassCount: 0,
+        priceViolationCount: 0,
+        otherViolationCount: 0,
+        _weekMap: new Map(),
+        _monthMap: new Map(),
+      });
+    }
+    return leaderboardMap.get(key);
+  };
+
+  for (const r of matchedPreNoise) {
+    const entry = ensureLeader(r);
+    if (r.IncidentType === 'CONFIRM_WITHOUT_PICKUP_DATE' && r.AuditCategory === 'RESOLVED_BEFORE_WEIGH') {
+      entry.missingPickupFixedInTimeCount += 1;
+      continue;
+    }
+    if (isExcludedFromSalesViolations(r.AuditCategory)) continue;
+
+    entry.totalViolations += 1;
+    const isDraftBypass = r.OriginSource === 'SALE_APP_UNCONFIRMED_DRAFT'
+      || String(r.Detail || '').includes('[ร่าง Sale-App ไม่กดยืนยัน');
+    const isPriceViolation = r.IncidentType === 'BOOKING_PRICE_OVER_MAX'
+      || r.IncidentType === 'BOOKING_PRICE_NEEDS_APPROVAL'
+      || r.IncidentType === 'BOOKING_PRICE_OFF_STEP';
+
+    if (r.IncidentType === 'CONFIRM_WITHOUT_PICKUP_DATE') entry.missingPickupViolationCount += 1;
+    else if (r.IncidentType === 'BOOKING_SHORT_LEAD_TIME') entry.shortLeadTimeCount += 1;
+    else if (r.IncidentType === 'BOOKING_AFTER_TRUCK_ARRIVAL') entry.afterArrivalCount += 1;
+    else if (isPriceViolation) entry.priceViolationCount += 1;
+    else if (!isDraftBypass) entry.otherViolationCount += 1;
+
+    if (isDraftBypass) entry.draftBypassCount += 1;
+
+    const wk = entry._weekMap.get(r.WeekKey) || { key: r.WeekKey, label: r.WeekLabel, count: 0 };
+    wk.count += 1;
+    entry._weekMap.set(r.WeekKey, wk);
+
+    const mo = entry._monthMap.get(r.MonthKey) || { key: r.MonthKey, label: r.MonthLabel, count: 0 };
+    mo.count += 1;
+    entry._monthMap.set(r.MonthKey, mo);
+  }
+
+  const salesComplianceLeaderboard = [...leaderboardMap.values()]
+    .map(({ _weekMap, _monthMap, ...e }) => ({
+      ...e,
+      violationRatePct: e.totalBookings > 0 ? round2((e.totalViolations / e.totalBookings) * 100) : 0,
+      byWeek: [..._weekMap.values()].sort((a, b) => String(a.key).localeCompare(String(b.key))),
+      byMonth: [..._monthMap.values()].sort((a, b) => String(a.key).localeCompare(String(b.key))),
+    }))
+    .sort((a, b) => b.totalViolations - a.totalViolations || b.violationRatePct - a.violationRatePct || String(a.salesName).localeCompare(String(b.salesName), 'th'));
 
   const outputRows = rows.map(r => ({
     Id: r.Id,
@@ -485,6 +638,8 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
     OccurredAt: r.OccurredAt,
     DocuNo: r.DocuNo,
     CustName: r.CustName,
+    EmpID: r.EmpID,
+    EmpCode: r.EmpCode,
     SalesName: r.SalesName,
     RegionName: r.RegionName,
     Detail: r.Detail,
@@ -492,6 +647,8 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
     StatusLabel: r.StatusLabel,
     AuditCategory: r.AuditCategory,
     AuditCategoryLabel: r.AuditCategoryLabel,
+    ResolutionCode: r.ResolutionCode,
+    OriginSource: r.OriginSource,
     IsNoise: r.IsNoise,
     AckByName: r.AckByName,
     AckAt: r.AckAt,
@@ -501,6 +658,7 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
   return {
     columns: EXECUTIVE_COLUMNS,
     rows: outputRows,
+    salesComplianceLeaderboard,
     meta: {
       filters: {
         from: allDates ? dataWindow.businessDate : from,
@@ -527,6 +685,7 @@ async function runIncidentExecutiveReport(params = {}, options = {}) {
           month: byMonth,
           week: byWeek,
         },
+        salesComplianceLeaderboard,
         groupedRows: groupedByMap[groupBy] || byType,
         groupBy,
         groupByLabel: GROUP_BY_LABELS[groupBy],
@@ -678,6 +837,79 @@ function buildIncidentExecutiveWorkbook(data, header = {}, isoStamp = null) {
   ];
   setLandscapePageSetup(ws3);
   XLSX.utils.book_append_sheet(wb, ws3, 'รายการละเอียดทั้งหมด');
+
+  // ── Sheet 4: จัดอันดับพนักงานขาย (<= 31 chars for Excel/SheetJS) ───────────────
+  const leaderboard = data.salesComplianceLeaderboard || summary.salesComplianceLeaderboard || [];
+  const s4 = [
+    [`${REPORT_NAME} — จัดอันดับวินัยพนักงานขาย (Compliance)`],
+    ...(isoLine ? [[isoLine]] : []),
+    [],
+    [
+      'พนักงานขาย', 'บิลทั้งหมด (103)', 'ผิดกฎรวม', 'อัตราผิดกฎ (%)',
+      'ไม่นัดรับ (ผิดกฎ)', 'ไม่นัดรับ (แก้ทันก่อนชั่ง)', 'กระชั้นชิด <15 นาที',
+      'เปิดหลังเข้าชั่ง', 'ร่างไม่ยืนยัน', 'ราคาผิดเกณฑ์', 'อื่นๆ', 'ภาค/สายงาน', 'รหัสพนักงาน',
+    ],
+  ];
+  const lbStartIdx = s4.length;
+  let totBookings = 0, totViolations = 0, totMpV = 0, totMpFix = 0, totShort = 0, totAfter = 0, totBypass = 0, totPrice = 0, totOther = 0;
+  for (const row of leaderboard) {
+    const bk = Number(row.totalBookings || 0);
+    const vl = Number(row.totalViolations || 0);
+    totBookings += bk;
+    totViolations += vl;
+    totMpV += Number(row.missingPickupViolationCount || 0);
+    totMpFix += Number(row.missingPickupFixedInTimeCount || 0);
+    totShort += Number(row.shortLeadTimeCount || 0);
+    totAfter += Number(row.afterArrivalCount || 0);
+    totBypass += Number(row.draftBypassCount || 0);
+    totPrice += Number(row.priceViolationCount || 0);
+    totOther += Number(row.otherViolationCount || 0);
+    s4.push([
+      row.salesName, bk, vl, bk > 0 ? vl / bk : 0,
+      Number(row.missingPickupViolationCount || 0),
+      Number(row.missingPickupFixedInTimeCount || 0),
+      Number(row.shortLeadTimeCount || 0),
+      Number(row.afterArrivalCount || 0),
+      Number(row.draftBypassCount || 0),
+      Number(row.priceViolationCount || 0),
+      Number(row.otherViolationCount || 0),
+      row.regionName || '',
+      row.empCode || '',
+    ]);
+  }
+  const lbEndIdx = s4.length - 1;
+  const lbTotalIdx = s4.length;
+  if (leaderboard.length > 0) {
+    s4.push([
+      'รวมทั้งสิ้น', totBookings, totViolations, totBookings > 0 ? totViolations / totBookings : 0,
+      totMpV, totMpFix, totShort, totAfter, totBypass, totPrice, totOther, '', '',
+    ]);
+  }
+  const ws4 = XLSX.utils.aoa_to_sheet(s4);
+  if (leaderboard.length > 0) {
+    const r1 = lbStartIdx + 1;
+    const r2 = lbEndIdx + 1;
+    const tr = lbTotalIdx + 1;
+    for (let i = 0; i < leaderboard.length; i++) {
+      const r = lbStartIdx + i;
+      const excelRow = r + 1;
+      const bk = Number(leaderboard[i].totalBookings || 0);
+      const vl = Number(leaderboard[i].totalViolations || 0);
+      setFormula(ws4, r, 3, `IF(B${excelRow}>0,C${excelRow}/B${excelRow},0)`, bk > 0 ? vl / bk : 0, '0.0%');
+    }
+    for (const c of [1, 2, 4, 5, 6, 7, 8, 9, 10]) {
+      const col = XLSX.utils.encode_col(c);
+      setFormula(ws4, lbTotalIdx, c, `SUM(${col}${r1}:${col}${r2})`, Number(s4[lbTotalIdx][c] || 0), '#,##0');
+    }
+    setFormula(ws4, lbTotalIdx, 3, `IF(B${tr}>0,C${tr}/B${tr},0)`, totBookings > 0 ? totViolations / totBookings : 0, '0.0%');
+  }
+  ws4['!cols'] = [
+    { wch: 28 }, { wch: 15 }, { wch: 12 }, { wch: 14 },
+    { wch: 16 }, { wch: 20 }, { wch: 16 },
+    { wch: 15 }, { wch: 14 }, { wch: 13 }, { wch: 10 }, { wch: 22 }, { wch: 14 },
+  ];
+  setLandscapePageSetup(ws4);
+  XLSX.utils.book_append_sheet(wb, ws4, 'จัดอันดับพนักงานขาย');
 
   return wb;
 }

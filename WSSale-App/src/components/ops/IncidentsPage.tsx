@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, BarChart3, CheckCircle2, ChevronLeft, ChevronRight, Download, RefreshCw, Search, X } from 'lucide-react';
+import { AlertTriangle, BarChart3, CheckCircle2, ChevronLeft, ChevronRight, Download, ExternalLink, PlayCircle, RefreshCw, Search, X } from 'lucide-react';
 import {
   ackIncident,
   bulkAckIncidents,
@@ -9,14 +9,21 @@ import {
   fetchIncidentTypes,
   fetchIncidentsPaged,
   reconcileBookingSnapshot,
+  runIncidentAutoVerify,
   shipSO,
   type BookingReconcilePreview,
   type IncidentDetail,
+  type IncidentGroupSummaryItem,
   type IncidentRow,
   type IncidentType,
+  type OriginSource,
+  type ResolutionCode,
+  type TriageTier,
 } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { useAppStore } from '../../store/app-store';
+import { useSocketEvents } from '../../hooks/useSocket';
+import { appAlert } from '../ui/AppAlert';
 import { exportToCsv } from '../../utils/exportUtils';
 import { formatThaiDate } from '../../utils/date';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
@@ -24,30 +31,76 @@ import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 
 const REVIEW_ROLES = ['MANAGER', 'ACCOUNTING', 'C_LEVEL', 'ADMIN'];
 const MANAGER_ROLES = ['MANAGER', 'C_LEVEL', 'ADMIN'];
+const AUTO_VERIFY_ROLES = ['ADMIN', 'MANAGER'];
 const SHIP_ROLES = ['WAREHOUSE', 'MANAGER', 'C_LEVEL', 'ADMIN'];
 // the record did not close the bill by itself, so a person decides
 const NEEDS_DECISION = ['WEIGHT_OUT_OF_TOLERANCE', 'PLATE_MISMATCH', 'SCALE_TONS_MISMATCH'];
+
+const ORIGIN_META: Record<OriginSource, { label: string; className: string }> = {
+  SALE_APP_UNCONFIRMED_DRAFT: { label: 'ร่าง Sale-App ไม่กดยืนยัน', className: 'bg-rose-100 text-rose-800 border-rose-200' },
+  WINSPEED_DIRECT: { label: 'คีย์ตรง WinSpeed', className: 'bg-amber-100 text-amber-800 border-amber-200' },
+  SALE_APP_CONFIRMED: { label: 'Sale-App ยืนยันแล้ว', className: 'bg-slate-100 text-slate-700 border-slate-200' },
+};
+
+const RESOLUTION_META: Record<ResolutionCode, { label: string; className: string }> = {
+  RESOLVED_BEFORE_WEIGH: { label: 'แก้ทันก่อนชั่ง', className: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+  AUTO_CONFIRMED_VIOLATION: { label: 'ยืนยันผิดกฎอัตโนมัติ', className: 'bg-orange-100 text-orange-800 border-orange-200' },
+  AUTO_VERIFIED_DOC_FLOW: { label: 'เอกสารครบอัตโนมัติ', className: 'bg-sky-100 text-sky-800 border-sky-200' },
+  AUTO_RECORDED_STAT: { label: 'บันทึกสถิติ', className: 'bg-slate-100 text-slate-700 border-slate-200' },
+  FALSE_POSITIVE: { label: 'False Positive', className: 'bg-teal-100 text-teal-800 border-teal-200' },
+  CUTOVER_LEGACY: { label: 'Cutover เดิม', className: 'bg-zinc-200 text-zinc-800 border-zinc-300' },
+  CANCELLED_DOC: { label: 'ยกเลิกก่อนชั่ง', className: 'bg-gray-100 text-gray-700 border-gray-200' },
+  MANUAL_ACK: { label: 'ตรวจแล้วโดยคน', className: 'bg-indigo-100 text-indigo-800 border-indigo-200' },
+  COMPLETED_HISTORY: { label: 'ประวัติที่จบแล้ว', className: 'bg-gray-100 text-gray-600 border-gray-200' },
+};
+
+function OriginBadge({ origin }: { origin?: OriginSource | null }) {
+  if (!origin || !ORIGIN_META[origin]) return null;
+  const meta = ORIGIN_META[origin];
+  return (
+    <span className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${meta.className}`}>
+      {meta.label}
+    </span>
+  );
+}
+
+function ResolutionBadge({ code }: { code?: ResolutionCode | null }) {
+  if (!code || !RESOLUTION_META[code]) return null;
+  const meta = RESOLUTION_META[code];
+  return (
+    <span className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${meta.className}`}>
+      {meta.label}
+    </span>
+  );
+}
 
 const when = (v?: string | null) => (v ? formatThaiDate(v, true) : '-');
 
 export function IncidentsPage() {
   const role = useAuthStore(s => s.user?.role) || '';
   const canReview = REVIEW_ROLES.includes(role);
+  const canRunAutoVerify = AUTO_VERIFY_ROLES.includes(role);
   const [rows, setRows] = useState<IncidentRow[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [countsByStatus, setCountsByStatus] = useState({ open: 0, ack: 0, total: 0 });
+  const [countsByTier, setCountsByTier] = useState({ manualOpen: 0, autoOpen: 0, statTotal: 0, allOpen: 0 });
+  const [groupSummary, setGroupSummary] = useState<IncidentGroupSummaryItem[]>([]);
   const [page, setPage] = useState(1);
   const pageSize = 200;
   const [types, setTypes] = useState<IncidentType[]>([]);
   const [salesOptions, setSalesOptions] = useState<Array<{ empId: string; label: string }>>([]);
+  const [tier, setTier] = useState<'' | TriageTier>('MANUAL_REVIEW');
   const [status, setStatus] = useState('OPEN');
   const [type, setType] = useState('');
   const [severity, setSeverity] = useState('');
+  const [originSource, setOriginSource] = useState<'' | OriginSource>('');
+  const [resolutionCodeFilter, setResolutionCodeFilter] = useState<'' | ResolutionCode>('');
   const [sales, setSales] = useState('');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(false);
+  const [autoVerifyRunning, setAutoVerifyRunning] = useState(false);
   const [detail, setDetail] = useState<IncidentDetail | null>(null);
   const [note, setNote] = useState('');
   const [manual, setManual] = useState({ gross: '', tare: '', reason: '', photo: '' });
@@ -57,6 +110,8 @@ export function IncidentsPage() {
   const [bulkNote, setBulkNote] = useState('');
   const [bulkError, setBulkError] = useState('');
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
+  const [bulkResolutionCode, setBulkResolutionCode] = useState<'MANUAL_ACK' | 'FALSE_POSITIVE' | 'CUTOVER_LEGACY'>('MANUAL_ACK');
+  const [bulkSelectAllByType, setBulkSelectAllByType] = useState<{ type: string; label: string; count: number } | null>(null);
   const [reconcilePreview, setReconcilePreview] = useState<BookingReconcilePreview | null>(null);
   const [reconcileLoading, setReconcileLoading] = useState(false);
   const [reconcileSubmitting, setReconcileSubmitting] = useState(false);
@@ -68,9 +123,12 @@ export function IncidentsPage() {
     setLoading(true);
     try {
       const resp = await fetchIncidentsPaged({
+        tier: tier || undefined,
         status: status || undefined,
         type: type || undefined,
         severity: severity || undefined,
+        originSource: originSource || undefined,
+        resolutionCode: resolutionCodeFilter || undefined,
         sales: sales || undefined,
         from: from || undefined,
         to: to || undefined,
@@ -81,12 +139,16 @@ export function IncidentsPage() {
       setRows(resp.rows || []);
       setTotalCount(Number(resp.totalCount || 0));
       setCountsByStatus(resp.countsByStatus || { open: 0, ack: 0, total: 0 });
+      if (resp.countsByTier) {
+        setCountsByTier(resp.countsByTier);
+      }
+      setGroupSummary(Array.isArray(resp.groupSummary) ? resp.groupSummary : []);
       setSelectedIds(new Set());
     } catch (e) {
       setMessage((e as Error).message);
     }
     setLoading(false);
-  }, [status, type, severity, sales, from, to, search, page]);
+  }, [tier, status, type, severity, originSource, resolutionCodeFilter, sales, from, to, search, page]);
 
   useEffect(() => {
     fetchIncidentTypes().then(setTypes).catch(console.error);
@@ -100,7 +162,51 @@ export function IncidentsPage() {
       .catch(() => {});
   }, []);
   useEffect(() => { load(); }, [load]);
-  useEffect(() => { setPage(1); }, [status, type, severity, sales, from, to, search]);
+  useEffect(() => { setPage(1); }, [tier, status, type, severity, originSource, resolutionCodeFilter, sales, from, to, search]);
+
+  useSocketEvents(
+    ['incident_updated', 'incident_weekly_alert'],
+    load,
+    { minJitterMs: 1000, maxJitterMs: 2500 },
+  );
+
+  const visibleGroupSummary = useMemo(
+    () => (tier ? groupSummary.filter(g => g.triageTier === tier) : groupSummary),
+    [groupSummary, tier],
+  );
+
+  const switchTierTab = (nextTier: '' | TriageTier) => {
+    setTier(nextTier);
+    setType('');
+    setPage(1);
+    if (nextTier === 'MANUAL_REVIEW') setStatus('OPEN');
+    else setStatus('');
+  };
+
+  async function handleRunAutoVerify() {
+    if (autoVerifyRunning) return;
+    setAutoVerifyRunning(true);
+    try {
+      const res = await runIncidentAutoVerify(false);
+      const byRuleText = Object.entries(res.autoVerify?.byRule || {})
+        .filter(([, cnt]) => cnt > 0)
+        .map(([k, cnt]) => `- ${k}: ${cnt}`)
+        .join('\n');
+      const lines = [
+        `รัน Auto-Verify เรียบร้อยแล้ว`,
+        `ตรวจแล้ว: ${res.autoVerify?.checked ?? 0} รายการ · ปิดอัตโนมัติ: ${res.autoVerify?.closedCount ?? 0} รายการ`,
+        `ซ่อม SOID ว่าง: ${res.repairedNullSoid ?? 0} · ลบซ้ำ: ${res.dedupedDuplicates ?? 0}`,
+        `ปรับ FP 990000005: ${res.reclassifiedFalsePositive990000005 ?? 0} · เติม Origin: ${res.backfilledOriginSource ?? 0}`,
+        ...(byRuleText ? [`\nแยกตามกฎ:\n${byRuleText}`] : []),
+      ];
+      await appAlert(lines.join('\n'), 'success');
+      await load();
+    } catch (e) {
+      await appAlert((e as Error).message || 'รัน Auto-Verify ไม่สำเร็จ', 'error');
+    } finally {
+      setAutoVerifyRunning(false);
+    }
+  }
 
   const selectableRows = useMemo(
     () => rows.filter(r => r.Status === 'OPEN' && r.IncidentType !== 'BOOKING_CHANGED_IN_WINSPEED'),
@@ -144,9 +250,19 @@ export function IncidentsPage() {
     setBulkError('');
     setBulkSubmitting(true);
     try {
-      const res = await bulkAckIncidents([...selectedIds], clean);
+      const res = bulkSelectAllByType
+        ? await bulkAckIncidents([], clean, {
+          resolutionCode: bulkResolutionCode,
+          selectAllByType: true,
+          incidentType: bulkSelectAllByType.type,
+        })
+        : await bulkAckIncidents([...selectedIds], clean, {
+          resolutionCode: bulkResolutionCode,
+        });
       setBulkModalOpen(false);
       setBulkNote('');
+      setBulkSelectAllByType(null);
+      setBulkResolutionCode('MANUAL_ACK');
       setSelectedIds(new Set());
       const extra = res.skippedReconcileRequired > 0
         ? ` (ข้ามเคสแก้ใน WinSpeed ${res.skippedReconcileRequired} รายการ)`
@@ -257,6 +373,17 @@ export function IncidentsPage() {
           <p className="text-xs sm:text-sm text-gray-500 mt-1">งานที่ไม่เป็นไปตามขั้นตอน ไม่ได้หยุดงาน แต่บันทึกไว้เพื่อตรวจสอบและป้องกัน</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {canRunAutoVerify && (
+            <button
+              type="button"
+              disabled={autoVerifyRunning}
+              onClick={handleRunAutoVerify}
+              className="px-3 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <PlayCircle size={14} className={autoVerifyRunning ? 'animate-spin' : ''} />
+              {autoVerifyRunning ? 'กำลังรัน Auto-Verify...' : 'รัน Auto-Verify ตอนนี้'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => useAppStore.getState().navigate('reports', { reportKey: 'rule-incidents' })}
@@ -273,8 +400,81 @@ export function IncidentsPage() {
         </div>
       </div>
 
-      <div className="px-4 py-3 sm:px-6 space-y-2">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[8.5rem_minmax(0,16rem)_9.5rem_11rem_minmax(0,1fr)] gap-2">
+      <div className="px-4 py-3 sm:px-6 space-y-2.5">
+        {/* 4 Triage Tier Tabs */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { id: 'MANUAL_REVIEW' as const, label: 'รอตรวจรับรอง (Tier 1)', count: countsByTier.manualOpen, activeCls: 'bg-[#0C447C] text-white border-[#0C447C]', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-rose-100 text-rose-800' },
+            { id: 'AUTO_VERIFY' as const, label: 'ตรวจอัตโนมัติ (Tier 2)', count: countsByTier.autoOpen, activeCls: 'bg-sky-700 text-white border-sky-700', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-sky-100 text-sky-800' },
+            { id: 'STAT_ONLY' as const, label: 'บันทึกสถิติ (Tier 3)', count: countsByTier.statTotal, activeCls: 'bg-slate-700 text-white border-slate-700', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-slate-200 text-slate-700' },
+            { id: '' as const, label: 'ทั้งหมด', count: countsByTier.allOpen, activeCls: 'bg-gray-900 text-white border-gray-900', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-gray-200 text-gray-700' },
+          ].map(t => {
+            const isActive = tier === t.id;
+            return (
+              <button
+                key={t.id || 'ALL'}
+                type="button"
+                onClick={() => switchTierTab(t.id)}
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition-colors ${
+                  isActive ? t.activeCls : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                }`}
+              >
+                <span>{t.label}</span>
+                <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-black tabular-nums ${isActive ? t.badgeCls : t.idleBadgeCls}`}>
+                  {Number(t.count || 0).toLocaleString('en-US')}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Rule-Type Group Summary Pills */}
+        {visibleGroupSummary.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {visibleGroupSummary.map(g => {
+              const isActive = type === g.type;
+              const isBatchable = canReview && g.openCount > 0 && g.type !== 'BOOKING_CHANGED_IN_WINSPEED';
+              return (
+                <div
+                  key={g.type}
+                  className={`inline-flex items-center rounded-full border text-[11px] overflow-hidden ${
+                    isActive ? 'border-[#0C447C] bg-blue-50' : 'border-gray-200 bg-white'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setType(isActive ? '' : g.type)}
+                    className={`px-2.5 py-1 inline-flex items-center gap-1.5 font-semibold hover:bg-blue-50/70 ${
+                      isActive ? 'text-[#0C447C]' : 'text-gray-700'
+                    }`}
+                  >
+                    <span>{g.label}</span>
+                    <span className="tabular-nums font-bold text-amber-700">{g.openCount}</span>
+                    <span className="tabular-nums text-gray-400">/ {g.totalCount}</span>
+                  </button>
+                  {isBatchable && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulkError('');
+                        setBulkNote('');
+                        setBulkResolutionCode('MANUAL_ACK');
+                        setBulkSelectAllByType({ type: g.type, label: g.label, count: g.openCount });
+                        setBulkModalOpen(true);
+                      }}
+                      className="px-2 py-1 border-l border-gray-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold whitespace-nowrap"
+                      title={`ตรวจรับทั้งกลุ่ม ${g.label}`}
+                    >
+                      เลือกทั้งกลุ่ม (Batch)
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[8.5rem_minmax(0,15rem)_9rem_11rem_11rem_11rem_minmax(0,1fr)] gap-2">
           <select value={status} onChange={e => setStatus(e.target.value)} aria-label="สถานะ" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
             <option value="OPEN">รอตรวจ ({countsByStatus.open})</option>
             <option value="ACK">ตรวจแล้ว ({countsByStatus.ack})</option>
@@ -289,6 +489,18 @@ export function IncidentsPage() {
             <option value="HIGH">สูง (HIGH)</option>
             <option value="WARN">เตือน (WARN)</option>
             <option value="INFO">แจ้งทราบ (INFO)</option>
+          </select>
+          <select value={originSource} onChange={e => setOriginSource(e.target.value as '' | OriginSource)} aria-label="แหล่งที่มา" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
+            <option value="">ทุกแหล่งที่มา</option>
+            <option value="SALE_APP_CONFIRMED">Sale-App ยืนยันแล้ว</option>
+            <option value="SALE_APP_UNCONFIRMED_DRAFT">ร่าง Sale-App ไม่กดยืนยัน</option>
+            <option value="WINSPEED_DIRECT">คีย์ตรง WinSpeed</option>
+          </select>
+          <select value={resolutionCodeFilter} onChange={e => setResolutionCodeFilter(e.target.value as '' | ResolutionCode)} aria-label="ผลการปิดรายการ" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
+            <option value="">ทุกผลการปิดรายการ</option>
+            {(Object.keys(RESOLUTION_META) as ResolutionCode[]).map(k => (
+              <option key={k} value={k}>{RESOLUTION_META[k].label}</option>
+            ))}
           </select>
           <select value={sales} onChange={e => setSales(e.target.value)} aria-label="พนักงานขาย" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
             <option value="">พนักงานขายทั้งหมด</option>
@@ -305,10 +517,10 @@ export function IncidentsPage() {
             <ThaiDatePicker value={from} onChange={setFrom} placeholder="จากวันที่" className="h-8 w-36" />
             <span>ถึง</span>
             <ThaiDatePicker value={to} onChange={setTo} placeholder="ถึงวันที่" className="h-8 w-36" />
-            {(from || to || severity || sales || type || search) && (
+            {(from || to || severity || originSource || resolutionCodeFilter || sales || type || search) && (
               <button
                 type="button"
-                onClick={() => { setFrom(''); setTo(''); setSeverity(''); setSales(''); setType(''); setSearch(''); }}
+                onClick={() => { setFrom(''); setTo(''); setSeverity(''); setOriginSource(''); setResolutionCodeFilter(''); setSales(''); setType(''); setSearch(''); }}
                 className="px-2 py-1 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-xs text-gray-600"
               >
                 ล้างตัวกรอง
@@ -359,7 +571,13 @@ export function IncidentsPage() {
             <button
               type="button"
               data-testid="open-bulk-ack-btn"
-              onClick={() => { setBulkError(''); setBulkNote(''); setBulkModalOpen(true); }}
+              onClick={() => {
+                setBulkError('');
+                setBulkNote('');
+                setBulkResolutionCode('MANUAL_ACK');
+                setBulkSelectAllByType(null);
+                setBulkModalOpen(true);
+              }}
               className="px-3 py-1.5 rounded-lg bg-green-700 hover:bg-green-800 text-white text-xs font-bold"
             >
               ตรวจรับที่เลือก ({selectedIds.size})
@@ -416,8 +634,35 @@ export function IncidentsPage() {
                       r.Severity === 'WARN' ? 'bg-amber-100 text-amber-800' : 'bg-blue-100 text-blue-800'
                     }`}>{r.Severity}</span>
                   </td>
-                  <td className="px-3 py-2 font-medium text-gray-800">{r.TypeLabel}</td>
-                  <td className="px-3 py-2 text-[#0C447C] whitespace-nowrap">{r.SourceHidden ? 'ซ่อนข้อมูลต้นทาง' : (r.DocuNo || '-')}</td>
+                  <td className="px-3 py-2 font-medium text-gray-800">
+                    <div>{r.TypeLabel}</div>
+                    {(r.OriginSource || r.ResolutionCode) && (
+                      <div className="flex flex-wrap gap-1 mt-1">
+                        <OriginBadge origin={r.OriginSource} />
+                        <ResolutionBadge code={r.ResolutionCode} />
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-3 py-2 text-[#0C447C] whitespace-nowrap">
+                    <div className="flex items-center gap-1.5">
+                      <span>{r.SourceHidden ? 'ซ่อนข้อมูลต้นทาง' : (r.DocuNo || '-')}</span>
+                      {r.SOID && !r.SourceHidden && (
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation();
+                            if (r.SOID != null) {
+                              useAppStore.getState().navigate('sales', { soId: r.SOID });
+                            }
+                          }}
+                          title="เปิดบิลในหน้าขาย"
+                          className="p-0.5 rounded hover:bg-blue-100 text-[#0C447C]"
+                        >
+                          <ExternalLink size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </td>
                   <td className="px-3 py-2 text-gray-700">{r.CustName || '-'}</td>
                   <td className="px-3 py-2 text-gray-700 whitespace-nowrap">{r.SalesName || '-'}</td>
                   <td className="px-3 py-2 text-gray-600">{r.Detail || '-'}</td>
@@ -435,23 +680,44 @@ export function IncidentsPage() {
       </div>
 
       {bulkModalOpen && (
-        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4" onClick={() => !bulkSubmitting && setBulkModalOpen(false)}>
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4" onClick={() => { if (!bulkSubmitting) { setBulkModalOpen(false); setBulkSelectAllByType(null); } }}>
           <div role="dialog" aria-label="ยืนยันตรวจรับเหตุการณ์แบบกลุ่ม" className="bg-white rounded-2xl shadow-2xl w-full max-w-lg p-5 space-y-4" onClick={e => e.stopPropagation()}>
             <div className="flex items-start justify-between">
               <div>
-                <div className="text-base font-black text-gray-900">ยืนยันตรวจรับพร้อมกัน {selectedIds.size} รายการ</div>
+                <div className="text-base font-black text-gray-900">
+                  {bulkSelectAllByType
+                    ? `ยืนยันตรวจรับทั้งกลุ่ม "${bulkSelectAllByType.label}" (${bulkSelectAllByType.count} รายการ)`
+                    : `ยืนยันตรวจรับพร้อมกัน ${selectedIds.size} รายการ`}
+                </div>
                 <div className="text-xs text-gray-500 mt-0.5">ระบบจะบันทึก ChangeEvent ตรวจสอบย้อนหลังได้ทุกรายการ</div>
               </div>
-              <button type="button" onClick={() => !bulkSubmitting && setBulkModalOpen(false)} aria-label="ปิด" className="p-1 text-gray-500 hover:bg-gray-100 rounded-lg"><X size={18} /></button>
+              <button type="button" onClick={() => { if (!bulkSubmitting) { setBulkModalOpen(false); setBulkSelectAllByType(null); } }} aria-label="ปิด" className="p-1 text-gray-500 hover:bg-gray-100 rounded-lg"><X size={18} /></button>
             </div>
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 max-h-40 overflow-auto space-y-1 text-xs">
-              {selectedBreakdown.map(([label, cnt]) => (
+              {bulkSelectAllByType ? (
+                <div className="flex justify-between gap-2">
+                  <span className="text-gray-700 font-semibold">{bulkSelectAllByType.label}</span>
+                  <strong className="tabular-nums text-[#0C447C]">{bulkSelectAllByType.count} รายการ (ทั้งกลุ่ม OPEN)</strong>
+                </div>
+              ) : selectedBreakdown.map(([label, cnt]) => (
                 <div key={label} className="flex justify-between gap-2">
                   <span className="text-gray-700">{label}</span>
                   <strong className="tabular-nums text-[#0C447C]">{cnt} รายการ</strong>
                 </div>
               ))}
             </div>
+            <label className="text-xs font-bold text-gray-700 block">
+              ประเภทผลการปิดรายการ (Disposition)
+              <select
+                value={bulkResolutionCode}
+                onChange={e => setBulkResolutionCode(e.target.value as 'MANUAL_ACK' | 'FALSE_POSITIVE' | 'CUTOVER_LEGACY')}
+                className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-3 py-2 text-sm font-semibold text-gray-800"
+              >
+                <option value="MANUAL_ACK">ตรวจรับรองปกติ [MANUAL_ACK]</option>
+                <option value="FALSE_POSITIVE">False Positive [FALSE_POSITIVE]</option>
+                <option value="CUTOVER_LEGACY">Cutover Legacy [CUTOVER_LEGACY]</option>
+              </select>
+            </label>
             <label className="text-xs font-bold text-gray-700 block">
               เหตุผล/ผลการตรวจสอบ (บังคับอย่างน้อย 5 ตัวอักษร)
               <textarea
@@ -464,7 +730,7 @@ export function IncidentsPage() {
             </label>
             {bulkError && <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800">{bulkError}</div>}
             <div className="flex justify-end gap-2">
-              <button type="button" disabled={bulkSubmitting} onClick={() => setBulkModalOpen(false)} className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-bold text-gray-700">ยกเลิก</button>
+              <button type="button" disabled={bulkSubmitting} onClick={() => { setBulkModalOpen(false); setBulkSelectAllByType(null); }} className="px-4 py-2 rounded-xl border border-gray-200 text-xs font-bold text-gray-700">ยกเลิก</button>
               <button
                 type="button"
                 disabled={bulkSubmitting}
@@ -472,7 +738,11 @@ export function IncidentsPage() {
                 onClick={submitBulkAck}
                 className="px-4 py-2 rounded-xl bg-green-700 hover:bg-green-800 text-white text-xs font-bold disabled:opacity-50"
               >
-                {bulkSubmitting ? 'กำลังบันทึก...' : `ยืนยันตรวจรับ (${selectedIds.size} รายการ)`}
+                {bulkSubmitting
+                  ? 'กำลังบันทึก...'
+                  : bulkSelectAllByType
+                    ? `ยืนยันตรวจรับทั้งกลุ่ม (${bulkSelectAllByType.count} รายการ)`
+                    : `ยืนยันตรวจรับ (${selectedIds.size} รายการ)`}
               </button>
             </div>
           </div>
@@ -484,8 +754,29 @@ export function IncidentsPage() {
           <div role="dialog" aria-label="รายละเอียดเหตุการณ์" className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[92vh] flex flex-col" onClick={e => e.stopPropagation()}>
             <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-gray-200">
               <div>
-                <div className="font-bold text-gray-900">{detail.TypeLabel}</div>
-                <div className="text-sm text-gray-500 mt-0.5">{detail.DocuNo || '-'} · {when(detail.OccurredAt)}</div>
+                <div className="font-bold text-gray-900 flex flex-wrap items-center gap-2">
+                  <span>{detail.TypeLabel}</span>
+                  <OriginBadge origin={detail.OriginSource} />
+                  <ResolutionBadge code={detail.ResolutionCode} />
+                </div>
+                <div className="text-sm text-gray-500 mt-0.5 flex flex-wrap items-center gap-2">
+                  <span>{detail.DocuNo || '-'} · {when(detail.OccurredAt)}</span>
+                  {detail.SOID && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const soId = detail.SOID;
+                        setDetail(null);
+                        if (soId != null) {
+                          useAppStore.getState().navigate('sales', { soId });
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 text-xs font-bold text-[#0C447C]"
+                    >
+                      <ExternalLink size={12} /> เปิดบิลในหน้าขาย
+                    </button>
+                  )}
+                </div>
                 {detail.SourceHidden && <div className="text-sm text-gray-500 mt-1">ซ่อนข้อมูลต้นทางที่เก่ากว่าวันเริ่มข้อมูลหรือไม่ทราบวันที่</div>}
                 {detail.Detail && <div className="text-sm text-gray-700 mt-1">{detail.Detail}</div>}
               </div>

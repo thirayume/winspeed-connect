@@ -86,6 +86,7 @@ export function SystemSettingsModal({
   const [incidentWeeklyThreshold, setIncidentWeeklyThreshold] = useState<string>('30');
   const [incidentAutoVerifyEnabled, setIncidentAutoVerifyEnabled] = useState<boolean>(true);
   const [incidentWeeklyLineEnabled, setIncidentWeeklyLineEnabled] = useState<boolean>(true);
+  const [autoAiOnDraftPromoteEnabled, setAutoAiOnDraftPromoteEnabled] = useState<boolean>(true);
 
   const [ticketLifeDays, setTicketLifeDays] = useState<string>('180');
   const [ticketAlertDays, setTicketAlertDays] = useState<string>('30');
@@ -238,6 +239,7 @@ export function SystemSettingsModal({
             setIncidentWeeklyThreshold(String(raw.INCIDENT_WEEKLY_ALERT_THRESHOLD ?? set.INCIDENT_WEEKLY_ALERT_THRESHOLD ?? '30'));
             setIncidentAutoVerifyEnabled(String(raw.INCIDENT_AUTO_VERIFY_ENABLED ?? set.INCIDENT_AUTO_VERIFY_ENABLED ?? 'true') !== 'false');
             setIncidentWeeklyLineEnabled(String(raw.INCIDENT_WEEKLY_ALERT_LINE_ENABLED ?? set.INCIDENT_WEEKLY_ALERT_LINE_ENABLED ?? 'true') !== 'false');
+            setAutoAiOnDraftPromoteEnabled(String(raw.AUTO_AI_ON_DRAFT_PROMOTE_ENABLED ?? set.AUTO_AI_ON_DRAFT_PROMOTE_ENABLED ?? 'true') !== 'false');
 
             setTicketLifeDays(String(raw.TICKET_EXPIRY_DEFAULT_DAYS ?? set.TICKET_EXPIRY_DEFAULT_DAYS ?? '180'));
             setTicketAlertDays(String(raw.CONTROL_TICKET_ALERT_DAYS ?? set.CONTROL_TICKET_ALERT_DAYS ?? '30'));
@@ -459,6 +461,7 @@ export function SystemSettingsModal({
         INCIDENT_WEEKLY_ALERT_THRESHOLD: incWeeklyThr,
         INCIDENT_AUTO_VERIFY_ENABLED: incidentAutoVerifyEnabled ? 'true' : 'false',
         INCIDENT_WEEKLY_ALERT_LINE_ENABLED: incidentWeeklyLineEnabled ? 'true' : 'false',
+        AUTO_AI_ON_DRAFT_PROMOTE_ENABLED: autoAiOnDraftPromoteEnabled ? 'true' : 'false',
         TICKET_EXPIRY_DEFAULT_DAYS: lifeDays,
         CONTROL_TICKET_ALERT_DAYS: alertDays,
         NATIVE_116_SHIPDATE_POLICY: parseStrictInt(shipDatePolicy, 1),
@@ -1459,6 +1462,14 @@ export function SystemSettingsModal({
                             onChange={e => setIncidentWeeklyLineEnabled(e.target.checked)}
                           />
                           ส่งแจ้งเตือน LINE OA เมื่อเหตุการณ์ผิดกฎรายสัปดาห์เกินเกณฑ์
+                        </label>
+                        <label className="inline-flex items-center gap-2 text-xs font-bold text-gray-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={autoAiOnDraftPromoteEnabled}
+                            onChange={e => setAutoAiOnDraftPromoteEnabled(e.target.checked)}
+                          />
+                          ออกใบอนุมัติ AI อัตโนมัติเมื่อยืนยันใบสั่งจองร่างใน Sale-App (AUTO_AI_ON_DRAFT_PROMOTE_ENABLED)
                         </label>
                       </div>
 

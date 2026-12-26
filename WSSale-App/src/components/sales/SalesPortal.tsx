@@ -14,6 +14,7 @@ import { CreateSODialog } from './CreateSODialog';
 import './SODetailsPanel';
 import { TripSummaryModal } from './TripSummaryModal';
 import { SaleTripManager } from './SaleTripManager';
+import { MissingPickupDateBanner } from './MissingPickupDateBanner';
 import { useTripStore } from '../../store/trip-store';
 import { useCompanyStore } from '../../store/company-store';
 import { bangkokDate, formatThaiDate } from '../../utils/date';
@@ -751,6 +752,7 @@ export const SalesPortal = () => {
           <>
             {/* List pane */}
             <div className={cn('flex flex-col overflow-hidden border-r border-gray-200 bg-white/50', 'flex-1')}>
+          <MissingPickupDateBanner onUpdated={loadData} />
           {/* Truck Plate Tabs + Search */}
           <div className="px-4 pt-3 pb-4 space-y-3 bg-white border-b border-gray-100">
             <div className="flex items-center gap-2 border-b border-gray-100 pb-2.5">

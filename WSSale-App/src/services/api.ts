@@ -3790,12 +3790,74 @@ export type MultiCustTripApprovalSummary = {
 };
 
 // ── เหตุการณ์ผิดกฎ ──────────────────────────────────────────
-export type IncidentType = { type: string; label: string; severity: string };
+export type TriageTier = 'MANUAL_REVIEW' | 'AUTO_VERIFY' | 'STAT_ONLY';
+export type ResolutionCode =
+  | 'MANUAL_ACK'
+  | 'AUTO_VERIFIED_DOC_FLOW'
+  | 'RESOLVED_BEFORE_WEIGH'
+  | 'AUTO_CONFIRMED_VIOLATION'
+  | 'AUTO_RECORDED_STAT'
+  | 'CANCELLED_DOC'
+  | 'FALSE_POSITIVE'
+  | 'CUTOVER_LEGACY'
+  | 'COMPLETED_HISTORY';
+export type OriginSource = 'SALE_APP_CONFIRMED' | 'SALE_APP_UNCONFIRMED_DRAFT' | 'WINSPEED_DIRECT';
+export type MyIncidentActionItem = {
+  tripId: number;
+  tripCode: string;
+  truckPlate: string | null;
+  soCount: number;
+  docuNos: string[];
+  custNames: string[];
+  confirmedAt: string | null;
+  incidentIds: number[];
+  isMine: boolean;
+};
+export type IncidentGroupSummaryItem = {
+  type: string;
+  label: string;
+  triageTier: TriageTier;
+  openCount: number;
+  totalCount: number;
+};
+export type IncidentAutoVerifyRunSummary = {
+  repairedNullSoid: number;
+  dedupedDuplicates: number;
+  reclassifiedFalsePositive990000005: number;
+  backfilledOriginSource: number;
+  autoVerify: {
+    checked: number;
+    closedCount: number;
+    byRule: Record<string, number>;
+  };
+};
+export type SalesComplianceRow = {
+  empId: number | null;
+  empCode: string;
+  salesName: string;
+  regionName: string;
+  totalBookings: number;
+  totalViolations: number;
+  violationRatePct: number;
+  missingPickupViolationCount: number;
+  missingPickupFixedInTimeCount: number;
+  shortLeadTimeCount: number;
+  afterArrivalCount: number;
+  draftBypassCount: number;
+  priceViolationCount: number;
+  otherViolationCount: number;
+  byWeek?: Array<{ key: string; label: string; count: number }>;
+  byMonth?: Array<{ key: string; label: string; count: number }>;
+};
+export type IncidentType = { type: string; label: string; severity: string; triageTier?: TriageTier };
 export type IncidentRow = {
   Id: number; IncidentType: string; TypeLabel: string; Severity: string; SOID: number | null; DocuNo: string | null;
   WghdId: number | null; Detail: string | null; OccurredAt: string | null; Status: 'OPEN' | 'ACK';
   AckAt: string | null; AckNote: string | null; AckByName?: string | null; CustName?: string | null; SalesName?: string | null;
   SourceHidden?: boolean;
+  TriageTier?: TriageTier;
+  ResolutionCode?: ResolutionCode | null;
+  OriginSource?: OriginSource | null;
 };
 export type IncidentStep = { at: string | null; step: string; who: string | null; doc: string | null; note: string | null };
 export type IncidentDetail = IncidentRow & {
@@ -3812,6 +3874,8 @@ export type IncidentPagedResponse = {
   page: number;
   limit: number;
   countsByStatus: { open: number; ack: number; total: number };
+  countsByTier?: { manualOpen: number; autoOpen: number; statTotal: number; allOpen: number };
+  groupSummary?: IncidentGroupSummaryItem[];
 };
 export type BulkAckResponse = {
   ok: boolean;
@@ -3822,12 +3886,24 @@ export type BulkAckResponse = {
   skippedOutOfScope?: number;
   skippedCount: number;
 };
+export type BulkAckOptions = {
+  resolutionCode?: 'MANUAL_ACK' | 'FALSE_POSITIVE' | 'CUTOVER_LEGACY';
+  selectAllByType?: boolean;
+  incidentType?: string;
+};
 export const fetchIncidentTypes = () => req<IncidentType[]>('/incidents/types', { silent: true });
-export const fetchIncidents = (params?: { status?: string; type?: string; severity?: string; sales?: string; search?: string; from?: string; to?: string }) => {
+export const fetchIncidents = (params?: {
+  status?: string; type?: string; severity?: string; sales?: string; search?: string; from?: string; to?: string;
+  tier?: string; resolutionCode?: string; originSource?: string;
+}) => {
   const qs = new URLSearchParams(Object.fromEntries(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== '') as [string, string][])).toString();
   return req<IncidentRow[]>(`/incidents${qs ? `?${qs}` : ''}`);
 };
-export const fetchIncidentsPaged = (params?: { status?: string; type?: string; severity?: string; sales?: string; search?: string; from?: string; to?: string; page?: number; limit?: number }) => {
+export const fetchIncidentsPaged = (params?: {
+  status?: string; type?: string; severity?: string; sales?: string; search?: string; from?: string; to?: string;
+  tier?: string; resolutionCode?: string; originSource?: string;
+  page?: number; limit?: number;
+}) => {
   const entries = Object.entries({ ...(params || {}), paged: '1' })
     .filter(([, v]) => v !== undefined && v !== '')
     .map(([k, v]) => [k, String(v)]);
@@ -3837,8 +3913,23 @@ export const fetchIncidentsPaged = (params?: { status?: string; type?: string; s
 export const fetchIncident = (id: number) => req<IncidentDetail>(`/incidents/${id}`);
 export const ackIncident = (id: number, note: string) =>
   req<{ id: number; status: string }>(`/incidents/${id}/ack`, { method: 'PATCH', body: JSON.stringify({ note }) });
-export const bulkAckIncidents = (ids: number[], note: string) =>
-  req<BulkAckResponse>('/incidents/bulk-ack', { method: 'POST', body: JSON.stringify({ ids, note }) });
+export const bulkAckIncidents = (ids: number[], note: string, options?: BulkAckOptions) =>
+  req<BulkAckResponse>('/incidents/bulk-ack', {
+    method: 'POST',
+    body: JSON.stringify({ ids, note, ...(options || {}) }),
+  });
+export const fetchMyIncidentActionItems = () =>
+  req<{ items: MyIncidentActionItem[] }>('/incidents/my-action-items', { silent: true });
+export const setTripPickupDate = (tripId: number | string, pickupDueDate: string) =>
+  req<{ ok: boolean; tripId: number; pickupDueDate: string; resolvedIncidentCount: number }>(
+    `/trips/${tripId}/pickup-date`,
+    { method: 'PATCH', body: JSON.stringify({ pickupDueDate }) },
+  );
+export const runIncidentAutoVerify = (dryRun = false) =>
+  req<IncidentAutoVerifyRunSummary>('/incidents/auto-verify/run', {
+    method: 'POST',
+    body: JSON.stringify({ dryRun }),
+  });
 export type WeeklyIncidentAlertStatus = {
   triggered: boolean;
   threshold: number;
@@ -3851,6 +3942,11 @@ export type WeeklyIncidentAlertStatus = {
   weeklyHighCount: number;
   totalOpenCount: number;
   totalHighOpenCount: number;
+  autoVerifiedWeeklyCount?: number;
+  statOnlyWeeklyCount?: number;
+  resolvedBeforeWeighWeeklyCount?: number;
+  autoOpenCount?: number;
+  weeklyAllOperationalCount?: number;
   topTypes: Array<{ type: string; label: string; count: number; openCount: number }>;
   lastSentWeekKey?: string | null;
   lastSentDateBkk?: string | null;
@@ -4361,6 +4457,7 @@ export const createTrip = (data: {
 export const fetchTrip = (id: number | string) =>
   req<{
     tripId: number; tripCode: string; transRegistration: string | null;
+    status?: string | null;
     tripRemark: string | null; preSlingRequired: boolean; documentRevision: number;
     pickupDueDate: string | null;
     weighSlipCount?: number;

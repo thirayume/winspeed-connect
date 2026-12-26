@@ -120,21 +120,24 @@ test('evaluateWeeklyIncidentAlert respects threshold <= 30, sends 3 channels whe
             ],
           };
         }
-        if (/GROUP BY i\.IncidentType/.test(text)) {
+        if (/i\.OccurredAt >= @weekStartUtc/.test(text) && /GROUP BY i\.IncidentType/.test(text)) {
           assert.ok(text.includes("LEFT(ISNULL(i.AckNote, N''), 16) <> N'[FALSE_POSITIVE]'"), 'Must use literal LEFT() prefix check for FALSE_POSITIVE');
           assert.ok(text.includes("LEFT(ISNULL(i.AckNote, N''), 16) <> N'[CUTOVER_LEGACY]'"), 'Must use literal LEFT() prefix check for CUTOVER_LEGACY');
+          assert.ok(text.includes("LEFT(ISNULL(i.AckNote, N''), 23) <> N'[RESOLVED_BEFORE_WEIGH]'"), 'Must use literal LEFT() prefix check for RESOLVED_BEFORE_WEIGH');
+          assert.ok(text.includes("LEFT(ISNULL(i.AckNote, N''), 15) <> N'[CANCELLED_DOC]'"), 'Must use literal LEFT() prefix check for CANCELLED_DOC');
           assert.ok(!text.includes("LIKE N'[FALSE_POSITIVE]%'"), 'Must not use T-SQL LIKE bracket wildcard');
           assert.ok(!text.includes("LIKE N'[CUTOVER_LEGACY]%'"), 'Must not use T-SQL LIKE bracket wildcard');
-          return { recordset: [{ IncidentType: 'SHIP_BEFORE_AI', Severity: 'HIGH', Status: 'OPEN', Cnt: weeklyCnt }] };
+          return { recordset: [{ IncidentType: 'BOOKING_PRICE_OVER_MAX', Severity: 'HIGH', Status: 'OPEN', AckNote: null, Cnt: weeklyCnt }] };
         }
-        if (/AS TotalOpen/.test(text)) {
-          return { recordset: [{ TotalOpen: weeklyCnt, TotalHighOpen: weeklyCnt }] };
+        if (/i\.Status = 'OPEN'/.test(text) && /GROUP BY i\.IncidentType/.test(text)) {
+          return { recordset: [{ IncidentType: 'BOOKING_PRICE_OVER_MAX', Severity: 'HIGH', Cnt: weeklyCnt }] };
         }
         if (/FROM wf\.AppUser u/.test(text)) {
           assert.match(text, /COUNTER_SALES/);
           assert.match(text, /ACCOUNTING/);
           assert.match(text, /MANAGER/);
           assert.match(text, /ADMIN/);
+          assert.match(text, /C_LEVEL/);
           return { recordset: [{ LineUserId: 'U1' }, { LineUserId: 'U2' }] };
         }
         return { recordset: [] };
@@ -179,16 +182,16 @@ test('evaluateWeeklyIncidentAlert respects threshold <= 30, sends 3 channels whe
   assert.equal(status.weeklyNetCount, 31);
 });
 
-test('GET /api/incidents/weekly-alert allows target 4 roles and rejects SALES with 403', async () => {
+test('GET /api/incidents/weekly-alert allows target 5 roles (incl. C_LEVEL) and rejects SALES with 403', async () => {
   const db = h.installDbStub(({ text }) => {
     if (/FROM wf\.SystemSetting/.test(text)) return [{ SettingKey: 'INCIDENT_WEEKLY_ALERT_THRESHOLD', SettingValue: '30' }];
-    if (/GROUP BY i\.IncidentType/.test(text)) return [{ IncidentType: 'SHIP_BEFORE_AI', Severity: 'HIGH', Status: 'OPEN', Cnt: 5 }];
-    if (/AS TotalOpen/.test(text)) return [{ TotalOpen: 5, TotalHighOpen: 5 }];
+    if (/i\.OccurredAt >= @weekStartUtc/.test(text) && /GROUP BY i\.IncidentType/.test(text)) return [{ IncidentType: 'BOOKING_PRICE_OVER_MAX', Severity: 'HIGH', Status: 'OPEN', Cnt: 5 }];
+    if (/i\.Status = 'OPEN'/.test(text) && /GROUP BY i\.IncidentType/.test(text)) return [{ IncidentType: 'BOOKING_PRICE_OVER_MAX', Severity: 'HIGH', Cnt: 5 }];
     return [];
   }, { activeUserIds: h.TEST_USERS });
   const app = await h.startApp([['/api/incidents', '../../routes/incidents']]);
   try {
-    for (const role of ['ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES']) {
+    for (const role of ['ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES', 'C_LEVEL']) {
       const r = await app.call('GET', '/api/incidents/weekly-alert', { user: { sub: 12, role } });
       assert.equal(r.status, 200, `${role} should get 200`);
       assert.equal(r.body.threshold, 30);

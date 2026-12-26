@@ -12,9 +12,9 @@
  * Persistent daily cooldown stored in wf.SystemSetting ('INCIDENT_WEEKLY_ALERT_STATE') — zero SQL migrations.
  */
 
-const { INCIDENT_TYPES } = require('./rule-incidents');
+const { INCIDENT_TYPES, TRIAGE_TIERS, getIncidentTriageTier } = require('./rule-incidents');
 
-const WEEKLY_ALERT_ROLES = Object.freeze(['ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES']);
+const WEEKLY_ALERT_ROLES = Object.freeze(['ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES', 'C_LEVEL']);
 const STATE_SETTING_KEY = 'INCIDENT_WEEKLY_ALERT_STATE';
 
 function getCurrentBangkokIsoWeekBounds(now = new Date()) {
@@ -91,24 +91,37 @@ async function getWeeklyIncidentAlertStatus(deps = {}) {
   const state = parseAlertState(settings[STATE_SETTING_KEY]);
 
   const weeklyRes = await queryFn(`
-    SELECT i.IncidentType, i.Severity, i.Status, COUNT(*) AS Cnt
+    SELECT i.IncidentType, i.Severity, i.Status, i.AckNote, COUNT(*) AS Cnt
     FROM wf.RuleIncident i WITH (NOLOCK)
     WHERE i.OccurredAt >= @weekStartUtc
       AND i.OccurredAt >= @globalStartUtc
       AND LEFT(ISNULL(i.AckNote, N''), 16) <> N'[FALSE_POSITIVE]'
       AND LEFT(ISNULL(i.AckNote, N''), 16) <> N'[CUTOVER_LEGACY]'
-    GROUP BY i.IncidentType, i.Severity, i.Status
+      AND LEFT(ISNULL(i.AckNote, N''), 23) <> N'[RESOLVED_BEFORE_WEIGH]'
+      AND LEFT(ISNULL(i.AckNote, N''), 15) <> N'[CANCELLED_DOC]'
+    GROUP BY i.IncidentType, i.Severity, i.Status, i.AckNote
+  `, {
+    weekStartUtc: { type: sql.DateTime2, value: bounds.weekStartUtc },
+    globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
+  });
+
+  const resolvedBeforeWeighRes = await queryFn(`
+    SELECT COUNT(*) AS Cnt
+    FROM wf.RuleIncident i WITH (NOLOCK)
+    WHERE i.OccurredAt >= @weekStartUtc
+      AND i.OccurredAt >= @globalStartUtc
+      AND LEFT(ISNULL(i.AckNote, N''), 23) = N'[RESOLVED_BEFORE_WEIGH]'
   `, {
     weekStartUtc: { type: sql.DateTime2, value: bounds.weekStartUtc },
     globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
   });
 
   const openRes = await queryFn(`
-    SELECT COUNT(*) AS TotalOpen,
-           SUM(CASE WHEN i.Severity = 'HIGH' THEN 1 ELSE 0 END) AS TotalHighOpen
+    SELECT i.IncidentType, i.Severity, COUNT(*) AS Cnt
     FROM wf.RuleIncident i WITH (NOLOCK)
     WHERE i.Status = 'OPEN'
       AND i.OccurredAt >= @globalStartUtc
+    GROUP BY i.IncidentType, i.Severity
   `, {
     globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
   });
@@ -116,10 +129,24 @@ async function getWeeklyIncidentAlertStatus(deps = {}) {
   let weeklyNetCount = 0;
   let weeklyOpenCount = 0;
   let weeklyHighCount = 0;
+  let autoVerifiedWeeklyCount = 0;
+  let statOnlyWeeklyCount = 0;
+  let weeklyAllOperationalCount = 0;
   const byType = new Map();
 
   for (const r of (weeklyRes?.recordset || [])) {
     const cnt = Number(r.Cnt || 0);
+    const tier = getIncidentTriageTier(r.IncidentType);
+    weeklyAllOperationalCount += cnt;
+    if (tier === TRIAGE_TIERS.AUTO_VERIFY) {
+      autoVerifiedWeeklyCount += cnt;
+      continue;
+    }
+    if (tier === TRIAGE_TIERS.STAT_ONLY) {
+      statOnlyWeeklyCount += cnt;
+      continue;
+    }
+    // Strictly Tier 1 (MANUAL_REVIEW) counts toward weekly alert & threshold trigger
     weeklyNetCount += cnt;
     if (r.Status === 'OPEN') weeklyOpenCount += cnt;
     if (String(r.Severity || '').toUpperCase() === 'HIGH') weeklyHighCount += cnt;
@@ -133,9 +160,27 @@ async function getWeeklyIncidentAlertStatus(deps = {}) {
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'th'))
     .slice(0, 3);
 
-  const openRow = openRes?.recordset?.[0] || {};
-  const totalOpenCount = Number(openRow.TotalOpen || 0);
-  const totalHighOpenCount = Number(openRow.TotalHighOpen || 0);
+  let totalOpenCount = 0;
+  let totalHighOpenCount = 0;
+  let autoOpenCount = 0;
+  for (const r of (openRes?.recordset || [])) {
+    if (r.IncidentType !== undefined) {
+      const cnt = Number(r.Cnt || 0);
+      const tier = getIncidentTriageTier(r.IncidentType);
+      if (tier === TRIAGE_TIERS.MANUAL_REVIEW) {
+        totalOpenCount += cnt;
+        if (String(r.Severity || '').toUpperCase() === 'HIGH') totalHighOpenCount += cnt;
+      } else if (tier === TRIAGE_TIERS.AUTO_VERIFY) {
+        autoOpenCount += cnt;
+      }
+    } else if (r.TotalOpen !== undefined) {
+      // Back-compat with older mock stubs returning aggregate TotalOpen/TotalHighOpen
+      totalOpenCount += Number(r.TotalOpen || 0);
+      totalHighOpenCount += Number(r.TotalHighOpen || 0);
+    }
+  }
+
+  const resolvedBeforeWeighWeeklyCount = Number(resolvedBeforeWeighRes?.recordset?.[0]?.Cnt || 0);
 
   return {
     triggered: weeklyNetCount > threshold,
@@ -149,6 +194,11 @@ async function getWeeklyIncidentAlertStatus(deps = {}) {
     weeklyHighCount,
     totalOpenCount,
     totalHighOpenCount,
+    autoVerifiedWeeklyCount,
+    statOnlyWeeklyCount,
+    resolvedBeforeWeighWeeklyCount,
+    autoOpenCount,
+    weeklyAllOperationalCount,
     topTypes,
     lastSentWeekKey: state.weekKey || null,
     lastSentDateBkk: state.lastSentDateBkk || null,
@@ -181,8 +231,8 @@ async function pushRoleLineAlerts(queryFn, messageText, pushLineFn) {
       WHERE u.IsActive = 1
         AND NULLIF(LTRIM(RTRIM(ISNULL(u.LineUserId, N''))), N'') IS NOT NULL
         AND (
-          UPPER(ISNULL(u.Role, '')) IN ('ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES')
-          OR UPPER(ISNULL(u.RoleCode, '')) IN ('ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES')
+          UPPER(ISNULL(u.Role, '')) IN ('ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES', 'C_LEVEL')
+          OR UPPER(ISNULL(u.RoleCode, '')) IN ('ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES', 'C_LEVEL')
         )
     `);
     const recipients = (res?.recordset || []).map(r => String(r.LineUserId || '').trim()).filter(Boolean);

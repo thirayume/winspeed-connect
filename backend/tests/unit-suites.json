@@ -289,7 +289,8 @@
     "tests/coupon-wghd-auto-settlement.test.js",
     "tests/fertilizer-giveaway-decimal-and-fm-wh-018.test.js",
     "tests/unified-print-iso-catalog.test.js",
-    "tests/draft-auto-promote.test.js"
+    "tests/draft-auto-promote.test.js",
+    "tests/incident-triage-and-automation.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -471,6 +472,7 @@
     "tests/coupon-wghd-auto-settlement.test.js",
     "tests/fertilizer-giveaway-decimal-and-fm-wh-018.test.js",
     "tests/unified-print-iso-catalog.test.js",
-    "tests/draft-auto-promote.test.js"
+    "tests/draft-auto-promote.test.js",
+    "tests/incident-triage-and-automation.test.js"
   ]
 }

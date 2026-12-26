@@ -95,7 +95,7 @@ test('acknowledgeIncidentsBulk skips BOOKING_CHANGED_IN_WINSPEED, updates eligib
   const events = [];
   const updatedSqls = [];
   const sql = {
-    Int: 'int', DateTime2: 'datetime2', NVarChar: n => `nvarchar(${n})`,
+    Int: 'int', DateTime2: 'datetime2', VarChar: n => `varchar(${n})`, NVarChar: n => `nvarchar(${n})`,
     ISOLATION_LEVEL: { SERIALIZABLE: 'serializable' },
   };
   const tx = {

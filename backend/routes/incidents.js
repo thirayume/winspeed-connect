@@ -8,9 +8,12 @@ const { sql, wfQuery } = require('../db');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { getVisibleScope, inScope, scopeFilter } = require('../services/visible-scope');
 const { actorPerspective } = require('../services/business-identity');
-const { INCIDENT_TYPES, localToUtc } = require('../services/rule-incidents');
+const { INCIDENT_TYPES, TRIAGE_TIERS, getIncidentTriageTier, localToUtc } = require('../services/rule-incidents');
 const { MENUS } = require('../services/role-capabilities');
 const { isValidStartDate, boundaries } = require('../services/data-window');
+const { hasColumn } = require('../services/request-context');
+const { WEEKLY_ALERT_ROLES } = require('../services/incident-weekly-alert');
+const { broadcast } = require('../services/socket');
 
 router.use(requireAuth);
 
@@ -41,7 +44,7 @@ router.get('/types', requireRole(...VIEW_ROLES), (_req, res) => {
   res.json(Object.entries(INCIDENT_TYPES).map(([type, v]) => ({ type, ...v })));
 });
 
-router.get('/weekly-alert', requireRole('ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES'), async (_req, res) => {
+router.get('/weekly-alert', requireRole(...WEEKLY_ALERT_ROLES), async (_req, res) => {
   try {
     const { getWeeklyIncidentAlertStatus } = require('../services/incident-weekly-alert');
     const status = await getWeeklyIncidentAlertStatus();
@@ -52,10 +55,154 @@ router.get('/weekly-alert', requireRole('ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNT
   }
 });
 
+router.get('/my-action-items', requireRole('SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LEVEL'), async (req, res) => {
+  try {
+    const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
+    const role = String(req.user?.role || '').toUpperCase();
+    const isSalesOnly = role === 'SALES';
+    const userId = Number(req.user?.sub || 0);
+    const empId = req.user?.empId && /^\d+$/.test(String(req.user.empId).trim()) ? Number(String(req.user.empId).trim()) : null;
+
+    const scope = await getVisibleScope(req.user);
+    const actor = actorPerspective(req.user);
+    const actorScope = actor === req.user ? scope : await getVisibleScope(actor);
+    const effFilter = scopeFilter(scope, { userCol: 'e.SalesUserId', empCol: 'h.EmpID', prefix: 'maiEff' });
+    const actFilter = scopeFilter(actorScope, { userCol: 'e.SalesUserId', empCol: 'h.EmpID', prefix: 'maiAct' });
+
+    const inputs = {
+      globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
+      meUserId: { type: sql.Int, value: Number.isSafeInteger(userId) ? userId : 0 },
+      meEmpId: { type: sql.Int, value: empId },
+      ...effFilter.inputs,
+      ...actFilter.inputs,
+    };
+
+    const ownerExpr = `(e.SalesUserId = @meUserId OR st.CreatedBy = @meUserId OR (@meEmpId IS NOT NULL AND h.EmpID = @meEmpId))`;
+    const scopeClause = isSalesOnly
+      ? ownerExpr
+      : `(i.SOID IS NULL OR st.CreatedBy = @meUserId OR (${effFilter.sql} AND ${actFilter.sql}))`;
+
+    const rows = (await wfQuery(`
+      SELECT i.Id AS IncidentId,
+             i.SOID,
+             RTRIM(ISNULL(i.DocuNo, '')) AS DocuNo,
+             RTRIM(ISNULL(h.CustName, '')) AS CustName,
+             ext_trip.TripId,
+             RTRIM(ISNULL(st.TripCode, '')) AS TripCode,
+             NULLIF(RTRIM(ISNULL(st.TransRegistration, '')), '') AS TruckPlate,
+             st.ConfirmedAt,
+             CASE WHEN ${ownerExpr} THEN 1 ELSE 0 END AS IsMine
+      FROM wf.RuleIncident i WITH (NOLOCK)
+      LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = i.SOID
+      LEFT JOIN wf.SalesOrderExt e WITH (NOLOCK) ON e.SOID = CONVERT(VARCHAR(50), i.SOID)
+      OUTER APPLY (
+        SELECT COALESCE(
+          e.TripId,
+          CASE WHEN i.IncidentKey LIKE 'CONFIRM_WITHOUT_PICKUP_DATE:TRIP:%:%'
+                AND CHARINDEX(':', i.IncidentKey, 34) > 34
+                AND SUBSTRING(i.IncidentKey, 34, CHARINDEX(':', i.IncidentKey, 34) - 34) NOT LIKE '%[^0-9]%'
+               THEN CAST(SUBSTRING(i.IncidentKey, 34, CHARINDEX(':', i.IncidentKey, 34) - 34) AS INT)
+               ELSE NULL END
+        ) AS TripId
+      ) ext_trip
+      LEFT JOIN wf.SalesTrip st WITH (NOLOCK) ON st.TripId = ext_trip.TripId
+      WHERE i.Status = 'OPEN'
+        AND i.IncidentType = 'CONFIRM_WITHOUT_PICKUP_DATE'
+        AND i.OccurredAt >= @globalStartUtc
+        AND ISNULL(h.DocuStatus, 'N') <> 'C'
+        AND (ext_trip.TripId IS NULL OR (ISNULL(st.Status, '') IN ('DRAFT', 'CONFIRMED') AND st.PickupDueDate IS NULL))
+        AND (i.SOID IS NULL OR NOT EXISTS (
+          SELECT 1 FROM dbo.WGHD wg WITH (NOLOCK)
+          WHERE wg.WGType = 'SO'
+            AND RTRIM(ISNULL(wg.Status, '')) IN ('1', '2', '3')
+            AND wg.SPID = i.SOID
+        ))
+        AND ${scopeClause}
+      ORDER BY st.ConfirmedAt DESC, i.Id DESC
+    `, inputs)).recordset || [];
+
+    const byTrip = new Map();
+    for (const r of rows) {
+      const tripId = r.TripId != null ? Number(r.TripId) : null;
+      if (!tripId) continue;
+      if (!byTrip.has(tripId)) {
+        byTrip.set(tripId, {
+          tripId,
+          tripCode: r.TripCode || `TRIP-${tripId}`,
+          truckPlate: r.TruckPlate || null,
+          soSet: new Set(),
+          docuNos: new Set(),
+          custNames: new Set(),
+          confirmedAt: r.ConfirmedAt || null,
+          incidentIds: [],
+          isMine: false,
+        });
+      }
+      const grp = byTrip.get(tripId);
+      if (r.SOID != null) grp.soSet.add(Number(r.SOID));
+      if (r.DocuNo) grp.docuNos.add(r.DocuNo);
+      if (r.CustName) grp.custNames.add(r.CustName);
+      grp.incidentIds.push(Number(r.IncidentId));
+      if (Number(r.IsMine) === 1) grp.isMine = true;
+    }
+
+    const items = [...byTrip.values()].map(g => ({
+      tripId: g.tripId,
+      tripCode: g.tripCode,
+      truckPlate: g.truckPlate,
+      soCount: Math.max(g.soSet.size, g.docuNos.size),
+      docuNos: [...g.docuNos],
+      custNames: [...g.custNames],
+      confirmedAt: g.confirmedAt,
+      incidentIds: g.incidentIds,
+      isMine: g.isMine,
+    }));
+
+    return res.json({ items });
+  } catch (e) {
+    console.error(e);
+    return res.status(e.status || 500).json({ message: e.message });
+  }
+});
+
+router.post('/auto-verify/run', requireRole('ADMIN', 'MANAGER'), async (req, res) => {
+  try {
+    const dryRun = Boolean(req.body?.dryRun);
+    const { runHistoricalReconciliationSweep } = require('../services/incident-auto-verify');
+    const summary = await runHistoricalReconciliationSweep({
+      dryRun,
+      userId: req.user?.sub,
+      ipAddress: req.ip,
+    });
+    const changed = Number(summary.repairedNullSoid || 0)
+      + Number(summary.dedupedDuplicates || 0)
+      + Number(summary.reclassifiedFalsePositive990000005 || 0)
+      + Number(summary.backfilledOriginSource || 0)
+      + Number(summary.autoVerify?.closedCount || 0);
+    if (!dryRun && changed > 0) {
+      try { broadcast('incident_updated', { source: 'auto_verify_run', changed }); } catch { /* non-fatal */ }
+      try {
+        const { getWeeklyIncidentAlertStatus } = require('../services/incident-weekly-alert');
+        const alertStatus = await getWeeklyIncidentAlertStatus();
+        broadcast('incident_weekly_alert', alertStatus);
+      } catch { /* non-fatal */ }
+    }
+    return res.json(summary);
+  } catch (e) {
+    console.error(e);
+    return res.status(e.status || 500).json({ message: e.message });
+  }
+});
+
 router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
   try {
-    const { status, type, severity, sales, from, to, search, paged, page: rawPage, limit: rawLimit } = req.query;
+    const { status, type, severity, sales, from, to, search, paged, page: rawPage, limit: rawLimit, tier, resolutionCode, originSource } = req.query;
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
+    const hasResCol = await hasColumn(wfQuery, 'wf.RuleIncident', 'ResolutionCode');
+    const hasOriginCol = await hasColumn(wfQuery, 'wf.RuleIncident', 'OriginSource');
+    const resColSelect = hasResCol ? 'i.ResolutionCode,' : 'CAST(NULL AS VARCHAR(40)) AS ResolutionCode,';
+    const originColSelect = hasOriginCol ? 'i.OriginSource,' : 'CAST(NULL AS VARCHAR(30)) AS OriginSource,';
+
     const where = ['i.OccurredAt >= @globalStartUtc'];
     const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
       globalStartDate: { type: sql.Date, value: dataWindow.businessDate } };
@@ -71,7 +218,6 @@ router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
     const scopeSql = `(i.SOID IS NULL OR (${effFilter.sql} AND ${actFilter.sql}))`;
 
     const baseWhere = [...where, scopeSql];
-    if (type && INCIDENT_TYPES[type]) { baseWhere.push('i.IncidentType = @type'); inputs.type = { type: sql.VarChar(40), value: type }; }
     if (severity && ['HIGH', 'WARN', 'INFO'].includes(String(severity).toUpperCase())) {
       baseWhere.push('i.Severity = @severity');
       inputs.severity = { type: sql.VarChar(10), value: String(severity).toUpperCase() };
@@ -83,8 +229,35 @@ router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
     if (isValidStartDate(from)) { baseWhere.push('i.OccurredAt >= @from'); inputs.from = { type: sql.DateTime2, value: boundaries(from).utcInstant }; }
     if (isValidStartDate(to)) { baseWhere.push('i.OccurredAt < @toExclusive'); inputs.toExclusive = { type: sql.DateTime2, value: new Date(boundaries(to).utcInstant.getTime() + 86400000) }; }
     if (search) { baseWhere.push(`((${sourceVisible} AND (i.DocuNo LIKE @search OR i.Detail LIKE @search)) OR h.CustName LIKE @search OR emp.EmpName LIKE @search)`); inputs.search = { type: sql.NVarChar(80), value: `%${String(search).slice(0, 60)}%` }; }
+    if (resolutionCode && hasResCol) {
+      baseWhere.push('i.ResolutionCode = @resolutionCode');
+      inputs.resolutionCode = { type: sql.VarChar(40), value: String(resolutionCode).trim().toUpperCase() };
+    }
+    if (originSource && hasOriginCol) {
+      baseWhere.push('i.OriginSource = @originSource');
+      inputs.originSource = { type: sql.VarChar(30), value: String(originSource).trim().toUpperCase() };
+    }
 
-    const filteredWhere = [...baseWhere];
+    const tierFilteredWhere = [...baseWhere];
+    const cleanTier = String(tier || '').trim().toUpperCase();
+    if (cleanTier && Object.prototype.hasOwnProperty.call(TRIAGE_TIERS, cleanTier)) {
+      const matchingTypes = Object.entries(INCIDENT_TYPES)
+        .filter(([, v]) => v.triageTier === cleanTier)
+        .map(([k]) => k);
+      if (matchingTypes.length) {
+        const tierParams = matchingTypes.map((tName, idx) => {
+          const pKey = `tt${idx}`;
+          inputs[pKey] = { type: sql.VarChar(40), value: tName };
+          return `@${pKey}`;
+        });
+        tierFilteredWhere.push(`i.IncidentType IN (${tierParams.join(', ')})`);
+      }
+    }
+
+    const typeFilteredWhere = [...tierFilteredWhere];
+    if (type && INCIDENT_TYPES[type]) { typeFilteredWhere.push('i.IncidentType = @type'); inputs.type = { type: sql.VarChar(40), value: type }; }
+
+    const filteredWhere = [...typeFilteredWhere];
     if (status && ['OPEN', 'ACK'].includes(status)) { filteredWhere.push('i.Status = @status'); inputs.status = { type: sql.VarChar(12), value: status }; }
 
     const isPaged = String(paged || '') === '1';
@@ -99,7 +272,7 @@ router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
       const rows = (await wfQuery(`
         ;WITH RankedIncidents AS (
           SELECT i.Id, i.IncidentType, i.Severity, i.SOID, i.DocuNo, i.WghdId, i.Detail, i.OccurredAt, i.Status,
-                 i.AckAt, i.AckNote, ack.DisplayName AS AckByName,
+                 i.AckAt, i.AckNote, ${resColSelect} ${originColSelect} ack.DisplayName AS AckByName,
                  RTRIM(h.CustName) AS CustName, RTRIM(emp.EmpName) AS SalesName, h.EmpID, e.SalesUserId,
                  CASE WHEN ${sourceVisible} THEN 1 ELSE 0 END AS SourceVisible,
                  ROW_NUMBER() OVER (ORDER BY i.OccurredAt DESC, i.Id DESC) AS rn
@@ -123,8 +296,43 @@ router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
         LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = i.SOID
         LEFT JOIN dbo.EMEmp emp WITH (NOLOCK) ON emp.EmpID = h.EmpID
         LEFT JOIN wf.SalesOrderExt e WITH (NOLOCK) ON e.SOID = CONVERT(VARCHAR(50), i.SOID)
-        WHERE ${baseWhere.join(' AND ')}
+        WHERE ${typeFilteredWhere.join(' AND ')}
       `, inputs)).recordset?.[0] || {};
+
+      const groupRows = (await wfQuery(`
+        SELECT i.IncidentType,
+               COUNT(*) AS TotalCount,
+               SUM(CASE WHEN i.Status = 'OPEN' THEN 1 ELSE 0 END) AS OpenCount
+        FROM wf.RuleIncident i WITH (NOLOCK)
+        LEFT JOIN dbo.SOHD h WITH (NOLOCK) ON h.SOID = i.SOID
+        LEFT JOIN dbo.EMEmp emp WITH (NOLOCK) ON emp.EmpID = h.EmpID
+        LEFT JOIN wf.SalesOrderExt e WITH (NOLOCK) ON e.SOID = CONVERT(VARCHAR(50), i.SOID)
+        WHERE ${baseWhere.join(' AND ')}
+        GROUP BY i.IncidentType
+      `, inputs)).recordset || [];
+
+      let manualOpen = 0;
+      let autoOpen = 0;
+      let statTotal = 0;
+      let allOpen = 0;
+      const groupSummary = [];
+      for (const g of groupRows) {
+        const gTier = getIncidentTriageTier(g.IncidentType);
+        const gOpen = Number(g.OpenCount || 0);
+        const gTotal = Number(g.TotalCount || 0);
+        allOpen += gOpen;
+        if (gTier === TRIAGE_TIERS.MANUAL_REVIEW) manualOpen += gOpen;
+        else if (gTier === TRIAGE_TIERS.AUTO_VERIFY) autoOpen += gOpen;
+        else if (gTier === TRIAGE_TIERS.STAT_ONLY) statTotal += gTotal;
+        groupSummary.push({
+          type: g.IncidentType,
+          label: typeLabel(g.IncidentType),
+          triageTier: gTier,
+          openCount: gOpen,
+          totalCount: gTotal,
+        });
+      }
+      groupSummary.sort((a, b) => b.openCount - a.openCount || b.totalCount - a.totalCount || a.label.localeCompare(b.label, 'th'));
 
       const openCount = Number(countsRow.OpenCount || 0);
       const ackCount = Number(countsRow.AckCount || 0);
@@ -135,17 +343,20 @@ router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
         rows: rows.map(({ EmpID, SalesUserId, SourceVisible, rn, ...r }) => ({
           ...(Number(SourceVisible) === 1 ? r : hideSource(r)),
           TypeLabel: typeLabel(r.IncidentType),
+          TriageTier: getIncidentTriageTier(r.IncidentType),
         })),
         totalCount,
         page,
         limit,
         countsByStatus: { open: openCount, ack: ackCount, total: allCount },
+        countsByTier: { manualOpen, autoOpen, statTotal, allOpen },
+        groupSummary,
       });
     }
 
     const rows = (await wfQuery(`
       SELECT TOP 2000 i.Id, i.IncidentType, i.Severity, i.SOID, i.DocuNo, i.WghdId, i.Detail, i.OccurredAt, i.Status,
-             i.AckAt, i.AckNote, ack.DisplayName AS AckByName,
+             i.AckAt, i.AckNote, ${resColSelect} ${originColSelect} ack.DisplayName AS AckByName,
              RTRIM(h.CustName) AS CustName, RTRIM(emp.EmpName) AS SalesName, h.EmpID, e.SalesUserId,
              CASE WHEN ${sourceVisible} THEN 1 ELSE 0 END AS SourceVisible
       FROM wf.RuleIncident i WITH (NOLOCK)
@@ -158,7 +369,11 @@ router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
     `, inputs)).recordset || [];
     const visible = rows.filter(r => r.SOID == null ||
       (inScope(scope, { userId: r.SalesUserId, empId: r.EmpID }) && inScope(actorScope, { userId: r.SalesUserId, empId: r.EmpID })));
-    res.json(visible.map(({ EmpID, SalesUserId, SourceVisible, ...r }) => ({ ...(Number(SourceVisible) === 1 ? r : hideSource(r)), TypeLabel: typeLabel(r.IncidentType) })));
+    res.json(visible.map(({ EmpID, SalesUserId, SourceVisible, ...r }) => ({
+      ...(Number(SourceVisible) === 1 ? r : hideSource(r)),
+      TypeLabel: typeLabel(r.IncidentType),
+      TriageTier: getIncidentTriageTier(r.IncidentType),
+    })));
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
@@ -166,8 +381,14 @@ router.post('/bulk-ack', requireRole(...REVIEW_ROLES), async (req, res) => {
   try {
     const rawIds = req.body?.ids;
     const note = String(req.body?.note || '').trim();
-    if (!Array.isArray(rawIds) || !rawIds.length) {
+    const resolutionCode = req.body?.resolutionCode || null;
+    const selectAllByType = Boolean(req.body?.selectAllByType);
+    const incidentType = req.body?.incidentType ? String(req.body.incidentType).trim() : null;
+    if (!selectAllByType && (!Array.isArray(rawIds) || !rawIds.length)) {
       return res.status(400).json({ message: 'กรุณาเลือกรายการเหตุการณ์ที่ต้องการตรวจรับอย่างน้อย 1 รายการ' });
+    }
+    if (selectAllByType && !incidentType) {
+      return res.status(400).json({ message: 'กรุณาระบุประเภทเหตุการณ์เมื่อเลือกทั้งกลุ่ม' });
     }
     if (note.length < 5) {
       return res.status(400).json({ message: 'กรุณาระบุผลการตรวจสอบอย่างน้อย 5 ตัวอักษร' });
@@ -177,6 +398,9 @@ router.post('/bulk-ack', requireRole(...REVIEW_ROLES), async (req, res) => {
     const result = await acknowledgeIncidentsBulk({
       ids: rawIds,
       note,
+      resolutionCode,
+      selectAllByType,
+      incidentType,
       user: req.user,
       startUtc: dataWindow.utcInstant,
       ipAddress: req.ip,
@@ -187,6 +411,9 @@ router.post('/bulk-ack', requireRole(...REVIEW_ROLES), async (req, res) => {
         message: 'ไม่สามารถตรวจรับแบบกลุ่มสำหรับเรื่อง "ใบสั่งจองถูกแก้ไขใน WinSpeed" ได้ กรุณากดเปิดรายละเอียดแล้วใช้ปุ่ม "ซิงค์/ตรึง Snapshot จาก WinSpeed" แทน',
         ...result,
       });
+    }
+    if (result.ackedCount > 0) {
+      try { broadcast('incident_updated', { source: 'bulk_ack', count: result.ackedCount }); } catch { /* non-fatal */ }
     }
     return res.json({ ok: true, ...result });
   } catch (e) {

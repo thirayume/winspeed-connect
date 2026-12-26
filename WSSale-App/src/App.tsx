@@ -9,9 +9,12 @@ import { useCompanyStore } from './store/company-store';
 import {
   getMe, listAccessAsCandidates, listUnlockRequests, listPendingGiveaways,
   fetchEditRequests, fetchPriceApprovals, fetchTripApprovals, fetchPendingRebateBookingPricing,
-  fetchApprovalCounts, fetchWeeklyIncidentAlert, startAccessAs, stopAccessAs,
-  type WeeklyIncidentAlertStatus,
+  fetchApprovalCounts, fetchWeeklyIncidentAlert, fetchMyIncidentActionItems, setTripPickupDate,
+  startAccessAs, stopAccessAs,
+  type WeeklyIncidentAlertStatus, type MyIncidentActionItem,
 } from './services/api';
+import { ThaiDatePicker } from './components/ui/ThaiDatePicker';
+import { bangkokDate } from './utils/date';
 import type { AdminUser, UserRole } from './types';
 import LoginPage from './pages/LoginPage';
 import ForcePasswordChange from './components/auth/ForcePasswordChange';
@@ -231,11 +234,15 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
   const setPendingGiveaways = useErpStore(s => s.setPendingGiveaways);
   const [approvalTotal, setApprovalTotal] = useState(0);
   const [weeklyAlert, setWeeklyAlert] = useState<WeeklyIncidentAlertStatus | null>(null);
+  const [myActionItems, setMyActionItems] = useState<MyIncidentActionItem[]>([]);
+  const [bellPickupDates, setBellPickupDates] = useState<Record<number, string>>({});
+  const [savingBellTripId, setSavingBellTripId] = useState<number | null>(null);
   const [showIncidentBell, setShowIncidentBell] = useState(false);
   const pendingApprovals = approvalTotal;
   const role = user?.role;
   const actorRole = user?.actorRole || role;
-  const canSeeIncidentBell = hasAnyRole(user, ['ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES']);
+  const canSeeIncidentBell = hasAnyRole(user, ['ADMIN', 'MANAGER', 'ACCOUNTING', 'COUNTER_SALES', 'C_LEVEL']);
+  const canSeeMyActionItems = hasAnyRole(user, ['SALES', 'COUNTER_SALES', 'MANAGER', 'ADMIN', 'C_LEVEL']);
   const canApproveStrict = isManagerOrAbove(user);
   const canReviewUnlocks = hasAnyRole(user, ['APPROVER', 'ADMIN', 'MANAGER', 'ACCOUNTING', 'C_LEVEL']);
   // Strict RBAC (Migration 322): giveaways, price, trip, credit queues are MANAGER / C_LEVEL / ADMIN only
@@ -310,15 +317,57 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
     } catch { /* silent fail */ }
   }, [canSeeIncidentBell]);
 
+  const refreshMyActionItems = useCallback(async () => {
+    if (!canSeeMyActionItems) { setMyActionItems([]); return; }
+    try {
+      const res = await fetchMyIncidentActionItems();
+      setMyActionItems(Array.isArray(res?.items) ? res.items : []);
+    } catch { /* silent fail */ }
+  }, [canSeeMyActionItems]);
+
   useEffect(() => {
     void refreshWeeklyAlert();
-  }, [refreshWeeklyAlert]);
+  }, [refreshWeeklyAlert, orgBranch]);
+
+  useEffect(() => {
+    void refreshMyActionItems();
+  }, [refreshMyActionItems, orgBranch]);
 
   useSocketEvents(
     ['incident_weekly_alert', 'incident_updated'],
     refreshWeeklyAlert,
     { minJitterMs: 1000, maxJitterMs: 3000 },
   );
+
+  useSocketEvents(
+    ['incident_updated', 'trip_updated'],
+    refreshMyActionItems,
+    { minJitterMs: 1000, maxJitterMs: 3000 },
+  );
+
+  const handleSaveBellPickupDate = async (item: MyIncidentActionItem) => {
+    const selectedDate = (bellPickupDates[item.tripId] || '').slice(0, 10);
+    if (!selectedDate) {
+      await appAlert(`กรุณาเลือกวันนัดรับสินค้าสำหรับเที่ยว ${item.tripCode || `#${item.tripId}`}`, 'warning');
+      return;
+    }
+    setSavingBellTripId(item.tripId);
+    try {
+      const res = await setTripPickupDate(item.tripId, selectedDate);
+      setBellPickupDates(prev => {
+        const next = { ...prev };
+        delete next[item.tripId];
+        return next;
+      });
+      await Promise.all([refreshWeeklyAlert(), refreshMyActionItems()]);
+      const suffix = res.resolvedIncidentCount > 0 ? ` (ปิดแจ้งเตือน ${res.resolvedIncidentCount} รายการ)` : '';
+      await appAlert(`กำหนดวันนัดรับเรียบร้อย — ปิดแจ้งเตือนทันก่อนเข้าชั่งแล้ว${suffix}`, 'success');
+    } catch (e) {
+      await appAlert((e as Error).message || 'บันทึกวันนัดรับสินค้าไม่สำเร็จ', 'error');
+    } finally {
+      setSavingBellTripId(null);
+    }
+  };
 
   useSocketEvents(
     ['so_updated', 'edit_request', 'price_approval', 'trip_multi_cust_approval'],
@@ -561,95 +610,176 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
             <DatabaseSwitcher />
             <OrganizationScopeSelector />
             <div className="relative">
-              <button
-                className="relative rounded-lg p-2 text-muted-foreground hover:bg-accent transition-colors"
-                onClick={() => {
-                  if (canSeeIncidentBell) setShowIncidentBell(v => !v);
-                  else navigate('store');
-                }}
-                title={canSeeIncidentBell ? 'แจ้งเตือนเหตุการณ์ผิดกฎรายสัปดาห์' : 'แจ้งเตือน'}
-              >
-                <Bell className="h-5 w-5" />
-                {canSeeIncidentBell && weeklyAlert && (weeklyAlert.triggered || weeklyAlert.totalHighOpenCount > 0) && (
-                  <span className={`absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white ${
-                    weeklyAlert.triggered ? 'bg-destructive' : 'bg-amber-600'
-                  }`}>
-                    {weeklyAlert.triggered ? weeklyAlert.weeklyNetCount : weeklyAlert.totalHighOpenCount}
-                  </span>
-                )}
-              </button>
-              {canSeeIncidentBell && showIncidentBell && (
-                <div className="absolute right-0 mt-2 w-80 rounded-2xl border border-gray-200 bg-white shadow-xl z-50 p-4 space-y-3 text-xs">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="font-black text-gray-900 text-sm">แจ้งเตือนเหตุการณ์ผิดกฎ</div>
-                      <div className="text-[11px] text-gray-500">
-                        {weeklyAlert ? `สัปดาห์ ${weeklyAlert.weekKey} (เริ่ม ${weeklyAlert.weekStartBkkDate})` : 'กำลังโหลด...'}
-                      </div>
-                    </div>
+              {(() => {
+                const canOpenBellPopover = canSeeIncidentBell || myActionItems.length > 0;
+                const hasTier1Badge = canSeeIncidentBell && weeklyAlert && (
+                  weeklyAlert.triggered || weeklyAlert.totalHighOpenCount > 0 || weeklyAlert.totalOpenCount > 0
+                );
+                const tier1BadgeCount = weeklyAlert
+                  ? (weeklyAlert.triggered
+                    ? weeklyAlert.weeklyNetCount
+                    : (weeklyAlert.totalHighOpenCount > 0 ? weeklyAlert.totalHighOpenCount : weeklyAlert.totalOpenCount))
+                  : 0;
+                return (
+                  <>
                     <button
-                      type="button"
-                      onClick={() => setShowIncidentBell(false)}
-                      className="text-gray-400 hover:text-gray-700 font-bold px-1"
-                      aria-label="ปิด"
-                    >✕</button>
-                  </div>
-                  {weeklyAlert && (
-                    <>
-                      <div className={`rounded-xl p-2.5 border ${
-                        weeklyAlert.triggered
-                          ? 'bg-rose-50 border-rose-200 text-rose-900'
-                          : 'bg-green-50 border-green-200 text-green-900'
-                      }`}>
-                        {weeklyAlert.triggered ? (
-                          <div className="font-bold">⚠️ เกินเกณฑ์รายสัปดาห์: {weeklyAlert.weeklyNetCount} / {weeklyAlert.threshold} เคส</div>
-                        ) : (
-                          <div className="font-bold">✓ อยู่ในเกณฑ์ปกติ: {weeklyAlert.weeklyNetCount} / {weeklyAlert.threshold} เคส</div>
-                        )}
-                        <div className="text-[11px] mt-0.5 opacity-90">
-                          รอตรวจสัปดาห์นี้ {weeklyAlert.weeklyOpenCount} เคส · HIGH {weeklyAlert.weeklyHighCount} เคส
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
-                        <span className="text-gray-600">ค้างสะสมทั้งระบบ</span>
-                        <span className="font-bold text-gray-900 tabular-nums">
-                          {weeklyAlert.totalOpenCount} เคส
-                          {weeklyAlert.totalHighOpenCount > 0 && (
-                            <span className="ml-1.5 text-rose-700">(HIGH {weeklyAlert.totalHighOpenCount})</span>
-                          )}
+                      className="relative rounded-lg p-2 text-muted-foreground hover:bg-accent transition-colors"
+                      onClick={() => {
+                        if (canOpenBellPopover) setShowIncidentBell(v => !v);
+                        else navigate('store');
+                      }}
+                      title={canOpenBellPopover ? 'แจ้งเตือนเหตุการณ์ผิดกฎ / กำหนดวันนัดรับ' : 'แจ้งเตือน'}
+                    >
+                      <Bell className="h-5 w-5" />
+                      {hasTier1Badge ? (
+                        <span className={`absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white ${
+                          weeklyAlert?.triggered ? 'bg-destructive' : 'bg-amber-600'
+                        }`}>
+                          {tier1BadgeCount}
                         </span>
-                      </div>
-                      {weeklyAlert.topTypes.length > 0 && (
-                        <div className="space-y-1">
-                          <div className="font-bold text-gray-600 text-[11px]">Top 3 สัปดาห์นี้</div>
-                          {weeklyAlert.topTypes.map(t => (
-                            <div key={t.type} className="flex items-center justify-between gap-2 text-[11px]">
-                              <span className="truncate text-gray-700" title={t.label}>{t.label}</span>
-                              <span className="shrink-0 font-bold text-[#0C447C] tabular-nums">{t.count} (ค้าง {t.openCount})</span>
+                      ) : myActionItems.length > 0 ? (
+                        <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-white">
+                          {myActionItems.length}
+                        </span>
+                      ) : null}
+                    </button>
+                    {canOpenBellPopover && showIncidentBell && (
+                      <div className="absolute right-0 mt-2 w-80 sm:w-96 max-h-[80vh] overflow-y-auto rounded-2xl border border-gray-200 bg-white shadow-xl z-50 p-4 space-y-3 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-black text-gray-900 text-sm">
+                              {canSeeIncidentBell ? 'รอตรวจรับรองโดยคน (Tier 1)' : 'แจ้งเตือนกำหนดวันนัดรับ'}
                             </div>
-                          ))}
+                            {canSeeIncidentBell && (
+                              <div className="text-[11px] text-gray-500">
+                                {weeklyAlert ? `สัปดาห์ ${weeklyAlert.weekKey} (เริ่ม ${weeklyAlert.weekStartBkkDate})` : 'กำลังโหลด...'}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowIncidentBell(false)}
+                            className="text-gray-400 hover:text-gray-700 font-bold px-1"
+                            aria-label="ปิด"
+                          >✕</button>
                         </div>
-                      )}
-                    </>
-                  )}
-                  <div className="grid grid-cols-2 gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => { setShowIncidentBell(false); navigate('incidents'); }}
-                      className="px-2.5 py-2 rounded-lg bg-[#0C447C] hover:bg-[#093561] text-white font-bold text-[11px]"
-                    >
-                      หน้าเหตุการณ์ผิดกฎ
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setShowIncidentBell(false); navigate('reports', { reportKey: 'rule-incidents' }); }}
-                      className="px-2.5 py-2 rounded-lg border border-[#0C447C] text-[#0C447C] hover:bg-blue-50 font-bold text-[11px]"
-                    >
-                      รายงานผู้บริหาร
-                    </button>
-                  </div>
-                </div>
-              )}
+
+                        {canSeeIncidentBell && weeklyAlert && (
+                          <div className="space-y-2.5">
+                            <div className={`rounded-xl p-2.5 border ${
+                              weeklyAlert.triggered
+                                ? 'bg-rose-50 border-rose-200 text-rose-900'
+                                : 'bg-green-50 border-green-200 text-green-900'
+                            }`}>
+                              {weeklyAlert.triggered ? (
+                                <div className="font-bold">⚠️ เกินเกณฑ์รายสัปดาห์: {weeklyAlert.weeklyNetCount} / {weeklyAlert.threshold} เคส</div>
+                              ) : (
+                                <div className="font-bold">✓ อยู่ในเกณฑ์ปกติ: {weeklyAlert.weeklyNetCount} / {weeklyAlert.threshold} เคส</div>
+                              )}
+                              <div className="text-[11px] mt-0.5 opacity-90">
+                                รอตรวจสัปดาห์นี้ {weeklyAlert.weeklyOpenCount} เคส · HIGH {weeklyAlert.weeklyHighCount} เคส
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
+                              <span className="text-gray-600">ค้างสะสมทั้งระบบ</span>
+                              <span className="font-bold text-gray-900 tabular-nums">
+                                {weeklyAlert.totalOpenCount} เคส
+                                {weeklyAlert.totalHighOpenCount > 0 && (
+                                  <span className="ml-1.5 text-rose-700">(HIGH {weeklyAlert.totalHighOpenCount})</span>
+                                )}
+                              </span>
+                            </div>
+                            <div className="rounded-lg bg-slate-50/70 border border-slate-100 px-2.5 py-1.5 text-[11px] text-slate-600 text-center tabular-nums">
+                              ตรวจอัตโนมัติ {weeklyAlert.autoVerifiedWeeklyCount ?? 0} · แก้นัดรับทัน {weeklyAlert.resolvedBeforeWeighWeeklyCount ?? 0} · สถิติ {weeklyAlert.statOnlyWeeklyCount ?? 0}
+                            </div>
+                            {weeklyAlert.topTypes.length > 0 && (
+                              <div className="space-y-1">
+                                <div className="font-bold text-gray-600 text-[11px]">Top 3 สัปดาห์นี้</div>
+                                {weeklyAlert.topTypes.map(t => (
+                                  <div key={t.type} className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="truncate text-gray-700" title={t.label}>{t.label}</span>
+                                    <span className="shrink-0 font-bold text-[#0C447C] tabular-nums">{t.count} (ค้าง {t.openCount})</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            <div className="grid grid-cols-2 gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => { setShowIncidentBell(false); navigate('incidents'); }}
+                                className="px-2.5 py-2 rounded-lg bg-[#0C447C] hover:bg-[#093561] text-white font-bold text-[11px]"
+                              >
+                                หน้าเหตุการณ์ผิดกฎ
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => { setShowIncidentBell(false); navigate('reports', { reportKey: 'rule-incidents' }); }}
+                                className="px-2.5 py-2 rounded-lg border border-[#0C447C] text-[#0C447C] hover:bg-blue-50 font-bold text-[11px]"
+                              >
+                                รายงานผู้บริหาร
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {myActionItems.length > 0 && (
+                          <div className={`space-y-2 ${canSeeIncidentBell && weeklyAlert ? 'pt-3 border-t border-gray-200' : ''}`}>
+                            <div className="font-black text-amber-900 text-xs flex items-center gap-1.5">
+                              <AlertTriangle size={13} className="text-amber-600 shrink-0" />
+                              ต้องกำหนดวันนัดรับสินค้า ({myActionItems.length} เที่ยว)
+                            </div>
+                            <div className="space-y-2">
+                              {myActionItems.slice(0, 5).map(item => (
+                                <div key={item.tripId} className="rounded-xl border border-amber-200 bg-amber-50/70 p-2.5 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="font-mono font-black text-[#0C447C]">{item.tripCode || `#${item.tripId}`}</span>
+                                    <span className="text-gray-600 truncate">{item.truckPlate || 'ไม่ระบุทะเบียน'}</span>
+                                  </div>
+                                  {item.docuNos?.length > 0 && (
+                                    <div className="text-[10px] text-gray-600 truncate" title={item.docuNos.join(', ')}>
+                                      {item.docuNos.slice(0, 3).join(', ')}{item.docuNos.length > 3 ? ` +${item.docuNos.length - 3}` : ''}
+                                    </div>
+                                  )}
+                                  <div className="flex items-center gap-1.5">
+                                    <div className="flex-1 min-w-0">
+                                      <ThaiDatePicker
+                                        value={bellPickupDates[item.tripId] || ''}
+                                        onChange={val => setBellPickupDates(prev => ({ ...prev, [item.tripId]: val }))}
+                                        min={bangkokDate()}
+                                        placeholder="เลือกวันนัดรับ"
+                                        disabled={savingBellTripId === item.tripId}
+                                        ariaLabel={`วันนัดรับสินค้าเที่ยว ${item.tripCode}`}
+                                        className="h-7 w-full rounded-lg border border-amber-300 bg-white px-2 text-[11px] font-bold text-gray-800"
+                                      />
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={savingBellTripId === item.tripId || !bellPickupDates[item.tripId]}
+                                      onClick={() => { void handleSaveBellPickupDate(item); }}
+                                      className="h-7 px-2.5 rounded-lg bg-[#0C447C] hover:bg-[#093561] text-white text-[11px] font-bold disabled:opacity-50 shrink-0"
+                                    >
+                                      {savingBellTripId === item.tripId ? '...' : 'บันทึก'}
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                              {myActionItems.length > 5 && (
+                                <button
+                                  type="button"
+                                  onClick={() => { setShowIncidentBell(false); navigate('sales'); }}
+                                  className="w-full py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold text-[11px]"
+                                >
+                                  + อีก {myActionItems.length - 5} เที่ยว (ดูในหน้าขาย)
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
             {canOpenApprovalCenter && (
               <button className="relative rounded-lg p-2 text-muted-foreground hover:bg-amber-50 hover:text-amber-700 transition-colors" onClick={() => setShowUnlockReview(true)} title="ศูนย์รวมการอนุมัติ (Approval Center)">

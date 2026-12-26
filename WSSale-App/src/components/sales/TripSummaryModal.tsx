@@ -10,7 +10,7 @@ import { useTripStore } from '../../store/trip-store';
 import { useAppStore } from '../../store/app-store';
 import {
   cancelSO, confirmSO, moveToPicking, createQuotationFromSoTrip,
-  confirmTrip, submitTripPlan, createTrip, updateTrip, fetchTrip, fetchTruckPlates, fetchTruckTypes, upsertTruckPlateProfile, updateLoadPlan, acknowledgeLoadPlan,
+  confirmTrip, submitTripPlan, createTrip, updateTrip, setTripPickupDate, fetchTrip, fetchTruckPlates, fetchTruckTypes, upsertTruckPlateProfile, updateLoadPlan, acknowledgeLoadPlan,
   fetchLoadingPlan, fetchSystemSettings, fetchGoods,
   requestTripMultiCustApproval, cancelTripMultiCustApproval, approveTripApproval, rejectTripApproval,
   type MultiCustTripApprovalSummary,
@@ -96,6 +96,7 @@ export function TripSummaryModal({
   const [tripRevision, setTripRevision] = useState<number>(1);
   const [tripLoaded, setTripLoaded] = useState(false);
   const [serverPlate, setServerPlate] = useState('');
+  const [serverTripStatus, setServerTripStatus] = useState('');
   const [tripRemark, setTripRemark] = useState('');
   const [tripPreSling, setTripPreSling] = useState(false);
   const [loadPlanStatus, setLoadPlanStatus] = useState<string>('DRAFT');
@@ -155,6 +156,7 @@ export function TripSummaryModal({
     let disposed = false;
     setTripLoaded(false);
     setMultiCustApproval(null);
+    setServerTripStatus('');
     setServerCustCodeByOrderId({});
     setServerTripTrace(null);
     setServerOrderTraceById({});
@@ -199,6 +201,7 @@ export function TripSummaryModal({
           setTripRemark(res.tripRemark ?? '');
           setTripPreSling(!!res.preSlingRequired);
           setServerPlate(res.transRegistration || '');
+          setServerTripStatus(String(res.status || ''));
           setTripRevision(Number(res.documentRevision));
           setTripPickupDueDate(res.pickupDueDate ? res.pickupDueDate.split('T')[0] : '');
           setMultiCustApproval(res.multiCustApproval || null);
@@ -969,11 +972,27 @@ export function TripSummaryModal({
 
   const handleTripPickupDueChange = async (nextDateRaw: string) => {
     const cleanDate = nextDateRaw ? nextDateRaw.slice(0, 10) : '';
-    setTripPickupDueDate(cleanDate);
     const effectiveTripId = (trip as any)?.tripId || (trip?.orders[0] as any)?.tripId;
-    if (!effectiveTripId || !allEditable103 || savingPickupDate) return;
+    if (!effectiveTripId || savingPickupDate) return;
+    if (!allEditable103 && !canEditPickupDate) return;
+    if (!cleanDate && (effectiveTripStatus === 'CONFIRMED' || !allEditable103)) return;
+
+    setTripPickupDueDate(cleanDate);
     setSavingPickupDate(true);
     try {
+      if (cleanDate && (!allEditable103 || effectiveTripStatus === 'CONFIRMED')) {
+        const res = await setTripPickupDate(Number(effectiveTripId), cleanDate);
+        const store = useTripStore.getState();
+        if (Number(store.activeTrip?.tripId) === Number(effectiveTripId)) {
+          store.updateTrip({ deliveryDate: cleanDate });
+        }
+        if (res.resolvedIncidentCount > 0) {
+          await appAlert(`กำหนดวันนัดรับเรียบร้อย — ปิดแจ้งเตือนทันก่อนเข้าชั่งแล้ว (${res.resolvedIncidentCount} รายการ)`, 'success');
+        }
+        if (onUpdate) onUpdate();
+        return;
+      }
+
       const loadInOrder = isLoadInOrderMode || trip!.orders.some(o => (o.lines || []).some((l: any) => l.loadSequence && Number(l.loadSequence) > 0));
       const cleanPlate = isRealTruckPlate(serverPlate) ? String(serverPlate).trim() : null;
       const res = await updateTrip(Number(effectiveTripId), {
@@ -1077,6 +1096,21 @@ export function TripSummaryModal({
   const hasDriftedDraftInTrip = driftedDraftOrders.length > 0;
   const allDraft = trip.orders.every(o => o.status === 'DRAFT');
   const allEditable103 = mergedTripOrders.length > 0 && mergedTripOrders.every(o => isDirectEditable103(o) && !isDriftedDraftOrder(o));
+  const effectiveTripIdForPickup = (trip as any)?.tripId || (trip.orders[0] as any)?.tripId;
+  const effectiveTripStatus = String(serverTripStatus || (allDraft ? 'DRAFT' : 'CONFIRMED')).toUpperCase();
+  const hasAnyBillOnWeighbridge = mergedTripOrders.some(o => {
+    if (['CANCELLED', 'DELETED'].includes(String(o.status || '').toUpperCase())) return false;
+    const ws = o.wghdStatus != null ? Number(o.wghdStatus) : null;
+    if (ws === 1 || ws === 2 || ws === 3) return true;
+    return Boolean(o.weighingLink && ((o.weighingLink.weighedInCount || 0) > 0 || (o.weighingLink.weighedOutCount || 0) > 0));
+  });
+  const canEditPickupDate = Boolean(
+    effectiveTripIdForPickup &&
+    tripLoaded &&
+    !isControlTicketOnlyTrip &&
+    ['DRAFT', 'CONFIRMED'].includes(effectiveTripStatus) &&
+    !hasAnyBillOnWeighbridge,
+  );
   const effectiveQuoteDays = hasMaePuiInTrip ? Math.min(quoteDays, maePuiMaxDays) : quoteDays;
   // a bill unlocked for an edit reads DRAFT while the rest of its confirmed trip stays as it was
   const hasRelockableBill = !allDraft && trip.orders.some(o => o.status === 'DRAFT');
@@ -1198,13 +1232,20 @@ export function TripSummaryModal({
                   </div>
                 </div>
 
-                {allEditable103 && (
-                  <div className="flex flex-col gap-1.5 bg-blue-50/70 p-3 rounded-xl border border-blue-100 mt-2">
-                    <label className="text-xs font-bold text-[#0C447C] flex items-center justify-between">
+                {(allEditable103 || canEditPickupDate) && (
+                  <div className={`flex flex-col gap-1.5 p-3 rounded-xl border mt-2 ${
+                    !tripPickupDueDate && effectiveTripStatus === 'CONFIRMED'
+                      ? 'bg-amber-50/90 border-amber-300'
+                      : 'bg-blue-50/70 border-blue-100'
+                  }`}>
+                    <label className={`text-xs font-bold flex items-center justify-between ${
+                      !tripPickupDueDate && effectiveTripStatus === 'CONFIRMED' ? 'text-amber-900' : 'text-[#0C447C]'
+                    }`}>
                       <span className="flex items-center gap-1.5">
-                        <Clock size={13} className="text-[#0C447C]" /> วันนัดรับสินค้าของเที่ยว (Trip Pickup)
+                        <Clock size={13} className={!tripPickupDueDate && effectiveTripStatus === 'CONFIRMED' ? 'text-amber-600' : 'text-[#0C447C]'} />
+                        วันนัดรับสินค้าของเที่ยว (Trip Pickup)
                       </span>
-                      {tripPickupDueDate && (
+                      {tripPickupDueDate && effectiveTripStatus !== 'CONFIRMED' && (
                         <button
                           type="button"
                           disabled={busy || savingPickupDate || !tripLoaded}
@@ -1222,6 +1263,13 @@ export function TripSummaryModal({
                       disabled={busy || savingPickupDate}
                       className="w-full text-xs font-bold border border-blue-200 rounded-lg px-2.5 py-1.5 focus:ring-2 focus:ring-[#0C447C] bg-white text-gray-800"
                     />
+                    {!allEditable103 && canEditPickupDate && (
+                      <span className="text-[11px] text-gray-600">
+                        {tripPickupDueDate
+                          ? 'แก้ไขวันนัดรับได้ก่อนรถเข้าชั่ง (แม้จะออก 104 แล้ว)'
+                          : '⚠️ ยังไม่กำหนดวันนัดรับ — กำหนดก่อนรถเข้าชั่งเพื่อปิดแจ้งเตือนอัตโนมัติ'}
+                      </span>
+                    )}
                   </div>
                 )}
 

@@ -67,6 +67,12 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 'true',
     description: 'เปิดระบบยืนยัน/ปิดเหตุการณ์ผิดกฎอัตโนมัติเมื่อเอกสาร WinSpeed (116/107/AI) จบสมบูรณ์',
   },
+  AUTO_AI_ON_DRAFT_PROMOTE_ENABLED: {
+    policyName: 'INCIDENT_MONITOR',
+    type: 'BOOLEAN',
+    default: 'true',
+    description: 'เปิดออกใบอนุมัติ AI (119) อัตโนมัติเมื่อซิงค์ร่าง Sale-App ที่ชั่งในตาชั่งแล้ว (เฉพาะบิลที่ราคาผ่านเกณฑ์)',
+  },
   INCIDENT_WEEKLY_ALERT_LINE_ENABLED: {
     policyName: 'INCIDENT_MONITOR',
     type: 'BOOLEAN',

@@ -5,7 +5,7 @@ const { createIncidentAcknowledger } = require('../services/incident-ack');
 
 function setup({ failAudit = false, actorColumn = true, affected = 1 } = {}) {
   const state = { status: 'OPEN', events: [], calls: 0, inputs: {} };
-  const sql = { Int: 'int', DateTime2: 'date', NVarChar: n => `nvarchar(${n})`, ISOLATION_LEVEL:{ SERIALIZABLE:'serializable' } };
+  const sql = { Int: 'int', DateTime2: 'date', VarChar: n => `varchar(${n})`, NVarChar: n => `nvarchar(${n})`, ISOLATION_LEVEL:{ SERIALIZABLE:'serializable' } };
   const tx = { request() { return { input(k, _type, value) { state.inputs[k] = value; return this; },
     async query(text) { assert.match(text, /Status = 'OPEN'.*OccurredAt >= @globalStartUtc/s);
       assert.match(text, /@incidentEffectiveU0/); assert.match(text, /@incidentActorU0/);

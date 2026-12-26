@@ -3165,6 +3165,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
 
     const createdIds = [];
     const createdRefs = [];
+    const createdReservedSoids = [];
     const salesOwnerIds = new Set();
     const creditChecks = [];
     let anyNeedsApproval = false;
@@ -3612,6 +3613,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
           user: req.user,
           isCreate: true,
         });
+        createdReservedSoids[createdIds.length - 1] = syncRes?.reservedSoid ?? null;
 
         if (quota.uncataloguedLines?.length) {
           await recordUncataloguedGiveawayIncidentsTx(tx, {
@@ -3688,7 +3690,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
     // Non-blocking check: if the selected truck already has an open WGHD entry today,
     // record BOOKING_AFTER_TRUCK_ARRIVAL and return a soft warning (never fails/blocks POST).
     try {
-      const { recordIncident } = require('../services/rule-incidents');
+      const { recordIncident, ORIGIN_SOURCES } = require('../services/rule-incidents');
       for (let idx = 0; idx < orders.length; idx++) {
         const o = orders[idx];
         const rawPlate = String(o?.truckPlate || '').trim();
@@ -3699,14 +3701,25 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         const ticketTag = hasCoupon ? ' · มีการตัดตั๋วปุ๋ย/ตั๋วคุม' : '';
         const sid = createdIds[idx];
         const wfRef = createdRefs[idx];
+        let reservedSoid = createdReservedSoids[idx] ?? null;
+        if (!reservedSoid && sid) {
+          try {
+            const rsRow = (await wfQuery(
+              `SELECT TOP 1 ReservedSOID FROM wf.SalesOrder WITH (NOLOCK) WHERE Id = @id`,
+              { id: { type: sql.Int, value: Number(sid) } }
+            ))?.recordset?.[0];
+            if (rsRow?.ReservedSOID != null && Number(rsRow.ReservedSOID) > 0) reservedSoid = Number(rsRow.ReservedSOID);
+          } catch { /* non-blocking */ }
+        }
         for (const wg of scaleMatches) {
           await recordIncident({
             key: `BOOKING_AFTER_TRUCK_ARRIVAL:SO:${sid}:WG:${wg.wghdId}`,
             type: 'BOOKING_AFTER_TRUCK_ARRIVAL',
-            soid: null,
+            soid: reservedSoid || null,
             docuNo: wfRef || null,
             wghdId: wg.wghdId,
             occurredAt: new Date(),
+            originSource: ORIGIN_SOURCES.SALE_APP_UNCONFIRMED_DRAFT,
             detail: `เปิดใบจอง ${wfRef || sid} หลังรถทะเบียน ${wg.carNo || rawPlate} มีรายการชั่งค้างอยู่ (WGHD #${wg.wghdId}, Status=${wg.status})${ticketTag}`,
           });
         }

@@ -88,9 +88,9 @@ test('runIncidentExecutiveReport maps all INCIDENT_TYPES to Thai labels, compute
   assert.equal(netOnly.meta.executiveSummary.kpis.noiseTotal, 2);
   assert.equal(netOnly.meta.executiveSummary.kpis.excludedNoiseActive, true);
 
-  // 3-sheet Excel workbook with live SUM formulas
+  // 4-sheet Excel workbook with live SUM formulas
   const wb = buildIncidentExecutiveWorkbook(full, { companyNameTh: 'บริษัท ทดสอบ' }, { code: 'FM-TEST-01', revision: '00', effectiveDate: '2026-12-22' });
-  assert.deepEqual(wb.SheetNames, ['สรุปผู้บริหาร', 'สรุปตามกลุ่มที่เลือก', 'รายการละเอียดทั้งหมด']);
+  assert.deepEqual(wb.SheetNames, ['สรุปผู้บริหาร', 'สรุปตามกลุ่มที่เลือก', 'รายการละเอียดทั้งหมด', 'จัดอันดับพนักงานขาย']);
   const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
   assert.ok(buf.length > 1000);
   const ws1 = wb.Sheets['สรุปผู้บริหาร'];
