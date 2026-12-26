@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, BarChart3, CheckCircle2, ChevronLeft, ChevronRight, Download, ExternalLink, PlayCircle, RefreshCw, Search, X } from 'lucide-react';
+import { AlertTriangle, BarChart3, Calendar, CheckCircle2, ChevronLeft, ChevronRight, Download, ExternalLink, PlayCircle, RefreshCw, Search, X } from 'lucide-react';
 import {
   ackIncident,
   bulkAckIncidents,
@@ -28,6 +28,7 @@ import { exportToCsv } from '../../utils/exportUtils';
 import { formatThaiDate } from '../../utils/date';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
+import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableSelect';
 
 const REVIEW_ROLES = ['MANAGER', 'ACCOUNTING', 'C_LEVEL', 'ADMIN'];
 const MANAGER_ROLES = ['MANAGER', 'C_LEVEL', 'ADMIN'];
@@ -170,10 +171,28 @@ export function IncidentsPage() {
     { minJitterMs: 1000, maxJitterMs: 2500 },
   );
 
-  const visibleGroupSummary = useMemo(
-    () => (tier ? groupSummary.filter(g => g.triageTier === tier) : groupSummary),
-    [groupSummary, tier],
-  );
+  const visibleGroupSummary = useMemo(() => {
+    const byTier = tier ? groupSummary.filter(g => g.triageTier === tier) : groupSummary;
+    const filtered = status === 'OPEN'
+      ? byTier.filter(g => g.openCount > 0 || g.type === type)
+      : byTier.filter(g => g.totalCount > 0 || g.type === type);
+    return [...filtered].sort((a, b) => b.openCount - a.openCount || b.totalCount - a.totalCount);
+  }, [groupSummary, tier, status, type]);
+
+  const typeSelectOptions = useMemo<SearchableSelectOption[]>(() => {
+    const scoped = tier ? types.filter(t => !t.triageTier || t.triageTier === tier) : types;
+    return [
+      { value: '', label: 'ทุกเรื่อง' },
+      ...scoped.map(t => ({ value: t.type, label: t.label })),
+    ];
+  }, [types, tier]);
+
+  const salesSelectOptions = useMemo<SearchableSelectOption[]>(() => [
+    { value: '', label: 'พนักงานขายทั้งหมด' },
+    ...salesOptions.map(s => ({ value: s.empId, label: s.label })),
+  ], [salesOptions]);
+
+  const hasActiveFilters = Boolean(from || to || severity || originSource || resolutionCodeFilter || sales || type || search);
 
   const switchTierTab = (nextTier: '' | TriageTier) => {
     setTier(nextTier);
@@ -365,92 +384,138 @@ export function IncidentsPage() {
 
   return (
     <div className="h-full flex flex-col" style={{ background: '#F1EFE8' }}>
-      <div className="px-4 py-3 sm:px-6 sm:py-4 border-b border-gray-200 bg-white shadow-sm flex flex-col md:flex-row md:items-center md:justify-between gap-2">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-black flex items-center gap-2" style={{ color: '#0C447C' }}>
-            <AlertTriangle className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" /> เหตุการณ์ผิดกฎ
+      <div className="px-4 py-2.5 sm:px-6 border-b border-gray-200 bg-white flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+        <div className="min-w-0">
+          <h1 className="text-lg sm:text-xl font-black flex items-center gap-2 leading-tight" style={{ color: '#0C447C' }}>
+            <AlertTriangle className="w-5 h-5 shrink-0" /> เหตุการณ์ผิดกฎ
           </h1>
-          <p className="text-xs sm:text-sm text-gray-500 mt-1">งานที่ไม่เป็นไปตามขั้นตอน ไม่ได้หยุดงาน แต่บันทึกไว้เพื่อตรวจสอบและป้องกัน</p>
+          <p className="text-[11px] text-gray-500 mt-0.5 truncate">งานที่ไม่เป็นไปตามขั้นตอน ไม่ได้หยุดงาน แต่บันทึกไว้เพื่อตรวจสอบและป้องกัน</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {canRunAutoVerify && (
             <button
               type="button"
               disabled={autoVerifyRunning}
               onClick={handleRunAutoVerify}
-              className="px-3 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+              className="h-9 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
             >
               <PlayCircle size={14} className={autoVerifyRunning ? 'animate-spin' : ''} />
-              {autoVerifyRunning ? 'กำลังรัน Auto-Verify...' : 'รัน Auto-Verify ตอนนี้'}
+              {autoVerifyRunning ? 'กำลังรัน...' : 'รัน Auto-Verify'}
             </button>
           )}
           <button
             type="button"
             onClick={() => useAppStore.getState().navigate('reports', { reportKey: 'rule-incidents' })}
-            className="px-3 py-2 rounded-xl bg-[#0C447C] hover:bg-[#093561] text-white text-xs font-bold flex items-center gap-1.5"
+            className="h-9 px-3 rounded-lg bg-[#0C447C] hover:bg-[#093561] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
           >
-            <BarChart3 size={14} /> รายงานผู้บริหาร (PDF / Excel)
+            <BarChart3 size={14} /> รายงานผู้บริหาร
           </button>
-          <button onClick={exportRows} disabled={!rows.length} className="px-3 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-xs font-bold text-[#0C447C] flex items-center gap-1.5 disabled:opacity-50">
-            <Download size={14} /> Export (Excel)
+          <button
+            type="button"
+            onClick={exportRows}
+            disabled={!rows.length}
+            className="h-9 px-3 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-bold text-[#0C447C] inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+          >
+            <Download size={14} /> Export
           </button>
-          <button onClick={load} aria-label="รีเฟรช" className="h-10 w-10 flex items-center justify-center rounded-xl border border-gray-200 bg-white">
-            <RefreshCw size={16} className={loading ? 'animate-spin text-gray-400' : 'text-gray-500'} />
+          <button
+            type="button"
+            onClick={load}
+            aria-label="รีเฟรช"
+            title="รีเฟรช"
+            className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-gray-300 bg-white hover:bg-gray-50"
+          >
+            <RefreshCw size={15} className={loading ? 'animate-spin text-gray-400' : 'text-gray-600'} />
           </button>
         </div>
       </div>
 
-      <div className="px-4 py-3 sm:px-6 space-y-2.5">
-        {/* 4 Triage Tier Tabs */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          {[
-            { id: 'MANUAL_REVIEW' as const, label: 'รอตรวจรับรอง (Tier 1)', count: countsByTier.manualOpen, activeCls: 'bg-[#0C447C] text-white border-[#0C447C]', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-rose-100 text-rose-800' },
-            { id: 'AUTO_VERIFY' as const, label: 'ตรวจอัตโนมัติ (Tier 2)', count: countsByTier.autoOpen, activeCls: 'bg-sky-700 text-white border-sky-700', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-sky-100 text-sky-800' },
-            { id: 'STAT_ONLY' as const, label: 'บันทึกสถิติ (Tier 3)', count: countsByTier.statTotal, activeCls: 'bg-slate-700 text-white border-slate-700', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-slate-200 text-slate-700' },
-            { id: '' as const, label: 'ทั้งหมด', count: countsByTier.allOpen, activeCls: 'bg-gray-900 text-white border-gray-900', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-gray-200 text-gray-700' },
-          ].map(t => {
-            const isActive = tier === t.id;
-            return (
+      {/* Compact Unified Filter Card */}
+      <div className="bg-white border-b border-gray-200 px-4 py-2.5 sm:px-6 space-y-2 shadow-xs">
+        {/* Row 1: Triage Tier Tabs + Inline Pagination */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'MANUAL_REVIEW' as const, label: 'รอตรวจรับรอง (Tier 1)', count: countsByTier.manualOpen, activeCls: 'bg-[#0C447C] text-white border-[#0C447C]', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-rose-100 text-rose-800' },
+              { id: 'AUTO_VERIFY' as const, label: 'ตรวจอัตโนมัติ (Tier 2)', count: countsByTier.autoOpen, activeCls: 'bg-sky-700 text-white border-sky-700', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-sky-100 text-sky-800' },
+              { id: 'STAT_ONLY' as const, label: 'บันทึกสถิติ (Tier 3)', count: countsByTier.statTotal, activeCls: 'bg-slate-700 text-white border-slate-700', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-slate-200 text-slate-700' },
+              { id: '' as const, label: 'ทั้งหมด (ค้าง)', count: countsByTier.allOpen, activeCls: 'bg-gray-900 text-white border-gray-900', badgeCls: 'bg-white/20 text-white', idleBadgeCls: 'bg-gray-200 text-gray-700' },
+            ].map(t => {
+              const isActive = tier === t.id;
+              return (
+                <button
+                  key={t.id || 'ALL'}
+                  type="button"
+                  onClick={() => switchTierTab(t.id)}
+                  className={`h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap ${
+                    isActive ? t.activeCls : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                  }`}
+                >
+                  <span>{t.label}</span>
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-black tabular-nums leading-none ${isActive ? t.badgeCls : t.idleBadgeCls}`}>
+                    {Number(t.count || 0).toLocaleString('en-US')}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-2 text-xs text-gray-600 shrink-0">
+            <span className="tabular-nums whitespace-nowrap">แสดง <strong>{startIdx}–{endIdx}</strong> / <strong>{totalCount.toLocaleString('en-US')}</strong> รายการ</span>
+            <div className="inline-flex items-center gap-1">
               <button
-                key={t.id || 'ALL'}
                 type="button"
-                onClick={() => switchTierTab(t.id)}
-                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-bold transition-colors ${
-                  isActive ? t.activeCls : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
-                }`}
+                disabled={page <= 1 || loading}
+                onClick={() => setPage(p => Math.max(1, p - 1))}
+                className="h-7 w-7 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 inline-flex items-center justify-center disabled:opacity-40"
+                aria-label="หน้าก่อนหน้า"
               >
-                <span>{t.label}</span>
-                <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-black tabular-nums ${isActive ? t.badgeCls : t.idleBadgeCls}`}>
-                  {Number(t.count || 0).toLocaleString('en-US')}
-                </span>
+                <ChevronLeft size={14} />
               </button>
-            );
-          })}
+              <span className="px-1.5 tabular-nums font-bold whitespace-nowrap">{page} / {totalPages}</span>
+              <button
+                type="button"
+                disabled={page >= totalPages || loading}
+                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                className="h-7 w-7 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 inline-flex items-center justify-center disabled:opacity-40"
+                aria-label="หน้าถัดไป"
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
         </div>
 
-        {/* Rule-Type Group Summary Pills */}
+        {/* Row 2: Compact Rule-Type Group Summary Pills (only open/active when status=OPEN) */}
         {visibleGroupSummary.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-gray-100">
             {visibleGroupSummary.map(g => {
               const isActive = type === g.type;
               const isBatchable = canReview && g.openCount > 0 && g.type !== 'BOOKING_CHANGED_IN_WINSPEED';
+              const isStatTier = g.triageTier === 'STAT_ONLY';
               return (
                 <div
                   key={g.type}
-                  className={`inline-flex items-center rounded-full border text-[11px] overflow-hidden ${
-                    isActive ? 'border-[#0C447C] bg-blue-50' : 'border-gray-200 bg-white'
+                  className={`inline-flex items-center rounded-lg border text-xs overflow-hidden max-w-full ${
+                    isActive ? 'border-[#0C447C] bg-blue-50' : 'border-gray-200 bg-gray-50/70'
                   }`}
                 >
                   <button
                     type="button"
                     onClick={() => setType(isActive ? '' : g.type)}
-                    className={`px-2.5 py-1 inline-flex items-center gap-1.5 font-semibold hover:bg-blue-50/70 ${
-                      isActive ? 'text-[#0C447C]' : 'text-gray-700'
+                    title={g.label}
+                    className={`px-2 py-1 inline-flex items-center gap-1.5 font-medium hover:bg-blue-50/80 min-w-0 ${
+                      isActive ? 'text-[#0C447C] font-bold' : 'text-gray-700'
                     }`}
                   >
-                    <span>{g.label}</span>
-                    <span className="tabular-nums font-bold text-amber-700">{g.openCount}</span>
-                    <span className="tabular-nums text-gray-400">/ {g.totalCount}</span>
+                    <span className="max-w-[20rem] sm:max-w-[26rem] truncate">{g.label}</span>
+                    {isStatTier ? (
+                      <span className="tabular-nums font-bold text-slate-600 shrink-0">{g.totalCount}</span>
+                    ) : (
+                      <span className="inline-flex items-center gap-0.5 shrink-0 tabular-nums">
+                        <span className={`font-bold ${g.openCount > 0 ? 'text-amber-700' : 'text-gray-400'}`}>{g.openCount}</span>
+                        <span className="text-gray-400">/ {g.totalCount}</span>
+                      </span>
+                    )}
                   </button>
                   {isBatchable && (
                     <button
@@ -462,7 +527,7 @@ export function IncidentsPage() {
                         setBulkSelectAllByType({ type: g.type, label: g.label, count: g.openCount });
                         setBulkModalOpen(true);
                       }}
-                      className="px-2 py-1 border-l border-gray-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold whitespace-nowrap"
+                      className="px-2 py-1 border-l border-gray-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[11px] font-bold whitespace-nowrap shrink-0"
                       title={`ตรวจรับทั้งกลุ่ม ${g.label}`}
                     >
                       เลือกทั้งกลุ่ม (Batch)
@@ -474,88 +539,130 @@ export function IncidentsPage() {
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[8.5rem_minmax(0,15rem)_9rem_11rem_11rem_11rem_minmax(0,1fr)] gap-2">
-          <select value={status} onChange={e => setStatus(e.target.value)} aria-label="สถานะ" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
+        {/* Row 3: Compact Standard Controls (flex-wrap, all h-9 rounded-lg border-gray-300 text-xs) */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-gray-100">
+          <select
+            value={status}
+            onChange={e => setStatus(e.target.value)}
+            aria-label="สถานะ"
+            className="h-9 rounded-lg border border-gray-300 bg-white px-2.5 text-xs font-medium text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#0C447C]/25 focus:border-[#0C447C]"
+          >
             <option value="OPEN">รอตรวจ ({countsByStatus.open})</option>
             <option value="ACK">ตรวจแล้ว ({countsByStatus.ack})</option>
             <option value="">ทั้งหมด ({countsByStatus.total})</option>
           </select>
-          <select value={type} onChange={e => setType(e.target.value)} aria-label="เรื่อง" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
-            <option value="">ทุกเรื่อง</option>
-            {types.map(t => <option key={t.type} value={t.type}>{t.label}</option>)}
-          </select>
-          <select value={severity} onChange={e => setSeverity(e.target.value)} aria-label="ระดับความรุนแรง" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
+
+          <SearchableSelect
+            options={typeSelectOptions}
+            value={type}
+            onChange={val => setType(val)}
+            placeholder="ทุกเรื่อง"
+            searchPlaceholder="ค้นหาเรื่อง..."
+            allowClear
+            ariaLabel="เรื่อง"
+            className="w-56 sm:w-64 [&>button]:h-9"
+            dropdownClassName="w-80 sm:w-96"
+          />
+
+          <select
+            value={severity}
+            onChange={e => setSeverity(e.target.value)}
+            aria-label="ระดับความรุนแรง"
+            className="h-9 rounded-lg border border-gray-300 bg-white px-2.5 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#0C447C]/25 focus:border-[#0C447C]"
+          >
             <option value="">ทุกระดับ</option>
             <option value="HIGH">สูง (HIGH)</option>
             <option value="WARN">เตือน (WARN)</option>
             <option value="INFO">แจ้งทราบ (INFO)</option>
           </select>
-          <select value={originSource} onChange={e => setOriginSource(e.target.value as '' | OriginSource)} aria-label="แหล่งที่มา" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
+
+          <select
+            value={originSource}
+            onChange={e => setOriginSource(e.target.value as '' | OriginSource)}
+            aria-label="แหล่งที่มา"
+            className="h-9 rounded-lg border border-gray-300 bg-white px-2.5 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#0C447C]/25 focus:border-[#0C447C]"
+          >
             <option value="">ทุกแหล่งที่มา</option>
             <option value="SALE_APP_CONFIRMED">Sale-App ยืนยันแล้ว</option>
             <option value="SALE_APP_UNCONFIRMED_DRAFT">ร่าง Sale-App ไม่กดยืนยัน</option>
             <option value="WINSPEED_DIRECT">คีย์ตรง WinSpeed</option>
           </select>
-          <select value={resolutionCodeFilter} onChange={e => setResolutionCodeFilter(e.target.value as '' | ResolutionCode)} aria-label="ผลการปิดรายการ" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
-            <option value="">ทุกผลการปิดรายการ</option>
+
+          <select
+            value={resolutionCodeFilter}
+            onChange={e => setResolutionCodeFilter(e.target.value as '' | ResolutionCode)}
+            aria-label="ผลการปิดรายการ"
+            className="h-9 rounded-lg border border-gray-300 bg-white px-2.5 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#0C447C]/25 focus:border-[#0C447C]"
+          >
+            <option value="">ทุกผลการปิด</option>
             {(Object.keys(RESOLUTION_META) as ResolutionCode[]).map(k => (
               <option key={k} value={k}>{RESOLUTION_META[k].label}</option>
             ))}
           </select>
-          <select value={sales} onChange={e => setSales(e.target.value)} aria-label="พนักงานขาย" className="h-10 rounded-xl border border-gray-200 bg-white px-3 text-sm">
-            <option value="">พนักงานขายทั้งหมด</option>
-            {salesOptions.map(s => <option key={s.empId} value={s.empId}>{s.label}</option>)}
-          </select>
-          <div className="relative">
-            <Search size={15} className="absolute left-3 top-3 text-gray-400" />
-            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="ค้นหาเลขเอกสาร ลูกค้า พนักงาน หรือรายละเอียด" className="h-10 w-full rounded-xl border border-gray-200 bg-white pl-9 pr-3 text-sm" />
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600">
-          <div className="flex flex-wrap items-center gap-2">
-            <span>ช่วงวันที่:</span>
-            <ThaiDatePicker value={from} onChange={setFrom} placeholder="จากวันที่" className="h-8 w-36" />
-            <span>ถึง</span>
-            <ThaiDatePicker value={to} onChange={setTo} placeholder="ถึงวันที่" className="h-8 w-36" />
-            {(from || to || severity || originSource || resolutionCodeFilter || sales || type || search) && (
-              <button
-                type="button"
-                onClick={() => { setFrom(''); setTo(''); setSeverity(''); setOriginSource(''); setResolutionCodeFilter(''); setSales(''); setType(''); setSearch(''); }}
-                className="px-2 py-1 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-xs text-gray-600"
-              >
-                ล้างตัวกรอง
-              </button>
-            )}
-          </div>
-          <div className="flex items-center gap-3">
-            <span className="tabular-nums">แสดง <strong>{startIdx}–{endIdx}</strong> จากทั้งหมด <strong>{totalCount.toLocaleString('en-US')}</strong> รายการ</span>
-            <div className="inline-flex items-center gap-1">
-              <button
-                type="button"
-                disabled={page <= 1 || loading}
-                onClick={() => setPage(p => Math.max(1, p - 1))}
-                className="h-8 w-8 rounded-lg border border-gray-200 bg-white flex items-center justify-center disabled:opacity-40"
-                aria-label="หน้าก่อนหน้า"
-              >
-                <ChevronLeft size={14} />
-              </button>
-              <span className="px-2 tabular-nums font-bold">{page} / {totalPages}</span>
-              <button
-                type="button"
-                disabled={page >= totalPages || loading}
-                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
-                className="h-8 w-8 rounded-lg border border-gray-200 bg-white flex items-center justify-center disabled:opacity-40"
-                aria-label="หน้าถัดไป"
-              >
-                <ChevronRight size={14} />
-              </button>
+
+          <SearchableSelect
+            options={salesSelectOptions}
+            value={sales}
+            onChange={val => setSales(val)}
+            placeholder="พนักงานขายทั้งหมด"
+            searchPlaceholder="ค้นหาพนักงานขาย..."
+            allowClear
+            ariaLabel="พนักงานขาย"
+            className="w-48 [&>button]:h-9"
+          />
+
+          {/* Unified Compact Date Range (AccountingPage standard) */}
+          <div className="inline-flex items-center gap-1.5 h-9 rounded-lg border border-gray-300 bg-white px-2.5 shrink-0 focus-within:ring-2 focus-within:ring-[#0C447C]/25 focus-within:border-[#0C447C]">
+            <Calendar size={13} className="text-gray-400 shrink-0" />
+            <div className="w-[7.75rem]">
+              <ThaiDatePicker
+                value={from}
+                onChange={setFrom}
+                placeholder="จากวันที่"
+                ariaLabel="จากวันที่"
+                className="w-full border-0 bg-transparent py-1 text-xs text-gray-800 focus:outline-none"
+              />
+            </div>
+            <span className="text-gray-400 text-xs shrink-0">–</span>
+            <div className="w-[7.75rem]">
+              <ThaiDatePicker
+                value={to}
+                onChange={setTo}
+                placeholder="ถึงวันที่"
+                ariaLabel="ถึงวันที่"
+                className="w-full border-0 bg-transparent py-1 text-xs text-gray-800 focus:outline-none"
+              />
             </div>
           </div>
+
+          <div className="relative flex-1 min-w-[14rem]">
+            <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+            <input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="ค้นหาเลขเอกสาร ลูกค้า พนักงาน หรือรายละเอียด"
+              aria-label="ค้นหาเหตุการณ์"
+              className="h-9 w-full rounded-lg border border-gray-300 bg-white pl-8 pr-3 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#0C447C]/25 focus:border-[#0C447C]"
+            />
+          </div>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setFrom(''); setTo(''); setSeverity(''); setOriginSource('');
+                setResolutionCodeFilter(''); setSales(''); setType(''); setSearch('');
+              }}
+              className="h-9 px-2.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-medium text-gray-600 inline-flex items-center gap-1 whitespace-nowrap"
+            >
+              <X size={13} /> ล้างตัวกรอง
+            </button>
+          )}
         </div>
       </div>
 
       {canReview && selectedIds.size > 0 && (
-        <div className="mx-4 sm:mx-6 mb-2 rounded-xl bg-blue-50 border border-blue-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="mx-4 sm:mx-6 mt-2 rounded-lg bg-blue-50 border border-blue-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
           <div className="text-sm font-bold text-[#0C447C]">
             เลือกแล้ว {selectedIds.size} รายการ
             <span className="ml-2 text-xs font-normal text-blue-800">(เคสแก้ใบจองใน WinSpeed จะไม่ถูกเลือก ต้องกดซิงค์ Snapshot รายใบ)</span>
@@ -588,7 +695,7 @@ export function IncidentsPage() {
 
       {message && !detail && <div className="mx-4 sm:mx-6 mb-2 rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-sm text-amber-800">{message}</div>}
 
-      <div className="flex-1 overflow-auto px-4 sm:px-6 pb-4">
+      <div className="flex-1 overflow-auto px-4 sm:px-6 py-2.5">
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-x-auto">
           <table className="w-full text-sm min-w-[56rem]">
             <thead className="bg-gray-50 text-gray-500 text-xs text-left whitespace-nowrap">
@@ -711,7 +818,7 @@ export function IncidentsPage() {
               <select
                 value={bulkResolutionCode}
                 onChange={e => setBulkResolutionCode(e.target.value as 'MANUAL_ACK' | 'FALSE_POSITIVE' | 'CUTOVER_LEGACY')}
-                className="mt-1 w-full rounded-xl border border-gray-300 bg-white px-3 py-2 text-sm font-semibold text-gray-800"
+                className="mt-1 h-9 w-full rounded-lg border border-gray-300 bg-white px-2.5 text-xs font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#0C447C]/25 focus:border-[#0C447C]"
               >
                 <option value="MANUAL_ACK">ตรวจรับรองปกติ [MANUAL_ACK]</option>
                 <option value="FALSE_POSITIVE">False Positive [FALSE_POSITIVE]</option>
@@ -725,7 +832,7 @@ export function IncidentsPage() {
                 onChange={e => setBulkNote(e.target.value)}
                 rows={3}
                 placeholder="เช่น ตรวจสอบย้อนหลังเรียบร้อยแล้ว เอกสารส่งมอบจบครบถ้วน"
-                className="mt-1 w-full rounded-xl border border-gray-300 px-3 py-2 text-sm font-normal text-gray-800"
+                className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-normal text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#0C447C]/25 focus:border-[#0C447C]"
               />
             </label>
             {bulkError && <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800">{bulkError}</div>}
@@ -816,10 +923,10 @@ export function IncidentsPage() {
                   <button onClick={confirmFromScale} className="px-3 py-2 rounded-xl bg-[#0C447C] text-white text-sm font-bold">ยืนยันส่งออกตามบันทึกชั่ง</button>
                   {MANAGER_ROLES.includes(role) && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                      <label className="text-xs text-gray-500">น้ำหนักรถพร้อมของ (กก.)<ThaiNumberInput decimals={0} min={0} value={manual.gross} onChange={val => setManual({ ...manual, gross: val })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm text-right tabular-nums" /></label>
-                      <label className="text-xs text-gray-500">น้ำหนักรถเปล่า (กก.)<ThaiNumberInput decimals={0} min={0} value={manual.tare} onChange={val => setManual({ ...manual, tare: val })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm text-right tabular-nums" /></label>
-                      <label className="text-xs text-gray-500">เหตุผลที่บันทึกชั่งไม่ถูกต้อง<input value={manual.reason} onChange={e => setManual({ ...manual, reason: e.target.value })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm" /></label>
-                      <label className="text-xs text-gray-500">ลิงก์รูปหลักฐาน<input value={manual.photo} onChange={e => setManual({ ...manual, photo: e.target.value })} className="mt-1 h-10 w-full rounded-xl border border-gray-200 px-3 text-sm" /></label>
+                      <label className="text-xs text-gray-500">น้ำหนักรถพร้อมของ (กก.)<ThaiNumberInput decimals={0} min={0} value={manual.gross} onChange={val => setManual({ ...manual, gross: val })} className="mt-1 h-9 w-full rounded-lg border border-gray-300 px-2.5 text-xs text-right tabular-nums" /></label>
+                      <label className="text-xs text-gray-500">น้ำหนักรถเปล่า (กก.)<ThaiNumberInput decimals={0} min={0} value={manual.tare} onChange={val => setManual({ ...manual, tare: val })} className="mt-1 h-9 w-full rounded-lg border border-gray-300 px-2.5 text-xs text-right tabular-nums" /></label>
+                      <label className="text-xs text-gray-500">เหตุผลที่บันทึกชั่งไม่ถูกต้อง<input value={manual.reason} onChange={e => setManual({ ...manual, reason: e.target.value })} className="mt-1 h-9 w-full rounded-lg border border-gray-300 px-2.5 text-xs" /></label>
+                      <label className="text-xs text-gray-500">ลิงก์รูปหลักฐาน<input value={manual.photo} onChange={e => setManual({ ...manual, photo: e.target.value })} className="mt-1 h-9 w-full rounded-lg border border-gray-300 px-2.5 text-xs" /></label>
                       <button onClick={shipByHand} className="sm:col-span-2 px-3 py-2 rounded-xl border border-[#0C447C] text-[#0C447C] text-sm font-bold">บันทึกน้ำหนักด้วยตนเอง</button>
                     </div>
                   )}
@@ -988,7 +1095,7 @@ export function IncidentsPage() {
                   onChange={e => setReconcileReason(e.target.value)}
                   rows={2}
                   placeholder="เช่น ตรวจสอบการแก้ไขใน WinSpeed และยืนยันยอดตรงตามเอกสารจริงแล้ว"
-                  className="mt-1 w-full rounded-xl border border-gray-300 px-3 py-2 text-sm font-normal text-gray-800"
+                  className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-normal text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#0C447C]/25 focus:border-[#0C447C]"
                 />
               </label>
 
