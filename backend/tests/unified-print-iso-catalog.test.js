@@ -100,9 +100,9 @@ test('15 print forms are registered with valid SystemSetting keys, sourceGroup/s
   assert.equal(visibleKeys.length, 38);
   assert.equal(printFormKeys.length, 15);
 
-  // Only weigh-slip-fm-wh-018 carries a defaultIsoStamp
-  const withDefault = Object.keys(REPORTS).filter((k) => REPORTS[k].defaultIsoStamp != null);
-  assert.deepEqual(withDefault, ['weigh-slip-fm-wh-018']);
+  // Only pricelist_sheet and weigh-slip-fm-wh-018 carry a defaultIsoStamp
+  const withDefault = Object.keys(REPORTS).filter((k) => REPORTS[k].defaultIsoStamp != null).sort();
+  assert.deepEqual(withDefault, ['pricelist_sheet', 'weigh-slip-fm-wh-018']);
 
   // Reset in-memory catalog cache via atomic save (which calls cache.clear())
   // and clear settingsStore so GET reads an empty DB state (unpersisted defaults).
@@ -140,6 +140,10 @@ test('15 print forms are registered with valid SystemSetting keys, sourceGroup/s
   assert.equal(rcItem.sourceGroup, 'report-center');
   assert.equal(rcItem.sourcePageLabel, 'คลังรายงาน');
 
+  const plItem = byKey.get('pricelist_sheet');
+  assert.deepEqual(plItem.isoStamp, { code: 'SD-SA-001', revision: '00', effectiveDate: '2026-10-08' });
+  assert.deepEqual(plItem.defaultIsoStamp, { code: 'SD-SA-001', revision: '00', effectiveDate: '2026-10-08' });
+
   // /types and /admin/access-rules stay at EXACTLY 38
   const rTypes = await app.call('GET', '/api/reports/types', { user: { sub: 1, role: 'ADMIN' } });
   assert.equal(rTypes.status, 200);
@@ -172,6 +176,11 @@ test('GET /api/reports/iso-stamps allows SALES/WAREHOUSE/CO2 and immediately ref
     revision: '00',
     effectiveDate: '2026-10-08',
   });
+  assert.deepEqual(rSales.body.isoStamps['pricelist_sheet'], {
+    code: 'SD-SA-001',
+    revision: '00',
+    effectiveDate: '2026-10-08',
+  });
   assert.equal(rSales.body.isoStamps['so-booking-a4'], null);
   assert.equal(rSales.body.isoStamps['budget-promo-breakdown'], null);
 
@@ -191,6 +200,7 @@ test('GET /api/reports/iso-stamps allows SALES/WAREHOUSE/CO2 and immediately ref
         'budget-promo-breakdown': { code: 'FM-MK-002', revision: '01', effectiveDate: '2026-12-21' },
         'budget-disbursement': { code: 'FM-MK-003', revision: '00', effectiveDate: '2026-10-08' },
         'weigh-slip-fm-wh-018': null,
+        'pricelist_sheet': null,
       },
     },
   });
@@ -215,6 +225,7 @@ test('GET /api/reports/iso-stamps allows SALES/WAREHOUSE/CO2 and immediately ref
     effectiveDate: '2026-10-08',
   });
   assert.equal(rAfter.body.isoStamps['weigh-slip-fm-wh-018'], null);
+  assert.equal(rAfter.body.isoStamps['pricelist_sheet'], null);
 });
 
 test('routes/budget.js uses shared report catalog cache (no isolated createReportCatalog instance)', () => {

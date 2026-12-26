@@ -10,7 +10,23 @@ function filters(p={},now=new Date()){
  if(from>to)throw fail('วันเริ่มต้องไม่เกินวันสิ้นสุด');
  const book=String(p.book||'').toUpperCase();if(!['','J','N'].includes(book))throw fail('เลือกเล่ม J หรือ N');
  const text=k=>{const s=String(p[k]||'').trim();if(s.length>100)throw fail('ตัวกรองยาวเกินกำหนด');return s;};
- return {from,to,book,docFrom:text('docFrom'),docTo:text('docTo'),custCode:text('custCode'),plate:text('plate'),goodCode:text('goodCode'),empCode:text('empCode')};
+ const rawGroups=p.goodGroupIds??p.goodGroupId;
+ const groupTokens=[];
+ if(rawGroups!==undefined&&rawGroups!==null){
+  const parts=Array.isArray(rawGroups)?rawGroups:[rawGroups];
+  const seen=new Set();
+  for(const part of parts){
+   for(const token of String(part??'').split(',')){
+    const t=token.trim();
+    if(!t)continue;
+    if(!/^\d+$/.test(t)||!(Number(t)>0)||!Number.isSafeInteger(Number(t)))throw fail('กลุ่มสินค้าไม่ถูกต้อง');
+    const norm=String(Number(t));
+    if(!seen.has(norm)){seen.add(norm);groupTokens.push(norm);}
+   }
+  }
+  if(groupTokens.length>50)throw fail('กลุ่มสินค้าไม่ถูกต้อง');
+ }
+ return {from,to,book,docFrom:text('docFrom'),docTo:text('docTo'),custCode:text('custCode'),plate:text('plate'),goodCode:text('goodCode'),empCode:text('empCode'),goodGroupIds:groupTokens};
 }
 const money=v=>{const n=Math.round(Number(v||0)*100);if(!Number.isSafeInteger(n))throw fail('มูลค่าอยู่นอกช่วงที่รายงานรองรับ');return n;};
 function allocate(total,weights){
@@ -142,9 +158,10 @@ async function run(kind,params={},options={}){
  SELECT h.SOInvID,h.RefSOID,h.DocuType,h.Sign,h.ReturnType,LTRIM(RTRIM(ISNULL(h.SONo,N''))) AS SONo,COALESCE(NULLIF(LTRIM(RTRIM(h.RefNo)),N''),NULLIF(LTRIM(RTRIM(h.SONo)),N'')) AS RefNo,h.NetAmnt,h.VATAmnt,h.BillDiscAmnt,h.DocuNo,
  CONVERT(varchar(10),h.DocuDate,120) DocuDate,c.CustCode,COALESCE(c.CustName,h.CustName) CustName,
  h.EmpID,e.EmpCode,e.EmpName SalesName,
- d.ListNo,d.GoodID,g.GoodCode,d.GoodName,d.GoodQty2 QtyTon,d.GoodPrice2 PricePerTon,d.GoodAmnt LineGross${adjColsSql}
+ d.ListNo,d.GoodID,g.GoodCode,g.GoodGroupID AS GoodGroupId,RTRIM(ISNULL(gg.GoodGroupName,N'')) AS GoodGroupName,d.GoodName,d.GoodQty2 QtyTon,d.GoodPrice2 PricePerTon,d.GoodAmnt LineGross${adjColsSql}
  FROM headers h LEFT JOIN dbo.SOInvDT d ON d.SOInvID=h.SOInvID
  LEFT JOIN dbo.EMCust c ON c.CustID=h.CustID LEFT JOIN dbo.EMGood g ON g.GoodID=d.GoodID
+ LEFT JOIN dbo.EMGoodGroup gg WITH (NOLOCK) ON gg.GoodGroupID=g.GoodGroupID
  LEFT JOIN dbo.EMEmp e ON e.EmpID=h.EmpID
  ORDER BY h.DocuDate,h.SOInvID,d.ListNo`,inputs)).recordset||[];
  const ids=[...new Set(data.map(r=>Number(r.SOInvID)))],truncated=ids.length>cap;
@@ -211,12 +228,44 @@ async function run(kind,params={},options={}){
   });
  }
  const goodNeedle=f.goodCode.toLowerCase();
- rows=rows.filter(r=>(!goodNeedle||String(r.GoodCode||'').trim().toLowerCase()===goodNeedle||String(r.GoodName||'').toLowerCase().includes(goodNeedle))&&(!f.plate||String(r.TruckPlates||'').split(', ').includes(f.plate)));
+ const groupIdSet=new Set(f.goodGroupIds);
+ rows=rows.filter(r=>
+  (!groupIdSet.size||groupIdSet.has(String(r.GoodGroupId??'')))&&
+  (!goodNeedle||String(r.GoodCode||'').trim().toLowerCase()===goodNeedle||String(r.GoodName||'').toLowerCase().includes(goodNeedle))&&
+  (!f.plate||String(r.TruckPlates||'').split(', ').includes(f.plate))
+ );
+ let selectedGoodGroupNames=[];
+ if(f.goodGroupIds.length){
+  const groupNameById=new Map();
+  for(const r of rows){
+   const gid=String(r.GoodGroupId??'').trim();
+   const gname=String(r.GoodGroupName||'').trim();
+   if(gid&&gname&&!groupNameById.has(gid))groupNameById.set(gid,gname);
+  }
+  const missingIds=f.goodGroupIds.filter(id=>!groupNameById.has(id));
+  if(missingIds.length){
+   try{
+    const ggParams=Object.fromEntries(missingIds.map((id,i)=>['gg'+i,{type:sql.Int,value:Number(id)}]));
+    const ggPlaceholders=missingIds.map((_,i)=>'@gg'+i).join(',');
+    const ggRes=await q(`SELECT GoodGroupID,RTRIM(GoodGroupName) AS GoodGroupName FROM dbo.EMGoodGroup WITH (NOLOCK) WHERE GoodGroupID IN (${ggPlaceholders})`,ggParams);
+    for(const gg of (ggRes.recordset||[])){
+     const gid=String(gg.GoodGroupID??'').trim();
+     const gname=String(gg.GoodGroupName||'').trim();
+     if(gid&&gname&&!groupNameById.has(gid))groupNameById.set(gid,gname);
+    }
+   }catch{/* degrade gracefully when stubbed DB lacks EMGoodGroup */}
+  }
+  const seenNames=new Set();
+  for(const id of f.goodGroupIds){
+   const gname=groupNameById.get(id);
+   if(gname&&!seenNames.has(gname)){seenNames.add(gname);selectedGoodGroupNames.push(gname);}
+  }
+ }
  if(!daily&&f.plate)throw fail('ทะเบียนรถใช้กับ Daily Invoice ซึ่งมีหลักฐานใบขน');
  rows.sort((a,b)=>daily?String(a.DocBook).localeCompare(String(b.DocBook))||String(a.DocuNo).localeCompare(String(b.DocuNo))||Number(a.ListNo)-Number(b.ListNo):String(a.CustCode).localeCompare(String(b.CustCode))||String(a.GoodCode).localeCompare(String(b.GoodCode))||a.DocuDate.localeCompare(b.DocuDate)||Number(a.ListNo)-Number(b.ListNo));
  const costPendingCount=daily?rows.filter(r=>r.CostState!=='COSTED').length:0;
  const salespersonName = resolveSalespersonName(f.empCode, params?.salesName, rows);
- return {rows,...(daily?{columns:dailyColumns.map(c=>!costPendingCount&&['CostAmount','GrossProfit'].includes(c.key)?{...c,aggregation:'sum',precision:2}:c)}:{}),meta:{isTruncated:truncated,isPartialScope:truncated,voucherLimit:cap,voucherCount:kept.size,filters:f,...(salespersonName?{salespersonName}:{}),groupBy:daily?['DocBook','DocuNo']:['CustCode','GoodCode'],dateBasis:'DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',...(daily?{costBasis:'POSTED_STOCK_PAY_AMOUNT',costPendingCount}:{}),missingDetailCount:rows.filter(r=>r.DetailState!=='OK').length}};
+ return {rows,...(daily?{columns:dailyColumns.map(c=>!costPendingCount&&['CostAmount','GrossProfit'].includes(c.key)?{...c,aggregation:'sum',precision:2}:c)}:{}),meta:{isTruncated:truncated,isPartialScope:truncated,voucherLimit:cap,voucherCount:kept.size,filters:{...f,goodGroupIds:f.goodGroupIds.join(',')},...(selectedGoodGroupNames.length>0?{selectedGoodGroupNames}:{}),...(salespersonName?{salespersonName}:{}),groupBy:daily?['DocBook','DocuNo']:['CustCode','GoodCode'],dateBasis:'DOCUMENT_DATE',amountBasis:'EXCLUDING_VAT',...(daily?{costBasis:'POSTED_STOCK_PAY_AMOUNT',costPendingCount}:{}),missingDetailCount:rows.filter(r=>r.DetailState!=='OK').length}};
 }
 /** Resolves a human-readable salesperson name for report headers when filtered by one salesperson. */
 function resolveSalespersonName(rawFilter, explicitName, rows = []) {

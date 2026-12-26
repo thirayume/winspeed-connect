@@ -1,4 +1,5 @@
 import { formatThaiDate } from './date';
+import { formatIsoStampLabel } from './isoStampFormat';
 import type { ReportData, ResolvedReportTemplateDto } from '../services/api';
 
 const esc = (v: unknown): string =>
@@ -43,9 +44,8 @@ export function buildIncidentExecutivePrintHtml(
     header.branchNameTh ? `สาขา: ${header.branchNameTh}` : '',
     header.taxId ? `เลขประจำตัวผู้เสียภาษี: ${header.taxId}` : '',
   ].filter(Boolean).join(' · ');
-  const isoStamp = data.isoStamp
-    ? `${data.isoStamp.code} Rev.${data.isoStamp.revision} ${data.isoStamp.effectiveDate ? formatThaiDate(data.isoStamp.effectiveDate, false) : ''}`.trim()
-    : '';
+  const isoStamp = formatIsoStampLabel(data.isoStamp);
+  const showSignatures = template?.showSignatures === true;
   const periodLabel = filters.allDates
     ? 'ตั้งแต่เริ่มเก็บข้อมูลทั้งหมด'
     : `${filters.from ? formatThaiDate(String(filters.from), false) : '-'} ถึง ${filters.to ? formatThaiDate(String(filters.to), false) : '-'}`;
@@ -99,28 +99,28 @@ export function buildIncidentExecutivePrintHtml(
 <meta charset="utf-8" />
 <title>รายงานวิเคราะห์เหตุการณ์ผิดกฎสำหรับผู้บริหาร</title>
 <style>
-  @page { size: A4 landscape; margin: 10mm 11mm; }
+  @page { size: A4 landscape; margin: 6mm 7mm; }
   * { box-sizing: border-box; }
-  body { font-family: 'Sarabun', 'Noto Sans Thai', Tahoma, sans-serif; color: #1f2937; font-size: 10.5px; margin: 0; }
-  .head { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0C447C; padding-bottom: 6px; margin-bottom: 10px; }
-  .brand { font-size: 15px; font-weight: 800; color: #0C447C; }
-  .title { font-size: 13px; font-weight: 700; margin-top: 2px; }
-  .sub { font-size: 9.5px; color: #4b5563; margin-top: 2px; }
-  .iso { text-align: right; font-size: 9.5px; color: #374151; }
-  .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 12px; }
-  .kpi { border: 1px solid #d1d5db; border-radius: 6px; padding: 7px 9px; background: #f9fafb; }
-  .kpi .lbl { font-size: 9px; color: #6b7280; }
-  .kpi .val { font-size: 16px; font-weight: 800; color: #0C447C; margin-top: 2px; }
+  body { font-family: 'Sarabun', 'Noto Sans Thai', Tahoma, sans-serif; color: #1f2937; font-size: 9.5px; line-height: 1.2; margin: 0; }
+  .head { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 1.5px solid #0C447C; padding-bottom: 3px; margin-bottom: 5px; gap: 8px; }
+  .brand { font-size: 12.5px; font-weight: 800; color: #0C447C; line-height: 1.15; }
+  .title { font-size: 11px; font-weight: 700; margin-top: 1px; line-height: 1.15; }
+  .sub { font-size: 8.5px; color: #4b5563; margin-top: 1px; }
+  .iso { text-align: right; font-size: 8.5px; color: #374151; white-space: nowrap; }
+  .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; margin-bottom: 6px; }
+  .kpi { border: 1px solid #d1d5db; border-radius: 4px; padding: 3px 6px; background: #f9fafb; display: flex; align-items: baseline; justify-content: space-between; gap: 4px; flex-wrap: wrap; }
+  .kpi .lbl { font-size: 8px; color: #6b7280; font-weight: 600; }
+  .kpi .val { font-size: 12.5px; font-weight: 800; color: #0C447C; line-height: 1.1; }
   .kpi .val.warn { color: #b45309; }
   .kpi .val.ok { color: #15803d; }
   .kpi .val.danger { color: #b91c1c; }
-  .kpi .hint { font-size: 8.5px; color: #6b7280; margin-top: 2px; }
-  h3 { font-size: 11px; color: #0C447C; margin: 10px 0 4px; }
-  .grid2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 10px; }
-  .tbl { width: 100%; border-collapse: collapse; margin-bottom: 8px; }
-  .tbl th, .tbl td { border: 1px solid #d1d5db; padding: 3.5px 5px; text-align: left; vertical-align: top; }
-  .tbl th { background: #eff6ff; color: #0C447C; font-weight: 700; font-size: 9.5px; white-space: nowrap; }
-  .tbl.compact th, .tbl.compact td { font-size: 8.5px; padding: 2.5px 4px; }
+  .kpi .hint { font-size: 7.5px; color: #6b7280; width: 100%; margin-top: 0; }
+  h3 { font-size: 10px; color: #0C447C; margin: 6px 0 3px; }
+  .grid2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 8px; }
+  .tbl { width: 100%; border-collapse: collapse; margin-bottom: 5px; }
+  .tbl th, .tbl td { border: 1px solid #d1d5db; padding: 2px 4px; text-align: left; vertical-align: top; }
+  .tbl th { background: #eff6ff; color: #0C447C; font-weight: 700; font-size: 8.5px; white-space: nowrap; }
+  .tbl.compact th, .tbl.compact td { font-size: 8px; padding: 1.5px 3px; }
   .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .nw { white-space: nowrap; }
   .mono { font-family: ui-monospace, Consolas, monospace; }
@@ -128,8 +128,8 @@ export function buildIncidentExecutivePrintHtml(
   .ok { color: #15803d; font-weight: 700; }
   .danger { color: #b91c1c; font-weight: 700; }
   .muted { color: #6b7280; }
-  .sigs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 18px; page-break-inside: avoid; }
-  .sig { text-align: center; padding-top: 24px; border-top: 1px dashed #9ca3af; font-size: 9.5px; color: #374151; margin-top: 18px; }
+  .sigs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 10px; page-break-inside: avoid; }
+  .sig { text-align: center; padding-top: 18px; border-top: 1px dashed #9ca3af; font-size: 9px; color: #374151; margin-top: 10px; }
   .page-break { page-break-before: always; }
 </style>
 </head>
@@ -182,11 +182,11 @@ export function buildIncidentExecutivePrintHtml(
     </div>
   </div>
 
-  <div class="sigs">
+  ${showSignatures ? `<div class="sigs">
     <div><div class="sig">ผู้จัดทำ (........................................)</div></div>
     <div><div class="sig">ผู้ตรวจสอบ (........................................)</div></div>
     <div><div class="sig">ผู้อนุมัติ (........................................)</div></div>
-  </div>
+  </div>` : ''}
 
   ${detailSection}
 </body>

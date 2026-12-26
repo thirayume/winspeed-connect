@@ -1,14 +1,80 @@
 const test=require('node:test'),assert=require('node:assert/strict');
+const XLSX=require('xlsx');
 const h=require('./helpers/route-harness.cjs');h.installDbStub(()=>[]);
-const {buildSheetReport,buildSheetWorkbook,listSelectablePeriods}=require('../services/pricelist-report');
+const {buildSheetReport,buildSheetWorkbook,listSelectablePeriods,assertContiguousWindow}=require('../services/pricelist-report');
 const books=[{Id:1,Name:'current',Status:'ACTIVE',EffectiveMonth:'2026-11',EffectiveFrom:'2026-11-09',EffectiveTo:'2026-11-30'}];
 const native=[{SetPriceID:10,DocuNo:'QA-A',EffectiveFrom:'2026-11-01',EffectiveTo:'2026-11-01'},{SetPriceID:11,DocuNo:'QA-B',EffectiveFrom:'2026-11-02',EffectiveTo:'2026-11-02'},{SetPriceID:12,DocuNo:'QA-C',EffectiveFrom:'2026-11-02',EffectiveTo:'2026-11-02'},{SetPriceID:20,DocuNo:'QA-current',EffectiveFrom:'2026-11-09',EffectiveTo:'2026-11-30'}];
 const lines=[{Id:1,GoodId:'2',GoodCode:'B',GoodName:'same name',GoodGroupId:1001,GoodGroupName:'compound',Price:200,CostPrice:100,LineStatus:'ACTIVE'},{Id:2,GoodId:'10',GoodCode:'A',GoodName:'same name',GoodGroupId:1001,GoodGroupName:'compound',Price:300,CostPrice:150,LineStatus:'ACTIVE'},{Id:3,GoodId:'3',GoodCode:'C',GoodName:'suspended',GoodGroupId:1001,GoodGroupName:'compound',Price:0,CostPrice:100,LineStatus:'SUSPENDED'}];
 function query(text,inputs={}){assert.doesNotMatch(text,/\b(INSERT|UPDATE|DELETE|MERGE)\b/i);if(text.includes('FROM dbo.EMSetPriceHD'))return {recordset:native};if(/FROM wf\.(PriceBook|CostBook) WITH/.test(text))return {recordset:books.map(x=>({...x}))};if(text.includes('FROM dbo.EMSetPriceDT dt'))return {recordset:[10,11,12].flatMap(SetPriceID=>lines.filter(x=>(SetPriceID===11 ? x.GoodId==='2' : SetPriceID===12 ? x.GoodId!=='2' : true)).map(x=>({...x,SetPriceID,Price:Number(SetPriceID)*100+Number(x.GoodId),LineStatus:'ACTIVE'})))};if(text.includes('FROM wf.PriceBookLine l JOIN'))return {recordset:lines.filter(x=>x.LineStatus==='SUSPENDED')};if(text.includes('FROM wf.PriceBookLine l')||text.includes('FROM wf.CostBookLine l'))return {recordset:lines.map(x=>({...x,BookId:1}))};return {recordset:[]};}
 function clock(t){t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-24T05:00:00Z')});}
-test('native history supplies two preceding periods, grouping split native documents without writes',async t=>{clock(t);const p=await listSelectablePeriods({queryFn:query});assert.deepEqual(p.periods.map(x=>x.offset),[-2,-1,0]);assert.deepEqual(p.periods[1].nativeSetIds,[11,12]);const r=await buildSheetReport({mode:'compare',offsets:'-2,-1,0',queryFn:query});assert.equal(r.meta.mode,'compare');assert.equal(r.columns.some(c=>c.key==='Delta'),false);assert.equal(r.columns.filter(c=>c.periodKey).length,3);assert.equal(r.rows.length,2);assert.deepEqual(r.rows.map(x=>x.GoodCode),['A','B']);assert.equal(r.rows.find(x=>x.GoodCode==='B').p_0,1002);assert.equal(r.rows.find(x=>x.GoodCode==='B').p_2,200);const wb=buildSheetWorkbook({reportData:r});assert.equal(wb.SheetNames[0],'Comparison');assert.equal(wb.Sheets.Comparison['!pageSetup'].orientation,'landscape');});
+test('native history supplies two preceding periods, grouping split native documents without writes',async t=>{clock(t);const p=await listSelectablePeriods({queryFn:query});assert.equal(p.maxComparePeriods,5);assert.deepEqual(p.periods.map(x=>x.offset),[-2,-1,0]);assert.deepEqual(p.periods[1].nativeSetIds,[11,12]);const r=await buildSheetReport({mode:'compare',offsets:'-2,-1,0',queryFn:query});assert.equal(r.meta.mode,'compare');assert.equal(r.columns.some(c=>c.key==='Delta'),false);assert.equal(r.columns.filter(c=>c.periodKey).length,3);assert.equal(r.rows.length,2);assert.deepEqual(r.rows.map(x=>x.GoodCode),['A','B']);assert.equal(r.rows.find(x=>x.GoodCode==='B').p_0,1002);assert.equal(r.rows.find(x=>x.GoodCode==='B').p_2,200);const wb=buildSheetWorkbook({reportData:r});assert.equal(wb.SheetNames[0],'Comparison');assert.equal(wb.Sheets.Comparison['!pageSetup'].orientation,'landscape');});
 test('both reports filter sales suspension, support group/code/id/name ordering and identical export data',async t=>{clock(t);for(const kind of ['pricelist','costlist']){const a=await buildSheetReport({kind,queryFn:query,sortBy:'group-id'});assert.deepEqual(a.rows.map(x=>x.GoodCode),['B','A']);const b=await buildSheetReport({kind,queryFn:query,sortBy:'group-code',sortDirection:'desc',hideSuspended:'false'});assert.deepEqual(b.rows.map(x=>x.GoodCode),['C','B','A']);const c=await buildSheetReport({kind,queryFn:query,search:'B',groupId:'1001'});assert.equal(c.rows.length,1);assert.equal(c.rows[0].GoodCode,'B');assert.equal((await buildSheetReport({kind,queryFn:query,groupId:'1004'})).rows.length,0);}});
-test('one cost period stays in comparison mode and explicitly discloses insufficient history',async t=>{clock(t);const r=await buildSheetReport({kind:'costlist',mode:'compare',queryFn:query});assert.equal(r.meta.mode,'compare');assert.match(r.meta.comparisonNotice,/รอบเดียว/);assert.equal(r.columns.filter(c=>c.periodKey).length,1);});
+test('one cost period stays in comparison mode and discloses insufficient history without duplicating meta.notes',async t=>{clock(t);const r=await buildSheetReport({kind:'costlist',mode:'compare',queryFn:query});assert.equal(r.meta.mode,'compare');assert.match(r.meta.comparisonNotice,/รอบเดียว/);assert.equal(r.meta.notes,undefined);assert.equal(r.columns.filter(c=>c.periodKey).length,1);});
+
+test('full history is selectable in single-period mode and compare enforces max 5 contiguous periods',async t=>{
+  clock(t);
+  const longBooks=[1,2,3,4,5,6,7].map(i=>({Id:100+i,Name:`Book ${i}`,Status:i===7?'ACTIVE':'ARCHIVED',EffectiveMonth:`2026-0${i}`,EffectiveFrom:`2026-0${i}-01`,EffectiveTo:`2026-0${i}-28`}));
+  const withSigners=(text,inputs={})=>{
+    if(/FROM wf\.PriceBook WITH/.test(text))return {recordset:longBooks.map(x=>({...x}))};
+    if(/FROM dbo\.EMSetPriceHD/.test(text))return {recordset:[]};
+    if(/FROM wf\.PriceBookLine l/.test(text))return {recordset:lines.map(x=>({...x,BookId:101,Price:1000}))};
+    if(/FROM wf\.AppUser/.test(text))return {recordset:[
+      {Id:1,Username:'fake_left',DisplayName:'ผู้ทดสอบ ซ้าย',PositionCode:'AMD-MKT'},
+      {Id:2,Username:'fake_right',DisplayName:'ผู้ทดสอบ ขวา',PositionCode:'EXEC-SALE'},
+    ]};
+    if(/FROM wf\.OrgPosition/.test(text))return {recordset:[
+      {PositionCode:'AMD-MKT',PositionName:'ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด'},
+      {PositionCode:'EXEC-SALE',PositionName:'กรรมการบริหาร ฝ่ายขายและการตลาด'},
+    ]};
+    return query(text,inputs);
+  };
+
+  const p=await listSelectablePeriods({queryFn:withSigners});
+  assert.equal(p.periods.length,7);
+  assert.equal(p.maxComparePeriods,5);
+  assert.deepEqual(p.periods.map(x=>x.offset),[-6,-5,-4,-3,-2,-1,0]);
+
+  // Single-period mode can pick oldest period (-6 / id 101) directly
+  const oldSingle=await buildSheetReport({mode:'current',periodIds:'101',queryFn:withSigners});
+  assert.equal(oldSingle.meta.selectedPeriods.length,1);
+  assert.equal(oldSingle.meta.selectedPeriods[0].id,101);
+  assert.equal(oldSingle.meta.selectedPeriods[0].offset,-6);
+  assert.equal(oldSingle.meta.sheetLayout.signatures.showPositionTitle,false);
+  assert.equal(oldSingle.meta.sheetLayout.signatures.leftName,'ผู้ทดสอบ ซ้าย');
+  assert.equal(oldSingle.meta.sheetLayout.signatures.rightName,'ผู้ทดสอบ ขวา');
+
+  // Excel output contains 2 signatory names with NO position title and NO ฝ่ายขาย / ผู้อนุมัติ
+  const wb=buildSheetWorkbook({reportData:oldSingle});
+  const sheetText=JSON.stringify(XLSX.utils.sheet_to_json(wb.Sheets.Sheet1,{header:1}));
+  assert.match(sheetText,/\( ผู้ทดสอบ ซ้าย \)/);
+  assert.match(sheetText,/\( ผู้ทดสอบ ขวา \)/);
+  assert.match(sheetText,/วันที่ ____\/____\/____/);
+  assert.doesNotMatch(sheetText,/ผู้ช่วยกรรมการผู้จัดการ/);
+  assert.doesNotMatch(sheetText,/กรรมการบริหาร/);
+  assert.doesNotMatch(sheetText,/ฝ่ายขาย|ผู้อนุมัติ/);
+
+  // 5 contiguous older periods allowed
+  const win5=assertContiguousWindow(p.periods,{offsets:'-6,-5,-4,-3,-2'});
+  assert.deepEqual(win5.map(x=>x.offset),[-6,-5,-4,-3,-2]);
+
+  // 6 contiguous periods -> 400 PERIOD_WINDOW_TOO_WIDE
+  assert.throws(
+    ()=>assertContiguousWindow(p.periods,{offsets:'-5,-4,-3,-2,-1,0'}),
+    e=>e.status===400&&e.code==='PERIOD_WINDOW_TOO_WIDE'&&/5 รอบ/.test(e.message)
+  );
+
+  // Gap -> 400 PERIOD_NOT_CONTIGUOUS
+  assert.throws(
+    ()=>assertContiguousWindow(p.periods,{offsets:'-4,-2'}),
+    e=>e.status===400&&e.code==='PERIOD_NOT_CONTIGUOUS'&&/ต่อเนื่อง/.test(e.message)
+  );
+
+  // Unknown offset -> 400 PERIOD_OUT_OF_RANGE
+  assert.throws(
+    ()=>assertContiguousWindow(p.periods,{offsets:'-99'}),
+    e=>e.status===400&&e.code==='PERIOD_OUT_OF_RANGE'
+  );
+});
 
 test('ambiguous native prices are rejected rather than silently choosing the last document',async t=>{clock(t);const duplicated=(text,inputs)=>{const result=query(text,inputs);if(text.includes('FROM dbo.EMSetPriceDT dt'))result.recordset.push({...result.recordset[0],Price:999});return result;};await assert.rejects(buildSheetReport({mode:'compare',queryFn:duplicated}),e=>e.code==='AMBIGUOUS_NATIVE_PRICE'&&e.status===409);});
 

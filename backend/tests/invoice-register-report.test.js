@@ -123,3 +123,69 @@ test('netColumns and dailyColumns omit code columns while keeping DocuNo/RefNo a
  assert.equal(filtered.rows[0].GoodName,'ปุ๋ยสูตรพิเศษ');
  assert.equal(filtered.meta.salespersonName,'สมชาย');
 });
+test('goodGroupIds filter validates inputs, preserves bill-discount allocation, and populates selectedGoodGroupNames',async()=>{
+ assert.deepEqual(s.filters({goodGroupIds:' 2, 1, 2, '}).goodGroupIds,['2','1']);
+ assert.deepEqual(s.filters({goodGroupId:['3','1, 4']}).goodGroupIds,['3','1','4']);
+ assert.deepEqual(s.filters({goodGroupIds:'01,1'}).goodGroupIds,['1']);
+ assert.deepEqual(s.filters({}).goodGroupIds,[]);
+ for(const bad of ['0','-1','abc','1.5','1,abc',Array.from({length:51},(_,i)=>i+1).join(',')]){
+  assert.throws(()=>s.filters({goodGroupIds:bad}),err=>err.status===400&&/กลุ่มสินค้าไม่ถูกต้อง/.test(err.message));
+ }
+
+ // Single group filter on a 2-line invoice spanning 2 product groups keeps exact 50/50 allocated discount
+ const singleRes=await s.run('net-sales-detail',{from:'2026-11-01',to:'2026-11-30',goodGroupIds:'2'},{
+  readGlobalDataWindow:window,
+  queryFn:async(text)=>{
+   assert.match(text,/LEFT JOIN dbo\.EMGoodGroup gg WITH \(NOLOCK\) ON gg\.GoodGroupID=g\.GoodGroupID/);
+   assert.match(text,/g\.GoodGroupID AS GoodGroupId/);
+   assert.doesNotMatch(text,/WHERE[^)]*GoodGroupID/);
+   return {recordset:[
+    row({ListNo:1,GoodCode:'G1',GoodGroupId:1,GoodGroupName:'กลุ่มปุ๋ยเคมี',LineGross:50,NetAmnt:90,BillDiscAmnt:10}),
+    row({ListNo:2,GoodCode:'G2',GoodGroupId:2,GoodGroupName:'กลุ่มปุ๋ยอินทรีย์',LineGross:50,NetAmnt:90,BillDiscAmnt:10}),
+   ]};
+  },
+ });
+ assert.equal(singleRes.rows.length,1);
+ assert.equal(singleRes.rows[0].GoodCode,'G2');
+ assert.equal(singleRes.rows[0].Amount,45);
+ assert.equal(singleRes.rows[0].BillDiscount,5);
+ assert.equal(singleRes.meta.filters.goodGroupIds,'2');
+ assert.deepEqual(singleRes.meta.selectedGoodGroupNames,['กลุ่มปุ๋ยอินทรีย์']);
+
+ // Multi group filter preserves requested order and looks up missing ID names from EMGoodGroup
+ const multiQueries=[];
+ const multiRes=await s.run('net-sales-detail',{from:'2026-11-01',to:'2026-11-30',goodGroupIds:['99','2','1']},{
+  readGlobalDataWindow:window,
+  queryFn:async(text,inputs)=>{
+   multiQueries.push({text,inputs});
+   if(text.includes('WITH headers')){
+    return {recordset:[
+     row({ListNo:1,GoodCode:'G1',GoodGroupId:1,GoodGroupName:'กลุ่มปุ๋ยเคมี',LineGross:50,NetAmnt:90,BillDiscAmnt:10}),
+     row({ListNo:2,GoodCode:'G2',GoodGroupId:2,GoodGroupName:'กลุ่มปุ๋ยอินทรีย์',LineGross:50,NetAmnt:90,BillDiscAmnt:10}),
+    ]};
+   }
+   if(text.includes('FROM dbo.EMGoodGroup')){
+    assert.equal(inputs.gg0.value,99);
+    return {recordset:[{GoodGroupID:99,GoodGroupName:'กลุ่มสารปรับปรุงดิน'}]};
+   }
+   return {recordset:[]};
+  },
+ });
+ assert.equal(multiRes.rows.length,2);
+ assert.equal(multiRes.meta.filters.goodGroupIds,'99,2,1');
+ assert.deepEqual(multiRes.meta.selectedGoodGroupNames,['กลุ่มสารปรับปรุงดิน','กลุ่มปุ๋ยอินทรีย์','กลุ่มปุ๋ยเคมี']);
+ assert.equal(multiQueries.filter(q=>q.text.includes('FROM dbo.EMGoodGroup')).length,1);
+
+ // Graceful fallback if EMGoodGroup lookup fails in minimal stubs
+ const fallbackRes=await s.run('net-sales-detail',{from:'2026-11-01',to:'2026-11-30',goodGroupIds:'99,2'},{
+  readGlobalDataWindow:window,
+  queryFn:async(text)=>{
+   if(text.includes('FROM dbo.EMGoodGroup'))throw new Error('NO_TABLE');
+   return {recordset:[
+    row({ListNo:1,GoodCode:'G2',GoodGroupId:2,GoodGroupName:'กลุ่มปุ๋ยอินทรีย์',LineGross:100,NetAmnt:100,BillDiscAmnt:0}),
+   ]};
+  },
+ });
+ assert.equal(fallbackRes.rows.length,1);
+ assert.deepEqual(fallbackRes.meta.selectedGoodGroupNames,['กลุ่มปุ๋ยอินทรีย์']);
+});

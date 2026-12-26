@@ -728,6 +728,8 @@ const REPORTS = {
   'pricelist_sheet': {
     title: 'ตารางราคาขาย (Pricelist)',
     category: 'sales',
+    defaultIsoStamp: { code: 'SD-SA-001', revision: '00', effectiveDate: '2026-10-08' },
+    defaultShowSignatures: true,
     columns: [
       { key: 'SectionLabel', label: 'หมวดสินค้า', type: 'text' },
       { key: 'ItemNo', label: 'ลำดับ', type: 'integer' },
@@ -750,6 +752,7 @@ const REPORTS = {
   'costlist_sheet': {
     title: 'ตารางราคาทุน (Costlist)',
     category: 'accounting',
+    defaultShowSignatures: true,
     columns: [
       { key: 'SectionLabel', label: 'หมวดสินค้า', type: 'text' },
       { key: 'ItemNo', label: 'ลำดับ', type: 'integer' },
@@ -816,7 +819,7 @@ REPORTS['cn-returns']={title:'ทะเบียนใบลดหนี้แ�
 const budgetReports=require('../services/promotion-budget-report');
 REPORTS['budget-project-register']={title:'ทะเบียนโครงการส่งเสริมการขายตามแผนรายปี',category:'finance',columns:budgetReports.projectColumns,organizationScope:true,run:(p,o)=>budgetReports.run(p,{...o,register:true})};
 REPORTS['budget-annual-estimate']={title:'ประมาณการค่าใช้จ่ายส่งเสริมการขายรายปี (1 ม.ค. – 31 ธ.ค.)',category:'finance',columns:budgetReports.columns,organizationScope:true,run:(p,o)=>budgetReports.run(p,o)};
-REPORTS['budget-plan-approval']={title:'คำขออนุมัติงบส่งเสริมการขาย',category:'finance',hideFromReportCenter:true,isPrintForm:true,sourceGroup:'budget',sourcePageLabel:'งบประมาณ (Budget Plan)',columns:budgetReports.columns,organizationScope:true,run:(p,o)=>{
+REPORTS['budget-plan-approval']={title:'คำขออนุมัติงบส่งเสริมการขาย',category:'finance',hideFromReportCenter:true,isPrintForm:true,defaultShowSignatures:true,sourceGroup:'budget',sourcePageLabel:'งบประมาณ (Budget Plan)',columns:budgetReports.columns,organizationScope:true,run:(p,o)=>{
   if(!p.planId)throw Object.assign(Error('กรุณาเลือกเลขแผนที่ต้องการพิมพ์คำขออนุมัติ'),{status:400});
   return budgetReports.run(p,o);
 }};
@@ -1416,6 +1419,7 @@ async function resolveReportTemplate(reportKey) {
   const q = `
     SELECT TOP 1
       a.ReportKey,
+      a.UpdatedBy AS AssignmentUpdatedBy,
       t.TemplateId, t.TemplateCode, t.TemplateName, t.ReportCategory,
       t.Orientation, t.PaperSize, t.ShowPageNumber, t.ShowSignatures,
       t.SignatureSalesLabel, t.SignatureApprovedLabel, t.SignatureWarehouseLabel,
@@ -1467,6 +1471,20 @@ async function resolveReportTemplate(reportKey) {
     throw err;
   }
 
+  const isSystemManaged = assignmentType !== 'DIRECT' || String(r.AssignmentUpdatedBy || '').trim().toUpperCase() === 'SYSTEM';
+  let pricelistSignatories;
+  if (normKey === 'pricelist_sheet') {
+    try {
+      pricelistSignatories = await require('../services/pricelist-signatories').resolvePricelistSignatories();
+    } catch {
+      pricelistSignatories = {
+        showPositionTitle: false,
+        left: { side: 'left', positionCode: 'AMD-MKT', positionName: 'ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด', overrideName: '', resolvedName: '', source: 'EMPTY', holders: [] },
+        right: { side: 'right', positionCode: 'EXEC-SALE', positionName: 'กรรมการบริหาร ฝ่ายขายและการตลาด', overrideName: '', resolvedName: '', source: 'EMPTY', holders: [] },
+      };
+    }
+  }
+
   return {
     assignmentType,
     assignmentId: r.AssignmentId ?? null,
@@ -1478,7 +1496,8 @@ async function resolveReportTemplate(reportKey) {
     orientation: r.Orientation,
     paperSize: r.PaperSize,
     showPageNumber: Boolean(r.ShowPageNumber),
-    showSignatures: Boolean(r.ShowSignatures),
+    showSignatures: isSystemManaged ? Boolean(REPORTS[normKey]?.defaultShowSignatures) : Boolean(r.ShowSignatures),
+    ...(pricelistSignatories ? { pricelistSignatories } : {}),
     signatureSalesLabel: r.SignatureSalesLabel ?? '',
     signatureApprovedLabel: r.SignatureApprovedLabel ?? '',
     signatureWarehouseLabel: r.SignatureWarehouseLabel ?? '',
@@ -1588,6 +1607,9 @@ router.get('/:type/export', async (req, res) => {
     let budgetSummaryStartIdx = null;
     const fmtMetaVal = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '').trim()) ? (formatThaiBeDate(v, false) || String(v)) : v);
     if(data.meta?.filters)headerRows.push([Object.entries(data.meta.filters).filter(([,v])=>v).map(([k,v])=>`${k}: ${fmtMetaVal(v)}`).join(' | ')]);
+    if (Array.isArray(data.meta?.selectedGoodGroupNames) && data.meta.selectedGoodGroupNames.length > 0) {
+      headerRows.push([`กลุ่มสินค้า: ${data.meta.selectedGoodGroupNames.join(', ')}`]);
+    }
     if (data.meta?.salespersonName) headerRows.push([`พนักงานขาย: ${data.meta.salespersonName}`]);
     if(data.meta?.periodFrom)headerRows.push([`${fmtMetaVal(data.meta.periodFrom)} - ${fmtMetaVal(data.meta.periodTo)} | ประมาณการตามแผน ไม่ใช่ค่าใช้จ่ายจริง`]);
     let budgetSummaryTotIdx = null;
@@ -1720,7 +1742,11 @@ router.get('/:type/export', async (req, res) => {
               return book;
             })();
     if (data.isoStamp && (data.type === 'pricelist_sheet' || data.type === 'costlist_sheet')) {
-      for (const name of wb.SheetNames) XLSX.utils.sheet_add_aoa(wb.Sheets[name],[[`${data.isoStamp.code} Rev.${data.isoStamp.revision} ${formatThaiBeDate(data.isoStamp.effectiveDate, false) || ''}`.trim()]],{origin:-1});
+      const { formatIsoFormCode } = require('../services/iso-stamp-format');
+      const isoLine = formatIsoFormCode(data.isoStamp);
+      if (isoLine) {
+        for (const name of wb.SheetNames) XLSX.utils.sheet_add_aoa(wb.Sheets[name], [[isoLine]], { origin: -1 });
+      }
     }
     const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
     const fname = `${data.type}_${dateStr}.xlsx`;

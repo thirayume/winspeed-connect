@@ -415,6 +415,20 @@ const db = h.installDbStub((call) => {
     return [{ ListID: 1094, GoodPriceNet: 17200, CustID: null }];
   }
 
+  // Signatory lookups for pricelist_sheet (fake fixture names only)
+  if (/FROM wf\.OrgPosition\b/i.test(text) && /PositionName/i.test(text)) {
+    return [
+      { PositionCode: 'AMD-MKT', PositionName: 'ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด' },
+      { PositionCode: 'EXEC-SALE', PositionName: 'กรรมการบริหาร ฝ่ายขายและการตลาด' },
+    ];
+  }
+  if (/FROM wf\.AppUser u WITH \(NOLOCK\)/i.test(text) && /PositionCode IN/i.test(text)) {
+    return [
+      { Id: 101, Username: 'fake_mkt', DisplayName: 'ผู้ลงนามทดสอบ ซ้าย', PositionCode: 'AMD-MKT' },
+      { Id: 201, Username: 'fake_exec', DisplayName: 'ผู้อนุมัติทดสอบ ขวา', PositionCode: 'EXEC-SALE' },
+    ];
+  }
+
   // Misc mutations
   if (/^\s*(INSERT|UPDATE|DELETE)\b/i.test(text)) {
     return { recordset: [{ Id: 1 }], rowsAffected: [1] };
@@ -733,24 +747,35 @@ test('Reports: -2..+2 contiguous window validation, BE dd/mm/yyyy format, Sheet 
   assert.equal(formatThaiBeDate('2026-11-11T09:05:00+07:00', true), '11/11/2569 09:05');
 
   const periodsMeta = await listSelectablePeriods({ kind: 'pricelist', granularity: 'week' });
+  assert.equal(periodsMeta.maxComparePeriods, 5);
   assert.ok(periodsMeta.periods.some(p => p.offset === 0 && p.isCurrent));
-  assert.ok(periodsMeta.periods.every(p => p.offset >= -2 && p.offset <= 2));
+  assert.equal(periodsMeta.periods.length, 5);
 
   // Valid contiguous window [-1, 0, 1]
   const validWin = assertContiguousWindow(periodsMeta.periods, { offsets: [-1, 0, 1] });
   assert.deepEqual(validWin.map(p => p.offset), [-1, 0, 1]);
 
-  // Gap [-1, 1] -> rejected 400
+  // Gap [-1, 1] -> rejected 400 PERIOD_NOT_CONTIGUOUS
   assert.throws(
     () => assertContiguousWindow(periodsMeta.periods, { offsets: [-1, 1] }),
-    (e) => e.status === 400 && /ต่อเนื่อง/.test(e.message)
+    (e) => e.status === 400 && e.code === 'PERIOD_NOT_CONTIGUOUS' && /ต่อเนื่อง/.test(e.message)
   );
 
-  // Out-of-bounds [-3, -2, -1, 0] -> rejected 400
+  // Out-of-bounds [-3, -2, -1, 0] -> rejected 400 PERIOD_OUT_OF_RANGE
   assert.throws(
     () => assertContiguousWindow(periodsMeta.periods, { offsets: [-3, -2, -1, 0] }),
-    (e) => e.status === 400
+    (e) => e.status === 400 && e.code === 'PERIOD_OUT_OF_RANGE'
   );
+
+  // Single-period mode accepts an older period explicitly via periodIds
+  const olderReport = await buildSheetReport({
+    kind: 'pricelist',
+    mode: 'current',
+    periodIds: '1',
+    granularity: 'week',
+  });
+  assert.equal(olderReport.meta.selectedPeriods.length, 1);
+  assert.equal(olderReport.meta.selectedPeriods[0].id, 1);
 
   // Build current pricelist_sheet report & verify markers + signatures + special prices + workbook
   const sheetReport = await buildSheetReport({
@@ -767,12 +792,18 @@ test('Reports: -2..+2 contiguous window validation, BE dd/mm/yyyy format, Sheet 
   assert.ok(compoundSides.some(x => x.goodName));
   assert.ok(singleSides.some(x => x.marker === '***'));
   assert.ok(compoundSides.some(x => x.marker === 'งดขาย'));
-  assert.equal(layout.signatures.leftLabel, 'ฝ่ายขาย');
-  assert.equal(layout.signatures.rightLabel, 'ผู้อนุมัติ');
+  assert.equal(layout.signatures.count, 2);
+  assert.equal(layout.signatures.showPositionTitle, false);
+  assert.equal(layout.signatures.leftName, 'ผู้ลงนามทดสอบ ซ้าย');
+  assert.equal(layout.signatures.rightName, 'ผู้อนุมัติทดสอบ ขวา');
   assert.equal(layout.specialPrices.length, 1);
 
   const wb = buildSheetWorkbook({ reportData: sheetReport });
   assert.equal(wb.Sheets.Sheet1['!pageSetup'].orientation, 'portrait');
+  const sheetText = JSON.stringify(XLSX.utils.sheet_to_json(wb.Sheets.Sheet1, { header: 1 }));
+  assert.match(sheetText, /\( ผู้ลงนามทดสอบ ซ้าย \)/);
+  assert.match(sheetText, /\( ผู้อนุมัติทดสอบ ขวา \)/);
+  assert.doesNotMatch(sheetText, /ผู้ช่วยกรรมการผู้จัดการ|กรรมการบริหาร|ฝ่ายขาย|ผู้อนุมัติ(?!ทดสอบ)/);
   const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
   assert.ok(Buffer.isBuffer(buf) && buf.length > 500);
   const parsed = XLSX.read(buf, { type: 'buffer' });

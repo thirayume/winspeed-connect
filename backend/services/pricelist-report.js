@@ -17,6 +17,11 @@ const { sql, wfQuery } = require('../db');
 const { getBangkokDateString } = require('./so-pickup-policy');
 const { colLetter, setFormula, setNumberFormat, setLandscapePageSetup, setPortraitPageSetup } = require('./excel-formula-utils');
 const { formatThaiBeDate: formatThaiBeDateRaw } = require('./thai-format');
+const { resolvePricelistSignatories } = require('./pricelist-signatories');
+
+const MAX_COMPARE_PERIODS = 5;
+const SIGNER_DOTTED_LINE = '.........................';
+const SIGNER_DATE_LINE = 'วันที่ ____/____/____';
 
 const THAI_MONTHS_SHORT = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
 const THAI_MONTHS_LONG = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
@@ -177,7 +182,7 @@ function chooseCurrentIndex(items, todayStr) {
 }
 
 /**
- * Returns selectable period candidates strictly bounded to [-2, +2] relative to the current period.
+ * Returns all selectable period candidates in chronological order with offsets relative to the current period.
  */
 async function listSelectablePeriods({ kind = 'pricelist', granularity = 'week', queryFn = wfQuery } = {}) {
   const normKind = kind === 'costlist' ? 'costlist' : 'pricelist';
@@ -186,7 +191,7 @@ async function listSelectablePeriods({ kind = 'pricelist', granularity = 'week',
   const books = await loadBooks(normKind, queryFn);
 
   if (!books.length) {
-    return { kind: normKind, granularity: normGranularity, currentKey: null, periods: [] };
+    return { kind: normKind, granularity: normGranularity, currentKey: null, periods: [], maxComparePeriods: MAX_COMPARE_PERIODS };
   }
 
   let items = [];
@@ -276,23 +281,22 @@ async function listSelectablePeriods({ kind = 'pricelist', granularity = 'week',
   const currentIdx = chooseCurrentIndex(items, todayStr);
   const currentKey = currentIdx >= 0 ? items[currentIdx].key : null;
 
-  const periods = items
-    .map((item, idx) => {
-      const offset = idx - currentIdx;
-      return {
-        ...item,
-        offset,
-        isCurrent: offset === 0,
-        offsetLabel: offset === 0 ? 'รอบปัจจุบัน' : (offset > 0 ? `+${offset}` : `${offset}`),
-      };
-    })
-    .filter(p => p.offset >= -2 && p.offset <= 2);
+  const periods = items.map((item, idx) => {
+    const offset = idx - currentIdx;
+    return {
+      ...item,
+      offset,
+      isCurrent: offset === 0,
+      offsetLabel: offset === 0 ? 'รอบปัจจุบัน' : (offset > 0 ? `+${offset}` : `${offset}`),
+    };
+  });
 
   return {
     kind: normKind,
     granularity: normGranularity,
     currentKey,
     periods,
+    maxComparePeriods: MAX_COMPARE_PERIODS,
   };
 }
 
@@ -305,9 +309,10 @@ function parseSelectionList(val) {
 }
 
 /**
- * Validates that requested comparison periods are strictly within [-2, +2] and form a contiguous sequence.
+ * Validates that requested comparison periods exist in `periods`, form a contiguous sequence,
+ * and do not exceed `maxCount` periods (default 5).
  */
-function assertContiguousWindow(periods, { periodIds = [], offsets = [] } = {}) {
+function assertContiguousWindow(periods, { periodIds = [], offsets = [], maxCount = MAX_COMPARE_PERIODS } = {}) {
   const keys = parseSelectionList(periodIds);
   const offsetStrs = parseSelectionList(offsets);
 
@@ -318,7 +323,7 @@ function assertContiguousWindow(periods, { periodIds = [], offsets = [] } = {}) 
     for (const k of keys) {
       const hit = byKey.get(k) || byId.get(k);
       if (!hit) {
-        const err = new Error('เลือกรอบเปรียบเทียบได้เฉพาะช่วง -2 ถึง +2 รอบจากรอบปัจจุบันเท่านั้น');
+        const err = new Error('ไม่พบรอบราคาที่เลือกอยู่ในประวัติรอบที่สามารถแสดงได้');
         err.status = 400;
         err.code = 'PERIOD_OUT_OF_RANGE';
         throw err;
@@ -329,15 +334,15 @@ function assertContiguousWindow(periods, { periodIds = [], offsets = [] } = {}) 
     const byOffset = new Map(periods.map(p => [p.offset, p]));
     for (const raw of offsetStrs) {
       const num = Number(raw);
-      if (!Number.isInteger(num) || num < -2 || num > 2) {
-        const err = new Error('เลือกรอบเปรียบเทียบได้เฉพาะช่วง -2 ถึง +2 รอบจากรอบปัจจุบันเท่านั้น');
+      if (!Number.isInteger(num)) {
+        const err = new Error('รหัสลำดับรอบที่เลือกไม่ถูกต้อง');
         err.status = 400;
         err.code = 'PERIOD_OUT_OF_RANGE';
         throw err;
       }
       const hit = byOffset.get(num);
       if (!hit) {
-        const err = new Error(`ไม่พบข้อมูลรอบที่ ${num > 0 ? `+${num}` : num} ในช่วงที่สามารถเปรียบเทียบได้`);
+        const err = new Error(`ไม่พบข้อมูลรอบที่ ${num > 0 ? `+${num}` : num} ในประวัติรอบที่สามารถเปรียบเทียบได้`);
         err.status = 400;
         err.code = 'PERIOD_OUT_OF_RANGE';
         throw err;
@@ -345,7 +350,8 @@ function assertContiguousWindow(periods, { periodIds = [], offsets = [] } = {}) 
       selected.push(hit);
     }
   } else {
-    selected = [...periods];
+    const centered = periods.filter(p => p.offset >= -2 && p.offset <= 2);
+    selected = centered.length > 0 ? centered : periods.slice(-maxCount);
   }
 
   // Deduplicate and sort chronologically by offset
@@ -357,6 +363,12 @@ function assertContiguousWindow(periods, { periodIds = [], offsets = [] } = {}) 
       err.code = 'PERIOD_NOT_CONTIGUOUS';
       throw err;
     }
+  }
+  if (dedup.length > maxCount) {
+    const err = new Error(`เลือกเปรียบเทียบได้สูงสุด ${maxCount} รอบต่อเนื่องเท่านั้น`);
+    err.status = 400;
+    err.code = 'PERIOD_WINDOW_TOO_WIDE';
+    throw err;
   }
   return dedup;
 }
@@ -491,8 +503,8 @@ async function buildSheetReport({
   if (selectable.periods.length > 0) {
     if (normMode === 'current') {
       const cur = selectable.periods.find(p => p.isCurrent) || selectable.periods[selectable.periods.length - 1];
-      if (periodIds || offsets) {
-        const picked = assertContiguousWindow(selectable.periods, { periodIds, offsets });
+      if (parseSelectionList(periodIds).length > 0 || parseSelectionList(offsets).length > 0) {
+        const picked = assertContiguousWindow(selectable.periods, { periodIds, offsets, maxCount: 1 });
         selectedPeriods = picked.length > 0 ? [picked[0]] : [cur];
       } else {
         selectedPeriods = [cur];
@@ -554,13 +566,36 @@ async function buildSheetReport({
       || String(a.GoodId || '').localeCompare(String(b.GoodId || ''),'en',{numeric:true});
   };
   allLines.sort(compareProducts);
-  const selectionMeta = {groups,hideSuspended:hiding,sortBy:sort,sortDirection:direction===1?'asc':'desc',
-    comparisonNotice:normMode==='compare' && selectedPeriods.length<2 ? 'มีข้อมูลเพียงรอบเดียว ยังไม่สามารถเปรียบเทียบกับรอบอื่นได้' : null};
+  const selectionMeta = {
+    groups,
+    hideSuspended: hiding,
+    sortBy: sort,
+    sortDirection: direction === 1 ? 'asc' : 'desc',
+    maxComparePeriods: selectable.maxComparePeriods ?? MAX_COMPARE_PERIODS,
+    comparisonNotice: normMode === 'compare' && (selectable.periods.length < 2 || selectedPeriods.length < 2)
+      ? 'มีข้อมูลเพียงรอบเดียว ยังไม่สามารถเปรียบเทียบกับรอบอื่นได้'
+      : null,
+  };
   const specialPrices = normKind === 'pricelist'
     ? (await fetchSpecialPricesForBooks(bookIds, queryFn)).filter(sp =>
       (!hiding || !suspended.has(canonicalProductKey(sp))) &&
       ((!groupId && !q) || allLines.some(l => canonicalProductKey(l)===canonicalProductKey(sp))))
     : [];
+
+  let signatures = { leftLabel: 'ฝ่ายขาย', rightLabel: 'ผู้อนุมัติ' };
+  if (normKind === 'pricelist') {
+    const sigs = await resolvePricelistSignatories(queryFn);
+    signatures = {
+      count: 2,
+      showPositionTitle: false,
+      leftName: sigs.left.resolvedName,
+      rightName: sigs.right.resolvedName,
+      leftPositionCode: sigs.left.positionCode,
+      rightPositionCode: sigs.right.positionCode,
+      leftLabel: 'ฝ่ายขาย',
+      rightLabel: 'ผู้อนุมัติ',
+    };
+  }
 
   const linesByBook = new Map();
   for (const l of allLines) {
@@ -568,8 +603,6 @@ async function buildSheetReport({
     if (!linesByBook.has(bid)) linesByBook.set(bid, []);
     linesByBook.get(bid).push(l);
   }
-
-  if(selectionMeta.comparisonNotice) selectionMeta.notes=[selectionMeta.comparisonNotice];
 
   const titlePrefix = normKind === 'costlist'
     ? 'ตารางราคาทุน (COST LIST) — เฉพาะผู้ได้รับสิทธิ์'
@@ -765,7 +798,7 @@ async function buildSheetReport({
             status: sp.Status,
             reasonText: sp.ReasonText || '',
           })),
-          signatures: { leftLabel: 'ฝ่ายขาย', rightLabel: 'ผู้อนุมัติ' },
+          signatures,
           footnote: normKind === 'costlist'
             ? 'เอกสารลับเฉพาะผู้ได้รับสิทธิ์ — ห้ามเผยแพร่ต่อบุคคลภายนอกและฝ่ายขาย'
             : 'หมายเหตุ: *** = สินค้ากำลังยกเลิกจำหน่าย | งดขาย = ระงับการขายชั่วคราว',
@@ -871,7 +904,7 @@ async function buildSheetReport({
             status: sp.Status,
             reasonText: sp.ReasonText || '',
           })),
-          signatures: { leftLabel: 'ฝ่ายขาย', rightLabel: 'ผู้อนุมัติ' },
+          signatures,
           footnote: normKind === 'costlist'
             ? 'เอกสารลับเฉพาะผู้ได้รับสิทธิ์ — ห้ามเผยแพร่ต่อบุคคลภายนอกและฝ่ายขาย'
             : 'หมายเหตุ: *** = สินค้ากำลังยกเลิกจำหน่าย | งดขาย = ระงับการขายชั่วคราว',
@@ -880,7 +913,7 @@ async function buildSheetReport({
     };
   }
 
-  // Compare mode across contiguous selectedPeriods (-2 .. +2)
+  // Compare mode across contiguous selectedPeriods
   const productMap = new Map();
   for (const sp of selectedPeriods) {
     const pLines = linesByBook.get(sp.id) || [];
@@ -983,12 +1016,47 @@ async function buildSheetReport({
           status: sp.Status,
           reasonText: sp.ReasonText || '',
         })),
-        signatures: { leftLabel: 'ฝ่ายขาย', rightLabel: 'ผู้อนุมัติ' },
+        signatures,
         footnote: normKind === 'costlist'
           ? 'เอกสารลับเฉพาะผู้ได้รับสิทธิ์ — ห้ามเผยแพร่ต่อบุคคลภายนอกและฝ่ายขาย'
           : 'หมายเหตุ: *** = สินค้ากำลังยกเลิกจำหน่าย | งดขาย = ระงับการขายชั่วคราว',
       },
     },
+  };
+}
+
+function formatPricelistSignerNameLine(name) {
+  const trimmed = String(name || '').trim();
+  return `( ${trimmed || SIGNER_DOTTED_LINE} )`;
+}
+
+function appendPricelistSignatureBlock(aoa, merges, colsCount, signatures, leftSpan, rightSpan) {
+  const leftNameLine = formatPricelistSignerNameLine(signatures?.leftName);
+  const rightNameLine = formatPricelistSignerNameLine(signatures?.rightName);
+  const lines = [
+    [SIGNER_DOTTED_LINE, SIGNER_DOTTED_LINE],
+    [leftNameLine, rightNameLine],
+    [SIGNER_DATE_LINE, SIGNER_DATE_LINE],
+  ];
+  for (const [leftText, rightText] of lines) {
+    const r = aoa.length;
+    const row = Array(colsCount).fill('');
+    row[leftSpan.s] = leftText;
+    row[rightSpan.s] = rightText;
+    aoa.push(row);
+    if (leftSpan.e > leftSpan.s) merges.push({ s: { r, c: leftSpan.s }, e: { r, c: leftSpan.e } });
+    if (rightSpan.e > rightSpan.s) merges.push({ s: { r, c: rightSpan.s }, e: { r, c: rightSpan.e } });
+  }
+}
+
+function computeTableSignerSpans(colsCount) {
+  const leftStart = 1;
+  const leftEnd = Math.max(leftStart, Math.min(2, Math.floor(colsCount / 2) - 1));
+  const rightStart = Math.max(leftEnd + 1, colsCount - 2);
+  const rightEnd = Math.min(colsCount - 1, rightStart + (leftEnd - leftStart));
+  return {
+    leftSpan: { s: leftStart, e: leftEnd },
+    rightSpan: { s: rightStart, e: rightEnd },
   };
 }
 
@@ -1063,15 +1131,19 @@ function buildSheetWorkbook({ reportData }) {
     pushPairs('หมวด: ปุ๋ยเดี่ยว / แม่ปุ๋ย', layout.singlePairs || []);
 
     aoa.push(Array(14).fill(''));
-    const sigRow = aoa.length;
-    aoa.push([
-      '', layout.signatures?.leftLabel || 'ฝ่ายขาย', '_____________________', '', '', '', '',
-      '', layout.signatures?.rightLabel || 'ผู้อนุมัติ', '_____________________', '', '', '', '',
-    ]);
-    merges.push(
-      { s: { r: sigRow, c: 2 }, e: { r: sigRow, c: 5 } },
-      { s: { r: sigRow, c: 9 }, e: { r: sigRow, c: 12 } },
-    );
+    if (layout.kind === 'pricelist') {
+      appendPricelistSignatureBlock(aoa, merges, 14, layout.signatures, { s: 1, e: 4 }, { s: 8, e: 11 });
+    } else {
+      const sigRow = aoa.length;
+      aoa.push([
+        '', layout.signatures?.leftLabel || 'ฝ่ายขาย', '_____________________', '', '', '', '',
+        '', layout.signatures?.rightLabel || 'ผู้อนุมัติ', '_____________________', '', '', '', '',
+      ]);
+      merges.push(
+        { s: { r: sigRow, c: 2 }, e: { r: sigRow, c: 5 } },
+        { s: { r: sigRow, c: 9 }, e: { r: sigRow, c: 12 } },
+      );
+    }
 
     aoa.push(Array(14).fill(''));
     const footRow = aoa.length;
@@ -1162,7 +1234,12 @@ function buildSheetWorkbook({ reportData }) {
     }
 
     aoa.push(Array(colsCount).fill(''));
-    aoa.push(['', layout.signatures?.leftLabel || 'ฝ่ายขาย', '___________________', layout.signatures?.rightLabel || 'ผู้อนุมัติ', '___________________', ...Array(Math.max(0, colsCount - 5)).fill('')]);
+    if (layout.kind === 'pricelist') {
+      const { leftSpan, rightSpan } = computeTableSignerSpans(colsCount);
+      appendPricelistSignatureBlock(aoa, merges, colsCount, layout.signatures, leftSpan, rightSpan);
+    } else {
+      aoa.push(['', layout.signatures?.leftLabel || 'ฝ่ายขาย', '___________________', layout.signatures?.rightLabel || 'ผู้อนุมัติ', '___________________', ...Array(Math.max(0, colsCount - 5)).fill('')]);
+    }
     aoa.push([[layout.footnote, reportData.meta?.comparisonNotice].filter(Boolean).join(' | '), ...Array(colsCount - 1).fill('')]);
 
     const specialRowIndices = [];
@@ -1241,7 +1318,12 @@ function buildSheetWorkbook({ reportData }) {
     aoa.push(reportCols.map(c => (row[c.key] ?? '')));
   }
   aoa.push(Array(colsCount).fill(''));
-  aoa.push(['', layout.signatures?.leftLabel || 'ฝ่ายขาย', '___________________', layout.signatures?.rightLabel || 'ผู้อนุมัติ', '___________________', ...Array(Math.max(0, colsCount - 5)).fill('')]);
+  if (layout.kind === 'pricelist') {
+    const { leftSpan, rightSpan } = computeTableSignerSpans(colsCount);
+    appendPricelistSignatureBlock(aoa, merges, colsCount, layout.signatures, leftSpan, rightSpan);
+  } else {
+    aoa.push(['', layout.signatures?.leftLabel || 'ฝ่ายขาย', '___________________', layout.signatures?.rightLabel || 'ผู้อนุมัติ', '___________________', ...Array(Math.max(0, colsCount - 5)).fill('')]);
+  }
   aoa.push([[layout.footnote,reportData.meta?.comparisonNotice].filter(Boolean).join(' | '), ...Array(colsCount - 1).fill('')]);
 
   const ws = XLSX.utils.aoa_to_sheet(aoa);

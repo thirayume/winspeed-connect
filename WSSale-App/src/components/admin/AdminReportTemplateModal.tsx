@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, Building2, Layers, CheckCircle2, History, Plus, Edit2, Save, AlertCircle, RefreshCw, ShieldCheck, Tag } from 'lucide-react';
+import { X, Building2, Layers, CheckCircle2, History, Plus, Edit2, Save, AlertCircle, RefreshCw, ShieldCheck, Tag, FileSignature, Users, AlertTriangle } from 'lucide-react';
 import {
   fetchAdminReportHeaders,
   createAdminReportHeader,
@@ -11,10 +11,14 @@ import {
   updateAdminReportAssignment,
   fetchAdminReportAudit,
   fetchReportCatalogConfig,
+  fetchPricelistSignatorySettings,
+  updatePricelistSignatorySettings,
   type ReportHeaderMasterItem,
   type ReportTemplateItem,
   type ReportAssignmentItem,
-  type ReportAuditEventItem
+  type ReportAuditEventItem,
+  type PricelistSignatoriesDto,
+  type PricelistSignatorySettingsResponse,
 } from '../../services/api';
 import { appAlert, appPrompt } from '../ui/AppAlert';
 import { formatThaiDate } from '../../utils/date';
@@ -27,7 +31,7 @@ interface Props {
 }
 
 export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, embedded = false }: Props) {
-  const [activeTab, setActiveTab] = useState<'headers' | 'templates' | 'assignments' | 'audit'>('headers');
+  const [activeTab, setActiveTab] = useState<'headers' | 'templates' | 'assignments' | 'pricelist-signatories' | 'audit'>('headers');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -37,6 +41,17 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
   const [templates, setTemplates] = useState<ReportTemplateItem[]>([]);
   const [assignments, setAssignments] = useState<ReportAssignmentItem[]>([]);
   const [audits, setAudits] = useState<ReportAuditEventItem[]>([]);
+
+  // Pricelist Signatories state
+  const [signatories, setSignatories] = useState<PricelistSignatoriesDto | null>(null);
+  const [sigPositions, setSigPositions] = useState<PricelistSignatorySettingsResponse['positions']>([]);
+  const [sigLoading, setSigLoading] = useState(false);
+  const [sigSaving, setSigSaving] = useState(false);
+  const [leftPositionCode, setLeftPositionCode] = useState('AMD-MKT');
+  const [leftNameOverride, setLeftNameOverride] = useState('');
+  const [rightPositionCode, setRightPositionCode] = useState('EXEC-SALE');
+  const [rightNameOverride, setRightNameOverride] = useState('');
+  const [sigReason, setSigReason] = useState('');
 
   // Edit / Form states
   const [editingHeader, setEditingHeader] = useState<Partial<ReportHeaderMasterItem> | null>(null);
@@ -71,11 +86,68 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
     }
   }, []);
 
+  const loadPricelistSignatories = useCallback(async () => {
+    setSigLoading(true);
+    try {
+      const res = await fetchPricelistSignatorySettings();
+      setSignatories(res.signatories);
+      setSigPositions(Array.isArray(res.positions) ? res.positions : []);
+      setLeftPositionCode(res.signatories.left.positionCode || 'AMD-MKT');
+      setLeftNameOverride(res.signatories.left.overrideName || '');
+      setRightPositionCode(res.signatories.right.positionCode || 'EXEC-SALE');
+      setRightNameOverride(res.signatories.right.overrideName || '');
+    } catch (err: any) {
+      console.error('Failed to load pricelist signatory settings:', err);
+      setError(err?.message || 'โหลดการตั้งค่าผู้ลงนาม Pricelist ไม่สำเร็จ');
+    } finally {
+      setSigLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (isOpen) {
       loadData();
+      loadPricelistSignatories();
     }
-  }, [isOpen, loadData]);
+  }, [isOpen, loadData, loadPricelistSignatories]);
+
+  useEffect(() => {
+    if (isOpen && activeTab === 'pricelist-signatories' && !signatories && !sigLoading) {
+      loadPricelistSignatories();
+    }
+  }, [isOpen, activeTab, signatories, sigLoading, loadPricelistSignatories]);
+
+  const handleSavePricelistSignatories = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sigReason.trim()) {
+      await appAlert('ต้องระบุเหตุผลในการแก้ไขผู้ลงนาม Pricelist (Reason is required)', 'warning');
+      return;
+    }
+    setSigSaving(true);
+    setError(null);
+    try {
+      const res = await updatePricelistSignatorySettings({
+        leftPositionCode: leftPositionCode.trim(),
+        leftNameOverride: leftNameOverride.trim(),
+        rightPositionCode: rightPositionCode.trim(),
+        rightNameOverride: rightNameOverride.trim(),
+        reason: sigReason.trim(),
+      });
+      setSignatories(res.signatories);
+      setLeftPositionCode(res.signatories.left.positionCode || '');
+      setLeftNameOverride(res.signatories.left.overrideName || '');
+      setRightPositionCode(res.signatories.right.positionCode || '');
+      setRightNameOverride(res.signatories.right.overrideName || '');
+      setSigReason('');
+      showSuccess('บันทึกผู้ลงนาม Pricelist และบันทึกประวัติสำเร็จ');
+      await loadData();
+      onTemplateUpdated?.();
+    } catch (err: any) {
+      setError(err?.message || 'บันทึกผู้ลงนาม Pricelist ไม่สำเร็จ');
+    } finally {
+      setSigSaving(false);
+    }
+  };
 
   const showSuccess = (msg: string) => {
     setSuccessMsg(msg);
@@ -229,11 +301,11 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
       )}
 
       {/* Navigation Sub-Tabs */}
-      <div className={`px-4 sm:px-6 border-b border-gray-200 ${embedded ? 'bg-white' : 'bg-gray-50/80'} flex items-center justify-between shrink-0`}>
-          <div className="flex space-x-1 sm:space-x-4">
+      <div className={`px-4 sm:px-6 border-b border-gray-200 ${embedded ? 'bg-white' : 'bg-gray-50/80'} flex items-center justify-between gap-2 shrink-0`}>
+          <div className="flex space-x-1 sm:space-x-3 overflow-x-auto flex-nowrap custom-scrollbar">
             <button
               onClick={() => { setActiveTab('headers'); setEditingHeader(null); }}
-              className={`py-3 px-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors cursor-pointer ${
+              className={`py-3 px-2.5 sm:px-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-1.5 sm:gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'headers'
                   ? 'border-[#0C447C] text-[#0C447C]'
                   : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -243,7 +315,7 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
             </button>
             <button
               onClick={() => { setActiveTab('templates'); setEditingTemplate(null); }}
-              className={`py-3 px-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors cursor-pointer ${
+              className={`py-3 px-2.5 sm:px-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-1.5 sm:gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'templates'
                   ? 'border-[#0C447C] text-[#0C447C]'
                   : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -253,7 +325,7 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
             </button>
             <button
               onClick={() => setActiveTab('assignments')}
-              className={`py-3 px-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors cursor-pointer ${
+              className={`py-3 px-2.5 sm:px-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-1.5 sm:gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'assignments'
                   ? 'border-[#0C447C] text-[#0C447C]'
                   : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -262,8 +334,18 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
               <Tag size={16} /> กำหนดแม่แบบรายงาน ({assignments.length})
             </button>
             <button
+              onClick={() => setActiveTab('pricelist-signatories')}
+              className={`py-3 px-2.5 sm:px-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-1.5 sm:gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                activeTab === 'pricelist-signatories'
+                  ? 'border-[#0C447C] text-[#0C447C]'
+                  : 'border-transparent text-gray-500 hover:text-gray-700'
+              }`}
+            >
+              <FileSignature size={16} /> ผู้ลงนาม Pricelist
+            </button>
+            <button
               onClick={() => setActiveTab('audit')}
-              className={`py-3 px-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-2 transition-colors cursor-pointer ${
+              className={`py-3 px-2.5 sm:px-3 text-xs sm:text-sm font-semibold border-b-2 flex items-center gap-1.5 sm:gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'audit'
                   ? 'border-[#0C447C] text-[#0C447C]'
                   : 'border-transparent text-gray-500 hover:text-gray-700'
@@ -274,12 +356,15 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
           </div>
 
           <button
-            onClick={loadData}
-            disabled={loading}
-            className="p-1.5 text-gray-500 hover:text-[#0C447C] rounded-lg hover:bg-white transition-colors cursor-pointer"
+            onClick={() => {
+              loadData();
+              if (activeTab === 'pricelist-signatories') loadPricelistSignatories();
+            }}
+            disabled={loading || sigLoading}
+            className="p-1.5 text-gray-500 hover:text-[#0C447C] rounded-lg hover:bg-white transition-colors cursor-pointer shrink-0"
             title="รีเฟรชข้อมูล"
           >
-            <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
+            <RefreshCw size={15} className={loading || sigLoading ? 'animate-spin' : ''} />
           </button>
         </div>
 
@@ -848,7 +933,242 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
           )}
 
           {/* ───────────────────────────────────────────────────────────── */}
-          {/* TAB 4: AUDIT HISTORY                                          */}
+          {/* TAB 4: PRICELIST SIGNATORIES                                  */}
+          {/* ───────────────────────────────────────────────────────────── */}
+          {activeTab === 'pricelist-signatories' && (() => {
+            const renderSignatoryCard = (opts: {
+              side: 'left' | 'right';
+              title: string;
+              defaultHint: string;
+              positionCode: string;
+              setPositionCode: (v: string) => void;
+              overrideName: string;
+              setOverrideName: (v: string) => void;
+            }) => {
+              const savedSide = signatories?.[opts.side] || null;
+              const isUnchangedPosition =
+                Boolean(savedSide) && opts.positionCode.trim() === (savedSide?.positionCode || '').trim();
+              const holders = isUnchangedPosition ? (savedSide?.holders || []) : [];
+              const hasCurrentInOptions = sigPositions.some(p => p.PositionCode === opts.positionCode);
+
+              return (
+                <div className="bg-white p-5 rounded-xl border border-gray-200 shadow-xs space-y-4">
+                  <div className="border-b border-gray-100 pb-2.5">
+                    <h4 className="font-bold text-gray-900 text-sm flex items-center gap-2">
+                      <FileSignature size={16} className="text-[#0C447C]" />
+                      {opts.title}
+                    </h4>
+                    <p className="text-[11px] text-gray-500 mt-0.5">{opts.defaultHint}</p>
+                  </div>
+
+                  <div className="space-y-3 text-xs">
+                    <div>
+                      <label className="block font-semibold text-gray-700 mb-1">
+                        ตำแหน่งจากผังองค์กร (wf.OrgPosition)
+                      </label>
+                      <select
+                        value={opts.positionCode}
+                        onChange={e => opts.setPositionCode(e.target.value)}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+                      >
+                        <option value="">-- ไม่ผูกตำแหน่ง --</option>
+                        {!hasCurrentInOptions && opts.positionCode && (
+                          <option value={opts.positionCode}>
+                            {opts.positionCode}{savedSide?.positionName ? ` — ${savedSide.positionName}` : ''}
+                          </option>
+                        )}
+                        {sigPositions.map(pos => (
+                          <option key={pos.PositionCode} value={pos.PositionCode}>
+                            {pos.PositionCode} — {pos.PositionName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* Live incumbent badge */}
+                    <div>
+                      {!opts.positionCode.trim() ? (
+                        <div className="px-3 py-2 rounded-lg bg-gray-50 border border-gray-200 text-gray-500 flex items-center gap-2">
+                          <AlertCircle size={14} className="shrink-0" />
+                          <span>ไม่ได้เลือกตำแหน่ง (ใช้เฉพาะชื่อระบุเองด้านล่าง)</span>
+                        </div>
+                      ) : !isUnchangedPosition ? (
+                        <div className="px-3 py-2 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 flex items-center gap-2">
+                          <RefreshCw size={14} className="shrink-0" />
+                          <span>บันทึกเพื่อดึงชื่อผู้ครองตำแหน่งล่าสุด</span>
+                        </div>
+                      ) : holders.length > 0 ? (
+                        <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 space-y-1">
+                          <div className="flex items-center gap-1.5 font-semibold">
+                            <Users size={14} className="text-emerald-700 shrink-0" />
+                            <span>ผู้ครองตำแหน่งปัจจุบันใน wf.AppUser ({holders.length} คน):</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5 pl-5">
+                            {holders.map((h, idx) => (
+                              <span
+                                key={h.id}
+                                className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                                  idx === 0
+                                    ? 'bg-emerald-200/80 text-emerald-950 font-bold'
+                                    : 'bg-white border border-emerald-200 text-emerald-800'
+                                }`}
+                              >
+                                {h.displayName}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 flex items-center gap-2">
+                          <AlertTriangle size={14} className="text-amber-600 shrink-0" />
+                          <span>ตำแหน่งนี้ยังไม่มีผู้ครองตำแหน่งที่ใช้งานอยู่ใน wf.AppUser</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-gray-700 mb-1">
+                        ระบุชื่อเอง (Override)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={150}
+                        value={opts.overrideName}
+                        onChange={e => opts.setOverrideName(e.target.value)}
+                        placeholder="เว้นว่างเพื่อดึงชื่อผู้ครองตำแหน่งอัตโนมัติ"
+                        className="w-full px-3 py-2 border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            };
+
+            const computeEffectiveName = (
+              side: 'left' | 'right',
+              posCode: string,
+              override: string
+            ) => {
+              const trimmedOverride = override.trim();
+              if (trimmedOverride) return trimmedOverride;
+              const savedSide = signatories?.[side];
+              if (savedSide && posCode.trim() === (savedSide.positionCode || '').trim()) {
+                return savedSide.holders?.[0]?.displayName || '';
+              }
+              return '';
+            };
+
+            const leftEffective = computeEffectiveName('left', leftPositionCode, leftNameOverride);
+            const rightEffective = computeEffectiveName('right', rightPositionCode, rightNameOverride);
+
+            return (
+              <form onSubmit={handleSavePricelistSignatories} className="space-y-4">
+                <div>
+                  <h3 className="font-bold text-gray-800 text-sm">ตั้งค่าผู้ลงนามบนใบ Pricelist (2 ช่อง)</h3>
+                  <p className="text-xs text-gray-500">
+                    ระบบจะดึงชื่อผู้ครองตำแหน่งที่เปิดใช้งานใน wf.AppUser โดยอัตโนมัติ หรือใช้ชื่อที่ระบุเอง (Override) หากกรอกไว้
+                  </p>
+                </div>
+
+                {sigLoading && !signatories ? (
+                  <div className="py-12 text-center text-xs text-gray-500 flex items-center justify-center gap-2">
+                    <RefreshCw size={16} className="animate-spin text-[#0C447C]" />
+                    <span>กำลังโหลดการตั้งค่าผู้ลงนาม...</span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {renderSignatoryCard({
+                        side: 'left',
+                        title: 'ผู้ลงนามคนที่ 1 (ซ้าย)',
+                        defaultHint: 'ค่าเริ่มต้น: AMD-MKT (ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด)',
+                        positionCode: leftPositionCode,
+                        setPositionCode: setLeftPositionCode,
+                        overrideName: leftNameOverride,
+                        setOverrideName: setLeftNameOverride,
+                      })}
+                      {renderSignatoryCard({
+                        side: 'right',
+                        title: 'ผู้อนุมัติ (ขวา)',
+                        defaultHint: 'ค่าเริ่มต้น: EXEC-SALE (กรรมการบริหาร ฝ่ายขายและการตลาด)',
+                        positionCode: rightPositionCode,
+                        setPositionCode: setRightPositionCode,
+                        overrideName: rightNameOverride,
+                        setOverrideName: setRightNameOverride,
+                      })}
+                    </div>
+
+                    {/* Live A4 mini-preview */}
+                    <div className="bg-white p-5 rounded-xl border border-gray-200 shadow-xs space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-2">
+                        <span className="text-xs font-bold text-gray-800">
+                          ตัวอย่างลายมือชื่อบนเอกสาร Pricelist (Live Preview)
+                        </span>
+                        <span className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full font-medium">
+                          แสดงเฉพาะชื่อ ไม่แสดงชื่อตำแหน่ง
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-8 max-w-2xl mx-auto pt-4 pb-2 text-center text-xs text-gray-700">
+                        <div className="space-y-1.5">
+                          <div className="border-b border-dotted border-gray-400 pt-6 mb-2" />
+                          <div className="font-bold text-gray-900">
+                            ( {leftEffective || '.........................'} )
+                          </div>
+                          <div className="text-[11px] text-gray-500">วันที่ ____/____/____</div>
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="border-b border-dotted border-gray-400 pt-6 mb-2" />
+                          <div className="font-bold text-gray-900">
+                            ( {rightEffective || '.........................'} )
+                          </div>
+                          <div className="text-[11px] text-gray-500">วันที่ ____/____/____</div>
+                        </div>
+                      </div>
+                      <p className="text-center text-[11px] text-gray-500">
+                        บนใบ Pricelist (A4 &amp; Excel) จะแสดงเฉพาะชื่อผู้ครองตำแหน่ง ไม่แสดงชื่อตำแหน่ง
+                      </p>
+                    </div>
+
+                    {/* Mandatory Reason Box */}
+                    <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-xl space-y-1">
+                      <label className="block font-bold text-amber-900 text-xs flex items-center gap-1.5">
+                        <ShieldCheck size={14} className="text-amber-700" /> เหตุผลในการแก้ไข (Reason) *
+                      </label>
+                      <input
+                        type="text"
+                        value={sigReason}
+                        onChange={e => setSigReason(e.target.value)}
+                        placeholder="ระบุเหตุผลเพื่อบันทึกประวัติการเปลี่ยนแปลง"
+                        className="w-full px-3 py-2 border border-amber-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-500"
+                        required
+                      />
+                    </div>
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={loadPricelistSignatories}
+                        disabled={sigLoading || sigSaving}
+                        className="px-4 py-2 border border-gray-300 rounded-lg text-xs font-semibold text-gray-600 hover:bg-gray-100 cursor-pointer disabled:opacity-50"
+                      >
+                        คืนค่าที่บันทึกไว้
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={sigSaving || sigLoading}
+                        className="px-5 py-2 rounded-lg text-xs font-semibold bg-[#0C447C] text-white hover:bg-[#184E88] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Save size={14} /> {sigSaving ? 'กำลังบันทึก...' : 'บันทึกผู้ลงนาม Pricelist'}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </form>
+            );
+          })()}
+
+          {/* ───────────────────────────────────────────────────────────── */}
+          {/* TAB 5: AUDIT HISTORY                                          */}
           {/* ───────────────────────────────────────────────────────────── */}
           {activeTab === 'audit' && (
             <div className="space-y-4">

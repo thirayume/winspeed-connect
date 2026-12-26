@@ -8,6 +8,8 @@ import {
   paginateSalespersonPages,
   buildUnifiedSalesPrintPlan,
   computeWeightedWidthsPct,
+  SUMMARY_ROWS_PER_LANDSCAPE_PAGE,
+  CUSTOMER_ROWS_PER_LANDSCAPE_PAGE,
   UNIFIED_SUMMARY_PRINT_COL_WIDTHS,
   UNIFIED_CUSTOMER_PRINT_COL_WIDTHS,
 } from '../src/utils/unifiedSalesPrint.ts';
@@ -276,4 +278,9 @@ test('unassigned rows are excluded from salespersonCount headcount on group head
   assert.equal(unassignedHeader.salespersonCount, 0);
   assert.equal(unassignedHeader.hasUnassigned, true);
   assert.equal(formatPrintHeadcount(unassignedHeader.salespersonCount, unassignedHeader.hasUnassigned, 'คน'), 'ไม่ระบุพนักงานขาย');
+});
+
+test('compact landscape default row capacities are 32 summary / 30 customer rows per page', () => {
+  assert.equal(SUMMARY_ROWS_PER_LANDSCAPE_PAGE, 32);
+  assert.equal(CUSTOMER_ROWS_PER_LANDSCAPE_PAGE, 30);
 });

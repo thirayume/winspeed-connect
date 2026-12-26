@@ -12,6 +12,7 @@ import type {
   UnifiedSalesMetrics,
 } from '../../services/api';
 import { formatThaiDate } from '../../utils/date';
+import { formatIsoStampLabel } from '../../utils/isoStamp';
 import { formatMoney, formatNumber, formatQty } from '../../utils/number';
 import { DEFAULT_WF_LOGO_DATA_URL } from '../../utils/docHeaderSettings';
 import {
@@ -92,18 +93,18 @@ function computeSheetPrintSpec(cols: ReportColumn[], isLandscape: boolean) {
   const totalW = widths.reduce((a, b) => a + b, 0) || 100;
   const pctWidths = widths.map(w => `${Number(((w / totalW) * 100).toFixed(2))}%`);
 
-  let thFont = '10.5px';
-  let tdFont = '10px';
-  let cellPad = '4px 6px';
+  let thFont = '9.5px';
+  let tdFont = '9px';
+  let cellPad = isLandscape ? '2px 3.5px' : '2.5px 4px';
   if (!isLandscape) {
-    if (totalCols > 8) { thFont = '7.5px'; tdFont = '7px'; cellPad = '2px 2px'; }
-    else if (totalCols > 6) { thFont = '8.5px'; tdFont = '8px'; cellPad = '2.5px 3px'; }
-    else if (totalCols > 4) { thFont = '9.5px'; tdFont = '9px'; cellPad = '3px 4px'; }
+    if (totalCols > 8) { thFont = '7.5px'; tdFont = '7px'; cellPad = '1.5px 2px'; }
+    else if (totalCols > 6) { thFont = '8.5px'; tdFont = '8px'; cellPad = '2px 2.5px'; }
+    else if (totalCols > 4) { thFont = '9px'; tdFont = '8.5px'; cellPad = '2px 3px'; }
   } else {
     if (totalCols > 18) { thFont = '6.5px'; tdFont = '6.5px'; cellPad = '1.5px 1.5px'; }
-    else if (totalCols > 14) { thFont = '7.5px'; tdFont = '7px'; cellPad = '2px 2px'; }
-    else if (totalCols > 10) { thFont = '8.5px'; tdFont = '8px'; cellPad = '2.5px 3px'; }
-    else if (totalCols > 6) { thFont = '9.5px'; tdFont = '9px'; cellPad = '3px 4px'; }
+    else if (totalCols > 14) { thFont = '7.5px'; tdFont = '7px'; cellPad = '1.5px 2px'; }
+    else if (totalCols > 10) { thFont = '8px'; tdFont = '7.5px'; cellPad = '2px 2.5px'; }
+    else if (totalCols > 6) { thFont = '9px'; tdFont = '8.5px'; cellPad = '2px 3.5px'; }
   }
 
   return { pctWidths, thFont, tdFont, cellPad };
@@ -159,18 +160,18 @@ function computeFitTablePrintSpec(cols: ReportColumn[], isLandscape: boolean) {
   const indexWidthPct = `${Number(((indexWeight / totalWeight) * 100).toFixed(2))}%`;
   const colWidthsPct = colWeights.map(w => `${Number(((w / totalWeight) * 100).toFixed(2))}%`);
 
-  let thFont = '10px';
-  let tdFont = '9.5px';
-  let cellPad = '4px 5px';
+  let thFont = '9.5px';
+  let tdFont = '9px';
+  let cellPad = isLandscape ? '2px 3.5px' : '2.5px 4px';
   if (isLandscape) {
-    if (totalCols >= 18) { thFont = '6.5px'; tdFont = '6.5px'; cellPad = '2px 2px'; }
-    else if (totalCols >= 14) { thFont = '8px'; tdFont = '7.5px'; cellPad = '2.5px 3px'; }
-    else if (totalCols >= 11) { thFont = '8.5px'; tdFont = '8px'; cellPad = '3px 3.5px'; }
-    else if (totalCols >= 8) { thFont = '9px'; tdFont = '8.5px'; cellPad = '3.5px 4px'; }
+    if (totalCols >= 18) { thFont = '6.5px'; tdFont = '6.5px'; cellPad = '1.5px 2px'; }
+    else if (totalCols >= 14) { thFont = '7.5px'; tdFont = '7px'; cellPad = '2px 2.5px'; }
+    else if (totalCols >= 11) { thFont = '8px'; tdFont = '7.5px'; cellPad = '2px 3px'; }
+    else if (totalCols >= 8) { thFont = '8.5px'; tdFont = '8px'; cellPad = '2px 3.5px'; }
   } else {
-    if (totalCols >= 10) { thFont = '8px'; tdFont = '7.5px'; cellPad = '2.5px 3px'; }
-    else if (totalCols >= 8) { thFont = '8.5px'; tdFont = '8px'; cellPad = '3px 3.5px'; }
-    else if (totalCols >= 6) { thFont = '9.5px'; tdFont = '9px'; cellPad = '3.5px 4px'; }
+    if (totalCols >= 10) { thFont = '7.5px'; tdFont = '7px'; cellPad = '2px 2.5px'; }
+    else if (totalCols >= 8) { thFont = '8px'; tdFont = '7.5px'; cellPad = '2px 3px'; }
+    else if (totalCols >= 6) { thFont = '9px'; tdFont = '8.5px'; cellPad = '2.5px 3.5px'; }
   }
 
   return { indexWidthPct, colWidthsPct, thFont, tdFont, cellPad };
@@ -227,10 +228,11 @@ export function LegacyReportPdfModal({
     : (['A3','A4','A5','Letter','Legal'].includes(template?.paperSize || '') ? template!.paperSize : 'A4');
   const [shortEdge,longEdge]=({A3:[297,420],A4:[210,297],A5:[148,210],Letter:[215.9,279.4],Legal:[215.9,355.6]} as Record<string,number[]>)[paperSize];
   const pageWidth=isLandscape?longEdge:shortEdge,pageHeight=isLandscape?shortEdge:longEdge;
-  const defaultLimit=isSheetReport
-    ? (isLandscape ? 26 : 38)
-    : (isLandscape ? 28 : 34);
-  const {pages,areaRef}=useReportPagination(data,template,pageHeight,defaultLimit);
+  const printMarginMm = 6;
+  const defaultLimit = isSheetReport
+    ? (isLandscape ? 34 : 48)
+    : (isLandscape ? 44 : 56);
+  const { pages, areaRef } = useReportPagination(data, template, pageHeight, defaultLimit, printMarginMm);
   const monthGroups = isSheetReport ? (sheetLayout?.monthGroups || []) : [];
   const hasMonthGroupHeader = isSheetReport && monthGroups.length > 0;
   const mgColLookup = new Map<string, { mg: SheetMonthGroup; mc: SheetMonthGroupColumn; isFirst: boolean; mIdx: number }>();
@@ -268,23 +270,27 @@ export function LegacyReportPdfModal({
     (data.meta?.groups || []).map(g => [String(g.key || g.id), g])
   );
   const isProfitFlat = isProfitReport && (data.meta?.filters?.reportOption === 'good_code' || ((data.meta?.groups?.length || 0) <= 1 && (data.meta?.groups?.[0]?.key === 'ALL')));
-  const printMarginMm = (isSheetReport || isLandscape) ? 6 : 8;
 
   const PRINT_CSS = `
+.report-page-pad {
+  padding: ${printMarginMm}mm;
+  min-height: ${pageHeight}mm;
+  box-sizing: border-box;
+}
 .report-invoice-table { table-layout: fixed; width: 100%; }
-.report-invoice-table th, .report-invoice-table td { padding: 6px; font-size: 10px; overflow-wrap: anywhere; letter-spacing: normal; }
+.report-invoice-table th, .report-invoice-table td { padding: ${isLandscape ? '2px 3.5px' : '2.5px 4px'}; font-size: 9px; line-height: 1.18; overflow-wrap: anywhere; letter-spacing: normal; }
 .report-fit-table { table-layout: fixed; width: 100%; max-width: 100%; border-collapse: collapse; }
 .report-fit-table th, .report-fit-table td {
   box-sizing: border-box;
   overflow-wrap: anywhere;
   word-break: break-word;
   letter-spacing: normal;
-  padding: ${fitPrintSpec?.cellPad || '3px 4px'};
-  line-height: 1.25;
+  padding: ${fitPrintSpec?.cellPad || (isLandscape ? '2px 3.5px' : '2.5px 4px')};
+  line-height: 1.18;
 }
-.report-fit-table th { font-size: ${fitPrintSpec?.thFont || '9px'}; }
-.report-fit-table td { font-size: ${fitPrintSpec?.tdFont || '8.5px'}; }
-.report-fit-table tfoot td { font-size: ${fitPrintSpec?.thFont || '9px'}; }
+.report-fit-table th { font-size: ${fitPrintSpec?.thFont || '8.5px'}; }
+.report-fit-table td { font-size: ${fitPrintSpec?.tdFont || '8px'}; }
+.report-fit-table tfoot td { font-size: ${fitPrintSpec?.thFont || '8.5px'}; }
 .report-invoice-table td.whitespace-nowrap, .report-fit-table td.whitespace-nowrap {
   overflow-wrap: normal;
   word-break: normal;
@@ -295,11 +301,11 @@ export function LegacyReportPdfModal({
   overflow-wrap: anywhere;
   word-break: break-word;
   letter-spacing: normal;
-  padding: ${sheetPrintSpec?.cellPad || '3px 4px'};
-  line-height: 1.25;
+  padding: ${sheetPrintSpec?.cellPad || (isLandscape ? '2px 3.5px' : '2.5px 4px')};
+  line-height: 1.18;
 }
-.report-sheet-table th { font-size: ${sheetPrintSpec?.thFont || '9.5px'}; }
-.report-sheet-table td { font-size: ${sheetPrintSpec?.tdFont || '9px'}; }
+.report-sheet-table th { font-size: ${sheetPrintSpec?.thFont || '9px'}; }
+.report-sheet-table td { font-size: ${sheetPrintSpec?.tdFont || '8.5px'}; }
 @media print {
   @page { 
     size: ${paperSize} ${isLandscape ? 'landscape' : 'portrait'};
@@ -340,14 +346,15 @@ export function LegacyReportPdfModal({
     page-break-after: avoid !important;
     break-after: avoid !important;
   }
-  .report-page { 
+  .report-page, .report-page-pad { 
     width: ${pageWidth - printMarginMm * 2}mm;
-    min-height: ${pageHeight - printMarginMm * 2}mm;
+    min-height: ${pageHeight - printMarginMm * 2}mm !important;
     box-sizing: border-box;
     margin: 0 auto !important;
-    padding: ${isSheetReport ? '2mm' : '4mm'} !important;
+    padding: 0 !important;
     border: none !important;
     box-shadow: none !important;
+    border-radius: 0 !important;
   }
   thead { display: table-header-group !important; }
   tfoot { display: table-row-group !important; }
@@ -409,6 +416,25 @@ export function LegacyReportPdfModal({
   };
 
   const nowStr = formatThaiDate(new Date(), true);
+  const isoStampLabel = formatIsoStampLabel(data.isoStamp);
+  const reportDisplayTitle =
+    sheetLayout?.title ||
+    (isProfitReport && data.meta?.reportOptionLabel
+      ? `${data.title} - ${data.meta.reportOptionLabel.replace(/รหัส/g, '').trim()}`
+      : data.title);
+  const goodGroupNamesText = (() => {
+    const fromLabel = filterLabels?.goodGroupIds?.trim();
+    if (fromLabel) return fromLabel;
+    const names = (data.meta as { selectedGoodGroupNames?: unknown } | undefined)?.selectedGoodGroupNames;
+    if (Array.isArray(names) && names.length > 0) return names.join(', ');
+    return String(data.meta?.filters?.goodGroupIds || '').trim();
+  })();
+  const companyMetaLine = [
+    resolvedHeader.addressTh,
+    resolvedHeader.tel ? `โทร. ${resolvedHeader.tel}` : '',
+    resolvedHeader.fax ? `โทรสาร ${resolvedHeader.fax}` : '',
+    resolvedHeader.taxId ? `เลขประจำตัวผู้เสียภาษี ${resolvedHeader.taxId}` : '',
+  ].filter(Boolean).join(' · ');
 
   // Totals for numeric measure columns
   const totals = calculateReportTotals(safeColumns, safeRows);
@@ -455,12 +481,27 @@ export function LegacyReportPdfModal({
   const hasLogo = typeof resolvedHeader.logoUrl === 'string' && resolvedHeader.logoUrl.trim().length > 0;
 
   // Signature-block derivations
+  const isPricelistSheet = data.type === 'pricelist_sheet';
   const showSalesBox = Boolean(resolvedHeader.signatureSalesLabel && resolvedHeader.signatureSalesLabel.trim() !== '');
   const showApproverBox = Boolean(resolvedHeader.signatureApprovedLabel && resolvedHeader.signatureApprovedLabel.trim() !== '');
   const showWarehouseBox = Boolean(resolvedHeader.signatureWarehouseLabel && resolvedHeader.signatureWarehouseLabel.trim() !== '');
   const activeSigBoxesCount = (showSalesBox ? 1 : 0) + (showApproverBox ? 1 : 0) + (showWarehouseBox ? 1 : 0);
-  const showSignaturesSection = Boolean(resolvedHeader.showSignatures && activeSigBoxesCount > 0
-    && !data.meta?.signatures && data.type!=='budget-plan-approval');
+  const showSignaturesSection = Boolean(
+    resolvedHeader.showSignatures
+    && (isPricelistSheet || activeSigBoxesCount > 0)
+    && !data.meta?.signatures
+    && data.type !== 'budget-plan-approval',
+  );
+  const pricelistLeftName = String(
+    template.pricelistSignatories?.left?.resolvedName
+    ?? sheetLayout?.signatures?.leftName
+    ?? '',
+  ).trim();
+  const pricelistRightName = String(
+    template.pricelistSignatories?.right?.resolvedName
+    ?? sheetLayout?.signatures?.rightName
+    ?? '',
+  ).trim();
 
   const getGridColsClass = (count: number) => {
     if (count === 3) return 'grid-cols-3';
@@ -559,75 +600,82 @@ export function LegacyReportPdfModal({
                   className="report-page-container mx-auto print:max-w-none"
                   style={{ maxWidth: `${pageWidth}mm` }}
                 >
-                  <div className="report-page bg-white border border-gray-200 rounded-xl p-5 shadow-sm print:border-none print:shadow-none print:p-0 min-h-[700px] flex flex-col justify-between">
+                  <div className="report-page report-page-pad bg-white border border-gray-200 rounded-xl shadow-sm print:border-none print:shadow-none print:p-0 flex flex-col justify-between">
                     <div>
-                      {/* Repeated Company & Report Header */}
-                      <div className="border-b border-black pb-2.5 mb-3">
-                        <div className="flex justify-between items-start gap-4">
-                          <div className="flex items-start gap-3">
-                            {hasLogo && (
-                              <img src={resolvedHeader.logoUrl!} alt="Logo" className="h-11 w-auto object-contain shrink-0 mt-0.5" />
-                            )}
-                            <div>
-                              <h1 className="text-lg font-bold tracking-tight text-black leading-none">
-                                {resolvedHeader.companyNameTh}
-                                {resolvedHeader.branchNameTh && (
-                                  <span className="ml-2 text-xs font-bold text-gray-700">({resolvedHeader.branchNameTh})</span>
-                                )}
-                              </h1>
-                              <p className="text-[11px] font-bold text-gray-800 mt-0.5 tracking-wide">{resolvedHeader.companyNameEn}</p>
-                              <p className="text-[10px] text-gray-700 leading-tight mt-0.5">{resolvedHeader.addressTh}</p>
-                            </div>
-                          </div>
-                          <div className="text-right shrink-0 flex flex-col items-end gap-1">
-                            {resolvedHeader.showPageNumber && (
-                              <div className="text-[11px] font-mono text-gray-900 font-bold">{pageNumberStr}</div>
-                            )}
-                            {uPage.kind === 'salesperson' && uPage.personPageCount > 1 && (
-                              <div className="text-[10px] font-semibold text-blue-900 bg-blue-50 border border-blue-200 rounded px-2 py-0.5">
-                                หน้าของพนักงาน {uPage.personPageIndex}/{uPage.personPageCount}
-                              </div>
-                            )}
-                            <div className="text-[10px] text-gray-600">พิมพ์เมื่อ: {nowStr}</div>
-                          </div>
-                        </div>
-
-                        <div className="mt-2 pt-1.5 border-t border-gray-200 flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <h2 className="text-base font-bold text-black">
-                              {data.title}
-                              {uPage.kind === 'summary' ? ' — สรุปภาพรวมตามผังองค์กร' : ' — รายละเอียดรายพนักงานขาย'}
-                            </h2>
-                            <div className="text-[11px] text-gray-700 mt-0.5">
-                              {dateFrom && dateTo && (
-                                <span>ช่วงวันที่ {formatThaiDate(dateFrom)} ถึง {formatThaiDate(dateTo)}</span>
+                      {/* Compact Header: Page 1 (<=12%) vs Page 2+ (1-line running header) */}
+                      {uIdx === 0 ? (
+                        <div data-report-header="true" className="border-b border-black pb-1 mb-1.5">
+                          <div className="flex justify-between items-start gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              {hasLogo && (
+                                <img src={resolvedHeader.logoUrl!} alt="Logo" className="h-7 w-auto object-contain shrink-0" />
                               )}
-                              {targetNote && <span> · โหมดเป้า: <b>{targetNote}</b></span>}
-                            </div>
-                          </div>
-                          {uPage.kind === 'salesperson' && (
-                            <div className="text-right">
-                              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-blue-800 bg-blue-50 text-xs font-bold text-blue-950">
-                                <span>{uPage.person.orgGroupName}</span>
-                                <span>·</span>
-                                <span>{uPage.person.salesName}</span>
-                                {!(uPage.person.isUnassigned || uPage.person.salesName === UNASSIGNED_SALES_LABEL) && uPage.person.positionName && (
-                                  <span className="font-normal text-gray-700">({uPage.person.positionName})</span>
-                                )}
-                              </div>
-                              {(uPage.person.isUnassigned || uPage.person.salesName === UNASSIGNED_SALES_LABEL) && (
-                                <div className="text-[10px] text-amber-800 font-medium mt-0.5">
-                                  คีย์ตรงใน WinSpeed · ไม่ระบุเซลล์
+                              <div className="min-w-0">
+                                <div className="flex items-baseline gap-1.5 flex-wrap leading-tight">
+                                  <h1 className="text-[13px] font-bold tracking-tight text-black">
+                                    {resolvedHeader.companyNameTh}
+                                  </h1>
+                                  {resolvedHeader.branchNameTh && (
+                                    <span className="text-[9.5px] font-bold text-gray-700">({resolvedHeader.branchNameTh})</span>
+                                  )}
+                                  <span className="text-[9.5px] font-semibold text-gray-700 tracking-wide">{resolvedHeader.companyNameEn}</span>
                                 </div>
+                                {companyMetaLine && (
+                                  <p className="text-[8.5px] text-gray-700 leading-tight truncate">{companyMetaLine}</p>
+                                )}
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0 flex items-center gap-2 text-[9px] text-gray-700 leading-tight">
+                              <span>พิมพ์: {nowStr}</span>
+                              {resolvedHeader.showPageNumber && (
+                                <span className="font-mono font-bold text-black">{pageNumberStr}</span>
                               )}
                             </div>
-                          )}
+                          </div>
+
+                          <div className="border-t border-gray-300 mt-1 pt-0.5 flex items-baseline justify-between gap-2">
+                            <div className="flex items-baseline gap-2 flex-wrap min-w-0">
+                              <h2 className="text-[13px] font-bold text-black leading-tight">
+                                {data.title}
+                                {uPage.kind === 'summary' ? ' — สรุปภาพรวมตามผังองค์กร' : ' — รายละเอียดรายพนักงานขาย'}
+                              </h2>
+                              <span className="text-[9px] text-gray-700">
+                                {dateFrom && dateTo ? `${formatThaiDate(dateFrom)} – ${formatThaiDate(dateTo)}` : ''}
+                                {targetNote ? `${dateFrom && dateTo ? ' · ' : ''}โหมดเป้า: ${targetNote}` : ''}
+                              </span>
+                            </div>
+                            {uPage.kind === 'salesperson' && (
+                              <div className="text-[9.5px] font-bold text-blue-950 shrink-0">
+                                {uPage.person.orgGroupName} · {uPage.person.salesName}
+                                {!(uPage.person.isUnassigned || uPage.person.salesName === UNASSIGNED_SALES_LABEL) && uPage.person.positionName
+                                  ? ` (${uPage.person.positionName})`
+                                  : ''}
+                                {uPage.personPageCount > 1 ? ` · ${uPage.personPageIndex}/${uPage.personPageCount}` : ''}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      </div>
+                      ) : (
+                        <div data-report-header="true" className="border-b border-gray-400 pb-0.5 mb-1 flex items-center justify-between gap-2 text-[9px] leading-tight text-gray-800">
+                          <div className="truncate">
+                            <strong className="text-black">{resolvedHeader.companyNameTh}</strong>
+                            {' · '}
+                            <strong className="text-black">
+                              {data.title}{uPage.kind === 'summary' ? ' (สรุป)' : ` · ${uPage.person.salesName}`}
+                            </strong>
+                            {uPage.kind === 'salesperson' && uPage.personPageCount > 1 && (
+                              <span className="text-blue-900"> ({uPage.personPageIndex}/{uPage.personPageCount})</span>
+                            )}
+                          </div>
+                          <div className="shrink-0 font-mono text-gray-700">
+                            พิมพ์: {nowStr}{resolvedHeader.showPageNumber ? ` · ${pageNumberStr}` : ''}
+                          </div>
+                        </div>
+                      )}
 
                       {uPage.kind === 'summary' ? (
                         /* Section 1: Summary Table Page */
-                        <div className="overflow-x-auto print:overflow-visible mb-3">
+                        <div className="overflow-x-auto print:overflow-visible mb-1.5">
                           <table className="w-full text-xs text-left border-collapse border border-gray-300 report-fit-table">
                             <colgroup>
                               {UNIFIED_SUMMARY_PRINT_COL_WIDTHS.map((w, idx) => (
@@ -737,29 +785,29 @@ export function LegacyReportPdfModal({
                       ) : (
                         /* Section 2: Per-Salesperson Dedicated Page */
                         <>
-                          {/* Compact 1-Row KPI Summary Strip */}
-                          <div className="grid grid-cols-3 gap-2 mb-3 text-[11px]">
-                            <div className="border border-blue-200 bg-blue-50/50 rounded-lg px-2.5 py-1.5">
-                              <div className="text-gray-600 font-semibold">ยอดขายสุทธิจริง ({formatNumber(uPage.person.summary.InvoiceCount)} บิล)</div>
-                              <div className="font-bold text-blue-950 font-mono tabular-nums">
+                          {/* Compact 1-Line KPI Summary Strip */}
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5 px-2 py-1 border border-gray-300 bg-gray-50 rounded text-[9px] leading-tight">
+                            <span>
+                              <b className="text-blue-950">ขายจริง ({formatNumber(uPage.person.summary.InvoiceCount)} บิล):</b>{' '}
+                              <span className="font-mono tabular-nums font-bold text-blue-950">
                                 ฿{formatMoney(uPage.person.summary.ActualAmt)} · {formatQty(uPage.person.summary.ActualTon, 3)} ตัน · {formatNumber(uPage.person.summary.ActualBag)} กระสอบ
-                              </div>
-                            </div>
-                            <div className="border border-indigo-200 bg-indigo-50/50 rounded-lg px-2.5 py-1.5">
-                              <div className="text-gray-600 font-semibold">ยอดจอง SO 103 ({formatNumber(uPage.person.summary.SoCount)} ใบ)</div>
-                              <div className="font-bold text-indigo-950 font-mono tabular-nums">
+                              </span>
+                            </span>
+                            <span>
+                              <b className="text-indigo-950">SO 103 ({formatNumber(uPage.person.summary.SoCount)} ใบ):</b>{' '}
+                              <span className="font-mono tabular-nums font-bold text-indigo-950">
                                 ฿{formatMoney(uPage.person.summary.SoAmt)} · {formatQty(uPage.person.summary.SoTon, 3)} ตัน · {formatNumber(uPage.person.summary.SoBag)} กระสอบ
-                              </div>
-                            </div>
-                            <div className="border border-emerald-200 bg-emerald-50/50 rounded-lg px-2.5 py-1.5">
-                              <div className="text-gray-600 font-semibold">เป้ายอดขาย WinSpeed &amp; % บรรลุ</div>
-                              <div className="font-bold text-emerald-950 font-mono tabular-nums">
-                                {uPage.person.summary.TargetAmt != null ? `฿${formatMoney(uPage.person.summary.TargetAmt)}` : 'ยังไม่กำหนดเป้า'} · {fmtPct(uPage.person.summary.AchievedPct)}
-                              </div>
-                            </div>
+                              </span>
+                            </span>
+                            <span>
+                              <b className="text-emerald-950">เป้า:</b>{' '}
+                              <span className="font-mono tabular-nums font-bold text-emerald-950">
+                                {uPage.person.summary.TargetAmt != null ? `฿${formatMoney(uPage.person.summary.TargetAmt)}` : 'ยังไม่กำหนด'} · {fmtPct(uPage.person.summary.AchievedPct)}
+                              </span>
+                            </span>
                           </div>
 
-                          <div className="overflow-x-auto print:overflow-visible mb-3">
+                          <div className="overflow-x-auto print:overflow-visible mb-1.5">
                             <table className="w-full text-xs text-left border-collapse border border-gray-300 report-fit-table">
                               <colgroup>
                                 {UNIFIED_CUSTOMER_PRINT_COL_WIDTHS.map((w, idx) => (
@@ -827,39 +875,43 @@ export function LegacyReportPdfModal({
                       )}
                     </div>
 
-                    {/* Page Footer */}
-                    <div className="mt-auto pt-2 border-t border-gray-300 space-y-2">
+                    {/* Compact Page Footer */}
+                    <div data-report-footer="true" className="mt-auto pt-1 space-y-1.5">
                       {isFinalDocPage && showSignaturesSection && (
-                        <div className={`grid ${getGridColsClass(activeSigBoxesCount)} gap-4 text-center text-xs pb-1`}>
+                        <div className={`grid ${getGridColsClass(activeSigBoxesCount)} gap-4 text-center text-[10px] pb-0.5`}>
                           {showSalesBox && (
-                            <div className="border border-black rounded-lg p-2 flex flex-col justify-between min-h-[72px] bg-white">
-                              <div className="border-b border-dotted border-gray-400 pb-1 min-h-[24px]" />
-                              <div className="mt-1 text-[10px] font-semibold text-gray-700">{resolvedHeader.signatureSalesLabel}</div>
+                            <div className="border border-black rounded p-1.5 flex flex-col justify-between min-h-[58px] bg-white">
+                              <div className="border-b border-dotted border-gray-400 pb-0.5 min-h-[22px]" />
+                              <div className="mt-1 text-[9.5px] font-semibold text-gray-700">{resolvedHeader.signatureSalesLabel}</div>
                             </div>
                           )}
                           {showApproverBox && (
-                            <div className="border border-black rounded-lg p-2 flex flex-col justify-between min-h-[72px] bg-white">
-                              <div className="border-b border-dotted border-gray-400 pb-1 min-h-[24px]" />
-                              <div className="mt-1 text-[10px] font-semibold text-gray-700">{resolvedHeader.signatureApprovedLabel}</div>
+                            <div className="border border-black rounded p-1.5 flex flex-col justify-between min-h-[58px] bg-white">
+                              <div className="border-b border-dotted border-gray-400 pb-0.5 min-h-[22px]" />
+                              <div className="mt-1 text-[9.5px] font-semibold text-gray-700">{resolvedHeader.signatureApprovedLabel}</div>
                             </div>
                           )}
                           {showWarehouseBox && (
-                            <div className="border border-black rounded-lg p-2 flex flex-col justify-between min-h-[72px] bg-white">
-                              <div className="border-b border-dotted border-gray-400 pb-1 min-h-[24px]" />
-                              <div className="mt-1 text-[10px] font-semibold text-gray-700">{resolvedHeader.signatureWarehouseLabel}</div>
+                            <div className="border border-black rounded p-1.5 flex flex-col justify-between min-h-[58px] bg-white">
+                              <div className="border-b border-dotted border-gray-400 pb-0.5 min-h-[22px]" />
+                              <div className="mt-1 text-[9.5px] font-semibold text-gray-700">{resolvedHeader.signatureWarehouseLabel}</div>
                             </div>
                           )}
                         </div>
                       )}
-                      <div className="flex items-center justify-between text-[10px] text-gray-600">
-                        <span>{resolvedHeader.footerNote || `เอกสารนี้ออกโดยระบบอัตโนมัติ WINSpeed-Connect · ${resolvedHeader.companyNameTh}`}</span>
-                        <div className="flex items-center gap-3">
-                          {data.isoStamp && (
-                            <span data-testid="report-iso-stamp" className="text-black font-medium">
-                              {data.isoStamp.code} Rev.{data.isoStamp.revision}{data.isoStamp.effectiveDate ? ` (${formatThaiDate(data.isoStamp.effectiveDate)})` : ''}
+                      <div className="border-t border-gray-300 pt-1 mt-1 flex items-center justify-between gap-2 text-[8.5px] leading-tight text-gray-600">
+                        <span className="truncate">{isFinalDocPage ? (resolvedHeader.footerNote || `WINSpeed-Connect · ${resolvedHeader.companyNameTh}`) : (resolvedHeader.footerNote || '')}</span>
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          {isoStampLabel && (
+                            <span data-testid="report-iso-stamp" className="text-gray-800 font-medium font-mono">
+                              {isoStampLabel}
                             </span>
                           )}
-                          {resolvedHeader.showPageNumber && <span className="font-mono font-bold text-gray-800">{pageNumberStr}</span>}
+                          {resolvedHeader.showPageNumber && (
+                            <span className="font-mono font-semibold text-gray-800">
+                              {pageNumberStr}{!isFinalDocPage ? ' (ต่อหน้าถัดไป)' : ''}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -879,76 +931,91 @@ export function LegacyReportPdfModal({
                 className="report-page-container mx-auto print:max-w-none"
                 style={{maxWidth:`${pageWidth}mm`}}
               >
-                <div className={`report-page bg-white border border-gray-200 rounded-xl ${isLandscape && printColumns.length >= 10 ? 'p-5' : 'p-8'} shadow-sm print:border-none print:shadow-none print:p-0 min-h-[700px] flex flex-col justify-between`}>
+                <div className="report-page report-page-pad bg-white border border-gray-200 rounded-xl shadow-sm print:border-none print:shadow-none print:p-0 flex flex-col justify-between">
                   
                   {/* Page Content */}
                   <div>
-                    {/* Repeated Header Section across Every Page */}
-                    <div className="border-b border-black pb-3 mb-4">
-                      <div className="flex justify-between items-start">
-                        <div className="flex items-start gap-4">
-                          {hasLogo && (
-                            <img src={resolvedHeader.logoUrl!} alt="Logo" className="h-12 w-auto object-contain shrink-0 mt-0.5" />
-                          )}
-                          <div>
-                            <h1 className="text-xl font-bold tracking-tight text-black leading-none">
-                              {resolvedHeader.companyNameTh}
-                              {resolvedHeader.branchNameTh && (
-                                <span className="ml-2 text-sm font-bold text-gray-700">({resolvedHeader.branchNameTh})</span>
+                    {/* Compact Header: Page 1 (<=10-12%) vs Page 2+ (~3% 1-line running header) */}
+                    {pageIdx === 0 ? (
+                      <div data-report-header="true" className="border-b border-black pb-1 mb-1">
+                        {/* Row 1: Logo + Company names | Page + Salesperson + Print time */}
+                        <div className="flex justify-between items-start gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {hasLogo && (
+                              <img src={resolvedHeader.logoUrl!} alt="Logo" className="h-7 w-auto object-contain shrink-0" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="flex items-baseline gap-1.5 flex-wrap leading-tight">
+                                <h1 className="text-[13px] font-bold tracking-tight text-black">
+                                  {resolvedHeader.companyNameTh}
+                                </h1>
+                                {resolvedHeader.branchNameTh && (
+                                  <span className="text-[9.5px] font-bold text-gray-700">({resolvedHeader.branchNameTh})</span>
+                                )}
+                                <span className="text-[9.5px] font-semibold text-gray-700 tracking-wide">{resolvedHeader.companyNameEn}</span>
+                              </div>
+                              {/* Row 2: Single-line Address · Tel · Fax · Tax ID */}
+                              {companyMetaLine && (
+                                <p className="text-[8.5px] text-gray-700 leading-tight truncate">{companyMetaLine}</p>
                               )}
-                            </h1>
-                            <p className="text-xs font-bold text-gray-800 mt-0.5 tracking-wide">{resolvedHeader.companyNameEn}</p>
-                            <p className="text-[11px] text-gray-800 leading-tight mt-1 max-w-lg">{resolvedHeader.addressTh}</p>
-                            <p className="text-[11px] text-gray-800 mt-0.5">
-                              {resolvedHeader.tel ? `โทร. ${resolvedHeader.tel} ` : ''}
-                              {resolvedHeader.fax ? `โทรสาร ${resolvedHeader.fax} ` : ''}
-                              {resolvedHeader.taxId ? `เลขประจำตัวผู้เสียภาษี ${resolvedHeader.taxId}` : ''}
-                            </p>
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0 flex items-center gap-2 text-[9px] text-gray-700 leading-tight">
+                            {effectiveSalespersonName && (
+                              <span className="font-semibold text-black">พนักงานขาย: {effectiveSalespersonName}</span>
+                            )}
+                            <span>พิมพ์: {nowStr}</span>
+                            {resolvedHeader.showPageNumber && (
+                              <span className="font-mono font-bold text-black">{pageNumberStr}</span>
+                            )}
                           </div>
                         </div>
 
-                        {/* A report has no signed verification endpoint. Only show page count and active salesperson. */}
-                        <div className="text-right shrink-0 flex flex-col items-end gap-1">
-                          {resolvedHeader.showPageNumber && (
-                            <div className="text-[11px] font-mono text-gray-800 font-bold mb-0.5">{pageNumberStr}</div>
-                          )}
-                          {effectiveSalespersonName && (
-                            <div className="text-xs font-bold text-black border border-gray-400 rounded px-2.5 py-1 bg-gray-50">
-                              พนักงานขาย: {effectiveSalespersonName}
-                            </div>
-                          )}
+                        {/* Row 3: Report Title + Period subtitle | Total row count */}
+                        <div className="border-t border-gray-300 mt-1 pt-0.5 flex items-baseline justify-between gap-2">
+                          <div className="flex items-baseline gap-2 flex-wrap min-w-0">
+                            <h2 className="text-[13px] font-bold text-black leading-tight">{reportDisplayTitle}</h2>
+                            {isSheetReport && sheetLayout?.periodSubtitle && (
+                              <span className="text-[9.5px] font-semibold text-gray-700">{sheetLayout.periodSubtitle}</span>
+                            )}
+                            {isProfitReport && data.meta?.filters?.from && data.meta?.filters?.to && (
+                              <span className="text-[9.5px] font-semibold text-gray-700">
+                                {formatThaiDate(data.meta.filters.from)} – {formatThaiDate(data.meta.filters.to)}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[9px] font-semibold text-gray-700 shrink-0 tabular-nums">
+                            รวม {safeRows.length.toLocaleString()} รายการ
+                          </span>
                         </div>
                       </div>
-
-                      {/* Report Title */}
-                      <div className="mt-3 pt-2 text-center">
-                        <h2 className="text-xl font-bold text-black tracking-wide">
-                          {sheetLayout?.title || (isProfitReport && data.meta?.reportOptionLabel ? `${data.title} - ${data.meta.reportOptionLabel.replace(/รหัส/g, '').trim()}` : data.title)}
-                        </h2>
-                        {isSheetReport && sheetLayout?.periodSubtitle && (
-                          <p className="text-xs font-semibold text-gray-800 mt-1">{sheetLayout.periodSubtitle}</p>
-                        )}
-                        {isProfitReport && data.meta?.filters?.from && data.meta?.filters?.to && (
-                          <p className="text-xs font-semibold text-gray-800 mt-1">
-                            จากวันที่ {formatThaiDate(data.meta.filters.from)} ถึง {formatThaiDate(data.meta.filters.to)}
-                          </p>
-                        )}
-                        <p className="text-xs text-gray-600 mt-0.5">ข้อมูลระบบสะสมและกระทบยอดรายการ WINSpeed ERP · วันที่พิมพ์: {nowStr}</p>
-                      </div>
-                    </div>
-
-                    {/* Summary Metadata Bar (First Page Only) */}
-                    {pageIdx === 0 && (
-                      <div className="flex items-center justify-between text-xs bg-gray-50 border border-gray-200 rounded-lg p-2.5 mb-4">
-                        <div><span className="text-gray-500">จำนวนรายการทั้งหมด:</span> <b className="font-semibold text-gray-800">{safeRows.length.toLocaleString()} รายการ</b></div>
-                        <div><span className="text-gray-500">สถานะข้อมูล:</span> <b className="font-semibold text-gray-700">อ่านจากต้นทางตามเงื่อนไขรายงาน</b></div>
-                        <div><span className="text-gray-500">ระบบอ้างอิง:</span> <b className="font-mono text-gray-800">WINSpeed-Connect · แม่แบบ v{resolvedHeader.version}</b></div>
+                    ) : (
+                      <div data-report-header="true" className="border-b border-gray-400 pb-0.5 mb-1 flex items-center justify-between gap-2 text-[9px] leading-tight text-gray-800">
+                        <div className="truncate">
+                          <strong className="text-black">{resolvedHeader.companyNameTh}</strong>
+                          {' · '}
+                          <strong className="text-black">{reportDisplayTitle}</strong>
+                          {goodGroupNamesText && (
+                            <span className="text-gray-700"> · กลุ่มสินค้า: {goodGroupNamesText}</span>
+                          )}
+                        </div>
+                        <div className="shrink-0 font-mono text-gray-700">
+                          พิมพ์: {nowStr}{resolvedHeader.showPageNumber ? ` · ${pageNumberStr}` : ''}
+                        </div>
                       </div>
                     )}
 
-                    {/* Data Table */}
-                    {pageIdx===0&&<ReportContext data={data} hideSalesFilter={Boolean(effectiveSalespersonName)} filterLabels={filterLabels}/>}
-                    <div className="overflow-x-auto print:overflow-visible mb-4">
+                    {/* Row 4 (Page 1 only): Compact inline filters / notes / warnings */}
+                    {pageIdx === 0 && (
+                      <ReportContext
+                        data={data}
+                        hideSalesFilter={Boolean(effectiveSalespersonName)}
+                        filterLabels={filterLabels}
+                        compact
+                      />
+                    )}
+                    <div className="overflow-x-auto print:overflow-visible mb-1">
                       <table data-report-rows className={`w-full text-xs text-left border-collapse border border-gray-300 ${isSheetReport ? 'report-sheet-table' : referenceKeys.length ? 'report-invoice-table' : 'report-fit-table'}`}>
                         {isSheetReport && sheetPrintSpec && (
                           <colgroup>
@@ -1092,16 +1159,16 @@ export function LegacyReportPdfModal({
                             return (
                               <Fragment key={globalRowIdx}>
                                 {showProfitGroupHeader && profitGroupInfo && (
-                                  <tr className="bg-slate-200 font-bold text-gray-900">
+                                  <tr data-group-heading="true" className="bg-slate-200 font-bold text-gray-900">
                                     <td colSpan={printColumns.length} className="border border-gray-300">
                                       {profitGroupInfo.name}
                                     </td>
                                   </tr>
                                 )}
                                 {!isProfitReport && (
-                                  <ReportGroupHeading data={data} row={row} previous={prevPageRow} colSpan={printColumns.length + (isSheetReport ? 0 : 1)} compact={useFitTable}/>
+                                  <ReportGroupHeading data={data} row={row} previous={prevPageRow} colSpan={printColumns.length + (isSheetReport ? 0 : 1)} compact={useFitTable || isSheetReport}/>
                                 )}
-                                <tr className={globalRowIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/60'}>
+                                <tr data-row-index={i} className={globalRowIdx % 2 === 0 ? 'bg-white' : 'bg-gray-50/60'}>
                                 {!isSheetReport && !isProfitReport && <td className={`border border-gray-300 text-center text-gray-400 ${useFitTable ? '' : 'px-2.5 py-1.5 text-[11px]'}`}>{globalRowIdx + 1}</td>}
                                 {printColumns.map(c => {
                                   const isNum = isColumnNumeric(c);
@@ -1152,7 +1219,7 @@ export function LegacyReportPdfModal({
                                 })}
                               </tr>
                               {showProfitSubtotal && profitGroupInfo && (
-                                <tr className="bg-gray-200/80 font-bold text-gray-900 border-b-2 border-gray-400">
+                                <tr data-row-extra="true" className="bg-gray-200/80 font-bold text-gray-900 border-b-2 border-gray-400">
                                   {printColumns.map((c, idx) => {
                                     if (idx === 0) return <td key={c.key} className="border border-gray-300">รวม {profitGroupInfo.itemCount ?? ''} รายการ</td>;
                                     if (idx === 1) return <td key={c.key} className="border border-gray-300" />;
@@ -1164,7 +1231,7 @@ export function LegacyReportPdfModal({
                                   })}
                                 </tr>
                               )}
-                              {referenceColumns.length>0&&<tr><td colSpan={printColumns.length + (isSheetReport ? 0 : 1)} className="border border-gray-300 px-3 py-2 text-[10px] leading-relaxed break-words"><div className="grid grid-cols-2 gap-x-4 gap-y-1">{referenceColumns.map(c=><div key={c.key}><strong>{c.label}: </strong>{formatReportCell(row[c.key],c)||'—'}</div>)}</div></td></tr>}</Fragment>
+                              {referenceColumns.length>0&&<tr data-row-extra="true"><td colSpan={printColumns.length + (isSheetReport ? 0 : 1)} className="border border-gray-300 px-2 py-1 text-[8.5px] leading-tight break-words"><div className="grid grid-cols-2 gap-x-3 gap-y-0.5">{referenceColumns.map(c=><div key={c.key}><strong>{c.label}: </strong>{formatReportCell(row[c.key],c)||'—'}</div>)}</div></td></tr>}</Fragment>
                             );
                           })}
                           {safeRows.length === 0 && (
@@ -1217,111 +1284,133 @@ export function LegacyReportPdfModal({
                     </div>
                   </div>
 
-                  {/* Document Footer (Rendered on Last Page) */}
-                  {isLastPage && (
-                    <div className="mt-4 pt-3 border-t-2 border-gray-800 space-y-3">
-                      {isSheetReport && sheetLayout?.footnote && (
-                        <div className="text-[10px] text-gray-700 bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-1.5">
-                          {sheetLayout.footnote}
-                        </div>
-                      )}
-                      {isProfitReport && data.meta?.profitExpenseSummary && (
-                        <div className="text-[10px] text-gray-800 bg-amber-50 border border-amber-300 rounded-lg px-2.5 py-1.5">
-                          <b>ข้อมูลจาก App-So:</b> ส่วนต่างราคา Rebate · ค่าใช้จ่ายขาย {Number(data.meta.profitExpenseSummary.totalSellingExpense || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท,
-                          บริหาร {Number(data.meta.profitExpenseSummary.totalAdminExpense || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท,
-                          อื่นๆ {Number(data.meta.profitExpenseSummary.totalOtherExpense || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท
-                          {' '}÷ ตันผลิต {Number(data.meta.profitExpenseSummary.totalProducedTons || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} ตัน
-                        </div>
-                      )}
-                      {/* Terms and Conditions Note */}
-                      {resolvedHeader.termsAndConditions && (
-                        <div className="text-[10px] text-gray-600 bg-gray-50 border border-gray-200 rounded-lg p-2 leading-relaxed">
-                          <span className="font-bold text-gray-700">เงื่อนไขและข้อกำหนด: </span>
-                          {resolvedHeader.termsAndConditions}
-                        </div>
-                      )}
+                  {/* Unified Compact Footer Block (measured via data-report-footer) */}
+                  <div data-report-footer="true" className="mt-auto pt-1 space-y-1.5">
+                    {isLastPage && (
+                      <>
+                        {isSheetReport && sheetLayout?.footnote && (
+                          <div className="text-[9px] text-gray-700 bg-gray-50 border border-gray-200 rounded px-2 py-1 leading-tight">
+                            {sheetLayout.footnote}
+                          </div>
+                        )}
+                        {isProfitReport && data.meta?.profitExpenseSummary && (
+                          <div className="text-[9px] text-gray-800 bg-amber-50 border border-amber-300 rounded px-2 py-1 leading-tight">
+                            <b>ข้อมูลจาก App-So:</b> ส่วนต่างราคา Rebate · ค่าใช้จ่ายขาย {Number(data.meta.profitExpenseSummary.totalSellingExpense || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท,
+                            บริหาร {Number(data.meta.profitExpenseSummary.totalAdminExpense || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท,
+                            อื่นๆ {Number(data.meta.profitExpenseSummary.totalOtherExpense || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท
+                            {' '}÷ ตันผลิต {Number(data.meta.profitExpenseSummary.totalProducedTons || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} ตัน
+                          </div>
+                        )}
+                        {/* Hide Terms & Conditions on analytical reports without signatures */}
+                        {showSignaturesSection && resolvedHeader.termsAndConditions && (
+                          <div className="text-[9px] text-gray-600 bg-gray-50 border border-gray-200 rounded px-2 py-1 leading-tight">
+                            <span className="font-bold text-gray-700">เงื่อนไขและข้อกำหนด: </span>
+                            {resolvedHeader.termsAndConditions}
+                          </div>
+                        )}
 
-                      {/* Signature Blocks */}
-                      {showSignaturesSection && (
-                        <div className={`grid ${getGridColsClass(activeSigBoxesCount)} gap-4 text-center text-xs pb-1`}>
-                          {showSalesBox && (
-                            <div className="border border-black rounded-lg p-2.5 flex flex-col justify-between min-h-[90px] bg-white">
-                              <div className="border-b border-dotted border-gray-400 pb-1 flex items-end justify-center min-h-[30px]"></div>
-                              <div className="mt-2 flex items-center justify-between text-xs font-semibold px-0.5 w-full text-gray-900">
-                                <span className="font-bold shrink-0">(</span>
-                                <div className="flex-1 text-center truncate font-bold px-1 mx-0.5 border-b border-dotted border-gray-400 min-h-[16px]"></div>
-                                <span className="font-bold shrink-0">)</span>
+                        {/* Signature Blocks */}
+                        {showSignaturesSection && isPricelistSheet && (
+                          <div className="grid grid-cols-2 gap-6 max-w-[85%] mx-auto text-center text-[10px] pb-0.5">
+                            <div className="border border-black rounded p-1.5 flex flex-col justify-between min-h-[58px] bg-white">
+                              <div className="border-b border-dotted border-gray-400 min-h-[22px]" />
+                              <div className="mt-1 text-[10px] font-semibold text-gray-900">
+                                ( {pricelistLeftName || '........................'} )
                               </div>
-                              <div className="mt-1 text-center">
-                                <div className="text-[11px] font-semibold text-gray-700">{resolvedHeader.signatureSalesLabel}</div>
-                                <div className="text-[10px] text-gray-500 mt-0.5">วันที่ ____/____/____</div>
-                              </div>
+                              <div className="text-[9px] text-gray-600 mt-0.5">วันที่ ____/____/____</div>
                             </div>
-                          )}
-
-                          {showApproverBox && (
-                            <div className="border border-black rounded-lg p-2.5 flex flex-col justify-between min-h-[90px] bg-white">
-                              <div className="border-b border-dotted border-gray-400 pb-1 flex items-end justify-center min-h-[30px]"></div>
-                              <div className="mt-2 flex items-center justify-between text-xs font-semibold px-0.5 w-full text-gray-900">
-                                <span className="font-bold shrink-0">(</span>
-                                <div className="flex-1 text-center truncate font-bold px-1 mx-0.5 border-b border-dotted border-gray-400 min-h-[16px]"></div>
-                                <span className="font-bold shrink-0">)</span>
+                            <div className="border border-black rounded p-1.5 flex flex-col justify-between min-h-[58px] bg-white">
+                              <div className="border-b border-dotted border-gray-400 min-h-[22px]" />
+                              <div className="mt-1 text-[10px] font-semibold text-gray-900">
+                                ( {pricelistRightName || '........................'} )
                               </div>
-                              <div className="mt-1 text-center">
-                                <div className="text-[11px] font-semibold text-gray-700">{resolvedHeader.signatureApprovedLabel}</div>
-                                <div className="text-[10px] text-gray-500 mt-0.5">วันที่ ____/____/____</div>
-                              </div>
+                              <div className="text-[9px] text-gray-600 mt-0.5">วันที่ ____/____/____</div>
                             </div>
-                          )}
+                          </div>
+                        )}
 
-                          {showWarehouseBox && (
-                            <div className="border border-black rounded-lg p-2.5 flex flex-col justify-between min-h-[90px] bg-white">
-                              <div className="border-b border-dotted border-gray-400 pb-1 flex items-end justify-center min-h-[30px]"></div>
-                              <div className="mt-2 flex items-center justify-between text-xs font-semibold px-0.5 w-full text-gray-900">
-                                <span className="font-bold shrink-0">(</span>
-                                <div className="flex-1 text-center truncate font-bold px-1 mx-0.5 border-b border-dotted border-gray-400 min-h-[16px]"></div>
-                                <span className="font-bold shrink-0">)</span>
+                        {showSignaturesSection && !isPricelistSheet && (
+                          <div className={`grid ${getGridColsClass(activeSigBoxesCount)} gap-4 text-center text-[10px] pb-0.5`}>
+                            {showSalesBox && (
+                              <div className="border border-black rounded p-1.5 flex flex-col justify-between min-h-[64px] bg-white">
+                                <div className="border-b border-dotted border-gray-400 pb-0.5 flex items-end justify-center min-h-[22px]"></div>
+                                <div className="mt-1 flex items-center justify-between text-[10px] font-semibold px-0.5 w-full text-gray-900">
+                                  <span className="font-bold shrink-0">(</span>
+                                  <div className="flex-1 text-center truncate font-bold px-1 mx-0.5 border-b border-dotted border-gray-400 min-h-[14px]"></div>
+                                  <span className="font-bold shrink-0">)</span>
+                                </div>
+                                <div className="mt-0.5 text-center">
+                                  <div className="text-[9.5px] font-semibold text-gray-700">{resolvedHeader.signatureSalesLabel}</div>
+                                  <div className="text-[8.5px] text-gray-500">วันที่ ____/____/____</div>
+                                </div>
                               </div>
-                              <div className="mt-1 text-center">
-                                <div className="text-[11px] font-semibold text-gray-700">{resolvedHeader.signatureWarehouseLabel}</div>
-                                <div className="text-[10px] text-gray-500 mt-0.5">วันที่ ____/____/____</div>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
+                            )}
 
-                      {/* Footer Notice & Page Count Bar */}
-                      <div className="flex items-center justify-between text-xs text-gray-700 bg-gray-50 border border-gray-300 rounded-lg px-4 py-2 font-medium">
-                        <div>
-                          {resolvedHeader.footerNote || `เอกสารนี้ออกโดยระบบอัตโนมัติ WINSpeed-Connect · ${resolvedHeader.companyNameTh}`}
-                        </div>
-                        <div>
-                          {resolvedHeader.showPageNumber ? pageNumberStr : ''}
-                        </div>
+                            {showApproverBox && (
+                              <div className="border border-black rounded p-1.5 flex flex-col justify-between min-h-[64px] bg-white">
+                                <div className="border-b border-dotted border-gray-400 pb-0.5 flex items-end justify-center min-h-[22px]"></div>
+                                <div className="mt-1 flex items-center justify-between text-[10px] font-semibold px-0.5 w-full text-gray-900">
+                                  <span className="font-bold shrink-0">(</span>
+                                  <div className="flex-1 text-center truncate font-bold px-1 mx-0.5 border-b border-dotted border-gray-400 min-h-[14px]"></div>
+                                  <span className="font-bold shrink-0">)</span>
+                                </div>
+                                <div className="mt-0.5 text-center">
+                                  <div className="text-[9.5px] font-semibold text-gray-700">{resolvedHeader.signatureApprovedLabel}</div>
+                                  <div className="text-[8.5px] text-gray-500">วันที่ ____/____/____</div>
+                                </div>
+                              </div>
+                            )}
+
+                            {showWarehouseBox && (
+                              <div className="border border-black rounded p-1.5 flex flex-col justify-between min-h-[64px] bg-white">
+                                <div className="border-b border-dotted border-gray-400 pb-0.5 flex items-end justify-center min-h-[22px]"></div>
+                                <div className="mt-1 flex items-center justify-between text-[10px] font-semibold px-0.5 w-full text-gray-900">
+                                  <span className="font-bold shrink-0">(</span>
+                                  <div className="flex-1 text-center truncate font-bold px-1 mx-0.5 border-b border-dotted border-gray-400 min-h-[14px]"></div>
+                                  <span className="font-bold shrink-0">)</span>
+                                </div>
+                                <div className="mt-0.5 text-center">
+                                  <div className="text-[9.5px] font-semibold text-gray-700">{resolvedHeader.signatureWarehouseLabel}</div>
+                                  <div className="text-[8.5px] text-gray-500">วันที่ ____/____/____</div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    {/* Single thin footer line on every page */}
+                    <div className="border-t border-gray-300 pt-1 mt-1 flex items-center justify-between gap-2 text-[8.5px] leading-tight text-gray-600">
+                      <div className="truncate">
+                        {isLastPage
+                          ? (resolvedHeader.footerNote || `WINSpeed-Connect · ${resolvedHeader.companyNameTh}`)
+                          : (resolvedHeader.footerNote || '')}
+                      </div>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        {isoStampLabel && (
+                          <span data-testid="report-iso-stamp" className="text-gray-800 font-medium font-mono">
+                            {isoStampLabel}
+                          </span>
+                        )}
+                        {resolvedHeader.showPageNumber && (
+                          <span className="font-mono font-semibold text-gray-800">
+                            {pageNumberStr}{!isLastPage ? ' (ต่อหน้าถัดไป)' : ''}
+                          </span>
+                        )}
                       </div>
                     </div>
-                  )}
-
-                  {/* Non-last page bottom bar */}
-                  {data.isoStamp && <div className="mt-auto pt-3 flex justify-end text-[10px] text-black" data-testid="report-iso-stamp">
-                    {data.isoStamp.code} Rev.{data.isoStamp.revision}{data.isoStamp.effectiveDate ? ` (${formatThaiDate(data.isoStamp.effectiveDate)})` : ''}
-                  </div>}
-                  {!isLastPage && resolvedHeader.showPageNumber && (
-                    <div className="mt-4 pt-2 border-t border-gray-200 flex justify-end text-xs text-gray-500 font-mono">
-                      {pageNumberStr} (ต่อหน้าถัดไป)
-                    </div>
-                  )}
+                  </div>
 
                 </div>
               </div>
             );
           })
           )}
-          {!isUnifiedSalesReport && appendix.map((rows,index)=><div key={'budget-appendix-'+index} className="report-page-container mx-auto" style={{maxWidth:`${pageWidth}mm`}}><div className="report-page bg-white border rounded-xl p-8 shadow-sm min-h-[700px] flex flex-col" data-testid="budget-project-appendix">
-            <header className="border-b border-black pb-3 mb-4"><h2 className="font-bold">{resolvedHeader.companyNameTh}</h2><p>{data.title}</p><p className="text-xs">รายละเอียดโครงการและผู้มีส่วนร่วม · เอกสารแนบคำขออนุมัติ</p></header>
-            <table className="w-full text-xs border-collapse table-fixed"><tbody>{rows.map((r,i)=><tr key={i}><th className="border p-2 text-left align-top w-1/4 font-semibold">{r.label}</th><td className="border p-2 align-top" style={{overflowWrap:'anywhere'}}>{r.value}</td></tr>)}</tbody></table>
-            <footer className="mt-auto pt-4 text-[10px] flex justify-between"><span>{resolvedHeader.showPageNumber?`หน้า ${pages.length+index+1} / ${totalPages}`:''}</span>{data.isoStamp&&<span data-testid="report-iso-stamp">{data.isoStamp.code} Rev.{data.isoStamp.revision}{data.isoStamp.effectiveDate?` (${formatThaiDate(data.isoStamp.effectiveDate)})`:''}</span>}</footer>
+          {!isUnifiedSalesReport && appendix.map((rows,index)=><div key={'budget-appendix-'+index} className="report-page-container mx-auto" style={{maxWidth:`${pageWidth}mm`}}><div className="report-page report-page-pad bg-white border rounded-xl shadow-sm flex flex-col" data-testid="budget-project-appendix">
+            <header className="border-b border-black pb-1 mb-2"><h2 className="font-bold text-[13px]">{resolvedHeader.companyNameTh}</h2><p className="text-[11px]">{data.title}</p><p className="text-[9px] text-gray-600">รายละเอียดโครงการและผู้มีส่วนร่วม · เอกสารแนบคำขออนุมัติ</p></header>
+            <table className="w-full text-[9.5px] leading-tight border-collapse table-fixed"><tbody>{rows.map((r,i)=><tr key={i}><th className="border px-1.5 py-1 text-left align-top w-1/4 font-semibold">{r.label}</th><td className="border px-1.5 py-1 align-top" style={{overflowWrap:'anywhere'}}>{r.value}</td></tr>)}</tbody></table>
+            <footer className="mt-auto pt-1 border-t border-gray-300 text-[8.5px] text-gray-600 flex justify-between items-center gap-2"><span>{resolvedHeader.showPageNumber?`หน้า ${pages.length+index+1} / ${totalPages}`:''}</span>{isoStampLabel&&<span data-testid="report-iso-stamp" className="font-mono text-gray-800">{isoStampLabel}</span>}</footer>
           </div></div>)}
         </div>
 

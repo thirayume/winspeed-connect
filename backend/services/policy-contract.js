@@ -519,6 +519,38 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 0,
     description: 'จำนวนลูกค้าต่อเที่ยวสูงสุดที่ผู้จัดการ (MANAGER+) อนุมัติได้ หากเกินจะส่งอนุมัติระดับผู้บริหาร (0 = ปิดการยกระดับ)',
   },
+  PRICELIST_SIGNER_LEFT_POSITION: {
+    policyName: 'PRICELIST_SIGNATORY_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: 'AMD-MKT',
+    description: 'รหัสตำแหน่งผังองค์กรของผู้ลงนามด้านซ้ายในรายงานตารางราคาขาย (Pricelist)',
+  },
+  PRICELIST_SIGNER_LEFT_NAME_OVERRIDE: {
+    policyName: 'PRICELIST_SIGNATORY_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 150,
+    default: '',
+    description: 'ชื่อผู้ลงนามด้านซ้ายแบบกำหนดเอง (หากระบุจะใช้แทนชื่อผู้ครองตำแหน่งในรายงาน Pricelist)',
+  },
+  PRICELIST_SIGNER_RIGHT_POSITION: {
+    policyName: 'PRICELIST_SIGNATORY_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 50,
+    default: 'EXEC-SALE',
+    description: 'รหัสตำแหน่งผังองค์กรของผู้อนุมัติด้านขวาในรายงานตารางราคาขาย (Pricelist)',
+  },
+  PRICELIST_SIGNER_RIGHT_NAME_OVERRIDE: {
+    policyName: 'PRICELIST_SIGNATORY_POLICY',
+    type: 'STRING',
+    allowEmpty: true,
+    maxLength: 150,
+    default: '',
+    description: 'ชื่อผู้อนุมัติด้านขวาแบบกำหนดเอง (หากระบุจะใช้แทนชื่อผู้ครองตำแหน่งในรายงาน Pricelist)',
+  },
 }));
 
 // Read one setting with its default; cached briefly because bill and board queries call it per request

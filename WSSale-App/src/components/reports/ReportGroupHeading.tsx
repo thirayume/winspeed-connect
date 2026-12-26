@@ -28,5 +28,5 @@ export function ReportGroupHeading({data,row,previous,colSpan,compact=false}:{da
    : summary.docNos.join(', ');
   docNosText = ` · ใบสั่งจอง: ${listed}`;
  }
- return <tr className="bg-blue-50 text-[#0C447C] border-y border-blue-200" data-testid="report-group"><td colSpan={colSpan} className={compact ? 'px-2 py-1 text-[10px] font-bold leading-tight' : 'p-2 text-xs font-bold'}>{groupLabel}{docNosText} · {summary.count} รายการ{hasQtyTon ? ` · ${summary.qtyTon.toLocaleString('th-TH',{minimumFractionDigits:3,maximumFractionDigits:3})} ตัน` : ''} · ยอดสุทธิ {summary.amount.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})} บาท</td></tr>;
+ return <tr className="bg-blue-50 text-[#0C447C] border-y border-blue-200" data-testid="report-group" data-group-heading="true"><td colSpan={colSpan} className={compact ? 'py-0.5 px-1.5 text-[9px] font-bold leading-tight' : 'p-2 text-xs font-bold'}>{groupLabel}{docNosText} · {summary.count} รายการ{hasQtyTon ? ` · ${summary.qtyTon.toLocaleString('th-TH',{minimumFractionDigits:3,maximumFractionDigits:3})} ตัน` : ''} · ยอดสุทธิ {summary.amount.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})} บาท</td></tr>;
 }

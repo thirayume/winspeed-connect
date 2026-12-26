@@ -4,10 +4,12 @@ export function ReportContext({
   data,
   hideSalesFilter = false,
   filterLabels,
+  compact = false,
 }: {
   data: ReportData;
   hideSalesFilter?: boolean;
   filterLabels?: Record<string, string>;
+  compact?: boolean;
 }) {
   const meta = data.meta;
   const visibleFilters = Object.entries(meta?.filters || {}).filter(
@@ -30,6 +32,7 @@ export function ReportContext({
     orgGroup: 'สายงาน / ทีม',
     customerSearch: 'ค้นหาลูกค้า',
     goodCode: 'สินค้า',
+    goodGroupIds: 'กลุ่มสินค้า',
     trip: 'Sale Trip',
     plate: 'ทะเบียน',
     chequeNo: 'เลขเช็ค',
@@ -92,6 +95,103 @@ export function ReportContext({
     meta?.signatures
   );
   if (!hasContent) return null;
+
+  const formatFilterValue = (k: string, v: unknown): unknown => {
+    const rawStr = String(v).trim();
+    const mapped = filterLabels?.[k]?.trim();
+    if (mapped) return mapped;
+    if (k === 'goodGroupIds') {
+      const names = (meta as { selectedGoodGroupNames?: unknown } | undefined)?.selectedGoodGroupNames;
+      if (Array.isArray(names) && names.length > 0) {
+        return names.join(', ');
+      }
+      return rawStr;
+    }
+    if (k === 'reportOption') {
+      return String(meta?.reportOptionLabel || rawStr).replace(/รหัส/g, '').trim();
+    }
+    if (k === 'dateOption') {
+      return dateOptionLabelMap[rawStr] || rawStr;
+    }
+    if (k === 'tradeDiscount') {
+      return tradeDiscountLabelMap[rawStr] || rawStr;
+    }
+    if (k === 'stockEffect') {
+      return stockEffectLabelMap[rawStr] || rawStr;
+    }
+    if (k === 'refOriginalInv') {
+      return refOriginalInvLabelMap[rawStr] || rawStr;
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rawStr)) {
+      return formatThaiDate(v as string) || v;
+    }
+    return v;
+  };
+
+  const formattedFiltersText = visibleFilters
+    .map(([k, v]) => `${filterLabelsMap[k] || k}: ${formatFilterValue(k, v)}`)
+    .join(' · ');
+
+  if (compact) {
+    const inlineParts: string[] = [];
+    if (formattedFiltersText) inlineParts.push(formattedFiltersText);
+    if (meta?.dateBasis === 'DOCUMENT_DATE') inlineParts.push('อิงวันที่เอกสาร');
+    if (meta?.costBasis === 'POSTED_STOCK_PAY_AMOUNT') inlineParts.push('กำไร = สุทธิ − ต้นทุน WinSpeed');
+    if (meta?.notes?.length) {
+      meta.notes.forEach(note => {
+        const clean = String(note || '').trim();
+        if (clean) inlineParts.push(clean);
+      });
+    }
+    if (meta?.periodFrom) {
+      inlineParts.push(
+        `รอบปี ${formatThaiDate(meta.periodFrom)}–${formatThaiDate(meta.periodTo || '')}`,
+      );
+    }
+    const hasAlerts = Boolean(
+      meta?.costPendingCount ||
+      meta?.isTruncated ||
+      meta?.missingDetailCount ||
+      meta?.missingPlanDetailsCount,
+    );
+    const hasTables = Boolean(
+      meta?.budgetSummary?.length ||
+      meta?.branchSummary?.length ||
+      meta?.signatures,
+    );
+
+    return (
+      <div className="mb-1 text-[9px] leading-tight text-gray-700 space-y-0.5">
+        {inlineParts.length > 0 && (
+          <div className="truncate whitespace-normal">{inlineParts.join(' · ')}</div>
+        )}
+        {hasAlerts && (
+          <div className="text-amber-800 space-x-2">
+            {!!meta?.costPendingCount && (
+              <span role="alert">ต้นทุนยังไม่ครบ {meta.costPendingCount} บรรทัด</span>
+            )}
+            {meta?.isTruncated && (
+              <span role="alert">ข้อมูลบางส่วน (ไม่เกิน {meta.voucherLimit?.toLocaleString('th-TH')} เอกสาร)</span>
+            )}
+            {!!meta?.missingDetailCount && (
+              <span role="alert">ไม่มีบรรทัดรายละเอียด {meta.missingDetailCount} เอกสาร</span>
+            )}
+            {!!meta?.missingPlanDetailsCount && (
+              <span role="alert">แผนไม่มีรายละเอียด {meta.missingPlanDetailsCount} แผน</span>
+            )}
+          </div>
+        )}
+        {hasTables && (
+          <div className="space-y-1 pt-0.5">
+            {!!meta?.budgetSummary?.length && <table className="w-full border-collapse border text-[9px]"><thead><tr className="bg-slate-100"><th className="border px-1 py-0.5 text-left">ภาค / หน่วยงาน</th><th className="border px-1 py-0.5">วงเงินรายปี</th><th className="border px-1 py-0.5">ประมาณการ</th><th className="border px-1 py-0.5">วงเงินเหลือหลังประมาณการ</th></tr></thead><tbody>{meta.budgetSummary.map(s=><tr key={s.region}><td className="border px-1 py-0.5">{s.region}</td>{[s.allocatedAmount,s.estimatedAmount,s.allocatedAmount-s.estimatedAmount].map((v,i)=><td key={i} className={`border px-1 py-0.5 text-right ${v<0?'text-red-700':''}`}>{v.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})}</td>)}</tr>)}</tbody></table>}
+            {!!meta?.branchSummary?.length && <table className="w-full border-collapse border text-[9px]"><thead><tr className="bg-slate-100"><th className="border px-1 py-0.5 text-left">สายงานเจ้าของแผน</th><th className="border px-1 py-0.5">ประมาณการรวม (บาท)</th></tr></thead><tbody>{meta.branchSummary.map(b=><tr key={b.branchPositionCode}><td className="border px-1 py-0.5">{b.branchName} {b.branchPositionCode&&`(${b.branchPositionCode})`}</td><td className="border px-1 py-0.5 text-right">{b.estimatedAmount.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})}</td></tr>)}</tbody></table>}
+            {meta?.signatures && <div className="grid grid-cols-3 gap-2 pt-1">{[['prepared','ผู้จัดทำ'],['reviewed','ผู้ตรวจสอบ'],['approved','ผู้อนุมัติ']].map(([k,label])=><div key={k} className="border-t pt-1 text-center"><div>{label}</div><strong>{meta.signatures?.[k as 'prepared'|'reviewed'|'approved']||'รอดำเนินการ'}</strong><div>{meta.signatures?.[(k+'At') as 'preparedAt'|'reviewedAt'|'approvedAt']?formatThaiDate(meta.signatures[(k+'At') as 'preparedAt'],true):''}</div></div>)}</div>}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return <div className="space-y-2 text-xs mb-3">
   {meta?.notes?.map((note,i)=><p key={i} className="text-slate-600">{note}</p>)}
   {meta?.costBasis==='POSTED_STOCK_PAY_AMOUNT'&&<p>กำไร = ยอดสุทธิหลังส่วนลด − ต้นทุนตัดสต็อกจาก WinSpeed (ICCostDetail.PayAmnt)</p>}
@@ -102,32 +202,7 @@ export function ReportContext({
   {meta?.dateBasis==='DOCUMENT_DATE'&&<p>นับตามวันที่เอกสารแต่ละฉบับ</p>}
   {visibleFilters.length > 0 && (
     <p className="text-slate-600">
-      เงื่อนไข:{' '}
-      {visibleFilters
-        .map(([k, v]) => {
-          const rawStr = String(v).trim();
-          const mapped = filterLabels?.[k]?.trim();
-          let formatted: unknown = mapped;
-          if (!formatted) {
-            if (k === 'reportOption') {
-              formatted = String(meta?.reportOptionLabel || rawStr).replace(/รหัส/g, '').trim();
-            } else if (k === 'dateOption') {
-              formatted = dateOptionLabelMap[rawStr] || rawStr;
-            } else if (k === 'tradeDiscount') {
-              formatted = tradeDiscountLabelMap[rawStr] || rawStr;
-            } else if (k === 'stockEffect') {
-              formatted = stockEffectLabelMap[rawStr] || rawStr;
-            } else if (k === 'refOriginalInv') {
-              formatted = refOriginalInvLabelMap[rawStr] || rawStr;
-            } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawStr)) {
-              formatted = formatThaiDate(v) || v;
-            } else {
-              formatted = v;
-            }
-          }
-          return `${filterLabelsMap[k] || k}: ${formatted}`;
-        })
-        .join(' · ')}
+      เงื่อนไข: {formattedFiltersText}
     </p>
   )}
   {meta?.periodFrom&&<p>รอบปี {formatThaiDate(meta.periodFrom)} – {formatThaiDate(meta.periodTo||'')} · ประมาณการจากแผน{meta.basis==='APPROVED_PLANS_ONLY'?'ที่อนุมัติแล้ว':meta.basis==='SELECTED_STATUS'?'ตามสถานะที่เลือก':'ที่เลือก'} ไม่ใช่ค่าใช้จ่ายจริง</p>}

@@ -10,7 +10,12 @@
 const router = require('express').Router();
 const { wfQuery, sql, wfTransaction } = require('../db');
 const { requireAuth, requireCapability } = require('../middleware/auth');
-const { logChangeEvent } = require('../services/policy-contract');
+const { logChangeEvent, clearSettingCache, POLICY_DEFINITIONS } = require('../services/policy-contract');
+const {
+  PRICELIST_SIGNATORY_KEYS,
+  resolvePricelistSignatories,
+  listActiveOrgPositions,
+} = require('../services/pricelist-signatories');
 const { businessIds } = require('../services/business-identity');
 const { currentActorId, hasColumn } = require('../services/request-context');
 
@@ -806,6 +811,127 @@ router.get(['/audit', '/report-audit'], async (req, res) => {
   } catch (err) {
     console.error('Error fetching report audit history:', err);
     res.status(500).json({ message: err.message });
+  }
+});
+
+// ── 5. Pricelist Report Signatories ─────────────────────────────────────
+
+const POSITION_CODE_RE = /^[A-Za-z0-9_-]{1,50}$/;
+
+// GET /api/admin/reports/pricelist-signatories
+router.get('/pricelist-signatories', async (req, res) => {
+  try {
+    const signatories = await resolvePricelistSignatories();
+    const positions = await listActiveOrgPositions();
+    res.json({ signatories, positions });
+  } catch (err) {
+    console.error('Error fetching pricelist signatories:', err);
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// PUT /api/admin/reports/pricelist-signatories
+router.put('/pricelist-signatories', async (req, res) => {
+  try {
+    const {
+      leftPositionCode,
+      leftNameOverride,
+      rightPositionCode,
+      rightNameOverride,
+      reason,
+    } = req.body || {};
+
+    if (!reason || !String(reason).trim()) {
+      return res.status(400).json({ message: 'ต้องระบุเหตุผลในการแก้ไขผู้ลงนามรายงาน Pricelist (reason is required)' });
+    }
+
+    const leftPos = leftPositionCode == null ? '' : String(leftPositionCode).trim();
+    const rightPos = rightPositionCode == null ? '' : String(rightPositionCode).trim();
+    const leftName = leftNameOverride == null ? '' : String(leftNameOverride).trim();
+    const rightName = rightNameOverride == null ? '' : String(rightNameOverride).trim();
+
+    if (leftPos && !POSITION_CODE_RE.test(leftPos)) {
+      return res.status(400).json({ message: 'รหัสตำแหน่งผู้ลงนามด้านซ้ายไม่ถูกต้อง (รองรับ A-Z, 0-9, _, - สูงสุด 50 ตัวอักษร)' });
+    }
+    if (rightPos && !POSITION_CODE_RE.test(rightPos)) {
+      return res.status(400).json({ message: 'รหัสตำแหน่งผู้อนุมัติด้านขวาไม่ถูกต้อง (รองรับ A-Z, 0-9, _, - สูงสุด 50 ตัวอักษร)' });
+    }
+    if (leftName.length > 150) {
+      return res.status(400).json({ message: 'ชื่อผู้ลงนามด้านซ้ายยาวได้ไม่เกิน 150 ตัวอักษร' });
+    }
+    if (rightName.length > 150) {
+      return res.status(400).json({ message: 'ชื่อผู้อนุมัติด้านขวายาวได้ไม่เกิน 150 ตัวอักษร' });
+    }
+
+    const updates = [
+      { key: PRICELIST_SIGNATORY_KEYS.LEFT_POSITION, value: leftPos },
+      { key: PRICELIST_SIGNATORY_KEYS.LEFT_OVERRIDE, value: leftName },
+      { key: PRICELIST_SIGNATORY_KEYS.RIGHT_POSITION, value: rightPos },
+      { key: PRICELIST_SIGNATORY_KEYS.RIGHT_OVERRIDE, value: rightName },
+    ];
+
+    await wfTransaction(async (tx) => {
+      const beforeRes = await tx.request()
+        .input('k0', sql.NVarChar(50), PRICELIST_SIGNATORY_KEYS.LEFT_POSITION)
+        .input('k1', sql.NVarChar(50), PRICELIST_SIGNATORY_KEYS.LEFT_OVERRIDE)
+        .input('k2', sql.NVarChar(50), PRICELIST_SIGNATORY_KEYS.RIGHT_POSITION)
+        .input('k3', sql.NVarChar(50), PRICELIST_SIGNATORY_KEYS.RIGHT_OVERRIDE)
+        .query(`
+          SELECT SettingKey, SettingValue
+          FROM wf.SystemSetting WITH (UPDLOCK, HOLDLOCK)
+          WHERE SettingKey IN (@k0, @k1, @k2, @k3)
+        `);
+
+      const beforeJson = {
+        [PRICELIST_SIGNATORY_KEYS.LEFT_POSITION]: '',
+        [PRICELIST_SIGNATORY_KEYS.LEFT_OVERRIDE]: '',
+        [PRICELIST_SIGNATORY_KEYS.RIGHT_POSITION]: '',
+        [PRICELIST_SIGNATORY_KEYS.RIGHT_OVERRIDE]: '',
+      };
+      for (const row of beforeRes.recordset || []) {
+        if (row && row.SettingKey in beforeJson) {
+          beforeJson[row.SettingKey] = row.SettingValue == null ? '' : String(row.SettingValue);
+        }
+      }
+
+      const afterJson = {};
+      for (const item of updates) {
+        afterJson[item.key] = item.value;
+        await tx.request()
+          .input('k', sql.NVarChar(50), item.key)
+          .input('v', sql.NVarChar(500), item.value)
+          .input('desc', sql.NVarChar(500), POLICY_DEFINITIONS[item.key]?.description || null)
+          .query(`
+            MERGE wf.SystemSetting WITH (HOLDLOCK) AS t
+            USING (SELECT @k AS SettingKey) AS s
+            ON t.SettingKey = s.SettingKey
+            WHEN MATCHED THEN
+              UPDATE SET SettingValue = @v, UpdatedAt = SYSUTCDATETIME()
+            WHEN NOT MATCHED THEN
+              INSERT (SettingKey, SettingValue, Description) VALUES (@k, @v, @desc);
+          `);
+      }
+
+      await logChangeEvent(tx, {
+        entityType: 'PRICELIST_SIGNATORIES',
+        entityId: 'pricelist_sheet',
+        action: 'UPDATE',
+        beforeJson,
+        afterJson,
+        reasonCode: 'PRICELIST_SIGNATORIES_UPDATE',
+        reasonText: String(reason).trim(),
+        userId: String(req.reportAuditIdentity.effective),
+        ipAddress: req.ip,
+      });
+    });
+
+    clearSettingCache();
+    const signatories = await resolvePricelistSignatories();
+    res.json({ ok: true, signatories });
+  } catch (err) {
+    const status = err.status || 500;
+    if (status >= 500) console.error('Error updating pricelist signatories:', err);
+    res.status(status).json({ message: err.message });
   }
 });
 

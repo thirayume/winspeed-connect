@@ -20,7 +20,7 @@ function escapeHtml(value: string): string {
 }
 
 const MAX_COLS_PER_PAGE = 9;
-const MAX_ROWS_PER_PAGE = 17;
+const MAX_ROWS_PER_PAGE = 22;
 
 type BodyRowItem =
   | { kind: 'month'; monthLabel: string }
@@ -255,7 +255,7 @@ function buildPrintableHtml(
 <style>
   @page {
     size: A4 landscape;
-    margin: 9mm 10mm 9mm 10mm;
+    margin: 6mm 7mm;
   }
   * { box-sizing: border-box; }
   html, body {

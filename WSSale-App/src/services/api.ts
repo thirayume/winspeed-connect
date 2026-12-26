@@ -2452,6 +2452,7 @@ export interface SelectablePeriodsResponse {
   kind: 'pricelist' | 'costlist';
   granularity: 'week' | 'month';
   currentKey: string | null;
+  maxComparePeriods?: number;
   periods: ReportPeriodItem[];
 }
 
@@ -2536,7 +2537,16 @@ export interface SheetLayout {
   monthGroups?: SheetMonthGroup[];
   products?: SheetCompareProduct[];
   specialPrices: SheetSpecialPriceEntry[];
-  signatures: { leftLabel: string; rightLabel: string };
+  signatures: {
+    leftLabel?: string;
+    rightLabel?: string;
+    leftName?: string;
+    rightName?: string;
+    leftPositionCode?: string;
+    rightPositionCode?: string;
+    showPositionTitle?: boolean;
+    count?: number;
+  };
   footnote?: string;
 }
 
@@ -2743,6 +2753,7 @@ export type ReportMeta = {
   reportOptionLabel?: string;
   dateOptionLabel?: string;
   comparisonNotice?: string | null;
+  selectedGoodGroupNames?: string[];
 };
 
 export type ReportData = {
@@ -3062,6 +3073,27 @@ export interface ResolvedReportHeaderDto {
   version: number;
 }
 
+export interface PricelistSignatorySide {
+  side: 'left' | 'right';
+  positionCode: string;
+  positionName: string;
+  overrideName: string;
+  resolvedName: string;
+  source: 'OVERRIDE' | 'POSITION' | 'EMPTY';
+  holders: Array<{ id: number; username: string; displayName: string; positionCode: string }>;
+}
+
+export interface PricelistSignatoriesDto {
+  showPositionTitle: false;
+  left: PricelistSignatorySide;
+  right: PricelistSignatorySide;
+}
+
+export interface PricelistSignatorySettingsResponse {
+  signatories: PricelistSignatoriesDto;
+  positions: Array<{ PositionCode: string; PositionName: string; Tier?: number; DefaultRole?: string }>;
+}
+
 export interface ResolvedReportTemplateDto {
   assignmentType: 'DIRECT' | 'SYSTEM_DEFAULT' | 'FALLBACK_ACTIVE_MASTER';
   assignmentId?: number | null;
@@ -3077,6 +3109,7 @@ export interface ResolvedReportTemplateDto {
   signatureSalesLabel?: string;
   signatureApprovedLabel?: string;
   signatureWarehouseLabel?: string;
+  pricelistSignatories?: PricelistSignatoriesDto | null;
   customCss?: string | null;
   version: number;
   header: ResolvedReportHeaderDto;
@@ -3109,6 +3142,7 @@ export function normalizeResolvedTemplate(raw: any): ResolvedReportTemplateDto {
     signatureSalesLabel: raw.signatureSalesLabel ?? raw.SignatureSalesLabel ?? '',
     signatureApprovedLabel: raw.signatureApprovedLabel ?? raw.SignatureApprovedLabel ?? '',
     signatureWarehouseLabel: raw.signatureWarehouseLabel ?? raw.SignatureWarehouseLabel ?? '',
+    pricelistSignatories: raw.pricelistSignatories ?? null,
     customCss: raw.customCss ?? raw.CustomCss ?? null,
     version: Number(raw.version ?? raw.Version ?? 1),
     header: {
@@ -3192,6 +3226,21 @@ export const updateAdminReportAssignment = (reportKey: string, data: { templateI
 
 export const fetchAdminReportAudit = (limit = 100) =>
   req<ReportAuditEventItem[]>(`/admin/reports/audit?limit=${limit}`);
+
+export const fetchPricelistSignatorySettings = () =>
+  req<PricelistSignatorySettingsResponse>('/admin/reports/pricelist-signatories');
+
+export const updatePricelistSignatorySettings = (payload: {
+  leftPositionCode: string;
+  leftNameOverride: string;
+  rightPositionCode: string;
+  rightNameOverride: string;
+  reason: string;
+}) =>
+  req<{ ok: boolean; signatories: PricelistSignatoriesDto }>('/admin/reports/pricelist-signatories', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
 
 
 export interface ApprovalCountsResponse {

@@ -1,6 +1,21 @@
 import { Fragment, useEffect, useState, useCallback, useRef, useMemo } from 'react';
-import { BarChart3, RefreshCw, Download, FileSpreadsheet, FileText, Search, AlertCircle, ShieldAlert } from 'lucide-react';
-import { req, fetchReportTypes, fetchReport, exportReport, fetchReportTemplate, fetchReportPeriods, fetchCustomers, fetchEmployees, fetchGoods } from '../../services/api';
+import {
+  BarChart3,
+  RefreshCw,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Search,
+  AlertCircle,
+  ShieldAlert,
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+  ChevronDown,
+  Check,
+  X,
+} from 'lucide-react';
+import { req, fetchReportTypes, fetchReport, exportReport, fetchReportTemplate, fetchReportPeriods, fetchCustomers, fetchEmployees, fetchGoods, fetchGoodGroups } from '../../services/api';
 import type {
   ReportData,
   ReportTypeItem,
@@ -408,17 +423,231 @@ function SheetReportPreview({ layout }: { layout: SheetLayout }) {
             {layout.footnote}
           </div>
         )}
-        <div className="grid grid-cols-2 gap-8 pt-2 max-w-2xl mx-auto text-center text-xs text-gray-700">
-          <div className="space-y-8">
-            <div className="border-b border-dotted border-gray-400 pt-8" />
-            <div className="font-bold">({layout.signatures?.leftLabel || 'ฝ่ายขาย'})</div>
+        {layout.kind === 'pricelist' ? (
+          <div className="grid grid-cols-2 gap-8 pt-2 max-w-2xl mx-auto text-center text-xs text-gray-700">
+            <div className="space-y-1.5">
+              <div className="border-b border-dotted border-gray-400 pt-8 mb-2" />
+              <div className="font-bold">
+                ( {layout.signatures?.leftName || '.........................'} )
+              </div>
+              <div className="text-[11px] text-gray-500">วันที่ ____/____/____</div>
+            </div>
+            <div className="space-y-1.5">
+              <div className="border-b border-dotted border-gray-400 pt-8 mb-2" />
+              <div className="font-bold">
+                ( {layout.signatures?.rightName || '.........................'} )
+              </div>
+              <div className="text-[11px] text-gray-500">วันที่ ____/____/____</div>
+            </div>
           </div>
-          <div className="space-y-8">
-            <div className="border-b border-dotted border-gray-400 pt-8" />
-            <div className="font-bold">({layout.signatures?.rightLabel || 'ผู้อนุมัติ'})</div>
+        ) : (
+          <div className="grid grid-cols-2 gap-8 pt-2 max-w-2xl mx-auto text-center text-xs text-gray-700">
+            <div className="space-y-8">
+              <div className="border-b border-dotted border-gray-400 pt-8" />
+              <div className="font-bold">({layout.signatures?.leftLabel || 'ฝ่ายขาย'})</div>
+            </div>
+            <div className="space-y-8">
+              <div className="border-b border-dotted border-gray-400 pt-8" />
+              <div className="font-bold">({layout.signatures?.rightLabel || 'ผู้อนุมัติ'})</div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function MultiSelectGoodGroupDropdown({
+  options,
+  selectedIds,
+  onChange,
+}: {
+  options: Array<{ id: string; name: string }>;
+  selectedIds: string[];
+  onChange: (nextIds: string[]) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const filteredOptions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter(
+      o => o.name.toLowerCase().includes(q) || o.id.toLowerCase().includes(q)
+    );
+  }, [options, query]);
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  const buttonLabel = useMemo(() => {
+    if (selectedIds.length === 0) return 'ทุกกลุ่มสินค้า';
+    const first = options.find(o => o.id === selectedIds[0])?.name || selectedIds[0];
+    if (selectedIds.length === 1) return first;
+    return `${first} (+${selectedIds.length - 1})`;
+  }, [options, selectedIds]);
+
+  const toggleId = (id: string) => {
+    if (selectedSet.has(id)) {
+      onChange(selectedIds.filter(x => x !== id));
+    } else {
+      onChange([...selectedIds, id]);
+    }
+  };
+
+  const handleSelectAll = () => {
+    const next = new Set(selectedIds);
+    for (const o of filteredOptions) next.add(o.id);
+    onChange(Array.from(next));
+  };
+
+  const handleClearAll = () => {
+    onChange([]);
+  };
+
+  return (
+    <div ref={containerRef} className="relative w-52">
+      <button
+        type="button"
+        aria-label="กลุ่มสินค้า"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen(v => !v)}
+        className={`w-full h-10 px-3 rounded-xl border text-xs bg-white flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+          selectedIds.length > 0
+            ? 'border-[#0C447C] text-[#0C447C] font-semibold'
+            : 'border-gray-200 text-gray-700 hover:border-gray-300'
+        }`}
+        title={
+          selectedIds.length > 0
+            ? selectedIds.map(id => options.find(o => o.id === id)?.name || id).join(', ')
+            : 'ทุกกลุ่มสินค้า'
+        }
+      >
+        <span className="truncate text-left">{buttonLabel}</span>
+        <span className="flex items-center gap-1 shrink-0">
+          {selectedIds.length > 0 && (
+            <span
+              role="button"
+              tabIndex={0}
+              aria-label="ล้างกลุ่มสินค้า"
+              onClick={e => {
+                e.stopPropagation();
+                handleClearAll();
+              }}
+              onKeyDown={e => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleClearAll();
+                }
+              }}
+              className="p-0.5 rounded hover:bg-blue-50 text-gray-400 hover:text-gray-700"
+            >
+              <X size={13} />
+            </span>
+          )}
+          <ChevronDown size={14} className={`text-gray-400 transition-transform ${open ? 'rotate-180' : ''}`} />
+        </span>
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-multiselectable="true"
+          className="absolute left-0 right-0 sm:right-auto sm:w-72 mt-1 z-50 bg-white border border-gray-200 rounded-xl shadow-lg overflow-hidden"
+        >
+          {options.length > 6 && (
+            <div className="p-2 border-b border-gray-100">
+              <div className="relative">
+                <Search size={13} className="absolute left-2.5 top-2.5 text-gray-400" />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={e => setQuery(e.target.value)}
+                  placeholder="ค้นหากลุ่มสินค้า..."
+                  className="w-full pl-8 pr-2.5 py-1.5 text-xs border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="px-2.5 py-1.5 bg-gray-50 border-b border-gray-100 flex items-center justify-between text-[11px]">
+            <span className="text-gray-500">เลือกแล้ว {selectedIds.length}/{options.length}</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSelectAll}
+                className="font-semibold text-[#0C447C] hover:underline cursor-pointer"
+              >
+                เลือกทั้งหมด
+              </button>
+              <button
+                type="button"
+                onClick={handleClearAll}
+                className="font-semibold text-gray-500 hover:text-gray-800 hover:underline cursor-pointer"
+              >
+                ล้างทั้งหมด
+              </button>
+            </div>
+          </div>
+
+          <div className="max-h-60 overflow-y-auto py-1 custom-scrollbar">
+            {filteredOptions.length === 0 ? (
+              <div className="px-3 py-4 text-center text-xs text-gray-400">
+                {options.length === 0 ? 'ไม่พบข้อมูลกลุ่มสินค้า' : 'ไม่พบกลุ่มสินค้าที่ตรงคำค้นหา'}
+              </div>
+            ) : (
+              filteredOptions.map(opt => {
+                const checked = selectedSet.has(opt.id);
+                return (
+                  <label
+                    key={opt.id}
+                    className={`px-3 py-2 flex items-center gap-2.5 text-xs cursor-pointer hover:bg-blue-50/60 transition-colors ${
+                      checked ? 'bg-blue-50/40 text-[#0C447C] font-medium' : 'text-gray-700'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleId(opt.id)}
+                      className="sr-only"
+                    />
+                    <span
+                      className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                        checked
+                          ? 'bg-[#0C447C] border-[#0C447C] text-white'
+                          : 'bg-white border-gray-300'
+                      }`}
+                    >
+                      {checked && <Check size={11} strokeWidth={3} />}
+                    </span>
+                    <span className="truncate">{opt.name}</span>
+                  </label>
+                );
+              })
+            )}
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -515,6 +744,7 @@ export function ReportsPage() {
     )
   );
   const [invoiceFilters,setInvoiceFilters] = useState<Record<string,string>>({});
+  const [invoiceGoodGroupIds, setInvoiceGoodGroupIds] = useState<string[]>([]);
   const [arSalesFilter, setArSalesFilter] = useState('');
   const [unbilled103Filters, setUnbilled103Filters] = useState<{ custCode: string; sales: string }>({ custCode: '', sales: '' });
   const [remainAsOfDate, setRemainAsOfDate] = useState(() => bangkokDate(0));
@@ -527,22 +757,25 @@ export function ReportsPage() {
   const [filterSalespeople, setFilterSalespeople] = useState<Array<{ value: string; label: string; keywords?: string }>>([]);
   const [filterCustomers, setFilterCustomers] = useState<Array<{ value: string; label: string; keywords?: string }>>([]);
   const [filterGoods, setFilterGoods] = useState<Array<{ value: string; label: string; keywords?: string }>>([]);
+  const [filterGoodGroups, setFilterGoodGroups] = useState<Array<{ id: string; name: string }>>([]);
   const [financeFilters,setFinanceFilters] = useState<Record<string,string>>({});
   const isBudgetReport = ['budget-annual-estimate','budget-plan-approval','budget-project-register'].includes(active);
   const [budgetYear,setBudgetYear] = useState(new Date().getFullYear()+543);
   const [budgetPlanId,setBudgetPlanId] = useState('');
   const [budgetBranches,setBudgetBranches]=useState<{PositionCode:string;PositionName:string}[]>([]);
   useEffect(()=>{let active=true;if(isBudgetReport)req<{data:{PositionCode:string;PositionName:string}[]}>('/budget/branches').then(r=>{if(active)setBudgetBranches(r.data||[]);}).catch(()=>{if(active)setBudgetBranches([]);});return()=>{active=false;};},[isBudgetReport]);
-  const loadedOptionsRef = useRef({ sales: false, customers: false, goods: false });
+  const loadedOptionsRef = useRef({ sales: false, customers: false, goods: false, goodGroups: false });
   const reportAbortRef = useRef<AbortController | null>(null);
   const needsSalesOptions = isArAgingReport || isNetSalesReport || isUnbilled103Report || isRemainDeliveryReport || isProductProfitReport || active === 'ar-receipt-history' || active === 'daily-invoice';
   const needsCustomerOptions = isNetSalesReport || isUnbilled103Report || isRemainDeliveryReport || isFinanceReport || needsCustFilter || isProductProfitReport || active === 'daily-invoice';
   const needsGoodOptions = isNetSalesReport || isRemainDeliveryReport || isProductProfitReport || active === 'daily-invoice';
+  const needsGoodGroupOptions = isInvoiceReport;
   useEffect(() => {
     const fetchSalesNow = needsSalesOptions && !loadedOptionsRef.current.sales;
     const fetchCustomersNow = needsCustomerOptions && !loadedOptionsRef.current.customers;
     const fetchGoodsNow = needsGoodOptions && !loadedOptionsRef.current.goods;
-    if (!fetchSalesNow && !fetchCustomersNow && !fetchGoodsNow) return;
+    const fetchGoodGroupsNow = needsGoodGroupOptions && !loadedOptionsRef.current.goodGroups;
+    if (!fetchSalesNow && !fetchCustomersNow && !fetchGoodsNow && !fetchGoodGroupsNow) return;
     let alive = true;
     if (fetchSalesNow) {
       fetchEmployees()
@@ -598,8 +831,25 @@ export function ReportsPage() {
         })
         .catch(() => {});
     }
+    if (fetchGoodGroupsNow) {
+      fetchGoodGroups()
+        .then(list => {
+          if (!alive || !Array.isArray(list)) return;
+          loadedOptionsRef.current.goodGroups = true;
+          setFilterGoodGroups(
+            list
+              .filter(g => g && g.GoodGroupID != null)
+              .map(g => ({
+                id: String(g.GoodGroupID),
+                name: String(g.GoodGroupName || g.GoodGroupCode || g.GoodGroupID).trim(),
+              }))
+              .sort((a, b) => a.name.localeCompare(b.name, 'th'))
+          );
+        })
+        .catch(() => {});
+    }
     return () => { alive = false; };
-  }, [needsSalesOptions, needsCustomerOptions, needsGoodOptions]);
+  }, [needsSalesOptions, needsCustomerOptions, needsGoodOptions, needsGoodGroupOptions]);
   const [budgetFilters,setBudgetFilters]=useState({channel:'',branchPositionCode:'',region:'',category:'',status:'APPROVED'});
 
   useEffect(() => {
@@ -653,15 +903,17 @@ export function ReportsPage() {
     fetchReportPeriods(kind, sheetGranularity)
       .then(res => {
         if (cancelled) return;
-        const periods = (res.periods || []).filter(p => p.offset >= -2 && p.offset <= 2);
+        const periods = res.periods || [];
         setSheetPeriods(periods);
         const cur = periods.find(p => p.isCurrent) || periods[periods.length - 1];
+        const centered = periods.filter(p => p.offset >= -2 && p.offset <= 2).slice(0, 5);
+        const defaultCompare = centered.length > 0 ? centered : periods.slice(-5);
         setSelectedPeriodState({
           kind,
           granularity: sheetGranularity,
           keys: sheetMode === 'current'
             ? (cur ? [cur.key] : [])
-            : periods.map(p => p.key),
+            : defaultCompare.map(p => p.key),
         });
       })
       .catch(err => {
@@ -679,12 +931,13 @@ export function ReportsPage() {
       p.mode = sheetMode;
       p.granularity = sheetGranularity;
       if (
-        sheetMode === 'compare' &&
         selectedPeriodState.kind === kind &&
         selectedPeriodState.granularity === sheetGranularity &&
         selectedPeriodState.keys.length > 0
       ) {
-        p.periodIds = selectedPeriodState.keys.join(',');
+        p.periodIds = sheetMode === 'current'
+          ? selectedPeriodState.keys[0]
+          : selectedPeriodState.keys.join(',');
       }
       return p;
     }
@@ -736,6 +989,9 @@ export function ReportsPage() {
         const matched = filterSalespeople.find(o => o.value === val)?.label?.trim();
         if (matched) p.salesName = matched;
       }
+      if (invoiceGoodGroupIds.length > 0) {
+        p.goodGroupIds = invoiceGoodGroupIds.join(',');
+      }
     }
     if (isFinanceReport) {
       const keys=active==='ar-receipt-history'?['docFrom','docTo','custCode','empCode','receiptType']:['docFrom','docTo','custCode','bankCode','chequeNo','status'];
@@ -769,7 +1025,7 @@ export function ReportsPage() {
       });
     }
     return Object.keys(p).length ? p : undefined;
-  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isRemainDeliveryReport, remainAsOfDate, remainFilters, isInvoiceReport, isNetSalesReport, invoiceFilters,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,financeFilters, isUnifiedSalesReport, unifiedSalesFilters, isIncidentExecReport, incidentExecFilters, isProductProfitReport, profitFilters, filterSalespeople]);
+  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isRemainDeliveryReport, remainAsOfDate, remainFilters, isInvoiceReport, isNetSalesReport, invoiceFilters, invoiceGoodGroupIds,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,financeFilters, isUnifiedSalesReport, unifiedSalesFilters, isIncidentExecReport, incidentExecFilters, isProductProfitReport, profitFilters, filterSalespeople]);
 
   const load = useCallback(async (type: string, range?: Record<string, string>) => {
     if (!type) return;
@@ -847,6 +1103,16 @@ export function ReportsPage() {
     }
   }
 
+  function handleSelectSinglePeriod(key: string) {
+    if (!key) return;
+    const kind: 'pricelist' | 'costlist' = active === 'costlist_sheet' ? 'costlist' : 'pricelist';
+    setSelectedPeriodState({
+      kind,
+      granularity: sheetGranularity,
+      keys: [key],
+    });
+  }
+
   function handleTogglePeriod(target: ReportPeriodItem) {
     if (sheetMode === 'current') return;
     const kind: 'pricelist' | 'costlist' = active === 'costlist_sheet' ? 'costlist' : 'pricelist';
@@ -860,12 +1126,16 @@ export function ReportsPage() {
       void appAlert('ต้องเลือกอย่างน้อย 1 รอบสำหรับเปรียบเทียบ', 'info');
       return;
     }
+    if (nextKeys.length > 5) {
+      void appAlert('เลือกเปรียบเทียบได้สูงสุด 5 รอบต่อเนื่องเท่านั้น', 'info');
+      return;
+    }
     const chosen = sheetPeriods
       .filter(p => nextKeys.includes(p.key))
       .sort((a, b) => a.offset - b.offset);
     for (let i = 1; i < chosen.length; i++) {
       if (chosen[i].offset - chosen[i - 1].offset !== 1) {
-        void appAlert('กรุณาเลือกรอบเปรียบเทียบที่เรียงต่อเนื่องกัน (ห้ามข้ามรอบ เช่น -1 แล้วไป +1) และอยู่ภายในช่วง -2 ถึง +2 รอบ', 'info');
+        void appAlert('กรุณาเลือกรอบเปรียบเทียบที่เรียงต่อเนื่องกัน (ห้ามข้ามรอบ เช่น -1 แล้วไป +1)', 'info');
         return;
       }
     }
@@ -876,9 +1146,14 @@ export function ReportsPage() {
     });
   }
 
-  function applyContiguousPreset(filterFn: (p: ReportPeriodItem) => boolean) {
+  function applyContiguousPreset(filterFn: (p: ReportPeriodItem) => boolean, takeLast?: number) {
     const kind: 'pricelist' | 'costlist' = active === 'costlist_sheet' ? 'costlist' : 'pricelist';
-    const chosen = sheetPeriods.filter(filterFn).sort((a, b) => a.offset - b.offset);
+    let chosen = sheetPeriods.filter(filterFn).sort((a, b) => a.offset - b.offset);
+    if (takeLast && chosen.length > takeLast) {
+      chosen = chosen.slice(-takeLast);
+    } else if (chosen.length > 5) {
+      chosen = chosen.slice(-5);
+    }
     if (!chosen.length) return;
     setSelectedPeriodState({
       kind,
@@ -986,6 +1261,21 @@ export function ReportsPage() {
       const gLabel = filterGoods.find(o => o.value === gRaw || o.label === gRaw)?.label?.trim();
       if (gLabel) out.goodCode = gLabel;
     }
+    const ggMetaNames = Array.isArray(data?.meta?.selectedGoodGroupNames)
+      ? data.meta.selectedGoodGroupNames.filter(Boolean)
+      : [];
+    const ggRaw = String(data?.meta?.filters?.goodGroupIds || (isInvoiceReport ? invoiceGoodGroupIds.join(',') : '')).trim();
+    if (ggRaw) {
+      const ids = ggRaw.split(',').map(s => s.trim()).filter(Boolean);
+      const mappedNames = ids
+        .map(id => filterGoodGroups.find(g => g.id === id)?.name)
+        .filter((n): n is string => Boolean(n));
+      if (ggMetaNames.length > 0 && data?.meta?.filters?.goodGroupIds === ggRaw) {
+        out.goodGroupIds = ggMetaNames.join(', ');
+      } else if (mappedNames.length > 0) {
+        out.goodGroupIds = mappedNames.join(', ');
+      }
+    }
     if (resolvedSalespersonName) {
       out.sales = resolvedSalespersonName;
       out.empCode = resolvedSalespersonName;
@@ -1003,7 +1293,7 @@ export function ReportsPage() {
     mapFilterVal('empFrom', filterSalespeople);
     mapFilterVal('empTo', filterSalespeople);
     return out;
-  }, [data, invoiceFilters.custCode, invoiceFilters.goodCode, unbilled103Filters.custCode, financeFilters.custCode, custCode, filterCustomers, filterGoods, filterSalespeople, resolvedSalespersonName]);
+  }, [data, isInvoiceReport, invoiceFilters.custCode, invoiceFilters.goodCode, invoiceGoodGroupIds, unbilled103Filters.custCode, financeFilters.custCode, custCode, filterCustomers, filterGoods, filterGoodGroups, filterSalespeople, resolvedSalespersonName]);
 
   const hideSalesColumn = Boolean(resolvedSalespersonName)
     && !isUnifiedSalesReport
@@ -1284,6 +1574,11 @@ export function ReportsPage() {
                   className="h-10 text-xs"
                 />
               </div>
+              <MultiSelectGoodGroupDropdown
+                options={filterGoodGroups}
+                selectedIds={invoiceGoodGroupIds}
+                onChange={setInvoiceGoodGroupIds}
+              />
               <div className="w-48">
                 <SearchableSelect
                   options={filterGoods}
@@ -1320,6 +1615,11 @@ export function ReportsPage() {
                   className="h-10 text-xs"
                 />
               </div>
+              <MultiSelectGoodGroupDropdown
+                options={filterGoodGroups}
+                selectedIds={invoiceGoodGroupIds}
+                onChange={setInvoiceGoodGroupIds}
+              />
               <div className="w-48">
                 <SearchableSelect
                   options={filterGoods}
@@ -1541,8 +1841,23 @@ export function ReportsPage() {
                 </div>
               )}
 
-              {/* Sheet Controls (-2..+2 Contiguous Period Picker) for Pricelist / Costlist */}
-              {isSheetReport && (
+              {/* Sheet Controls (Full History Single/Backtrack & Up to 5-Period Compare Picker) for Pricelist / Costlist */}
+              {isSheetReport && (() => {
+                const activeKind: 'pricelist' | 'costlist' = active === 'costlist_sheet' ? 'costlist' : 'pricelist';
+                const currentPeriodObj = sheetPeriods.find(p => p.isCurrent) || sheetPeriods[sheetPeriods.length - 1] || null;
+                const selectedSingleKey =
+                  selectedPeriodState.kind === activeKind &&
+                  selectedPeriodState.granularity === sheetGranularity &&
+                  selectedPeriodState.keys[0]
+                    ? selectedPeriodState.keys[0]
+                    : (currentPeriodObj?.key || '');
+                const selectedSingleIdx = sheetPeriods.findIndex(p => p.key === selectedSingleKey);
+                const selectedSingleObj = selectedSingleIdx >= 0 ? sheetPeriods[selectedSingleIdx] : currentPeriodObj;
+                const hasLatest5 = sheetPeriods.length > 0;
+                const hasLatest3 = sheetPeriods.length > 0;
+                const hasPast2To0 = sheetPeriods.some(p => p.offset >= -2 && p.offset <= 0);
+                const hasAroundCur = sheetPeriods.some(p => p.offset >= -1 && p.offset <= 1);
+                return (
                 <div className="px-5 py-3 bg-slate-50 border-b border-gray-200 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -1556,7 +1871,7 @@ export function ReportsPage() {
                               : 'text-gray-600 hover:bg-gray-100'
                           }`}
                         >
-                          เฉพาะรอบปัจจุบัน
+                          ดูรอบเดียว / ย้อนหลัง
                         </button>
                         <button
                           type="button"
@@ -1567,7 +1882,7 @@ export function ReportsPage() {
                               : 'text-gray-600 hover:bg-gray-100'
                           }`}
                         >
-                          เปรียบเทียบ (-2..+2 รอบ)
+                          เปรียบเทียบ (สูงสุด 5 รอบ)
                         </button>
                       </div>
 
@@ -1602,35 +1917,97 @@ export function ReportsPage() {
                         <span className="text-gray-500 font-medium">ชุดด่วน:</span>
                         <button
                           type="button"
-                          onClick={() => applyContiguousPreset(() => true)}
-                          className="px-2 py-1 rounded-lg bg-white border border-gray-200 hover:border-blue-400 text-gray-700 font-semibold cursor-pointer"
+                          disabled={!hasLatest5}
+                          onClick={() => applyContiguousPreset(() => true, 5)}
+                          className="px-2 py-1 rounded-lg bg-white border border-gray-200 hover:border-blue-400 text-gray-700 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                         >
-                          ทั้งหมด (-2..+2)
+                          ล่าสุด 5 รอบ
                         </button>
                         <button
                           type="button"
-                          onClick={() => applyContiguousPreset(p => p.offset >= -1 && p.offset <= 1)}
-                          className="px-2 py-1 rounded-lg bg-white border border-gray-200 hover:border-blue-400 text-gray-700 font-semibold cursor-pointer"
+                          disabled={!hasLatest3}
+                          onClick={() => applyContiguousPreset(() => true, 3)}
+                          className="px-2 py-1 rounded-lg bg-white border border-gray-200 hover:border-blue-400 text-gray-700 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                         >
-                          -1..0..+1
+                          ล่าสุด 3 รอบ
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => applyContiguousPreset(p => p.offset <= 0)}
-                          className="px-2 py-1 rounded-lg bg-white border border-gray-200 hover:border-blue-400 text-gray-700 font-semibold cursor-pointer"
-                        >
-                          ย้อนหลัง (-2..0)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyContiguousPreset(p => p.offset >= 0)}
-                          className="px-2 py-1 rounded-lg bg-white border border-gray-200 hover:border-blue-400 text-gray-700 font-semibold cursor-pointer"
-                        >
-                          ล่วงหน้า (0..+2)
-                        </button>
+                        {hasPast2To0 && (
+                          <button
+                            type="button"
+                            onClick={() => applyContiguousPreset(p => p.offset >= -2 && p.offset <= 0)}
+                            className="px-2 py-1 rounded-lg bg-white border border-gray-200 hover:border-blue-400 text-gray-700 font-semibold cursor-pointer"
+                          >
+                            ย้อนหลัง (-2..0)
+                          </button>
+                        )}
+                        {hasAroundCur && (
+                          <button
+                            type="button"
+                            onClick={() => applyContiguousPreset(p => p.offset >= -1 && p.offset <= 1)}
+                            className="px-2 py-1 rounded-lg bg-white border border-gray-200 hover:border-blue-400 text-gray-700 font-semibold cursor-pointer"
+                          >
+                            รอบปัจจุบัน (-1..+1)
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
+
+                  {/* Single-period easy historical selector */}
+                  {sheetMode === 'current' && sheetPeriods.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        disabled={selectedSingleIdx <= 0}
+                        onClick={() => {
+                          if (selectedSingleIdx > 0) handleSelectSinglePeriod(sheetPeriods[selectedSingleIdx - 1].key);
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-white border border-gray-200 hover:border-[#0C447C] text-gray-700 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <ChevronLeft size={14} /> ก่อนหน้า
+                      </button>
+                      <select
+                        aria-label="เลือกรอบหรือเดือนย้อนหลัง"
+                        value={selectedSingleKey}
+                        onChange={e => handleSelectSinglePeriod(e.target.value)}
+                        className="px-3 py-1.5 rounded-lg bg-white border border-gray-300 text-gray-800 font-semibold min-w-[220px] max-w-full focus:outline-none focus:ring-2 focus:ring-[#0C447C]"
+                      >
+                        {[...sheetPeriods].reverse().map(p => (
+                          <option key={p.key} value={p.key}>
+                            {p.label}
+                            {p.isCurrent ? ' (ปัจจุบัน)' : ''}
+                            {sheetGranularity === 'month' && (p.books?.length || 0) > 1
+                              ? ` (${p.books!.length} ลิสต์)`
+                              : ''}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={selectedSingleIdx < 0 || selectedSingleIdx >= sheetPeriods.length - 1}
+                        onClick={() => {
+                          if (selectedSingleIdx >= 0 && selectedSingleIdx < sheetPeriods.length - 1) {
+                            handleSelectSinglePeriod(sheetPeriods[selectedSingleIdx + 1].key);
+                          }
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-white border border-gray-200 hover:border-[#0C447C] text-gray-700 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        ถัดไป <ChevronRight size={14} />
+                      </button>
+                      {currentPeriodObj && selectedSingleObj && !selectedSingleObj.isCurrent && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectSinglePeriod(currentPeriodObj.key)}
+                          className="px-2.5 py-1.5 rounded-lg bg-blue-50 border border-blue-200 hover:bg-blue-100 text-[#0C447C] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw size={13} /> กลับรอบปัจจุบัน
+                        </button>
+                      )}
+                      <span className="text-[11px] text-gray-500">
+                        ทั้งหมด {sheetPeriods.length.toLocaleString('th-TH')} {sheetGranularity === 'month' ? 'เดือน' : 'รอบ'}
+                      </span>
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap gap-3 items-center text-xs">
                     <label className="flex items-center gap-1"><input type="checkbox" checked={sheetHideSuspended} onChange={e=>setSheetHideSuspended(e.target.checked)}/>ไม่แสดงสินค้างดขาย</label>
@@ -1642,48 +2019,53 @@ export function ReportsPage() {
                   {sheetPeriodError && <p role="alert" className="text-red-700 text-xs">{sheetPeriodError}</p>}
                   {data?.meta?.comparisonNotice && <p role="status" className="text-amber-800 text-xs">{data.meta.comparisonNotice}</p>}
                   {sheetMode === 'compare' && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] font-semibold text-gray-600 mr-1">
-                        เลือกรอบต่อเนื่อง (ช่วง -2 ถึง +2):
-                      </span>
-                      {sheetPeriods.length === 0 ? (
-                        <span className="text-xs text-gray-400">ไม่มีรอบข้อมูลสำหรับเปรียบเทียบ</span>
-                      ) : (
-                        sheetPeriods.map(p => {
-                          const isChecked =
-                            selectedPeriodState.keys.includes(p.key);
-                          return (
-                            <button
-                              key={p.key}
-                              type="button"
-                              onClick={() => handleTogglePeriod(p)}
-                              className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer flex items-center gap-1.5 ${
-                                isChecked
-                                  ? p.isCurrent
-                                    ? 'bg-[#0C447C] text-white border-[#0C447C] shadow-xs'
-                                    : 'bg-blue-50 text-blue-900 border-blue-400'
-                                  : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-100'
-                              }`}
-                            >
-                              <span className={`px-1 rounded text-[10px] font-mono ${
-                                isChecked ? 'bg-black/15' : 'bg-gray-100 text-gray-600'
-                              }`}>
-                                {p.offsetLabel}
-                              </span>
-                              <span>{p.shortLabel || p.label}</span>
-                              {sheetGranularity === 'month' && (p.books?.length || 0) > 1 && (
-                                <span className={`text-[10px] px-1 rounded ${isChecked ? 'bg-white/20' : 'bg-gray-100 text-gray-600'}`}>
-                                  ({p.books!.length})
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-semibold text-gray-600">
+                        เลือกรอบต่อเนื่อง (สูงสุด 5 รอบ จากประวัติทั้งหมด {sheetPeriods.length.toLocaleString('th-TH')} {sheetGranularity === 'month' ? 'เดือน' : 'รอบ'}):
+                      </div>
+                      <div className="flex items-center gap-1.5 overflow-x-auto flex-nowrap pb-1.5 custom-scrollbar">
+                        {sheetPeriods.length === 0 ? (
+                          <span className="text-xs text-gray-400">ไม่มีรอบข้อมูลสำหรับเปรียบเทียบ</span>
+                        ) : (
+                          sheetPeriods.map(p => {
+                            const isChecked =
+                              selectedPeriodState.kind === activeKind &&
+                              selectedPeriodState.granularity === sheetGranularity &&
+                              selectedPeriodState.keys.includes(p.key);
+                            return (
+                              <button
+                                key={p.key}
+                                type="button"
+                                onClick={() => handleTogglePeriod(p)}
+                                className={`shrink-0 whitespace-nowrap px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer flex items-center gap-1.5 ${
+                                  isChecked
+                                    ? p.isCurrent
+                                      ? 'bg-[#0C447C] text-white border-[#0C447C] shadow-xs'
+                                      : 'bg-blue-50 text-blue-900 border-blue-400'
+                                    : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-100'
+                                }`}
+                              >
+                                <span className={`px-1 rounded text-[10px] font-mono ${
+                                  isChecked ? 'bg-black/15' : 'bg-gray-100 text-gray-600'
+                                }`}>
+                                  {p.offsetLabel}
                                 </span>
-                              )}
-                            </button>
-                          );
-                        })
-                      )}
+                                <span>{p.shortLabel || p.label}</span>
+                                {sheetGranularity === 'month' && (p.books?.length || 0) > 1 && (
+                                  <span className={`text-[10px] px-1 rounded ${isChecked ? 'bg-white/20' : 'bg-gray-100 text-gray-600'}`}>
+                                    ({p.books!.length})
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
 
               {isIncidentExecReport && (
                 <IncidentExecutiveFiltersBar

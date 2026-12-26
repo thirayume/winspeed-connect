@@ -27,8 +27,8 @@ function escapeHtml(value: string): string {
     .replace(/"/g, '&quot;');
 }
 
-const MAX_ROWS_PART1_PAGE = 24;
-const MAX_ROWS_PART2_PAGE = 23;
+const MAX_ROWS_PART1_PAGE = 28;
+const MAX_ROWS_PART2_PAGE = 27;
 
 function buildPrintableHtml(
   periodBe: number,
@@ -233,7 +233,7 @@ function buildPrintableHtml(
 <style>
   @page {
     size: A4 landscape;
-    margin: 9mm 10mm 9mm 10mm;
+    margin: 6mm 7mm;
   }
   * { box-sizing: border-box; }
   html, body {

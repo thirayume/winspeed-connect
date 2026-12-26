@@ -290,7 +290,9 @@
     "tests/fertilizer-giveaway-decimal-and-fm-wh-018.test.js",
     "tests/unified-print-iso-catalog.test.js",
     "tests/draft-auto-promote.test.js",
-    "tests/incident-triage-and-automation.test.js"
+    "tests/incident-triage-and-automation.test.js",
+    "tests/report-template-signatures.test.js",
+    "tests/pricelist-signatories.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -473,6 +475,8 @@
     "tests/fertilizer-giveaway-decimal-and-fm-wh-018.test.js",
     "tests/unified-print-iso-catalog.test.js",
     "tests/draft-auto-promote.test.js",
-    "tests/incident-triage-and-automation.test.js"
+    "tests/incident-triage-and-automation.test.js",
+    "tests/report-template-signatures.test.js",
+    "tests/pricelist-signatories.test.js"
   ]
 }
