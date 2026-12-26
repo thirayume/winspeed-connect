@@ -12,12 +12,26 @@ const cors = require('cors');
 // Exercise the server's actual CORS configuration without starting its DB pools
 // or background workers. This covers the cross-origin development topology.
 const source = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
-const begin = source.indexOf('const rawOrigins =');
+const begin = source.indexOf('const isProdEnv =');
 const end = source.indexOf('app.use(cors(corsOptions));', begin);
 assert.ok(begin >= 0 && end > begin);
-const options = vm.runInNewContext(source.slice(begin, end) + '\ncorsOptions;', {
-  process: { env: { CORS_ORIGIN: 'http://localhost:5173,http://127.0.0.1:5173' } },
-});
+const { getAllowedOrigins } = require('../middleware/internal-api-guard');
+const prevCorsOrigin = process.env.CORS_ORIGIN;
+const prevNodeEnv = process.env.NODE_ENV;
+let options;
+try {
+  process.env.CORS_ORIGIN = 'http://localhost:5173,http://127.0.0.1:5173';
+  process.env.NODE_ENV = 'development';
+  options = vm.runInNewContext(source.slice(begin, end) + '\ncorsOptions;', {
+    process: { env: { CORS_ORIGIN: process.env.CORS_ORIGIN, NODE_ENV: process.env.NODE_ENV } },
+    getAllowedOrigins,
+  });
+} finally {
+  if (prevCorsOrigin === undefined) delete process.env.CORS_ORIGIN;
+  else process.env.CORS_ORIGIN = prevCorsOrigin;
+  if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+  else process.env.NODE_ENV = prevNodeEnv;
+}
 
 let server;
 let base;

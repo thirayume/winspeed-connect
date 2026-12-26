@@ -1,0 +1,40 @@
+# Split-Host Frontend + Edge Compose (v3.5.0) — run on the Web/Ingress host.
+# Serves the SPA and reverse-proxies /api/*, /socket.io/*, /uploads/* to the Backend host
+# over private LAN/VPN using the shared X-WF-Gateway-Secret header.
+services:
+  frontend:
+    image: worldfert-saleapp-${SALEAPP_STACK:-prod}-frontend:local
+    build:
+      context: ./WSSale-App
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api}
+    restart: unless-stopped
+
+  caddy:
+    image: worldfert-saleapp-${SALEAPP_STACK:-prod}-caddy-split:local
+    build:
+      context: ./docs/deploy/onprem
+      dockerfile: Dockerfile.caddy
+      args:
+        CADDYFILE: Caddyfile.split-edge
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:${HTTP_PORT:-80}"
+      - "${HTTPS_PORT:-443}:${HTTPS_PORT:-443}"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN in .env}
+      HTTP_PORT: ${HTTP_PORT:-80}
+      HTTPS_PORT: ${HTTPS_PORT:-443}
+      BACKEND_UPSTREAM_URL: ${BACKEND_UPSTREAM_URL:?Set private backend URL e.g. http://172.16.30.169:3000}
+      INTERNAL_GATEWAY_SECRET: ${INTERNAL_GATEWAY_SECRET:?Set the same INTERNAL_GATEWAY_SECRET as the backend host}
+      TZ: ${TZ:-Asia/Bangkok}
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - frontend
+
+volumes:
+  caddy-data:
+  caddy-config:

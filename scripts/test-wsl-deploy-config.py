@@ -76,7 +76,7 @@ class ComposeGuardTests(unittest.TestCase):
     def test_caddy_context_excludes_local_sql_and_settings(self):
         context = ROOT / "docs/deploy/onprem"
         rules = (context / ".dockerignore").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(rules, ["*", "!Dockerfile.caddy", "!Dockerfile.caddy-edge", "!Caddyfile.uat", "!Caddyfile.r740-edge"])
+        self.assertEqual(rules, ["*", "!Dockerfile.caddy", "!Dockerfile.caddy-edge", "!Caddyfile.uat", "!Caddyfile.r740-edge", "!Caddyfile.split-edge"])
         dockerfile = (context / "Dockerfile.caddy").read_text(encoding="utf-8")
         self.assertEqual(dockerfile.splitlines(), ["FROM caddy:2-alpine", "ARG CADDYFILE=Caddyfile.uat",
                                                  "COPY ${CADDYFILE} /etc/caddy/Caddyfile"])

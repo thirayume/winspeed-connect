@@ -72,6 +72,9 @@ export function PaperTrailPage() {
   const canAct = useCan();
   const canUsePaperOps = !!role && CAN_PAPER_OPS.includes(role);
   const [data, setData]       = useState<PaperBoard | null>(null);
+  // Dormant feature (v3.5.0): controlled by PAPER_COPY_QR_TRACKING_ENABLED (default false).
+  // All scan/overdue components & routes remain intact so flipping the setting restores the UI immediately.
+  const qrTrackingEnabled = Boolean(data?.paperCopyQrTrackingEnabled);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busyId, setBusyId]   = useState<string | null>(null);
@@ -130,14 +133,14 @@ export function PaperTrailPage() {
   const lostLoadedOnceRef = useRef(false);
 
   const loadLostPapers = useCallback(async () => {
-    if (!canUsePaperOps) return;
+    if (!canUsePaperOps || !qrTrackingEnabled) return;
     try {
       const lost = await fetchLostPapers();
       setLostPapers(Array.isArray(lost) ? lost : []);
     } catch {
       // Keep previous count on transient failure
     }
-  }, [canUsePaperOps]);
+  }, [canUsePaperOps, qrTrackingEnabled]);
 
   const runLoad = useCallback(async (fromSocket: boolean) => {
     if (fromSocket && shouldSkipSocketReload(lastLocalReloadAtRef.current, Date.now(), 2000)) {
@@ -178,12 +181,15 @@ export function PaperTrailPage() {
   }, [load]);
 
   useEffect(() => {
-    if (!canUsePaperOps) return;
+    if (!canUsePaperOps || !qrTrackingEnabled) {
+      setLostPapers([]);
+      return;
+    }
     if (!lostLoadedOnceRef.current || showLostModal) {
       lostLoadedOnceRef.current = true;
       void loadLostPapers();
     }
-  }, [canUsePaperOps, showLostModal, loadLostPapers]);
+  }, [canUsePaperOps, qrTrackingEnabled, showLostModal, loadLostPapers]);
 
   useSocketEvent('so_updated', () => runLoad(true));
 
@@ -749,7 +755,7 @@ export function PaperTrailPage() {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0 order-2 lg:order-3">
-            {canUsePaperOps && (
+            {canUsePaperOps && qrTrackingEnabled && (
               <button
                 type="button"
                 onClick={() => setShowScan(true)}
@@ -766,7 +772,7 @@ export function PaperTrailPage() {
                 className="h-8 whitespace-nowrap px-2.5 bg-gray-50 text-gray-700 border border-gray-200 rounded-lg text-xs font-semibold hover:bg-gray-100 transition-colors flex items-center gap-1"
               >
                 <span>เครื่องมือ</span>
-                {lostCount > 0 && (
+                {qrTrackingEnabled && lostCount > 0 && (
                   <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-red-600 text-white text-[10px] font-bold tabular-nums">
                     {lostCount.toLocaleString('th-TH')}
                   </span>
@@ -785,7 +791,7 @@ export function PaperTrailPage() {
                 >
                   <Clock size={14} className="shrink-0 text-gray-500" /> ประวัติยกเลิก
                 </button>
-                {lostCount > 0 && (
+                {qrTrackingEnabled && lostCount > 0 && (
                   <button
                     type="button"
                     onClick={() => { setToolsMenuOpen(false); setShowLostModal(true); }}
@@ -1782,7 +1788,7 @@ export function PaperTrailPage() {
       )}
 
       {printSoIds !== null && <PaperDocModal soIds={printSoIds} onClose={() => { setPrintSoIds(null); load(); }} />}
-      {showScan && <ScanModal onClose={() => setShowScan(false)} onDone={load} />}
+      {qrTrackingEnabled && showScan && <ScanModal onClose={() => setShowScan(false)} onDone={load} />}
       <EditRequestModal
         isOpen={requestModalConfig.isOpen}
         soid={requestModalConfig.card?.id ?? null}
@@ -1801,13 +1807,15 @@ export function PaperTrailPage() {
         soIds={shipModalConfig.soIds}
         onSuccess={load}
       />
-      <LostPapersModal
-        isOpen={showLostModal}
-        items={lostPapers}
-        canManage={canUsePaperOps}
-        onClose={() => setShowLostModal(false)}
-        onChanged={load}
-      />
+      {qrTrackingEnabled && (
+        <LostPapersModal
+          isOpen={showLostModal}
+          items={lostPapers}
+          canManage={canUsePaperOps}
+          onClose={() => setShowLostModal(false)}
+          onChanged={load}
+        />
+      )}
       <SOCancelDeleteModal
         isOpen={cancelModalConfig.isOpen}
         mode={cancelModalConfig.mode}

@@ -23,6 +23,7 @@ http://:{$HTTP_PORT} {
 	handle @api {
 		reverse_proxy backend:3000 {
 			flush_interval -1
+			header_up X-WF-Gateway-Secret "{$INTERNAL_GATEWAY_SECRET:}"
 		}
 	}
 	handle {

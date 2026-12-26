@@ -24,16 +24,17 @@ export default function LoginPage() {
   useEffect(() => {
     const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const lineToken = hash.get('line_token');
+    const lineAuth = hash.get('line_auth');
     const nextLineLinkToken = hash.get('line_link_token');
     const lineError = hash.get('line_error');
-    if (!lineToken && !nextLineLinkToken && !lineError) return;
+    if (!lineToken && !lineAuth && !nextLineLinkToken && !lineError) return;
 
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    if (lineToken) {
-      setToken(lineToken);
+    if (lineToken || lineAuth === '1') {
+      if (lineToken) setToken(lineToken);
       window.setTimeout(() => setLoading(true), 0);
       getMe()
-        .then(user => authLogin(lineToken, user))
+        .then(user => authLogin(lineToken || null, user))
         .catch(err => window.setTimeout(() => setError((err as Error).message || 'LINE Login ไม่สำเร็จ'), 0))
         .finally(() => window.setTimeout(() => setLoading(false), 0));
       return;
@@ -65,10 +66,10 @@ export default function LoginPage() {
     setLoading(true);
     try {
       const deviceInfo = collectDeviceMeta();
-      const { accessToken, user } = lineLinkToken
+      const { accessToken, sessionExpiresAt, user } = lineLinkToken
         ? await linkLineLogin(username, password, lineLinkToken, deviceInfo)
         : await apiLogin(username, password, deviceInfo);
-      authLogin(accessToken, user);
+      authLogin(accessToken ?? null, user, sessionExpiresAt);
     } catch (err: unknown) {
       setError((err as Error).message || (lineLinkToken
         ? 'ผูก LINE ไม่สำเร็จ กรุณาตรวจ username/password หรือติดต่อ Admin'

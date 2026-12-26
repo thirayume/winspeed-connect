@@ -1,0 +1,40 @@
+# Split-Host Edge Caddyfile (v3.5.0).
+# Runs on the Frontend/Ingress host and forwards /api/*, /socket.io/*, /uploads/*
+# to the isolated Backend host over a private LAN/VPN with X-WF-Gateway-Secret.
+{
+	http_port {$HTTP_PORT:80}
+	https_port {$HTTPS_PORT:443}
+	default_sni {$APP_DOMAIN}
+	auto_https disable_redirects
+}
+
+(security_headers) {
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+}
+
+http://{$APP_DOMAIN} {
+	redir https://{$APP_DOMAIN}{uri} 308
+}
+
+{$APP_DOMAIN} {
+	tls internal
+	encode gzip
+	@api path /api/* /socket.io/* /uploads/*
+	handle @api {
+		reverse_proxy {$BACKEND_UPSTREAM_URL} {
+			flush_interval -1
+			header_up X-WF-Gateway-Secret "{$INTERNAL_GATEWAY_SECRET}"
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+	handle {
+		reverse_proxy frontend:80
+	}
+	import security_headers
+}

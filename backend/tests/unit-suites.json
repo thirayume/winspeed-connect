@@ -292,7 +292,9 @@
     "tests/draft-auto-promote.test.js",
     "tests/incident-triage-and-automation.test.js",
     "tests/report-template-signatures.test.js",
-    "tests/pricelist-signatories.test.js"
+    "tests/pricelist-signatories.test.js",
+    "tests/internal-api-security.test.js",
+    "tests/papertrail-qr-flag.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -477,6 +479,8 @@
     "tests/draft-auto-promote.test.js",
     "tests/incident-triage-and-automation.test.js",
     "tests/report-template-signatures.test.js",
-    "tests/pricelist-signatories.test.js"
+    "tests/pricelist-signatories.test.js",
+    "tests/internal-api-security.test.js",
+    "tests/papertrail-qr-flag.test.js"
   ]
 }

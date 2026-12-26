@@ -1,9 +1,10 @@
 import { create } from 'zustand';
 import type { AppUser } from '../types';
-import { getToken, setToken, clearToken } from '../services/api';
+import { getToken, setToken, clearToken, markSessionActive, csrfHeaders } from '../services/api';
 import { deviceHeaders } from '../utils/deviceIdentity';
 
 const USER_KEY = 'wssale_user';
+const SESSION_EXP_KEY = 'wssale_session_exp';
 
 function getStoredUser(): AppUser | null {
   try {
@@ -44,6 +45,16 @@ function setStoredUser(user: AppUser) {
 
 function clearStoredUser() {
   localStorage.removeItem(USER_KEY);
+  localStorage.removeItem(SESSION_EXP_KEY);
+}
+
+function getStoredSessionExp(): number {
+  try {
+    const raw = Number(localStorage.getItem(SESSION_EXP_KEY) || 0);
+    return Number.isFinite(raw) ? raw : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function isJwtExpired(token: string | null) {
@@ -62,41 +73,63 @@ type AuthState = {
   user: AppUser | null;
   token: string | null;
   isAuthenticated: boolean;
-  login: (token: string, user: AppUser) => void;
+  login: (token: string | null | undefined, user: AppUser, sessionExpiresAt?: number) => void;
   logout: () => void;
 };
 
 const storedToken = getToken();
-if (isJwtExpired(storedToken)) {
+const storedUser = getStoredUser();
+const storedExp = getStoredSessionExp();
+const hasValidCookieSession = !storedToken && !!storedUser && storedExp > Date.now();
+const hasValidTokenSession = !!storedToken && !isJwtExpired(storedToken);
+const initialAuthenticated = hasValidTokenSession || hasValidCookieSession;
+
+if (!initialAuthenticated) {
   clearToken();
   clearStoredUser();
 }
-const initialToken = isJwtExpired(storedToken) ? null : storedToken;
-const initialUser = initialToken ? getStoredUser() : null;
+const initialToken = hasValidTokenSession ? storedToken : null;
+const initialUser = initialAuthenticated ? storedUser : null;
 
 export const useAuthStore = create<AuthState>((set, get) => ({
   user: initialUser,
   token: initialToken,
-  isAuthenticated: !!initialToken,
+  isAuthenticated: initialAuthenticated,
 
-  login: (token, user) => {
-    setToken(token);
+  login: (token, user, sessionExpiresAt) => {
+    const cleanToken = typeof token === 'string' && token.trim() ? token.trim() : null;
+    if (cleanToken) {
+      setToken(cleanToken);
+    } else {
+      // Production cookie mode: never store JWT in localStorage.
+      clearToken();
+      markSessionActive();
+    }
+    const exp = sessionExpiresAt && Number.isFinite(sessionExpiresAt)
+      ? sessionExpiresAt
+      : Date.now() + 8 * 3600 * 1000;
+    localStorage.setItem(SESSION_EXP_KEY, String(exp));
     setStoredUser(user);
-    set({ token, user, isAuthenticated: true });
+    set({ token: cleanToken, user, isAuthenticated: true });
   },
 
   logout: () => {
-    // R12 item 4: end an open Access As session on the server so START/STOP stay paired (best effort)
+    // End an open Access As session and log out on the server (cookie + optional dev bearer).
     // Preserve wf_device_id across logouts so multi-user device sharing is reliably caught.
     const current = get().user as { isImpersonating?: boolean } | null;
     const token = get().token;
-    if (token) {
+    const wasAuth = get().isAuthenticated;
+    if (wasAuth || token) {
       const base = (import.meta.env.VITE_API_BASE_URL as string | undefined) || 'http://localhost:3000/api';
-      const headers = { Authorization: `Bearer ${token}`, ...deviceHeaders() };
+      const headers: Record<string, string> = {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...csrfHeaders('POST'),
+        ...deviceHeaders(),
+      };
       if (current?.isImpersonating) {
-        fetch(`${base}/auth/access-as/stop`, { method: 'POST', headers }).catch(() => {});
+        fetch(`${base}/auth/access-as/stop`, { method: 'POST', credentials: 'include', headers }).catch(() => {});
       }
-      fetch(`${base}/auth/logout`, { method: 'POST', headers }).catch(() => {});
+      fetch(`${base}/auth/logout`, { method: 'POST', credentials: 'include', headers }).catch(() => {});
     }
     clearToken();
     clearStoredUser();

@@ -20,6 +20,9 @@ let copiesBeforeWindow = false;
 let boardStageFixture = false;
 let boardHoldTimestampFixture = false;
 const db = h.installDbStub(({ text, inputs }) => {
+  if (/FROM\s+wf\.SystemSetting/i.test(text) && /PAPER_COPY_QR_TRACKING_ENABLED/.test(text + String(inputs?.k || ''))) {
+    return [{ SettingKey: 'PAPER_COPY_QR_TRACKING_ENABLED', SettingValue: 'true' }];
+  }
   if (boardHoldTimestampFixture && /WITH Orders AS/.test(text)) return [
     {
       Id: '601', WfRef: 'I69-0601', ImportedDocuNo: 'I69-0601', DocuType: 104,

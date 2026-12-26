@@ -123,6 +123,7 @@ docs/deploy/onprem/*
 !docs/deploy/onprem/uat-compose-quickstart.md
 !docs/deploy/onprem/Caddyfile.uat
 !docs/deploy/onprem/Caddyfile.r740-edge
+!docs/deploy/onprem/Caddyfile.split-edge
 !docs/deploy/onprem/Dockerfile.caddy
 !docs/deploy/onprem/Dockerfile.caddy-edge
 !docs/deploy/onprem/.dockerignore
@@ -142,6 +143,11 @@ docs/deploy/r740/*
 !docs/deploy/r740/GO-LIVE-STATUS.md
 !docs/deploy/r740/RELEASE-3.0.0.md
 !docs/deploy/r740/RELEASE-3.1.0.md
+!docs/deploy/r740/RELEASE-3.5.0.md
+!docs/deploy/r740/compose.split-backend.yml
+!docs/deploy/r740/compose.split-frontend.yml
+!docs/deploy/r740/Install-SaleApp-v3.5.ps1
+!docs/deploy/r740/Install-SaleApp.bat
 !docs/deploy/r740/TLS-DNS-PKI-ACME.md
 !docs/deploy/r740/DUCKDNS-PUBLIC-INGRESS.md
 !docs/deploy/r740/compose.edge-prod.yml

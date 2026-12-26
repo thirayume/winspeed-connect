@@ -1,7 +1,28 @@
 const { hasRole,hasPermission } = require('../services/role-capabilities');
 const jwt = require('jsonwebtoken');
+const { parseCookies, SESSION_COOKIE_NAME, isBearerAuthDisabled } = require('./internal-api-guard');
 
 const SECRET = process.env.JWT_SECRET || 'dev_secret_change_in_production';
+
+function extractSessionToken(req) {
+  const cookies = parseCookies(req);
+  const cookieToken = typeof cookies[SESSION_COOKIE_NAME] === 'string'
+    ? cookies[SESSION_COOKIE_NAME].trim()
+    : '';
+  if (cookieToken) return { token: cookieToken, source: 'cookie' };
+
+  const header = String(req?.headers?.authorization || req?.headers?.['authorization'] || '');
+  if (header.startsWith('Bearer ')) {
+    const bearer = header.slice(7).trim();
+    if (bearer) {
+      if (isBearerAuthDisabled()) {
+        return { token: null, source: 'bearer_blocked' };
+      }
+      return { token: bearer, source: 'bearer' };
+    }
+  }
+  return { token: null, source: 'none' };
+}
 const ADMIN_ACCOUNTING_DELEGATION = new Set(['credit.approve-native', 'invoice.post-native']);
 
 function mayDelegateAccounting(actor, action) {
@@ -134,8 +155,14 @@ function clearAccountStatusCache(id) {
 }
 
 function requireAuth(req, res, next) {
-  const header = req.headers['authorization'] || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  const { token, source } = extractSessionToken(req);
+  if (source === 'bearer_blocked') {
+    return res.status(401).json({
+      code: 'BEARER_AUTH_DISABLED',
+      message:
+        'ไม่อนุญาตให้เชื่อมต่อ Internal API ด้วย Bearer Token — กรุณาใช้งานผ่านหน้าเว็บหรือ External API Keys (/api/v1/external)',
+    });
+  }
   if (!token) return res.status(401).json({ message: 'Token required' });
   try {
     const payload = jwt.verify(token, SECRET);
@@ -461,6 +488,8 @@ function hideRebateMoneyFromSales(req, res, next) {
 
 module.exports = {
   requireAuth,
+  extractSessionToken,
+  checkAccountStatus,
   blockWriteWhenPasswordStale,
   passwordChangeEnforced,
   requireRole,

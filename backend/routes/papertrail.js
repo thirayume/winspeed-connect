@@ -31,6 +31,16 @@ function invalidateBoardCache() {
 const { approvalIdentity, bothHaveRole } = require('../services/approval-identity');
 const { businessIds, actorPerspective } = require('../services/business-identity');
 const { hasColumn } = require('../services/request-context');
+const { getSettingValue } = require('../services/policy-contract');
+
+async function isPaperCopyQrTrackingEnabled() {
+  try {
+    const val = await getSettingValue('PAPER_COPY_QR_TRACKING_ENABLED', { maxAgeMs: 5000 });
+    return val === true || String(val || '').trim().toLowerCase() === 'true';
+  } catch {
+    return false;
+  }
+}
 
 router.use(requireAuth);
 
@@ -620,7 +630,8 @@ router.get('/board', async (req, res) => {
     }
     return { stages: STAGES, board };
     }, { ttl: BOARD_TTL_MS, staleMs: BOARD_STALE_MS, force: req.query.fresh === '1' });
-    res.json(payload);
+    const qrTrackingEnabled = await isPaperCopyQrTrackingEnabled();
+    res.json({ ...payload, paperCopyQrTrackingEnabled: qrTrackingEnabled });
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
@@ -779,6 +790,11 @@ router.post('/:soId/print', requirePaperInScope, async (req, res) => {
     // the trail was lost (UAT batch 5, SHP-04). A new set is issued only on an explicit reissue by a paper role.
     // The check and the insert hold one lock per bill and document: two previews opened together each found no
     // set and each issued one — I69-04233 got 8 copies (UAT batch 6).
+    const qrTrackingEnabled = await isPaperCopyQrTrackingEnabled();
+    if (!qrTrackingEnabled) {
+      // Dormant feature (v3.5.0): keep print previews working without creating stale wf.PaperCopy alerts.
+      return res.json({ soId, docType, trackingDisabled: true, copies: [] });
+    }
     const reissue = req.body?.reissue === true;
     const dataWindow = await readGlobalDataWindow();
     const out = await wfTransaction(async (tx) => {
@@ -907,6 +923,11 @@ router.get('/scan/:qrNonce', async (req, res) => {
 // ── GET /api/papertrail/lost — ใบที่หาย/ค้างนาน (alert >3 วัน) ──
 router.get('/lost', requireRole(...PAPER_ROLES), async (req, res) => {
   try {
+    const qrTrackingEnabled = await isPaperCopyQrTrackingEnabled();
+    if (!qrTrackingEnabled) {
+      // Dormant feature (v3.5.0): return empty list matching existing PaperCopy[] array contract.
+      return res.json([]);
+    }
     const dataWindow = await readGlobalDataWindow();
     const sf = paperScopeFilter(await paperScopes(req.user), { userCol: 'so.SalesUserId', empCol: 'h.EmpID' }, 'lost');
     // 18 Nov 2026: the old form evaluated wf.v_AllSalesOrders (133k rows) twice per paper copy and timed out at

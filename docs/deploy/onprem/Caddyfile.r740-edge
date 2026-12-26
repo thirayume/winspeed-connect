@@ -29,6 +29,7 @@
 	handle @api {
 		reverse_proxy worldfert-saleapp-prod-backend:3000 {
 			flush_interval -1
+			header_up X-WF-Gateway-Secret "{$INTERNAL_GATEWAY_SECRET:}"
 		}
 	}
 	handle {
@@ -66,6 +67,7 @@ http://:80 {
 	handle @api {
 		reverse_proxy worldfert-saleapp-uat-backend:3000 {
 			flush_interval -1
+			header_up X-WF-Gateway-Secret "{$UAT_INTERNAL_GATEWAY_SECRET:}"
 		}
 	}
 	handle {

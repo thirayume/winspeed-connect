@@ -22,7 +22,19 @@ async function giveRebateDocCode(userId) {
   if (!userId) return;
   try { await ensureRebateDocCode(userId); } catch (e) { console.error('[rebate-doc-code]', e.message); }
 }
-const { requireAuth, requireRole, requireCapability, passwordChangeEnforced, SECRET, clearAccountStatusCache } = require('../middleware/auth');
+const { requireAuth, extractSessionToken, requireRole, requireCapability, passwordChangeEnforced, SECRET, clearAccountStatusCache } = require('../middleware/auth');
+const { setSessionCookies, clearSessionCookies, isBearerAuthDisabled } = require('../middleware/internal-api-guard');
+
+function buildSessionPayload(res, req, token, extra = {}) {
+  const { expiresAtMs } = setSessionCookies(res, token, req);
+  const bearerDisabled = isBearerAuthDisabled();
+  return {
+    ...(bearerDisabled ? {} : { accessToken: token }),
+    sessionExpiresAt: expiresAtMs,
+    sessionMode: bearerDisabled ? 'cookie' : 'hybrid',
+    ...extra,
+  };
+}
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -455,10 +467,7 @@ router.post('/login', async (req, res) => {
       userAgent: safeUserAgent(req),
       deviceId: deviceCtx.deviceId,
     }).catch(() => {});
-    res.json({
-      accessToken: token,
-      user: clientUser,
-    });
+    res.json(buildSessionPayload(res, req, token, { user: clientUser }));
   } catch (e) {
     console.error(e);
     res.status(500).json({ message: 'Server error' });
@@ -468,9 +477,9 @@ router.post('/login', async (req, res) => {
 // POST /api/auth/logout
 router.post('/logout', async (req, res) => {
   try {
-    const authHeader = String(req.headers.authorization || '');
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const { token } = extractSessionToken(req);
     const deviceCtx = deviceAudit.resolveDeviceContext(req, res, { generateIfMissing: false });
+    clearSessionCookies(res, req);
     if (token) {
       let payload = null;
       try {
@@ -633,7 +642,12 @@ router.get('/line/callback', async (req, res) => {
       deviceId: deviceCtx.deviceId,
     }).catch(() => {});
 
-    res.redirect(appendHash(successRedirect, { line_token: signAppToken(user) }));
+    const lineSessionToken = signAppToken(user);
+    setSessionCookies(res, lineSessionToken, req);
+    res.redirect(appendHash(
+      successRedirect,
+      isBearerAuthDisabled() ? { line_auth: '1' } : { line_token: lineSessionToken, line_auth: '1' }
+    ));
   } catch (e) {
     console.error('[line-login] LOGIN_FAILED');
     const fallbackRedirect = process.env.LINE_LOGIN_SUCCESS_REDIRECT || 'http://localhost:5173';
@@ -691,11 +705,10 @@ router.post('/line/link', async (req, res) => {
       deviceId: deviceCtx.deviceId,
     }).catch(() => {});
 
-    res.json({
-      accessToken: signAppToken(user),
+    res.json(buildSessionPayload(res, req, signAppToken(user), {
       user: toClientUser(user),
       linked: true,
-    });
+    }));
   } catch (e) {
     console.error('[line-link] LINK_FAILED');
     if (e.status === 409 || e.number === 2601 || e.number === 2627)
@@ -759,7 +772,7 @@ router.post('/access-as', requireAuth, requireCapability('access-as'), async (re
         await recordAccessAsTransition(getUserId(actor), [{ action:'STOP', effectiveId:Number(req.user.sub) }], req);
       }
       const accessToken = signAppToken(actor, null, req.tokenPayload?.db);
-      return res.json({ accessToken, user: toClientUser(actor) });
+      return res.json(buildSessionPayload(res, req, accessToken, { user: toClientUser(actor) }));
     }
     if (!canAccessAs(actor.Role, target.Role)) return res.status(403).json({ message: 'Access As is not allowed for this role' });
     if(!await onIdentityDatabase(()=>require('../services/visible-scope').canViewSalesUser(require('../services/business-identity').actorPerspective(req.user),targetId)))return res.status(403).json({message:'บัญชีเป้าหมายอยู่นอกสายงานที่มีสิทธิ์'});
@@ -772,7 +785,7 @@ router.post('/access-as', requireAuth, requireCapability('access-as'), async (re
     steps.push({ action:'START', effectiveId:getUserId(target) });
     await recordAccessAsTransition(getUserId(actor), steps, req);
     const accessToken = signAppToken(target, actor, req.tokenPayload?.db);
-    res.json({ accessToken, user: toClientUser(target, actor) });
+    res.json(buildSessionPayload(res, req, accessToken, { user: toClientUser(target, actor) }));
   } catch (e) {
     console.error('[access-as:start] ACCESS_AS_UNAVAILABLE');
     res.status(e.status || 503).json({ code:'ACCESS_AS_UNAVAILABLE', message:'ไม่สามารถเริ่มทำรายการแทนได้ กรุณาลองใหม่หรือติดต่อผู้ดูแล' });
@@ -790,7 +803,7 @@ router.post('/access-as/stop', requireAuth, async (req, res) => {
     }
 
     const accessToken = signAppToken(actor, null, req.tokenPayload?.db);
-    res.json({ accessToken, user: toClientUser(actor) });
+    res.json(buildSessionPayload(res, req, accessToken, { user: toClientUser(actor) }));
   } catch (e) {
     console.error('[access-as:stop] ACCESS_AS_UNAVAILABLE');
     res.status(e.status || 503).json({ code:'ACCESS_AS_UNAVAILABLE', message:'ไม่สามารถสิ้นสุดการทำรายการแทนได้ กรุณาออกจากระบบและติดต่อผู้ดูแล' });
@@ -909,7 +922,7 @@ router.post('/switch-database', requireAuth, async (req, res) => {
         || !activeDb.canAccessDatabase(wanted || system, actor, accessThemes)) return res.status(403).json({ code: 'DB_RESTRICTED', message: 'ไม่มีสิทธิ์เข้าถึงฐานข้อมูลนี้' });
     if (!wanted || wanted.toLowerCase() === system.toLowerCase()) {
       // Reset to the system default: drop the claim.
-      return res.json({ accessToken: reissueWithDatabase(req.tokenPayload, null), database: system, isDefault: true });
+      return res.json(buildSessionPayload(res, req, reissueWithDatabase(req.tokenPayload, null), { database: system, isDefault: true }));
     }
     const list = await activeDb.listSwitchableDatabases();
     if (!list.some(d => d.toLowerCase() === wanted.toLowerCase())) {
@@ -932,10 +945,28 @@ router.post('/switch-database', requireAuth, async (req, res) => {
       }
     }
 
-    res.json({ accessToken: reissueWithDatabase(req.tokenPayload, database), database, isDefault: false });
+    res.json(buildSessionPayload(res, req, reissueWithDatabase(req.tokenPayload, database), { database, isDefault: false }));
   } catch (e) {
     res.status(500).json({ message: 'Server error' });
   }
+});
+
+// GET /api/auth/signatures/:filename — authenticated access to uploaded staff signatures
+router.get('/signatures/:filename', requireAuth, (req, res) => {
+  const filename = String(req.params.filename || '').trim();
+  if (!/^sig_[0-9]+_[a-f0-9]+\.[a-z0-9]{1,8}$/i.test(filename)) {
+    return res.status(400).json({ message: 'Invalid signature filename' });
+  }
+  const sigDir = path.resolve(__dirname, '../uploads/signatures');
+  const fullPath = path.resolve(sigDir, filename);
+  if (!fullPath.startsWith(sigDir + path.sep)) {
+    return res.status(400).json({ message: 'Invalid signature path' });
+  }
+  if (!fs.existsSync(fullPath)) {
+    return res.status(404).json({ message: 'Signature not found' });
+  }
+  res.set('Cache-Control', 'private, max-age=300');
+  return res.sendFile(fullPath);
 });
 
 // PUT the system-wide default database (admin). Affects everyone who has not switched.

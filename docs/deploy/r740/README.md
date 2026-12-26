@@ -6,7 +6,7 @@ Docker engine and Docker Desktop on that server are not used.
 
 > **Current status for all agents (Claude · Codex · Antigravity):**
 > [GO-LIVE-STATUS.md](GO-LIVE-STATUS.md) — what is live vs pending, and the constraints to respect
-> when working on deploy or the databases. Runbook refreshed **v3.1.0** (2026-12-17: 3-party sales attribution single-flight transaction fix, `transaction-execution.js` rollback-failure connection hardening, repo-wide transaction concurrency fixes, attribution schema caching, migrations through **318**, ledger **314**; see [RELEASE-3.1.0.md](RELEASE-3.1.0.md); prior notes in [RELEASE-3.0.0.md](RELEASE-3.0.0.md)). Database care: [sql/maintenance](sql/maintenance/README.md).
+> when working on deploy or the databases. Runbook refreshed **v3.5.0** (2026-12-27: Defense-in-Depth internal API security, split-host gateway secret, dormant Paper Trail QR flag, safe lean cleanup, and one-command fresh server installer [`Install-SaleApp-v3.5.ps1`](Install-SaleApp-v3.5.ps1); migrations through **326**, ledger **322**; see [RELEASE-3.5.0.md](RELEASE-3.5.0.md); prior notes in [RELEASE-3.1.0.md](RELEASE-3.1.0.md) and [RELEASE-3.0.0.md](RELEASE-3.0.0.md)). Database care: [sql/maintenance](sql/maintenance/README.md).
 
 | | UAT | PROD |
 |---|---|---|

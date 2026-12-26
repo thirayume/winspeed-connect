@@ -200,7 +200,7 @@ export function DatabaseSwitcher() {
     setBusy(true);
     try {
       const res = await switchDatabase(database);
-      setToken(res.accessToken);
+      if (res.accessToken) setToken(res.accessToken);
       window.location.reload();
     } catch {
       setBusy(false);

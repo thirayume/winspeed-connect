@@ -406,7 +406,7 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
     setAccessAsLoading(true);
     try {
       const session = await startAccessAs(targetId);
-      useAuthStore.getState().login(session.accessToken, session.user);
+      useAuthStore.getState().login(session.accessToken ?? null, session.user, session.sessionExpiresAt);
       setShowAccessAs(false);
       setAccessAsSearch('');
     } catch (e) {
@@ -421,7 +421,7 @@ function AppShell({ user, logout }: { user: NonNullable<ReturnType<typeof useAut
     setAccessAsLoading(true);
     try {
       const session = await stopAccessAs();
-      useAuthStore.getState().login(session.accessToken, session.user);
+      useAuthStore.getState().login(session.accessToken ?? null, session.user, session.sessionExpiresAt);
       setShowAccessAs(false);
       setAccessAsSearch('');
     } catch (e) {

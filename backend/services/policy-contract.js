@@ -490,6 +490,14 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
     default: 'กระสอบ (แถม)',
     description: 'ชื่อแท็บกระสอบ (แถม) ในหน้าเปิดบิลขาย (POS)',
   },
+  // Dormant feature (v3.5.0): Paper Trail 4-color QR tracking & overdue alerts.
+  // Default false so printing no longer creates stale overdue alerts; all code/history remain intact.
+  PAPER_COPY_QR_TRACKING_ENABLED: {
+    policyName: 'PAPERTRAIL_POLICY',
+    type: 'BOOLEAN',
+    default: false,
+    description: 'เปิดใช้งานระบบสแกน QR และแจ้งเตือนใบเอกสารกระดาษ 4 สีค้าง/แจ้งหายในหน้า Paper Trail (ค่าเริ่มต้นปิดไว้เพื่อลดแจ้งเตือนค้าง; โค้ดและประวัติเดิมอยู่ครบ เปิดคืนได้ทันที)',
+  },
   EXECUTIVE_APPROVER_POSITIONS: {
     policyName: 'APPROVAL_ESCALATION_POLICY',
     type: 'STRING',

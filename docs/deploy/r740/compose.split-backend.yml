@@ -1,0 +1,12 @@
+# Split-Host Backend Compose (v3.5.0) — run on the isolated Backend + SQL Server host.
+# Binds ONLY to the private LAN/VPN address (default 127.0.0.1) and requires INTERNAL_GATEWAY_SECRET.
+# Never expose port 3000 to the public internet.
+services:
+  backend:
+    ports:
+      - "${BACKEND_BIND_IP:-127.0.0.1}:${BACKEND_PORT:-3000}:3000"
+    environment:
+      INTERNAL_GATEWAY_SECRET: ${INTERNAL_GATEWAY_SECRET:?Set a strong random INTERNAL_GATEWAY_SECRET shared with the frontend edge host}
+      INTERNAL_API_BROWSER_ONLY: "true"
+      DISABLE_BEARER_AUTH: "true"
+      TRUST_PROXY: ${TRUST_PROXY:-1}

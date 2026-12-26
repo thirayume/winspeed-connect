@@ -16,7 +16,10 @@ require.cache[authPath] = { id: authPath, filename: authPath, loaded: true, expo
   requireRole: () => (_req, _res, next) => next(),
 } };
 
-const db = h.installDbStub(({ text }) => {
+const db = h.installDbStub(({ text, inputs }) => {
+  if (/FROM\s+wf\.SystemSetting/i.test(text) && /PAPER_COPY_QR_TRACKING_ENABLED/.test(text + String(inputs?.k || ''))) {
+    return [{ SettingKey: 'PAPER_COPY_QR_TRACKING_ENABLED', SettingValue: 'true' }];
+  }
   if (/SELECT TOP 2 so\.SalesUserId/.test(text)) return sourceCollision ? [{ SalesUserId: 103, EmpID: null, InWindow: 1 }, { SalesUserId: 999, EmpID: '9', InWindow: 0 }] : [{ SalesUserId: 103, EmpID: '1', InWindow: 1 }];
   if (/SELECT TOP 2 WfRef FROM wf\.v_AllSalesOrders/.test(text)) return [{ WfRef: 'TEST-900' }];
   if (/SELECT CopyColor, CopyLabel, QrNonce, CASE WHEN PrintedAt/.test(text)) return [];

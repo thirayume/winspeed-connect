@@ -72,15 +72,22 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   });
 }
 
-// CORS — supports comma-separated origins or '*'
+// CORS — supports comma-separated origins; fails closed (no wildcard) in production
 // Set CORS_ORIGIN in env, e.g.: https://app.example.com,http://localhost:5173
-const rawOrigins = (process.env.CORS_ORIGIN || '*').split(',').map(s => s.trim());
-const isWildcard = rawOrigins.includes('*');
+const {
+  getAllowedOrigins,
+  gatewaySecretMiddleware,
+  internalApiBrowserGuard,
+} = require('./middleware/internal-api-guard');
+const { requireAuth } = require('./middleware/auth');
+const isProdEnv = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+const allowedOrigins = getAllowedOrigins();
+const isWildcard = !isProdEnv && (allowedOrigins.length === 0 || allowedOrigins.includes('*'));
 
 const corsOptions = {
-  origin: isWildcard ? true : rawOrigins,  // true = reflect request origin (for credentials)
+  origin: isWildcard ? true : allowedOrigins,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-DB-Target', 'X-Org-Branch', 'X-Device-Id', 'X-Device-Meta'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-DB-Target', 'X-Org-Branch', 'X-Device-Id', 'X-Device-Meta'],
   credentials: true,
   optionsSuccessStatus: 200, // some legacy browsers choke on 204
 };
@@ -90,18 +97,27 @@ app.use(cors(corsOptions));
 // API ล้วน ไม่ serve HTML → ปิด CSP/COEP ที่ไม่จำเป็น เพื่อไม่บล็อก cross-origin frontend
 app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false, crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 
+// Gateway hop secret (single-host & split-host isolation)
+app.use(gatewaySecretMiddleware);
+
 // LINE webhook ต้องใช้ raw body (verify signature) — ต้องมาก่อน express.json
 app.use('/api/line/webhook', express.raw({ type: '*/*' }));
 app.use(express.json({ limit: '2mb' }));
-app.use('/uploads', express.static(require('path').join(__dirname, 'uploads')));
+
+// Browser-only origin, Sec-Fetch-Site & Double-Submit CSRF guard for internal /api/*
+app.use(internalApiBrowserGuard);
+
+// Uploaded files (incl. staff signatures) require authenticated session
+app.use('/uploads', requireAuth, express.static(require('path').join(__dirname, 'uploads')));
 
 // ── Observability (FR-030) — นับ request/error + telemetry ─────
 const obs = require('./services/observability');
 app.use(obs.requestTimer);
 
 // ── Rate limiting (P1) ────────────────────────────────────────
+const loginRateLimitMax = Math.max(5, Number(process.env.LOGIN_RATE_LIMIT_MAX || 30));
 app.use('/api/auth/login', rateLimit({
-  windowMs: 15 * 60 * 1000, max: 2000,
+  windowMs: 15 * 60 * 1000, max: loginRateLimitMax,
   standardHeaders: true, legacyHeaders: false,
   message: { message: 'พยายามเข้าสู่ระบบบ่อยเกินไป กรุณารอสักครู่' },
 }));
@@ -137,7 +153,7 @@ app.use((req, res, next) => {
     .then(db => runWithTarget(target, next, db))
     .catch(() => runWithTarget(target, next, activeDb.primaryDatabase()));
 });
-app.get('/api/dbinfo', (req, res) => res.json({ target: getTarget(), default: DEFAULT_TARGET, database: getDbName() || activeDb.primaryDatabase() }));
+app.get('/api/dbinfo', requireAuth, (req, res) => res.json({ target: getTarget(), default: DEFAULT_TARGET, database: getDbName() || activeDb.primaryDatabase() }));
 const deviceAudit = require('./services/device-audit');
 deviceAudit.startFlushWorker();
 app.use(deviceAudit.deviceContextMiddleware);

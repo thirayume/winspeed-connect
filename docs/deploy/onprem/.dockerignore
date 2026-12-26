@@ -3,3 +3,4 @@
 !Dockerfile.caddy-edge
 !Caddyfile.uat
 !Caddyfile.r740-edge
+!Caddyfile.split-edge

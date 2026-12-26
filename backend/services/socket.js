@@ -1,20 +1,64 @@
 const { Server } = require('socket.io');
+const jwt = require('jsonwebtoken');
+const {
+  getAllowedOrigins,
+  isBearerAuthDisabled,
+  timingSafeEqualStr,
+} = require('../middleware/internal-api-guard');
 
 let io;
 
 function initSocket(server) {
-  const allowed = (process.env.CORS_ORIGIN || '*').split(',').map(s => s.trim());
-  
+  const isProd = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+  const allowed = getAllowedOrigins();
+  const originOpt = isProd ? allowed : (allowed.length === 0 || allowed.includes('*') ? true : allowed);
+
   io = new Server(server, {
     cors: {
-      origin: allowed.includes('*') ? '*' : allowed,
-      methods: ['GET', 'POST']
+      origin: originOpt,
+      credentials: true,
+      methods: ['GET', 'POST'],
+    },
+  });
+
+  // Require valid gateway secret (when configured) and authenticated browser session cookie.
+  io.use(async (socket, next) => {
+    try {
+      const expectedGw = String(process.env.INTERNAL_GATEWAY_SECRET || '').trim();
+      if (expectedGw) {
+        const providedGw = String(socket.request?.headers?.['x-wf-gateway-secret'] || '').trim();
+        if (!timingSafeEqualStr(providedGw, expectedGw)) {
+          return next(new Error('GATEWAY_REQUIRED'));
+        }
+      }
+      const { extractSessionToken, checkAccountStatus, SECRET } = require('../middleware/auth');
+      let { token, source } = extractSessionToken(socket.request);
+      if (!token && source === 'none' && !isBearerAuthDisabled()) {
+        const hsToken = String(socket.handshake?.auth?.token || '').trim();
+        if (hsToken) token = hsToken;
+      }
+      if (!token) {
+        return next(new Error('UNAUTHORIZED'));
+      }
+      const payload = jwt.verify(token, SECRET);
+      const effectiveId = Number(payload?.sub || payload?.id);
+      if (!Number.isInteger(effectiveId) || effectiveId <= 0) {
+        return next(new Error('UNAUTHORIZED'));
+      }
+      const status = await checkAccountStatus(effectiveId);
+      if (!status.ok) {
+        return next(new Error('UNAUTHORIZED'));
+      }
+      socket.user = payload;
+      return next();
+    } catch {
+      return next(new Error('UNAUTHORIZED'));
     }
   });
 
   io.on('connection', (socket) => {
     console.log(`[Socket.IO] Client connected: ${socket.id}`);
-    
+
     socket.on('disconnect', () => {
       console.log(`[Socket.IO] Client disconnected: ${socket.id}`);
     });

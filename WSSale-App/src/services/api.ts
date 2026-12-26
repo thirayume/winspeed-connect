@@ -26,23 +26,51 @@ import { clearIsoStampCache } from '../utils/isoStamp';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
 
-// ── Auth token storage ────────────────────────────────────────
+// ── Auth token & cookie session storage ────────────────────────
 const TOKEN_KEY = 'wssale_token';
+const CSRF_COOKIE_NAME = 'wf_csrf';
+let sessionGen = 0;
 export const getToken = () => localStorage.getItem(TOKEN_KEY);
-export const setToken = (t: string) => {useOrgScopeStore.getState().setBranch('');localStorage.setItem(TOKEN_KEY, t);};
-export const clearToken = () => {useOrgScopeStore.getState().setBranch('');localStorage.removeItem(TOKEN_KEY);};
+export const markSessionActive = () => { sessionGen += 1; useOrgScopeStore.getState().setBranch(''); };
+export const setToken = (t: string) => { sessionGen += 1; useOrgScopeStore.getState().setBranch(''); localStorage.setItem(TOKEN_KEY, t); };
+export const clearToken = () => { sessionGen += 1; useOrgScopeStore.getState().setBranch(''); localStorage.removeItem(TOKEN_KEY); };
 
-function notifyAuthExpired(requestToken: string | null) {
+export function getCsrfToken(): string {
+  if (typeof document === 'undefined' || !document.cookie) return '';
+  for (const part of document.cookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === CSRF_COOKIE_NAME) {
+      try { return decodeURIComponent(part.slice(idx + 1).trim()); }
+      catch { return part.slice(idx + 1).trim(); }
+    }
+  }
+  return '';
+}
+
+export function csrfHeaders(method = 'GET'): Record<string, string> {
+  const m = method.toUpperCase();
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return {};
+  const csrf = getCsrfToken();
+  return csrf ? { 'X-CSRF-Token': csrf } : {};
+}
+
+function notifyAuthExpired(requestGen: number, requestToken: string | null) {
   // A response from the previous login/database must not revoke a newer session.
-  if (!requestToken || getToken() !== requestToken) return;
+  if (requestGen !== sessionGen) return;
+  if (requestToken && getToken() !== requestToken) return;
   clearToken();
   window.dispatchEvent(new CustomEvent('wssale:auth-expired'));
 }
 
 function authHeaders(): Record<string, string> {
   const t = getToken();
-  const branch=useOrgScopeStore.getState().branch;
-  return t ? { Authorization: `Bearer ${t}`,...(branch?{'X-Org-Branch':branch}:{}) } : {};
+  const branch = useOrgScopeStore.getState().branch;
+  return {
+    ...(t ? { Authorization: `Bearer ${t}` } : {}),
+    ...(branch ? { 'X-Org-Branch': branch } : {}),
+  };
 }
 
 import { useAppStore } from '../store/app-store';
@@ -64,7 +92,14 @@ export async function req<T>(path: string, init: ApiOptions = {}): Promise<T> {
   const { silent, timeoutMs, ...options } = init;
   const method = (options.method || 'GET').toUpperCase();
   const requestToken = getToken();
-  const headers = new Headers({ 'Content-Type': 'application/json', ...authHeaders(), ...dbTargetHeader(), ...deviceHeaders() });
+  const requestGen = sessionGen;
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    ...authHeaders(),
+    ...csrfHeaders(method),
+    ...dbTargetHeader(),
+    ...deviceHeaders(),
+  });
   new Headers(options.headers).forEach((value, key) => headers.set(key, value));
   const isRead = method === 'GET';
   // Only coalesce concurrent reads, never replay writes or cache mutable query results.
@@ -74,7 +109,7 @@ export async function req<T>(path: string, init: ApiOptions = {}): Promise<T> {
   if (key && pendingReads.has(key)) return structuredClone(await pendingReads.get(key)) as T;
   const shouldClearMaster = !isRead && shouldInvalidateMasterCache(path);
   if (!isRead) { readGeneration++; if (shouldClearMaster) masterCache.clear(); }
-  const pending = performRequest<T>(path, { ...options, headers }, silent, timeoutMs ?? (isRead ? 60000 : 120000), requestToken);
+  const pending = performRequest<T>(path, { ...options, headers }, silent, timeoutMs ?? (isRead ? 60000 : 120000), requestGen, requestToken);
   if (key) pendingReads.set(key, pending);
   try { return structuredClone(await pending); }
   finally {
@@ -83,7 +118,7 @@ export async function req<T>(path: string, init: ApiOptions = {}): Promise<T> {
   }
 }
 
-async function performRequest<T>(path: string, options: RequestInit, silent: boolean | undefined, timeoutMs: number, requestToken: string | null): Promise<T> {
+async function performRequest<T>(path: string, options: RequestInit, silent: boolean | undefined, timeoutMs: number, requestGen: number, requestToken: string | null): Promise<T> {
   const controller = new AbortController();
   let timedOut = false;
   const abort = () => controller.abort();
@@ -101,11 +136,12 @@ async function performRequest<T>(path: string, options: RequestInit, silent: boo
   try {
     const res = await fetch(`${API_BASE}${path}`, {
       ...options,
+      credentials: options.credentials ?? 'include',
       signal: controller.signal,
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ message: res.statusText }));
-      if (res.status === 401) notifyAuthExpired(requestToken);
+      if (res.status === 401) notifyAuthExpired(requestGen, requestToken);
       // Some routes (e.g. the Rebate Pool) send their Thai message as `error`; show it rather than a bare "Request failed".
       const text = typeof err?.message === 'string' && err.message ? err.message
         : typeof err?.error === 'string' && err.error ? err.error : 'Request failed';
@@ -132,7 +168,7 @@ async function performRequest<T>(path: string, options: RequestInit, silent: boo
 
 // ── Auth ──────────────────────────────────────────────────────
 export const login = (username: string, password: string, deviceInfo?: DeviceMetaPayload) =>
-  req<{ accessToken: string; user: AppUser }>('/auth/login', {
+  req<{ accessToken?: string; sessionExpiresAt?: number; sessionMode?: 'cookie' | 'hybrid'; user: AppUser }>('/auth/login', {
     method: 'POST', body: JSON.stringify(deviceInfo ? { username, password, deviceInfo } : { username, password }),
   });
 
@@ -142,7 +178,7 @@ export const lineLoginUrl = () =>
   `${API_BASE}/auth/line/start?deviceId=${encodeURIComponent(getOrCreateDeviceId())}`;
 
 export const linkLineLogin = (username: string, password: string, lineLinkToken: string, deviceInfo?: DeviceMetaPayload) =>
-  req<{ accessToken: string; user: AppUser; linked: boolean }>('/auth/line/link', {
+  req<{ accessToken?: string; sessionExpiresAt?: number; sessionMode?: 'cookie' | 'hybrid'; user: AppUser; linked: boolean }>('/auth/line/link', {
     method: 'POST',
     body: JSON.stringify(
       deviceInfo ? { username, password, lineLinkToken, deviceInfo } : { username, password, lineLinkToken }
@@ -156,12 +192,12 @@ export const listAccessAsCandidates = () =>
   req<AdminUser[]>('/auth/access-as/candidates', { silent: true });
 
 export const startAccessAs = (userId: number) =>
-  req<{ accessToken: string; user: AppUser }>('/auth/access-as', {
+  req<{ accessToken?: string; sessionExpiresAt?: number; sessionMode?: 'cookie' | 'hybrid'; user: AppUser }>('/auth/access-as', {
     method: 'POST', body: JSON.stringify({ userId }),
   });
 
 export const stopAccessAs = () =>
-  req<{ accessToken: string; user: AppUser }>('/auth/access-as/stop', { method: 'POST' });
+  req<{ accessToken?: string; sessionExpiresAt?: number; sessionMode?: 'cookie' | 'hybrid'; user: AppUser }>('/auth/access-as/stop', { method: 'POST' });
 
 // Database selection (owner 2026-10-25 & 2026-11-08)
 export type DatabaseThemeColor = 'red' | 'yellow' | 'green' | 'blue' | 'slate';
@@ -213,7 +249,7 @@ export const saveDatabaseConnection=(name:string,profile:DatabaseConnectionProfi
 export const testDatabaseConnection=(name:string,revision:number)=>
   req<{revision:number;testedAt:string}>(`/database-connections/${encodeURIComponent(name)}/test`,{method:'POST',body:JSON.stringify({revision}),silent:true,timeoutMs:25000});
 export const switchDatabase = (database: string) =>
-  req<{ accessToken: string; database: string; isDefault: boolean }>('/auth/switch-database', {
+  req<{ accessToken?: string; sessionExpiresAt?: number; sessionMode?: 'cookie' | 'hybrid'; database: string; isDefault: boolean }>('/auth/switch-database', {
     method: 'POST', body: JSON.stringify({ database }),
   });
 export const setSystemDatabase = (database: string) =>
@@ -328,7 +364,7 @@ const MASTER_CACHE_TTL = 5 * 60 * 1000;
 const masterCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
 
 function cachedReq<T>(key: string, loader: () => Promise<T>, ttl = MASTER_CACHE_TTL): Promise<T> {
-  key = JSON.stringify([getToken(), dbTargetHeader(),useOrgScopeStore.getState().branch, key]);
+  key = JSON.stringify([sessionGen, getToken(), dbTargetHeader(), useOrgScopeStore.getState().branch, key]);
   const now = Date.now();
   const cached = masterCache.get(key);
   if (cached && cached.expiresAt > now) return cached.promise as Promise<T>;
@@ -2976,7 +3012,10 @@ export async function exportReport(type: string, params?: Record<string, string>
     }
   }
   const qs = Object.keys(clean).length ? '?' + new URLSearchParams(clean).toString() : '';
-  const res = await fetch(`${API_BASE}/reports/${type}/export${qs}`, { headers: { ...authHeaders(), ...dbTargetHeader(), ...deviceHeaders() } });
+  const res = await fetch(`${API_BASE}/reports/${type}/export${qs}`, {
+    credentials: 'include',
+    headers: { ...authHeaders(), ...dbTargetHeader(), ...deviceHeaders() },
+  });
   if (!res.ok) {
     const errBody = await res.json().catch(() => null) as { message?: string } | null;
     throw new Error(errBody?.message || 'Export ล้มเหลว');
@@ -4937,7 +4976,7 @@ export const updateTrip = (tripId: number, data: {
 
 // Budget downloads keep authentication and the selected database, like report exports.
 export async function exportBudget(path:string,filename:string){
- const res=await fetch(`${API_BASE}/budget/${path}`,{headers:{...authHeaders(),...dbTargetHeader(),...deviceHeaders()}});
+ const res=await fetch(`${API_BASE}/budget/${path}`,{credentials:'include',headers:{...authHeaders(),...dbTargetHeader(),...deviceHeaders()}});
  if(!res.ok){const e=await res.json().catch(()=>null);throw Error(e?.message||'ดาวน์โหลดงบประมาณไม่สำเร็จ');}
  const url=URL.createObjectURL(await res.blob()),a=document.createElement('a');a.href=url;a.download=filename;
  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -5074,6 +5113,7 @@ export const listApiKeyAuditLogs = (params?: { keyId?: number; deniedOnly?: bool
 
 export async function downloadExternalOpenApiSpec(format: 'yaml' | 'json' = 'yaml') {
   const res = await fetch(`${API_BASE}/admin/api-keys/openapi?format=${format}`, {
+    credentials: 'include',
     headers: { ...authHeaders(), ...dbTargetHeader(), ...deviceHeaders() },
   });
   if (!res.ok) {

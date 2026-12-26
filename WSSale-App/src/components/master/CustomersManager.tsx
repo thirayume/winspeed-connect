@@ -5,7 +5,7 @@ import {
   ShieldAlert, Building2, Check, Plus, AlertTriangle
 } from 'lucide-react';
 import {
-  fetchCustomers, fetchCustomerFilters, updateCustomer, batchEditCustomers, getToken,
+  fetchCustomers, fetchCustomerFilters, updateCustomer, batchEditCustomers, req,
   fetchCustomerRequests, createCustomerRequest, reviewCustomerRequest,
   fetchCustomerGroups, createCustomerGroup, updateCustomerGroup, deleteCustomerGroup,
   fetchSystemSettings
@@ -19,8 +19,6 @@ import type { CustomerRequest, EMCust, CustomerGroup } from '../../types';
 import { Pagination, usePageSize } from '../ui/Pagination';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { formatMoney } from '../../utils/number';
-import { deviceHeaders } from '../../utils/deviceIdentity';
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
 
 function CreditAgingSection({
   title,
@@ -629,10 +627,7 @@ export const CustomersManager = ({ onViewTrucks }: { onViewTrucks?: (custName: s
     if (!deletingId) return;
     setDeleteLoading(true);
     try {
-      await fetch(`${API_BASE}/master/customers/${deletingId}`, { 
-        method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${getToken()}`, ...deviceHeaders() }
-      });
+      await req(`/master/customers/${deletingId}`, { method: 'DELETE' });
       setCustomers(prev => prev.filter(c => c.CustID !== deletingId));
       setDeletingId(null);
     } catch (err) {

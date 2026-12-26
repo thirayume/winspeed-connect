@@ -1288,6 +1288,7 @@ export type PaperCard = {
 export type PaperBoard = {
   stages: SOStatus[];
   board: Record<string, PaperCard[]>;
+  paperCopyQrTrackingEnabled?: boolean;
 };
 
 // ── Paper Trail v2 — เอกสาร 4 สี + QR + scan ──────────────────
