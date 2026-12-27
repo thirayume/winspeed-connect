@@ -479,7 +479,7 @@ test.after(async () => {
 // ── 1. Role Separation ────────────────────────────────────────────────────────
 test('Role separation: SEPARATION has 0 caps; ACCOUNTING/MANAGER get pricing+cost without master.manage', () => {
   const sep = capabilitiesFor('SEPARATION');
-  assert.deepEqual(sep, { menus: [], actions: [] });
+  assert.deepEqual(sep, { menus: [], actions: [], features: [] });
 
   assert.ok(ACTIONS['master.manage'].includes('C_LEVEL') && ACTIONS['master.manage'].includes('ADMIN'));
   assert.ok(!ACTIONS['master.manage'].includes('ACCOUNTING'));

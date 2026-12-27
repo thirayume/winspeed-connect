@@ -12,9 +12,9 @@ const send=<T,>(operation:string,body:object)=>req<T>('/native-documents/bridge/
 const errorText=(e:unknown)=>{const code=(e as {data?:{code?:string}}).data?.code||'';
  return native116ErrorMessage(code)||`ยังดำเนินการไม่ได้ กรุณาตรวจสิทธิ์ ข้อมูลล่าสุด และยอดพัก (${code||'กรุณาลองใหม่'})`;};
 export function NativeBridgeCreate({requestId,reason,onDone}:{requestId:string;reason:string;onDone:()=>void}){
- const feature=useFeature(),can=useCan(),token=useAuthStore(s=>s.token),epoch=useRef(0);
+ const feature=useFeature(),can=useCan(),sessionRevision=useAuthStore(s=>s.sessionRevision),epoch=useRef(0);
  const [preview,setPreview]=useState<Preview|null>(null),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
- useEffect(()=>{epoch.current++;setPreview(null);setNotice('');setBusy(false);},[token,requestId,reason]);
+ useEffect(()=>{epoch.current++;setPreview(null);setNotice('');setBusy(false);},[sessionRevision,requestId,reason]);
  if(!feature('native-coupon-bridge')||!can('coupon.manual116'))return null;
  async function act(){const generation=++epoch.current;setBusy(true);setNotice('');
   try{const body={operationType:'C',requestId,reason};
@@ -31,11 +31,11 @@ export function NativeBridgeCreate({requestId,reason,onDone}:{requestId:string;r
  </div>;
 }
 export function CouponBridgeEdit({custId,coupons,onDone}:{custId:number;coupons:{id:number;couponNo:string}[];onDone:()=>void}){
- const feature=useFeature(),can=useCan(),token=useAuthStore(s=>s.token),epoch=useRef(0);
+ const feature=useFeature(),can=useCan(),sessionRevision=useAuthStore(s=>s.sessionRevision),epoch=useRef(0);
  const [number,setNumber]=useState(''),[operation,setOperation]=useState<'E'|'D'>('E'),[reason,setReason]=useState('');
  const [preview,setPreview]=useState<Preview|null>(null),[wanted,setWanted]=useState<Record<number,string>>({});
  const [busy,setBusy]=useState(false),[notice,setNotice]=useState(''),[newCoupon,setNewCoupon]=useState('');
- useEffect(()=>{epoch.current++;setPreview(null);setWanted({});setNumber('');setReason('');setNotice('');setBusy(false);},[token,custId]);
+ useEffect(()=>{epoch.current++;setPreview(null);setWanted({});setNumber('');setReason('');setNotice('');setBusy(false);},[sessionRevision,custId]);
  if(!feature('native-coupon-bridge')||!can('coupon.settle'))return null;
  const invalidate=()=>{epoch.current++;setPreview(null);setNotice('');};
  async function act(action:'inspect'|'adopt'|'publish'){
@@ -75,10 +75,10 @@ export function CouponBridgeEdit({custId,coupons,onDone}:{custId:number;coupons:
  </section>;
 }
 export function CouponBridgeQueue(){
- const feature=useFeature(),can=useCan(),token=useAuthStore(s=>s.token),epoch=useRef(0);
+ const feature=useFeature(),can=useCan(),sessionRevision=useAuthStore(s=>s.sessionRevision),epoch=useRef(0);
  const [items,setItems]=useState<Item[]>([]),[busy,setBusy]=useState(false),[notice,setNotice]=useState(''),[reason,setReason]=useState('');
  const [review,setReview]=useState<{permitId:string;operation:string;fingerprint:string;lines:{couponNo:string;beforeQty:string;afterQty:string}[]}|null>(null);
- useEffect(()=>{epoch.current++;setItems([]);setReview(null);setBusy(false);setNotice('');setReason('');},[token]);
+ useEffect(()=>{epoch.current++;setItems([]);setReview(null);setBusy(false);setNotice('');setReason('');},[sessionRevision]);
  if(!feature('native-coupon-bridge')||!can('coupon.settle'))return null;
  async function load(){const generation=++epoch.current;setBusy(true);setNotice('');setReview(null);
   try{const r=await req<{items:Item[]}>('/native-documents/bridge/queue');if(generation===epoch.current)setItems(r.items);}

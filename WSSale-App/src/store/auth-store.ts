@@ -73,7 +73,9 @@ type AuthState = {
   user: AppUser | null;
   token: string | null;
   isAuthenticated: boolean;
+  sessionRevision: number;
   login: (token: string | null | undefined, user: AppUser, sessionExpiresAt?: number) => void;
+  hydrateUser: (user: AppUser) => void;
   logout: () => void;
 };
 
@@ -95,6 +97,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   user: initialUser,
   token: initialToken,
   isAuthenticated: initialAuthenticated,
+  sessionRevision: initialAuthenticated ? 1 : 0,
 
   login: (token, user, sessionExpiresAt) => {
     const cleanToken = typeof token === 'string' && token.trim() ? token.trim() : null;
@@ -110,7 +113,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       : Date.now() + 8 * 3600 * 1000;
     localStorage.setItem(SESSION_EXP_KEY, String(exp));
     setStoredUser(user);
-    set({ token: cleanToken, user, isAuthenticated: true });
+    set({ token: cleanToken, user, isAuthenticated: true, sessionRevision: get().sessionRevision + 1 });
+  },
+
+  hydrateUser: (user) => {
+    setStoredUser(user);
+    set({ user });
   },
 
   logout: () => {
@@ -133,6 +141,6 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
     clearToken();
     clearStoredUser();
-    set({ token: null, user: null, isAuthenticated: false });
+    set({ token: null, user: null, isAuthenticated: false, sessionRevision: get().sessionRevision + 1 });
   },
 }));

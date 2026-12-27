@@ -58,11 +58,11 @@ export function NativeOperationalAction({soid,stage,onCreated,compact=false}:{so
  const [slipNo,setSlipNo]=useState(''),[receiver,setReceiver]=useState(''),[plate,setPlate]=useState(''),[docDate,setDocDate]=useState('');
  const [invoiceGroup,setInvoiceGroup]=useState(''),[printing,setPrinting]=useState(false);
  const [couponSearch,setCouponSearch]=useState('');
- const token=useAuthStore(s=>s.token),identityEpoch=useRef(0);
+ const sessionRevision=useAuthStore(s=>s.sessionRevision),identityEpoch=useRef(0);
  useEffect(()=>{
   identityEpoch.current++;setOpen(false);setBusy(false);setContext(null);setPreview(null);setCommand(null);setReceipt(null);setPrinting(false);
   setReason('');setQuantities({});setSettlements({});setSlipNo('');setReceiver('');setPlate('');setDocDate('');setInvoiceGroup('');setCouponSearch('');setError('');
- },[token,soid,stage]);
+ },[sessionRevision,soid,stage]);
  if(!can(permission[stage])&&!(stage===116&&can('coupon.manual116')))return null;
  async function load(search=''){
   const epoch=identityEpoch.current;

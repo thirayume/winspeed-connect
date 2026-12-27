@@ -26,7 +26,7 @@ const labels: Record<string, string> = {
 };
 
 export function NativeCutReviewQueue({ canReview }: { canReview: boolean }) {
-  const token = useAuthStore(s => s.token);
+  const sessionRevision = useAuthStore(s => s.sessionRevision);
   const [items, setItems] = useState<NativeCutReviewItem[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -42,7 +42,7 @@ export function NativeCutReviewQueue({ canReview }: { canReview: boolean }) {
     generation.current++;
     setItems([]); setCursor(null); setLoaded(false); setBusy(false); setError(''); setReviewId(null); setNote(''); setNotice('');
     return () => { generation.current++; };
-  }, [token, canReview]);
+  }, [sessionRevision, canReview]);
 
   async function load(next?: string, successNotice?: string) {
     const current = ++generation.current;

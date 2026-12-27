@@ -131,7 +131,7 @@ const ACTIONS = Object.freeze({
 
 function capabilitiesFor(role, { positionCode = null } = {}) {
   const r = String(role || '').toUpperCase();
-  if (r === 'SEPARATION') return { menus: [], actions: [] };
+  if (r === 'SEPARATION') return { menus: [], actions: [], features: [] };
   const teamScoped = r === 'MANAGER' && Boolean(positionCode);
   return {
     menus: Object.keys(MENUS).filter(k => MENUS[k].includes(r) && !(teamScoped && k === 'reports')),
@@ -141,6 +141,7 @@ function capabilitiesFor(role, { positionCode = null } = {}) {
       && (!['coupon.manual116','coupon.request116'].includes(k) || process.env.NATIVE_MANUAL_116_ENABLED === 'true')
       && (k !== 'invoice.post-native' || process.env.NATIVE_INVOICE_107_ENABLED === 'true')
       && (k !== 'api-keys.manage' || process.env.EXTERNAL_API_ENABLED === 'true')),
+    features: enabledFeatures(),
   };
 }
 

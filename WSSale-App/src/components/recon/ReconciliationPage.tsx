@@ -129,7 +129,7 @@ export function ReconciliationPage() {
   const [verifyResult, setVerifyResult] = useState<{ number: string; status: 'PRESENT' | 'NOT_VERIFIED'; lineCount?: number; editTarget?: NativeEditTarget } | null>(null);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const currentUser = useAuthStore(s => s.user);
-  const authToken = useAuthStore(s => s.token);
+  const sessionRevision = useAuthStore(s => s.sessionRevision);
   // O-3 / R12 item 6: ADMIN, MANAGER, C_LEVEL and ACCOUNTING (shared capability 'coupon.settle')
   const canSettle = canDo(currentUser, 'coupon.settle');
 
@@ -172,7 +172,7 @@ export function ReconciliationPage() {
     setVerifyResult(null);
     setVerifyError(null);
     setVerifyBusy(false);
-  }, [authToken]);
+  }, [sessionRevision]);
 
   async function handleVerifyRedemption() {
     const number = verifyNumber.trim();

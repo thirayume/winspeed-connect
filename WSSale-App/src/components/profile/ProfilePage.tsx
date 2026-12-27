@@ -6,7 +6,7 @@ import { deviceHeaders } from '../../utils/deviceIdentity';
 import { Lock, User, Save, Upload } from 'lucide-react';
 
 export default function ProfilePage() {
-  const { user, login } = useAuthStore();
+  const { user, login, hydrateUser } = useAuthStore();
   const [activeTab, setActiveTab] = useState<'info' | 'security'>(user?.mustChangePassword ? 'security' : 'info');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -35,11 +35,11 @@ export default function ProfilePage() {
 
   useEffect(() => {
     let disposed = false;
-    const requestedToken = getToken();
+    const requestedRevision = useAuthStore.getState().sessionRevision;
     // Never replace input typed while this initial read was in flight.
     req<any>('/auth/me').then(u => {
-      if (disposed || getToken() !== requestedToken) return;
-      login(requestedToken || '', u);
+      if (disposed || useAuthStore.getState().sessionRevision !== requestedRevision) return;
+      hydrateUser(u);
       if (infoEdited.current) return;
       setAddress(u.address || '');
       setPhone(u.phone || '');
@@ -84,7 +84,7 @@ export default function ProfilePage() {
       setSuccess('บันทึกข้อมูลเรียบร้อยแล้ว');
       // Refresh user
       const updatedUser = await req<any>('/auth/me');
-      login(getToken() || '', updatedUser);
+      hydrateUser(updatedUser);
       infoEdited.current = false;
       setInfoDirty(false);
       setSigFile(null);

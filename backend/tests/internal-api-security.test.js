@@ -307,3 +307,20 @@ test('end-to-end express chain enforces gateway secret and browser guard on prot
     }
   });
 });
+
+test('capabilitiesFor includes enabled feature flags for cookie-mode login payloads', () => {
+  const { capabilitiesFor } = require('../services/role-capabilities');
+  withEnv({ EXTERNAL_API_ENABLED: 'true' }, () => {
+    const adminCaps = capabilitiesFor('ADMIN');
+    assert.ok(Array.isArray(adminCaps.features));
+    assert.ok(adminCaps.features.includes('external-api-v1'));
+    assert.ok(adminCaps.actions.includes('api-keys.manage'));
+    assert.deepEqual(capabilitiesFor('SEPARATION').features, []);
+  });
+  withEnv({ EXTERNAL_API_ENABLED: 'false' }, () => {
+    const adminCaps = capabilitiesFor('ADMIN');
+    assert.ok(Array.isArray(adminCaps.features));
+    assert.equal(adminCaps.features.includes('external-api-v1'), false);
+    assert.equal(adminCaps.actions.includes('api-keys.manage'), false);
+  });
+});

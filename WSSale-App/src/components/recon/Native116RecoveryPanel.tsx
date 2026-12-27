@@ -11,9 +11,9 @@ const message=(e:unknown)=>{
  return `ยังไม่สามารถกู้รายการได้ กรุณาตรวจสิทธิ์และข้อมูล (${code||'กรุณาลองใหม่'})`;
 };
 export function Native116RecoveryPanel(){
- const user=useAuthStore(s=>s.user),token=useAuthStore(s=>s.token),epoch=useRef(0);
+ const user=useAuthStore(s=>s.user),sessionRevision=useAuthStore(s=>s.sessionRevision),epoch=useRef(0);
  const [items,setItems]=useState<Item[]>([]),[preview,setPreview]=useState<Preview|null>(null),[reason,setReason]=useState(''),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
- useEffect(()=>{epoch.current++;setItems([]);setPreview(null);setReason('');setBusy(false);setNotice('');},[token]);
+ useEffect(()=>{epoch.current++;setItems([]);setPreview(null);setReason('');setBusy(false);setNotice('');},[sessionRevision]);
  if(!user||(user.role!=='ADMIN'&&!user.roles?.includes('ADMIN')))return null;
  async function load(){const g=++epoch.current;setBusy(true);setPreview(null);setNotice('');
   try{const r=await req<{items:Item[]}>('/native-documents/native116/queue');if(g===epoch.current)setItems(r.items);}

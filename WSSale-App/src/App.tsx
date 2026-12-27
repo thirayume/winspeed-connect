@@ -163,22 +163,24 @@ function App() {
   const isAuthenticated = useAuthStore(s => s.isAuthenticated);
   const user = useAuthStore(s => s.user);
   const logout = useAuthStore(s => s.logout);
-  const token = useAuthStore(s => s.token);
+  const sessionRevision = useAuthStore(s => s.sessionRevision);
   const [bootstrapError, setBootstrapError] = useState('');
   const [bootstrapRetry, setBootstrapRetry] = useState(0);
 
   useEffect(() => {
-    if (!isAuthenticated || !token) return;
+    if (!isAuthenticated) return;
     let disposed = false;
     setBootstrapError('');
     getMe().then(u => {
       const session = useAuthStore.getState();
-      if (!disposed && session.token === token) session.login(token, u);
+      if (!disposed && session.isAuthenticated && session.sessionRevision === sessionRevision) {
+        session.hydrateUser(u);
+      }
     }).catch(() => {
       if (!disposed) setBootstrapError('เชื่อมต่อระบบไม่ได้ชั่วคราว กรุณาลองอีกครั้ง');
     });
     return () => { disposed = true; };
-  }, [isAuthenticated, token, bootstrapRetry]);
+  }, [isAuthenticated, sessionRevision, bootstrapRetry]);
 
   useEffect(() => {
     const onAuthExpired = () => logout();
