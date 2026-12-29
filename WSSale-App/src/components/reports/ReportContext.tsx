@@ -33,6 +33,8 @@ export function ReportContext({
     customerSearch: 'ค้นหาลูกค้า',
     goodCode: 'สินค้า',
     goodGroupIds: 'กลุ่มสินค้า',
+    viewMode: 'รูปแบบการนับยอด',
+    includeAccountingAdjustments: 'ขอบเขตเอกสาร',
     trip: 'Sale Trip',
     plate: 'ทะเบียน',
     chequeNo: 'เลขเช็ค',
@@ -80,6 +82,10 @@ export function ReportContext({
     no: 'ไม่อ้างอิง',
     all: 'ทั้งหมด',
   };
+  const viewModeLabelMap: Record<string, string> = {
+    'document-date': 'ตามวันที่เอกสาร',
+    'matched-invoice': 'จับคู่สุทธิตามบิลอ้างอิง',
+  };
   const hasContent = Boolean(
     meta?.notes?.length ||
     meta?.costBasis === 'POSTED_STOCK_PAY_AMOUNT' ||
@@ -88,6 +94,7 @@ export function ReportContext({
     meta?.missingDetailCount ||
     meta?.missingPlanDetailsCount ||
     meta?.dateBasis === 'DOCUMENT_DATE' ||
+    meta?.dateBasis === 'MATCHED_INVOICE' ||
     visibleFilters.length > 0 ||
     meta?.periodFrom ||
     meta?.budgetSummary?.length ||
@@ -122,6 +129,12 @@ export function ReportContext({
     if (k === 'refOriginalInv') {
       return refOriginalInvLabelMap[rawStr] || rawStr;
     }
+    if (k === 'viewMode') {
+      return viewModeLabelMap[rawStr] || rawStr;
+    }
+    if (k === 'includeAccountingAdjustments') {
+      return 'รวมคืนตั๋วปุ๋ย (CRI/CRK) และเพิ่มหนี้บัญชี';
+    }
     if (/^\d{4}-\d{2}-\d{2}$/.test(rawStr)) {
       return formatThaiDate(v as string) || v;
     }
@@ -136,6 +149,7 @@ export function ReportContext({
     const inlineParts: string[] = [];
     if (formattedFiltersText) inlineParts.push(formattedFiltersText);
     if (meta?.dateBasis === 'DOCUMENT_DATE') inlineParts.push('อิงวันที่เอกสาร');
+    if (meta?.dateBasis === 'MATCHED_INVOICE') inlineParts.push('จับคู่สุทธิตามบิลขายต้นทาง (รวมข้ามเดือน)');
     if (meta?.costBasis === 'POSTED_STOCK_PAY_AMOUNT') inlineParts.push('กำไร = สุทธิ − ต้นทุน WinSpeed');
     if (meta?.notes?.length) {
       meta.notes.forEach(note => {
@@ -200,6 +214,7 @@ export function ReportContext({
   {!!meta?.missingDetailCount&&<p role="alert" className="text-amber-800">พบ {meta.missingDetailCount} เอกสารที่ไม่มีบรรทัดรายละเอียด กรุณาตรวจต้นทางก่อนใช้รายงาน</p>}
   {!!meta?.missingPlanDetailsCount&&<p role="alert" className="text-amber-800 bg-amber-50 border border-amber-200 p-2">ข้อมูลไม่ครบ: แผนเดิม {meta.missingPlanDetailsCount} แผนยังไม่มีรายละเอียดประมาณการ กรุณาตรวจและจัดทำรายละเอียดก่อนใช้ยอดรวม รายการที่ขาดไม่ได้ถือเป็นศูนย์</p>}
   {meta?.dateBasis==='DOCUMENT_DATE'&&<p>นับตามวันที่เอกสารแต่ละฉบับ</p>}
+  {meta?.dateBasis==='MATCHED_INVOICE'&&<p>จับคู่สุทธิตามบิลขายต้นทาง (ดึงใบลดหนี้/รับคืน/เพิ่มหนี้ข้ามเดือนมาหัก/บวกสุทธิบนบิลขายเดิม)</p>}
   {visibleFilters.length > 0 && (
     <p className="text-slate-600">
       เงื่อนไข: {formattedFiltersText}

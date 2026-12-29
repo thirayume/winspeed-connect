@@ -1392,6 +1392,7 @@ async function runUnifiedSalesReport(queryFn, options = {}) {
          h.CustID,
          h.DocuType,
          h.ReturnType,
+         ISNULL(h.StockEffc, 'N') AS StockEffc,
          h.CustName AS HeaderCustName,
          CASE WHEN h.DocuType = 109 THEN -1 ELSE 1 END AS DocSign,
          CAST(ISNULL(h.NetAmnt, 0) - ISNULL(h.VATAmnt, 0) AS DECIMAL(18, 2)) AS ExclVatAmt
@@ -1422,7 +1423,7 @@ async function runUnifiedSalesReport(queryFn, options = {}) {
        CAST(SUM(
          CASE
            WHEN h.DocuType = 110 THEN CAST(0 AS DECIMAL(18, 4))
-           WHEN h.DocuType = 109 AND ISNULL(h.ReturnType, '') <> 'G' THEN CAST(0 AS DECIMAL(18, 4))
+           WHEN h.DocuType = 109 AND NOT (ISNULL(h.ReturnType, '') = 'G' AND ISNULL(h.StockEffc, 'N') = 'Y') THEN CAST(0 AS DECIMAL(18, 4))
            ELSE ISNULL(q.SumQtyTon, CAST(0 AS DECIMAL(18, 4))) * h.DocSign
          END
        ) AS DECIMAL(18, 4)) AS ActualTon,

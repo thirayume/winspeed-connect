@@ -1178,13 +1178,16 @@ export function LegacyReportPdfModal({
                                   const isStatus = isSheetReport && c.key === 'StatusMarker';
                                   const isMultiDocCol = c.key === 'CreditDocNo' || c.key === 'DebitDocNo' || c.key === 'RefDocNo' || c.key === 'ChequeRefs';
                                   const blankContinuation = isSameBookingContinuation && headerOnlyKeys.has(c.key);
-                                  const isNetAdj = (data.type === 'net-sales-detail' || data.type === 'cn-returns') &&
-                                    c.key === 'ReturnAmount' && Number(row.ReturnAmount) > 0;
-                                  const adjRef = String(row.CreditRefNo || row.RefNo || '').trim();
-                                  const rawPerTon = row.CreditPerTon;
-                                  const adjPerTon = rawPerTon != null && rawPerTon !== '' && Number.isFinite(Number(rawPerTon))
-                                    ? Number(rawPerTon)
-                                    : null;
+                                  const isNetAdjReport = data.type === 'net-sales-detail' || data.type === 'cn-returns';
+                                  const adjDocText = isNetAdjReport
+                                    ? c.key === 'CreditAmount' && Number(row.CreditAmount) > 0
+                                      ? String(row.CreditDocNo || '').trim()
+                                      : c.key === 'ReturnAmount' && Number(row.ReturnAmount) > 0
+                                        ? String(row.ReturnDocNo || '').trim()
+                                        : c.key === 'DebitAmount' && Number(row.DebitAmount) > 0
+                                          ? String(row.DebitDocNo || '').trim()
+                                          : ''
+                                    : '';
                                   return (
                                     <td
                                       key={c.key}
@@ -1207,11 +1210,9 @@ export function LegacyReportPdfModal({
                                       ) : (
                                         blankContinuation ? '' : formatReportCell(row[c.key], c)
                                       )}
-                                      {isNetAdj && (adjRef || adjPerTon !== null) && (
-                                        <div className="text-[9px] text-gray-600 font-normal mt-0.5 whitespace-nowrap">
-                                          {adjRef ? `อ้างอิง: ${adjRef}` : ''}
-                                          {adjRef && adjPerTon !== null ? ' · ' : ''}
-                                          {adjPerTon !== null ? `${adjPerTon.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/ตัน` : ''}
+                                      {adjDocText && (
+                                        <div className="text-[8px] text-gray-500 font-normal mt-0.5 leading-tight break-words whitespace-pre-line">
+                                          {adjDocText}
                                         </div>
                                       )}
                                     </td>
@@ -1266,13 +1267,25 @@ export function LegacyReportPdfModal({
                                 <td className={`border border-gray-300 text-center ${useFitTable ? '' : 'px-2.5 py-2'}`} colSpan={2}>รวมทั้งสิ้น</td>
                                 {printColumns.slice(1).map(c => {
                                   const isNum = isColumnNumeric(c);
-                                  const hasTotal = totals[c.key] !== undefined;
+                                  const isWeightedPerTon =
+                                    (data.type === 'net-sales-detail' || data.type === 'cn-returns') &&
+                                    c.key === 'AmountPerTon' &&
+                                    Number(totals.QtyTon) > 0;
+                                  const hasTotal = totals[c.key] !== undefined || isWeightedPerTon;
+                                  const totalDisplay = isWeightedPerTon
+                                    ? (Number(totals.Amount) / Number(totals.QtyTon)).toLocaleString('th-TH', {
+                                        minimumFractionDigits: 2,
+                                        maximumFractionDigits: 2,
+                                      })
+                                    : totals[c.key] !== undefined
+                                      ? formatReportTotal(totals[c.key], c)
+                                      : '';
                                   return (
                                     <td
                                       key={c.key}
                                       className={`border border-gray-300 ${useFitTable ? '' : 'px-3 py-2'} ${hasTotal && isNum ? 'text-right font-mono font-bold text-blue-900' : 'text-left'}`}
                                     >
-                                      {hasTotal ? formatReportTotal(totals[c.key], c) : ''}
+                                      {totalDisplay}
                                     </td>
                                   );
                                 })}

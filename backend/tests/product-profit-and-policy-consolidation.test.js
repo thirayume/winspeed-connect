@@ -633,3 +633,42 @@ test('GL read-only fetch, atomic batch save, coerced MANUAL persistence, and Mig
   assert.match(upSql304, /IncludeFinanceCostGl/);
   assert.match(downSql304, /DROP CONSTRAINT CK_ProfitReportExpense_ExpSrc/);
 });
+
+test('Product Profit Report does not deduct ReturnQty for price-only CN (ReturnType=G, StockEffc=N)', async () => {
+  const lines = [
+    ...buildSampleSalesLines(),
+    {
+      SOInvID: 1004, Docutype: 109, ReturnType: 'G', StockEffc: 'N',
+      BillDiscAmnt: 0, SumGoodAmnt: 500, ListNo: 1,
+      ItemCode: '7-16080800BBCAR', GoodName: '16-8-8 เชิงผสม ตรารถเกษตร', UnitName: 'ตัน',
+      GoodGroupCode: '7', GoodGroupName: 'ปุ๋ยสูตร บรรจุกระสอบ',
+      GoodCateCode: 'C1', GoodCateName: 'ปุ๋ยผสม',
+      CustCode: 'C001', CustName: 'บจก. เกษตรดี',
+      EmpCode: 'E01', SalesName: 'สมชาย ขายดี',
+      GoodQty2: 5, LineGross: 500, GoodDiscAmnt: 0,
+    },
+  ];
+  const res = await productProfit.run(
+    { from: '2026-12-01', to: '2026-12-31', reportOption: 'good_group', tradeDiscount: 'exclude', stockEffect: 'all', refOriginalInv: 'all' },
+    {
+      readGlobalDataWindow: mockWindow,
+      queryFn: async (text) => {
+        if (text.includes('FROM dbo.SOInvHD h WITH (NOLOCK)')) return { recordset: lines };
+        if (text.includes('ICCostDetail')) return { recordset: [
+          { SOInvID: 1001, DocuType: 107, ListNo: 1, PayCost: 7000, ReceCost: 0 },
+          { SOInvID: 1002, DocuType: 109, ListNo: 1, PayCost: 0, ReceCost: 1400 },
+        ] };
+        if (text.includes('wf.RebateShipmentAccrual')) return { recordset: [] };
+        if (text.includes('wf.ProfitReportExpense')) return { recordset: expensesRows };
+        if (text.includes('DocuType = 705')) return { recordset: [{ PeriodYear: 2026, PeriodMonth: 12, BaggedTons: 100, AllTons: 120 }] };
+        return { recordset: [] };
+      },
+    }
+  );
+  const r7 = res.rows.find(r => r.ItemCode === '7-16080800BBCAR');
+  // 10 (107) - 2 (109 StockEffc='Y') = 8 tons; price CN (SOInvID 1004, StockEffc='N', 5t, 500) reduces ReturnAmt by 500 ONLY
+  assert.equal(r7.ReturnQty, 2);
+  assert.equal(r7.NetQty, 8);
+  assert.equal(r7.ReturnAmt, 2500);
+  assert.equal(r7.NetAmt, 8000);
+});

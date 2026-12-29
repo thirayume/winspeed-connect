@@ -929,3 +929,24 @@ test('buildUnifiedSalesExcelWorkbook handles isSelfOnly (no duplicate totals, li
   const unSheet2Banner = findRowByFirstCell(unWs2, 'รายการคีย์ตรงใน WinSpeed โดยไม่ระบุพนักงานขาย');
   assert.ok(unSheet2Banner);
 });
+
+test('unified sales SQL only subtracts QtyTon for DocuType 109 physical returns (ReturnType=G AND StockEffc=Y)', async () => {
+  const captured = [];
+  await runUnifiedSalesReport(
+    { from: '2026-11-01', to: '2026-11-30' },
+    {
+      viewerUser: { id: 1, role: 'ADMIN' },
+      readGlobalDataWindow: async () => ({ businessDate: '2026-01-01' }),
+      queryFn: async (sqlText) => {
+        captured.push(sqlText);
+        if (sqlText.includes('UNIFIED_SALES_ORG_POSITIONS')) return { recordset: SAMPLE_POSITIONS };
+        if (sqlText.includes('UNIFIED_SALES_APP_USERS')) return { recordset: SAMPLE_USERS };
+        return { recordset: [] };
+      },
+    }
+  );
+  const invSql = captured.find((t) => t.includes('UNIFIED_SALES_NET_INVOICES'));
+  assert.ok(invSql);
+  assert.match(invSql, /ISNULL\(h\.StockEffc,\s*'N'\)\s*AS\s*StockEffc/i);
+  assert.match(invSql, /WHEN h\.DocuType = 109 AND NOT \(ISNULL\(h\.ReturnType, ''\) = 'G' AND ISNULL\(h\.StockEffc, 'N'\) = 'Y'\) THEN CAST\(0 AS DECIMAL\(18, 4\)\)/i);
+});

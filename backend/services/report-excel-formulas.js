@@ -394,6 +394,28 @@ function applyReportFormulas(ws, data, dataStartRowIdx, totalRowIdx) {
     });
 
     if (
+      (reportType === 'net-sales-detail' || reportType === 'cn-returns') &&
+      colIdx.has('AmountPerTon') &&
+      colIdx.has('QtyTon') &&
+      colIdx.has('Amount')
+    ) {
+      const qtyIdx = colIdx.get('QtyTon');
+      const amtIdx = colIdx.get('Amount');
+      const perTonIdx = colIdx.get('AmountPerTon');
+      const totQty = rows.reduce((s, row) => s + (Number(row?.QtyTon) || 0), 0);
+      const totAmt = rows.reduce((s, row) => s + (Number(row?.Amount) || 0), 0);
+      const cachedPerTon = totQty > 0 ? Number((totAmt / totQty).toFixed(2)) : '';
+      setFormula(
+        ws,
+        totalRowIdx,
+        perTonIdx,
+        `IF(${addr(totalRowIdx, qtyIdx)}>0,ROUND(${addr(totalRowIdx, amtIdx)}/${addr(totalRowIdx, qtyIdx)},2),"")`,
+        cachedPerTon,
+        '#,##0.00',
+      );
+    }
+
+    if (
       reportType === 'sales-performance' &&
       colIdx.has('AchievedPct') &&
       colIdx.has('ActualAmt') &&

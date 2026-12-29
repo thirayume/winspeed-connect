@@ -813,7 +813,7 @@ async function run(params = {}, options = {}) {
       bucket.AddAmt += effectiveAmt;
       bucket.TotalCost += Number(cInfo?.PayCost || 0);
     } else if (docType === 109) {
-      if (String(line.ReturnType || '') === 'G') bucket.ReturnQty += qty;
+      if (String(line.ReturnType || '') === 'G' && String(line.StockEffc || 'N').toUpperCase() === 'Y') bucket.ReturnQty += qty;
       bucket.ReturnAmt += effectiveAmt;
       bucket.TotalCost -= Number(cInfo?.ReceCost || 0);
       bucket.PriceDiffAmt -= priceDiff;

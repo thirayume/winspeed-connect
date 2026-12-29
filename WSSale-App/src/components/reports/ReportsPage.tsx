@@ -745,6 +745,8 @@ export function ReportsPage() {
   );
   const [invoiceFilters,setInvoiceFilters] = useState<Record<string,string>>({});
   const [invoiceGoodGroupIds, setInvoiceGoodGroupIds] = useState<string[]>([]);
+  const [netViewMode, setNetViewMode] = useState<'document-date' | 'matched-invoice'>('document-date');
+  const [includeAccountingAdjustments, setIncludeAccountingAdjustments] = useState(false);
   const [arSalesFilter, setArSalesFilter] = useState('');
   const [unbilled103Filters, setUnbilled103Filters] = useState<{ custCode: string; sales: string }>({ custCode: '', sales: '' });
   const [remainAsOfDate, setRemainAsOfDate] = useState(() => bangkokDate(0));
@@ -992,6 +994,12 @@ export function ReportsPage() {
       if (invoiceGoodGroupIds.length > 0) {
         p.goodGroupIds = invoiceGoodGroupIds.join(',');
       }
+      if (active === 'net-sales-detail') {
+        p.viewMode = netViewMode;
+      }
+      if (isNetSalesReport && includeAccountingAdjustments) {
+        p.includeAccountingAdjustments = 'true';
+      }
     }
     if (isFinanceReport) {
       const keys=active==='ar-receipt-history'?['docFrom','docTo','custCode','empCode','receiptType']:['docFrom','docTo','custCode','bankCode','chequeNo','status'];
@@ -1025,7 +1033,7 @@ export function ReportsPage() {
       });
     }
     return Object.keys(p).length ? p : undefined;
-  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isRemainDeliveryReport, remainAsOfDate, remainFilters, isInvoiceReport, isNetSalesReport, invoiceFilters, invoiceGoodGroupIds,isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,financeFilters, isUnifiedSalesReport, unifiedSalesFilters, isIncidentExecReport, incidentExecFilters, isProductProfitReport, profitFilters, filterSalespeople]);
+  }, [sheetHideSuspended,sheetSort,sheetDirection,sheetGroup,sheetSearch,active, isSheetReport, sheetMode, sheetGranularity, selectedPeriodState, from, to, custCode, book, isArAgingReport, arSalesFilter, isUnbilled103Report, unbilled103Filters, isRemainDeliveryReport, remainAsOfDate, remainFilters, isInvoiceReport, isNetSalesReport, invoiceFilters, invoiceGoodGroupIds, netViewMode, includeAccountingAdjustments, isBudgetReport,budgetYear,budgetPlanId,budgetFilters,isFinanceReport,financeFilters, isUnifiedSalesReport, unifiedSalesFilters, isIncidentExecReport, incidentExecFilters, isProductProfitReport, profitFilters, filterSalespeople]);
 
   const load = useCallback(async (type: string, range?: Record<string, string>) => {
     if (!type) return;
@@ -1590,6 +1598,41 @@ export function ReportsPage() {
                   className="h-10 text-xs"
                 />
               </div>
+              {active === 'net-sales-detail' && (
+                <div className="inline-flex h-10 p-0.5 rounded-xl border border-gray-200 bg-gray-100 text-xs" role="group" aria-label="รูปแบบการนับยอดขายสุทธิ">
+                  <button
+                    type="button"
+                    onClick={() => setNetViewMode('document-date')}
+                    className={`px-2.5 rounded-lg font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      netViewMode === 'document-date'
+                        ? 'bg-[#0C447C] text-white shadow-xs'
+                        : 'text-gray-600 hover:text-gray-900'
+                    }`}
+                  >
+                    ตามวันที่เอกสาร
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNetViewMode('matched-invoice')}
+                    className={`px-2.5 rounded-lg font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      netViewMode === 'matched-invoice'
+                        ? 'bg-[#0C447C] text-white shadow-xs'
+                        : 'text-gray-600 hover:text-gray-900'
+                    }`}
+                  >
+                    จับคู่สุทธิตามบิลอ้างอิง
+                  </button>
+                </div>
+              )}
+              <label className="inline-flex items-center gap-1.5 h-10 px-3 rounded-xl border border-gray-200 bg-white text-xs text-gray-700 cursor-pointer select-none whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={includeAccountingAdjustments}
+                  onChange={e => setIncludeAccountingAdjustments(e.target.checked)}
+                  className="rounded border-gray-300 text-[#0C447C] focus:ring-[#0C447C]"
+                />
+                รวมคืนตั๋วปุ๋ย/เพิ่มหนี้บัญชี
+              </label>
             </div>
           ) : isInvoiceReport && (
             <div className="flex gap-2 flex-wrap items-center">
@@ -2143,15 +2186,15 @@ export function ReportsPage() {
                             const isIdent = c.type === 'identifier';
                             const isMultiDocCol = c.key === 'CreditDocNo' || c.key === 'DebitDocNo' || c.key === 'RefDocNo' || c.key === 'ChequeRefs';
                             const blankContinuation = isSameBookingContinuation && headerOnlyKeys.has(c.key);
-                            const showAdjSub =
-                              isNetSalesReport &&
-                              c.key === 'ReturnAmount' &&
-                              Number(row.ReturnAmount) > 0;
-                            const adjRef = String(row.CreditRefNo || row.RefNo || '').trim();
-                            const rawPerTon = row.CreditPerTon;
-                            const adjPerTon = rawPerTon != null && rawPerTon !== '' && Number.isFinite(Number(rawPerTon))
-                              ? Number(rawPerTon)
-                              : null;
+                            const adjDocText = isNetSalesReport
+                              ? c.key === 'CreditAmount' && Number(row.CreditAmount) > 0
+                                ? String(row.CreditDocNo || '').trim()
+                                : c.key === 'ReturnAmount' && Number(row.ReturnAmount) > 0
+                                  ? String(row.ReturnDocNo || '').trim()
+                                  : c.key === 'DebitAmount' && Number(row.DebitAmount) > 0
+                                    ? String(row.DebitDocNo || '').trim()
+                                    : ''
+                              : '';
                             return (
                               <td
                                 key={c.key}
@@ -2164,11 +2207,9 @@ export function ReportsPage() {
                                 <div className={isMultiDocCol ? 'whitespace-pre-line leading-snug' : undefined}>
                                   {blankContinuation ? '' : formatReportCell(row[c.key], c)}
                                 </div>
-                                {showAdjSub && (adjRef || adjPerTon !== null) && (
-                                  <div className="text-[10px] text-slate-500 font-normal mt-0.5 whitespace-nowrap">
-                                    {adjRef ? `อ้างอิง: ${adjRef}` : ''}
-                                    {adjRef && adjPerTon !== null ? ' · ' : ''}
-                                    {adjPerTon !== null ? `${formatSheetMoney(adjPerTon)}/ตัน` : ''}
+                                {adjDocText && (
+                                  <div className="text-[10px] text-slate-500 font-normal mt-0.5 leading-tight break-words whitespace-pre-line">
+                                    {adjDocText}
                                   </div>
                                 )}
                               </td>
@@ -2196,6 +2237,14 @@ export function ReportsPage() {
                               return (
                                 <td key={c.key} className="px-4 py-3 text-left font-bold text-amber-900">
                                   รวมทั้งสิ้น (Total)
+                                </td>
+                              );
+                            }
+                            if (isNetSalesReport && c.key === 'AmountPerTon' && Number(totals.QtyTon) > 0) {
+                              const avgNetPerTon = Number(totals.Amount) / Number(totals.QtyTon);
+                              return (
+                                <td key={c.key} className="px-4 py-3 text-right tabular-nums text-amber-950 whitespace-nowrap">
+                                  {formatSheetMoney(avgNetPerTon)}
                                 </td>
                               );
                             }

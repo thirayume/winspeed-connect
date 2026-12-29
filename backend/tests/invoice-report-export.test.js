@@ -33,7 +33,7 @@ test('non-admin cannot change publication or ISO even if their role manages repo
  assert.equal(response.status,403);
 });
 
-test('net-sales-detail export filtered by salesperson places name in header and hides SalesName column',async()=>{
+test('net-sales-detail export filtered by salesperson places name in header, hides SalesName column, and emits monetary formulas',async()=>{
  const headers={authorization:`Bearer ${h.token({sub:1,role:'ADMIN'})}`};
  const params='?from=2026-11-01&to=2026-11-30&empCode=EMP-00034&salesName='+encodeURIComponent('ผู้ขายทดสอบ');
  const exported=await fetch(base+'/api/reports/net-sales-detail/export'+params,{headers});
@@ -45,8 +45,17 @@ test('net-sales-detail export filtered by salesperson places name in header and 
  assert.equal(head.includes('พนักงานขาย'),false);
  const detail=rows.find(r=>Array.isArray(r)&&r.includes('J-QA'));
  assert.ok(detail);
- assert.equal(detail[head.indexOf('ลดหนี้')],'CN69-001\nCN69-002');
- assert.equal(detail[head.indexOf('เพิ่มหนี้')],'DN69-001');
+ assert.equal(detail[head.indexOf('ลดหนี้')],0);
+ assert.equal(detail[head.indexOf('รับคืนสินค้า')],0);
+ assert.equal(detail[head.indexOf('เพิ่มหนี้')],0);
+ const detailIdx=rows.indexOf(detail);
+ const amtCell=sheet[XLSX.utils.encode_cell({r:detailIdx,c:head.indexOf('ยอดขายสุทธิ')})];
+ assert.ok(amtCell&&typeof amtCell.f==='string'&&amtCell.f.includes('-'),'net-sales-detail row Amount formula is live');
+ const totIdx=rows.findIndex(r=>Array.isArray(r)&&String(r[0]||'').includes('รวมทั้งสิ้น'));
+ assert.ok(totIdx>detailIdx);
+ const avgCell=sheet[XLSX.utils.encode_cell({r:totIdx,c:head.indexOf('ยอดต่อตัน (บาท)')})];
+ assert.ok(avgCell&&typeof avgCell.f==='string'&&avgCell.f.includes('ROUND('),'total AmountPerTon formula is live');
+ assert.equal(avgCell.v,90);
 });
 
 test('annual budget Excel keeps allocation, estimate and remaining amounts as calculable numeric cells',async()=>{
