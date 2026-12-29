@@ -450,7 +450,7 @@ export function computeWeightedWidthsPct(weights: number[]): string[] {
 export const UNIFIED_SUMMARY_PRINT_COL_WIDTHS = computeWeightedWidthsPct([
   3.5, // #
   14.5, // พนักงานขาย
-  12.0, // ตำแหน่ง
+  11.0, // ตำแหน่ง
   5.5, // บิลขาย
   7.5, // ขายจริง (ตัน)
   7.0, // กระสอบ
@@ -458,7 +458,7 @@ export const UNIFIED_SUMMARY_PRINT_COL_WIDTHS = computeWeightedWidthsPct([
   5.5, // จำนวน SO
   7.5, // ยอดจอง (ตัน)
   10.5, // มูลค่า SO (฿)
-  9.5, // เป้ายอดขาย (฿)
+  10.5, // เป้ายอดขาย (฿)
   6.0, // % บรรลุ
 ]);
 

@@ -317,7 +317,8 @@ function ReportBandTable({
   const profitHeaderSpans = isProfitReport ? buildProfitHeaderSpans(bandCols) : [];
   const isUnbilled103 = data.type === 'unbilled-103-by-trip';
   const isNetAdjReport = data.type === 'net-sales-detail' || data.type === 'cn-returns';
-  const cellFontStyle = { fontSize: `${fontPt}pt`, lineHeight: 1.25, padding: cellPad };
+  const effectiveCellPad = bandCols.length >= 10 ? '2.5px 3px' : cellPad;
+  const cellFontStyle = { fontSize: `${fontPt}pt`, lineHeight: 1.25, padding: effectiveCellPad };
   const subFontPt = Math.max(9.5, fontPt - 0.5);
   const borderStyle = `1px solid ${ECO_BW_PALETTE.border}`;
   const isLastBand = band.bandIndex === band.bandCount - 1;
@@ -1435,10 +1436,14 @@ export function LegacyReportPdfModal({
     ? 'A4'
     : (['A3', 'A4', 'A5', 'Letter', 'Legal'].includes(template?.paperSize || '') ? template!.paperSize : 'A4');
 
+  const totals = useMemo(() => calculateReportTotals(safeColumns, safeRows), [safeColumns, safeRows]);
+
   const bandResult = useMemo(
     () =>
       computeReportColumnBands<ReportColumn, SheetMonthGroup>({
         columns: activeColumns,
+        rows: safeRows,
+        totals,
         isSheetReport,
         monthGroups: activeMonthGroups,
         paperSize,
@@ -1446,7 +1451,7 @@ export function LegacyReportPdfModal({
         printMarginMm: SIDE_MARGIN_MM,
         includeIndex: !isSheetReport && !isProfitReport,
       }),
-    [activeColumns, isSheetReport, activeMonthGroups, paperSize, isLandscape, isProfitReport],
+    [activeColumns, safeRows, totals, isSheetReport, activeMonthGroups, paperSize, isLandscape, isProfitReport],
   );
 
   const pageWidth = bandResult.pageWidthMm;
@@ -1516,8 +1521,6 @@ export function LegacyReportPdfModal({
       isSelfOnly: isUnifiedSelfOnly,
     });
   }, [isUnifiedSalesReport, safeRows, data?.meta?.groups, data?.meta?.salespersonPages, unifiedPrintScope, isUnifiedSelfOnly]);
-
-  const totals = useMemo(() => calculateReportTotals(safeColumns, safeRows), [safeColumns, safeRows]);
 
   if (!data) return null;
 

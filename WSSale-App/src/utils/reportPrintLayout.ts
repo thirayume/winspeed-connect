@@ -15,6 +15,8 @@ export interface PrintReportColumn {
   key: string;
   label: string;
   type?: string;
+  precision?: number;
+  aggregation?: string;
   periodKey?: string;
   groupKey?: string;
   groupLabel?: string;
@@ -51,6 +53,8 @@ export interface ComputeReportColumnBandsParams<
   TMonthGroup extends PrintSheetMonthGroup = PrintSheetMonthGroup,
 > {
   columns: TColumn[];
+  rows?: Array<Record<string, unknown>>;
+  totals?: Record<string, number>;
   isSheetReport?: boolean;
   monthGroups?: TMonthGroup[];
   paperSize?: PrintPaperSize | string;
@@ -183,7 +187,98 @@ const PRIMARY_TOTAL_MONEY_KEYS = new Set([
   'GrandTotal',
 ]);
 
-function minWidthMmForStandardColumn(col: PrintReportColumn, fontPt: number): number {
+const INDEX_MIN_WIDTH_MM = 8;
+const MAX_ESTIMATE_SCAN_ROWS = 2000;
+const THAI_COMBINING_RE = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/;
+
+const NOWRAP_STATUS_KEYS = new Set(['HoldStatus', 'Status']);
+
+function isNowrapStandardColumn(col: PrintReportColumn): boolean {
+  const k = col.key;
+  return (
+    col.type === 'money' ||
+    col.type === 'quantity' ||
+    col.type === 'integer' ||
+    col.type === 'percent' ||
+    col.type === 'date' ||
+    col.type === 'datetime' ||
+    NOWRAP_DOC_CODE_KEYS.has(k) ||
+    NOWRAP_STATUS_KEYS.has(k) ||
+    k === 'DocuDate' ||
+    k === 'ReceiptDate' ||
+    k === 'PricePerTon' ||
+    k === 'AmountPerTon'
+  );
+}
+
+function minWidthMmForFlexibleColumn(col: PrintReportColumn): number {
+  const k = col.key;
+  if (k === 'CustName' || k === 'VendorName') return 32;
+  if (k === 'GoodName' || k === 'ItemName') return 28;
+  if (k === 'SalesName' || k === 'SalesEmpName') return 18;
+  return 16;
+}
+
+function formatFixedWithCommas(value: number, precision: number): string {
+  const fixed = Math.abs(value).toFixed(precision);
+  const dotIdx = fixed.indexOf('.');
+  const intPart = dotIdx >= 0 ? fixed.slice(0, dotIdx) : fixed;
+  const fracPart = dotIdx >= 0 ? fixed.slice(dotIdx) : '';
+  const withCommas = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${value < 0 ? '-' : ''}${withCommas}${fracPart}`;
+}
+
+function estimateKanitTextWidthMm(text: string, fontPt: number): number {
+  const scale = fontPt / 10;
+  let glyphMm = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (THAI_COMBINING_RE.test(ch)) continue;
+    if (ch >= '0' && ch <= '9') glyphMm += 2.2;
+    else if (ch === ',' || ch === '.' || ch === '/' || ch === ':' || ch === '-' || ch === ' ') glyphMm += 1.05;
+    else if (ch >= 'A' && ch <= 'Z') glyphMm += 2.35;
+    else if (ch >= 'a' && ch <= 'z') glyphMm += 1.9;
+    else glyphMm += 2.15;
+  }
+  return (glyphMm + 2.8 + 1.6) * scale;
+}
+
+function formatValueForWidthEstimate(col: PrintReportColumn, raw: unknown): string {
+  if (raw === null || raw === undefined || raw === '') return '';
+
+  const t = col.type;
+  if (t === 'date' || col.key === 'DocuDate' || col.key === 'ReceiptDate') {
+    const s = String(raw).trim();
+    if (!s) return '';
+    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return '00/00/0000';
+    return s.length > 10 ? s : '00/00/0000';
+  }
+  if (t === 'datetime') {
+    const s = String(raw).trim();
+    if (!s) return '';
+    return '00/00/0000 00:00';
+  }
+  if (t === 'money' || t === 'quantity' || t === 'integer' || t === 'percent') {
+    const num = typeof raw === 'number' ? raw : Number(String(raw).replaceAll(',', '').trim());
+    if (Number.isFinite(num)) {
+      const precision =
+        typeof col.precision === 'number'
+          ? Math.max(0, col.precision)
+          : t === 'money'
+            ? 2
+            : t === 'quantity'
+              ? 3
+              : t === 'integer'
+                ? 0
+                : 2;
+      const formatted = formatFixedWithCommas(num, precision);
+      return t === 'percent' ? `${formatted}%` : formatted;
+    }
+  }
+  return String(raw).trim();
+}
+
+function staticMinWidthMmForNowrapColumn(col: PrintReportColumn, fontPt: number): number {
   const scale = fontPt / FONT_FLOOR_REFERENCE_PT;
   const k = col.key;
   if (col.type === 'datetime') return 34 * scale;
@@ -192,7 +287,74 @@ function minWidthMmForStandardColumn(col: PrintReportColumn, fontPt: number): nu
   if (PRIMARY_TOTAL_MONEY_KEYS.has(k)) return 29.5 * scale;
   if (col.type === 'money') return 26.5 * scale;
   if (col.type === 'quantity' || k === 'PricePerTon' || k === 'AmountPerTon') return 25 * scale;
-  return 0;
+  if (NOWRAP_STATUS_KEYS.has(k)) return 19.2 * scale;
+  return 20 * scale;
+}
+
+/**
+ * Estimates the physical width (mm) required to render a `nowrap` standard column
+ * in Kanit without clipping or overlapping adjacent cells.
+ * Falls back to static floors when `rows` is omitted.
+ */
+export function estimateNowrapColumnWidthMm(
+  col: PrintReportColumn,
+  rows?: Array<Record<string, unknown>>,
+  totals?: Record<string, number>,
+  fontPt: number = REPORT_FONT_STANDARD_PT,
+): number {
+  if (!Array.isArray(rows)) {
+    return staticMinWidthMmForNowrapColumn(col, fontPt);
+  }
+
+  const ptScale = fontPt / 10;
+  let compactMinMm = 16 * ptScale;
+  if (col.type === 'datetime') compactMinMm = 29 * ptScale;
+  else if (col.type === 'date' || col.key === 'DocuDate' || col.key === 'ReceiptDate') compactMinMm = 22.5 * ptScale;
+  else if (NOWRAP_DOC_CODE_KEYS.has(col.key)) compactMinMm = 23.75 * ptScale;
+  else if (NOWRAP_STATUS_KEYS.has(col.key)) compactMinMm = 16 * ptScale;
+
+  let maxEstimatedMm = compactMinMm;
+  const scanCount = Math.min(rows.length, MAX_ESTIMATE_SCAN_ROWS);
+  for (let i = 0; i < scanCount; i += 1) {
+    const formatted = formatValueForWidthEstimate(col, rows[i]?.[col.key]);
+    if (!formatted) continue;
+    const w = estimateKanitTextWidthMm(formatted, fontPt);
+    if (w > maxEstimatedMm) maxEstimatedMm = w;
+  }
+
+  if (totals && typeof totals === 'object') {
+    if (Object.prototype.hasOwnProperty.call(totals, col.key)) {
+      const formattedTotal = formatValueForWidthEstimate(col, totals[col.key]);
+      if (formattedTotal) {
+        const w = estimateKanitTextWidthMm(formattedTotal, fontPt);
+        if (w > maxEstimatedMm) maxEstimatedMm = w;
+      }
+    }
+
+    if ((col.key === 'AmountPerTon' || col.key === 'PricePerTon') && col.aggregation !== 'sum') {
+      const totalAmt = Number(totals.Amount ?? totals.TotalAmt ?? totals.NetAmt ?? NaN);
+      const totalTons = Number(totals.QtyTon ?? totals.OrderQty ?? totals.Qty ?? NaN);
+      if (Number.isFinite(totalAmt) && Number.isFinite(totalTons) && totalTons > 0) {
+        const avgStr = formatFixedWithCommas(totalAmt / totalTons, 2);
+        const w = estimateKanitTextWidthMm(avgStr, fontPt);
+        if (w > maxEstimatedMm) maxEstimatedMm = w;
+      }
+    }
+  }
+
+  return Number(maxEstimatedMm.toFixed(2));
+}
+
+function requiredWidthMmForStandardColumn(
+  col: PrintReportColumn,
+  fontPt: number,
+  rows?: Array<Record<string, unknown>>,
+  totals?: Record<string, number>,
+): number {
+  if (isNowrapStandardColumn(col)) {
+    return estimateNowrapColumnWidthMm(col, rows, totals, fontPt);
+  }
+  return minWidthMmForFlexibleColumn(col);
 }
 
 function computeNormalizedWidths(
@@ -201,6 +363,8 @@ function computeNormalizedWidths(
   includeIndex: boolean,
   usableWidthMm: number,
   fontPt: number,
+  rows?: Array<Record<string, unknown>>,
+  totals?: Record<string, number>,
 ): { pctWidths: string[]; indexWidthPct: string } {
   if (cols.length === 0) {
     return { pctWidths: [], indexWidthPct: includeIndex ? '100%' : '0%' };
@@ -235,59 +399,56 @@ function computeNormalizedWidths(
 
   const safeWeights = weights.map(w => (w > 0 ? w : 1));
   const totalWeight = indexWeight + safeWeights.reduce((acc, w) => acc + w, 0) || 100;
-  const indexPctNum = includeIndex ? Number(((indexWeight / totalWeight) * 100).toFixed(2)) : 0;
+  const minIndexPct = includeIndex && !isSheetReport && usableWidthMm > 0
+    ? (INDEX_MIN_WIDTH_MM / usableWidthMm) * 100
+    : 0;
+  const indexPctNum = includeIndex
+    ? Number(Math.max(minIndexPct, Math.min(4.0, (indexWeight / totalWeight) * 100)).toFixed(2))
+    : 0;
   const targetTotal = Math.max(1, 100 - indexPctNum);
 
   let rawPcts: number[];
   let adjustIdx = safeWeights.length - 1;
 
   if (!isSheetReport && usableWidthMm > 0) {
-    const minPcts = cols.map(c => (minWidthMmForStandardColumn(c, fontPt) / usableWidthMm) * 100);
+    const nowrapFlags = cols.map(isNowrapStandardColumn);
+    const minPcts = cols.map(c => (requiredWidthMmForStandardColumn(c, fontPt, rows, totals) / usableWidthMm) * 100);
     const sumMinPcts = minPcts.reduce((acc, v) => acc + v, 0);
 
     if (sumMinPcts >= targetTotal) {
-      // Extreme narrow paper fallback: blend floors proportionally to fit targetTotal.
-      const blended = minPcts.map((m, i) => (m > 0 ? m : (safeWeights[i] / totalWeight) * 100));
-      const blendedSum = blended.reduce((acc, v) => acc + v, 0) || 1;
-      rawPcts = blended.map(v => Number(((v / blendedSum) * targetTotal).toFixed(2)));
+      // Extreme narrow paper fallback: never shrink nowrap below measured ratio when unavoidable,
+      // scaling strictly proportionally to fill targetTotal.
+      const blendedSum = sumMinPcts || 1;
+      rawPcts = minPcts.map(v => Number(((v / blendedSum) * targetTotal).toFixed(2)));
     } else {
-      const locked = cols.map(() => false);
-      let current = safeWeights.map(w => (w / (totalWeight - indexWeight || 1)) * targetTotal);
+      const surplus = targetTotal - sumMinPcts;
+      const flexIndices: number[] = [];
+      for (let i = 0; i < cols.length; i += 1) {
+        if (!nowrapFlags[i]) flexIndices.push(i);
+      }
 
-      for (let iter = 0; iter < cols.length; iter += 1) {
-        let newlyLocked = false;
-        for (let i = 0; i < cols.length; i += 1) {
-          if (!locked[i] && minPcts[i] > 0 && current[i] < minPcts[i] - 0.0001) {
-            locked[i] = true;
-            current[i] = minPcts[i];
-            newlyLocked = true;
-          }
-        }
-        if (!newlyLocked) break;
+      const recipientIndices =
+        flexIndices.length > 0 ? flexIndices : cols.map((_, i) => i);
+      const recipientWeightSum =
+        recipientIndices.reduce((acc, i) => acc + safeWeights[i], 0) || recipientIndices.length;
 
-        const lockedTotal = current.reduce((acc, v, i) => (locked[i] ? acc + v : acc), 0);
-        const remainingBudget = Math.max(0, targetTotal - lockedTotal);
-        const unlockedWeight = safeWeights.reduce((acc, w, i) => (locked[i] ? acc : acc + w), 0);
-        if (unlockedWeight <= 0) break;
-
-        for (let i = 0; i < cols.length; i += 1) {
-          if (!locked[i]) {
-            current[i] = (safeWeights[i] / unlockedWeight) * remainingBudget;
-          }
-        }
+      const current = [...minPcts];
+      for (const i of recipientIndices) {
+        current[i] += (safeWeights[i] / recipientWeightSum) * surplus;
       }
 
       rawPcts = current.map(v => Number(v.toFixed(2)));
-      // Reconcile rounding drift on the widest unlocked column so floor columns never shrink below minPct.
-      let bestIdx = -1;
+
+      // Reconcile rounding drift on the widest recipient (flexible text first) so nowrap floors stay intact.
+      let bestIdx = recipientIndices[recipientIndices.length - 1];
       let bestVal = -1;
-      for (let i = 0; i < rawPcts.length; i += 1) {
-        if (!locked[i] && rawPcts[i] > bestVal) {
+      for (const i of recipientIndices) {
+        if (rawPcts[i] > bestVal) {
           bestVal = rawPcts[i];
           bestIdx = i;
         }
       }
-      if (bestIdx >= 0) adjustIdx = bestIdx;
+      adjustIdx = bestIdx;
     }
   } else {
     rawPcts = safeWeights.map(w => Number(((w / totalWeight) * 100).toFixed(2)));
@@ -356,6 +517,8 @@ export function computeReportColumnBands<
 >(params: ComputeReportColumnBandsParams<TColumn, TMonthGroup>): ReportColumnBandResult<TColumn, TMonthGroup> {
   const {
     columns,
+    rows,
+    totals,
     isSheetReport = false,
     monthGroups = [],
     paperSize: rawPaperSize,
@@ -376,9 +539,21 @@ export function computeReportColumnBands<
 
   const totalCols = columns.length;
   const fontPt = totalCols <= standardMaxCols ? REPORT_FONT_STANDARD_PT : REPORT_FONT_WIDE_FLOOR_PT;
+  const indexMinMm = includeIndex ? INDEX_MIN_WIDTH_MM : 0;
+  const totalRequiredMm = isSheetReport
+    ? 0
+    : indexMinMm + columns.reduce((acc, c) => acc + requiredWidthMmForStandardColumn(c, fontPt, rows, totals), 0);
 
   const buildSingleBandResult = (): ReportColumnBandResult<TColumn, TMonthGroup> => {
-    const { pctWidths, indexWidthPct } = computeNormalizedWidths(columns, isSheetReport, includeIndex, usableWidthMm, fontPt);
+    const { pctWidths, indexWidthPct } = computeNormalizedWidths(
+      columns,
+      isSheetReport,
+      includeIndex,
+      usableWidthMm,
+      fontPt,
+      rows,
+      totals,
+    );
     const bandMonthGroups = filterMonthGroupsForColumns(monthGroups, columns);
     return {
       paperSize,
@@ -405,7 +580,7 @@ export function computeReportColumnBands<
     };
   };
 
-  if (totalCols <= wideMaxCols) {
+  if (totalCols <= wideMaxCols && (isSheetReport || totalRequiredMm <= usableWidthMm)) {
     return buildSingleBandResult();
   }
 
@@ -502,11 +677,37 @@ export function computeReportColumnBands<
     }
   } else {
     const remainingCols = columns.filter(c => !frozenKeySet.has(c.key));
-    for (let i = 0; i < remainingCols.length; i += maxDataCols) {
-      const slice = remainingCols.slice(i, i + maxDataCols);
+    const frozenMinMm = frozenCols.reduce(
+      (acc, c) => acc + requiredWidthMmForStandardColumn(c, REPORT_FONT_WIDE_FLOOR_PT, rows, totals),
+      0,
+    );
+    const dataBudgetMm = Math.max(20, usableWidthMm - indexMinMm - frozenMinMm);
+
+    let currentSlice: TColumn[] = [];
+    let currentMm = 0;
+
+    for (const col of remainingCols) {
+      const colMm = requiredWidthMmForStandardColumn(col, REPORT_FONT_WIDE_FLOOR_PT, rows, totals);
+      const exceedsCount = currentSlice.length >= maxDataCols;
+      const exceedsMm = currentMm + colMm > dataBudgetMm + 0.001;
+
+      if (currentSlice.length > 0 && (exceedsCount || exceedsMm)) {
+        drafts.push({
+          dataCols: currentSlice,
+          monthGroups: filterMonthGroupsForColumns(monthGroups, [...frozenCols, ...currentSlice]),
+        });
+        currentSlice = [];
+        currentMm = 0;
+      }
+
+      currentSlice.push(col);
+      currentMm += colMm;
+    }
+
+    if (currentSlice.length > 0) {
       drafts.push({
-        dataCols: slice,
-        monthGroups: filterMonthGroupsForColumns(monthGroups, [...frozenCols, ...slice]),
+        dataCols: currentSlice,
+        monthGroups: filterMonthGroupsForColumns(monthGroups, [...frozenCols, ...currentSlice]),
       });
     }
   }
@@ -518,7 +719,15 @@ export function computeReportColumnBands<
   const bandCount = drafts.length;
   const bands: ReportColumnBand<TColumn, TMonthGroup>[] = drafts.map((draft, bandIndex) => {
     const bandColumns = [...frozenCols, ...draft.dataCols];
-    const { pctWidths, indexWidthPct } = computeNormalizedWidths(bandColumns, isSheetReport, includeIndex, usableWidthMm, REPORT_FONT_WIDE_FLOOR_PT);
+    const { pctWidths, indexWidthPct } = computeNormalizedWidths(
+      bandColumns,
+      isSheetReport,
+      includeIndex,
+      usableWidthMm,
+      REPORT_FONT_WIDE_FLOOR_PT,
+      rows,
+      totals,
+    );
     return {
       bandIndex,
       bandCount,

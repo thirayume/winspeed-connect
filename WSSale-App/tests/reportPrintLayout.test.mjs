@@ -18,6 +18,7 @@ import {
 import {
   REPORT_FONT_STANDARD_PT,
   REPORT_FONT_WIDE_FLOOR_PT,
+  estimateNowrapColumnWidthMm,
   computeReportColumnBands,
   filterSheetColumnsAverageOnly,
 } from '../src/utils/reportPrintLayout.ts';
@@ -346,4 +347,160 @@ test('buildSignatoryBoxesHtml renders bordered 2, 3, and 4 column grids with pro
   assert.ok(fourHtml.includes('repeat(4, minmax(0, 1fr))'));
   assert.equal((fourHtml.match(/class="wf-sig-box"/g) || []).length, 4);
   assert.equal(buildSignatoryBoxesHtml([]), '');
+});
+
+test('AR Credit & Aging realistic PROD case gives 8-9 digit money columns >=28mm while keeping 0.00 compact', () => {
+  const columns = [
+    { key: 'CustName', label: 'ชื่อลูกค้า', type: 'text' },
+    { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
+    { key: 'HoldStatus', label: 'สถานะเครดิต', type: 'text' },
+    { key: 'CreditLimit', label: 'วงเงิน', type: 'money' },
+    { key: 'TotalAR', label: 'ยอดหนี้รวม', type: 'money' },
+    { key: 'CurrentAR', label: 'ยังไม่ครบกำหนด', type: 'money' },
+    { key: 'Overdue1_30', label: '1-30 วัน', type: 'money' },
+    { key: 'Overdue31_60', label: '31-60 วัน', type: 'money' },
+    { key: 'Overdue61_90', label: '61-90 วัน', type: 'money' },
+    { key: 'Overdue91_120', label: '91-120 วัน', type: 'money' },
+    { key: 'Overdue121_180', label: '121-180 วัน', type: 'money' },
+    { key: 'Overdue180Plus', label: '>180 วัน', type: 'money' },
+  ];
+  const rows = [
+    {
+      CustName: 'บริษัท เกษตรพัฒนาการค้า จำกัด',
+      SalesName: 'สมชาย ใจดี',
+      HoldStatus: 'NORMAL',
+      CreditLimit: 58800000,
+      TotalAR: 42000000,
+      CurrentAR: 16800000,
+      Overdue1_30: 12500000,
+      Overdue31_60: 0,
+      Overdue61_90: 0,
+      Overdue91_120: 0,
+      Overdue121_180: 0,
+      Overdue180Plus: 0,
+    },
+    {
+      CustName: 'หจก. รวมสินเกษตรกรรม',
+      SalesName: 'สมหญิง มั่งมี',
+      HoldStatus: 'HOLD',
+      CreditLimit: 18500000,
+      TotalAR: 12000000,
+      CurrentAR: 8000000,
+      Overdue1_30: 4000000,
+      Overdue31_60: 0,
+      Overdue61_90: 0,
+      Overdue91_120: 0,
+      Overdue121_180: 0,
+      Overdue180Plus: 0,
+    },
+  ];
+  const totals = {
+    CreditLimit: 250000000,
+    TotalAR: 180000000,
+    CurrentAR: 120000000,
+    Overdue1_30: 60000000,
+    Overdue31_60: 0,
+    Overdue61_90: 0,
+    Overdue91_120: 0,
+    Overdue121_180: 0,
+    Overdue180Plus: 0,
+  };
+
+  assert.ok(estimateNowrapColumnWidthMm(columns[3], rows, totals, 10) >= 29);
+  assert.equal(estimateNowrapColumnWidthMm(columns[7], rows, totals, 10), 16);
+
+  const result = computeReportColumnBands({
+    columns,
+    rows,
+    totals,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+  });
+
+  assert.ok(result.bandCount >= 1 && result.bandCount <= 2, `Expected 1 or 2 bands, got ${result.bandCount}`);
+  const bigKeys = ['CreditLimit', 'TotalAR', 'CurrentAR', 'Overdue1_30'];
+  const zeroKeys = ['Overdue31_60', 'Overdue61_90', 'Overdue91_120', 'Overdue121_180', 'Overdue180Plus'];
+
+  for (const band of result.bands) {
+    const totalPct = parseFloat(band.indexWidthPct) + sumPctStrings(band.pctWidths);
+    assert.ok(Math.abs(totalPct - 100) < 0.05, `Band total pct must be ~100%, got ${totalPct}`);
+    band.columns.forEach((col, i) => {
+      const mm = (parseFloat(band.pctWidths[i]) / 100) * result.usableWidthMm;
+      if (bigKeys.includes(col.key)) {
+        assert.ok(mm >= 28, `Big money col ${col.key} must be >= 28mm, got ${mm.toFixed(2)}mm`);
+      }
+      if (zeroKeys.includes(col.key)) {
+        assert.ok(mm >= 15.9 && mm <= 22, `Zero money col ${col.key} must stay compact (16-22mm), got ${mm.toFixed(2)}mm`);
+      }
+    });
+  }
+});
+
+test('AR Credit & Aging stress case splits into >=2 bands repeating CustName with every money col >=29mm', () => {
+  const columns = [
+    { key: 'CustName', label: 'ชื่อลูกค้า', type: 'text' },
+    { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
+    { key: 'HoldStatus', label: 'สถานะเครดิต', type: 'text' },
+    { key: 'CreditLimit', label: 'วงเงิน', type: 'money' },
+    { key: 'TotalAR', label: 'ยอดหนี้รวม', type: 'money' },
+    { key: 'CurrentAR', label: 'ยังไม่ครบกำหนด', type: 'money' },
+    { key: 'Overdue1_30', label: '1-30 วัน', type: 'money' },
+    { key: 'Overdue31_60', label: '31-60 วัน', type: 'money' },
+    { key: 'Overdue61_90', label: '61-90 วัน', type: 'money' },
+    { key: 'Overdue91_120', label: '91-120 วัน', type: 'money' },
+    { key: 'Overdue121_180', label: '121-180 วัน', type: 'money' },
+    { key: 'Overdue180Plus', label: '>180 วัน', type: 'money' },
+  ];
+  const rows = [
+    {
+      CustName: 'บริษัท มหาชนเกษตรไทย จำกัด',
+      SalesName: 'สมชาย ใจดี',
+      HoldStatus: 'NORMAL',
+      CreditLimit: 125450000,
+      TotalAR: 98750000,
+      CurrentAR: 58800000,
+      Overdue1_30: 62100000,
+      Overdue31_60: 71200000,
+      Overdue61_90: 84500000,
+      Overdue91_120: 59300000,
+      Overdue121_180: 68400000,
+      Overdue180Plus: 91200000,
+    },
+  ];
+  const totals = {
+    CreditLimit: 250000000,
+    TotalAR: 250000000,
+    CurrentAR: 250000000,
+    Overdue1_30: 250000000,
+    Overdue31_60: 250000000,
+    Overdue61_90: 250000000,
+    Overdue91_120: 250000000,
+    Overdue121_180: 250000000,
+    Overdue180Plus: 250000000,
+  };
+
+  const result = computeReportColumnBands({
+    columns,
+    rows,
+    totals,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+  });
+
+  assert.ok(result.bandCount >= 2, `Expected >= 2 bands for stress case, got ${result.bandCount}`);
+  assert.deepEqual(result.frozenKeys, ['CustName']);
+
+  for (const band of result.bands) {
+    assert.equal(band.columns[0].key, 'CustName', 'Frozen CustName must repeat on every band');
+    const totalPct = parseFloat(band.indexWidthPct) + sumPctStrings(band.pctWidths);
+    assert.ok(Math.abs(totalPct - 100) < 0.05, `Band total pct must be ~100%, got ${totalPct}`);
+    band.columns.forEach((col, i) => {
+      if (col.type === 'money') {
+        const mm = (parseFloat(band.pctWidths[i]) / 100) * result.usableWidthMm;
+        assert.ok(mm >= 29, `Stress money col ${col.key} must be >= 29mm, got ${mm.toFixed(2)}mm`);
+      }
+    });
+  }
 });
