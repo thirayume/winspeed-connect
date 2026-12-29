@@ -206,7 +206,7 @@ router.get('/', requireRole(...VIEW_ROLES), async (req, res) => {
     const where = ['i.OccurredAt >= @globalStartUtc'];
     const inputs = { globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant },
       globalStartDate: { type: sql.Date, value: dataWindow.businessDate } };
-    const sourceVisible = "((i.SOID IS NULL AND i.DocuNo IS NULL AND i.WghdId IS NULL) OR (i.SOID IS NOT NULL AND h.SOID IS NOT NULL AND h.DocuDate >= @globalStartDate))";
+    const sourceVisible = "((i.SOID IS NULL AND i.DocuNo IS NULL AND i.WghdId IS NULL) OR (i.IncidentType = 'GIVEAWAY_IC_OVER_QUOTA' AND i.OccurredAt >= @globalStartUtc) OR (i.SOID IS NOT NULL AND h.SOID IS NOT NULL AND h.DocuDate >= @globalStartDate))";
 
     // Push org/actor scope directly into SQL so TOP/pagination never drops visible rows.
     const scope = await getVisibleScope(req.user);
@@ -602,7 +602,8 @@ router.get('/:id', requireRole(...VIEW_ROLES), async (req, res) => {
     const dataWindow = await require('../services/global-data-window-store').readGlobalDataWindow();
     const i = await loadIncident(req.params.id, dataWindow);
     if (!i) return res.status(404).json({ message: 'ไม่พบเหตุการณ์นี้' });
-    let sourceVisible = i.SOID == null && i.DocuNo == null && i.WghdId == null;
+    let sourceVisible = (i.SOID == null && i.DocuNo == null && i.WghdId == null)
+      || (i.SOID == null && i.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA');
     if (i.SOID != null) {
       const owner = (await wfQuery(`
         SELECT h.EmpID, e.SalesUserId,

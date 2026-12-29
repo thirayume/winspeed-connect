@@ -75,6 +75,8 @@ const INCIDENT_TYPES = Object.freeze({
   COUPON_SHORT_OR_SWAPPED_AT_SHIP: { label: 'ตัดตั๋วที่หน้างานไม่ตรงหรือน้อยกว่าที่จอง (ปลดยอดคืนอัตโนมัติ)', severity: 'WARN', triageTier: TRIAGE_TIERS.STAT_ONLY },
   BOOKING_AFTER_TRUCK_ARRIVAL: { label: 'เปิดบิลหลังรถเข้าตาชั่ง', severity: 'WARN', triageTier: TRIAGE_TIERS.STAT_ONLY },
   BOOKING_SHORT_LEAD_TIME: { label: 'เปิดบิลกระชั้นชิดก่อนรถเข้าตาชั่ง', severity: 'WARN', triageTier: TRIAGE_TIERS.STAT_ONLY },
+  // Owner, 30 Dec 2026: WinSpeed IC 703 giveaway issue exceeds rep's available quota; excess is quarantined for manual review.
+  GIVEAWAY_IC_OVER_QUOTA: { label: 'ใบเบิกของแถมจาก WinSpeed (703) เกินโควต้าพนักงาน (พักยอดรอตรวจ)', severity: 'HIGH', triageTier: TRIAGE_TIERS.MANUAL_REVIEW },
 });
 
 function getIncidentTriageTier(type) {

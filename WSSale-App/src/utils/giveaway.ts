@@ -104,3 +104,126 @@ export function linePhysicalTons(line?: GiveawayLineLike | null): number {
   const ton = Number(line.qtyTon ?? line.QtyTon ?? 0);
   return Number.isFinite(ton) ? ton : 0;
 }
+
+export type GiveawayAvailabilityCheck =
+  | {
+      allowed: true;
+      tier: 'OK';
+      centralNet: number | null;
+      personalNet: number;
+      requestedQty: number;
+      shortage: 0;
+      canBorrow: false;
+      message: '';
+    }
+  | {
+      allowed: false;
+      tier: 'CENTRAL_STOCK_SHORT';
+      centralNet: number;
+      personalNet: number;
+      requestedQty: number;
+      shortage: number;
+      canBorrow: false;
+      message: string;
+    }
+  | {
+      allowed: false;
+      tier: 'PERSONAL_QUOTA_SHORT';
+      centralNet: number | null;
+      personalNet: number;
+      requestedQty: number;
+      shortage: number;
+      canBorrow: true;
+      message: string;
+    };
+
+export function resolveGiveawayPersonalNet(
+  row?: {
+    NetAvailable?: number | null;
+    RemainingQty?: number | null;
+    OwnOpenDraftQty?: number | null;
+  } | null
+): number {
+  if (!row) return 0;
+  if (row.NetAvailable != null && Number.isFinite(Number(row.NetAvailable))) {
+    return Number(row.NetAvailable);
+  }
+  const rem = Number(row.RemainingQty ?? 0);
+  const ownDraft = Number(row.OwnOpenDraftQty ?? 0);
+  return (Number.isFinite(rem) ? rem : 0) - (Number.isFinite(ownDraft) ? ownDraft : 0);
+}
+
+export function resolveGiveawayCentralNet(
+  row?: {
+    CentralNetStock?: number | null;
+    WarehouseStockQty?: number | null;
+    StockQty?: number | null;
+    UnmatchedAppQty?: number | null;
+    OpenDraftQty?: number | null;
+  } | null
+): number | null {
+  if (!row) return null;
+  if (row.CentralNetStock != null && Number.isFinite(Number(row.CentralNetStock))) {
+    return Number(row.CentralNetStock);
+  }
+  const rawWs = row.WarehouseStockQty ?? row.StockQty;
+  if (rawWs == null || !Number.isFinite(Number(rawWs))) return null;
+  const unmatched = Number(row.UnmatchedAppQty ?? 0);
+  const drafts = Number(row.OpenDraftQty ?? 0);
+  return Number(rawWs) - (Number.isFinite(unmatched) ? unmatched : 0) - (Number.isFinite(drafts) ? drafts : 0);
+}
+
+/**
+ * Two-tier strict zero-negative giveaway quota check:
+ * 1. Central Net Stock (hard ceiling — borrowing CANNOT bypass physical stock shortage).
+ * 2. Personal Net Available Quota (if central stock covers requestedQty, borrowing is offered).
+ */
+export function evaluateGiveawayAvailability(input: {
+  requestedQty: number;
+  personalNetAvailable: number;
+  centralNetStock?: number | null;
+}): GiveawayAvailabilityCheck {
+  const requestedQty = Number(input.requestedQty) || 0;
+  const personalNet = Number(input.personalNetAvailable) || 0;
+  const hasCentral = input.centralNetStock != null && Number.isFinite(Number(input.centralNetStock));
+  const centralNet = hasCentral ? Number(input.centralNetStock) : null;
+
+  if (centralNet != null && centralNet < requestedQty) {
+    const displayLeft = Math.max(0, centralNet);
+    return {
+      allowed: false,
+      tier: 'CENTRAL_STOCK_SHORT',
+      centralNet,
+      personalNet,
+      requestedQty,
+      shortage: Math.max(0, requestedQty - displayLeft),
+      canBorrow: false,
+      message: `สต็อคกลางคงเหลือสุทธิไม่พอ (เหลือ ${displayLeft.toLocaleString()} ชิ้น) — ไม่สามารถเบิกหรือขอยืมได้`,
+    };
+  }
+
+  if (personalNet < requestedQty) {
+    const shortage = Math.max(0, requestedQty - Math.max(0, personalNet));
+    return {
+      allowed: false,
+      tier: 'PERSONAL_QUOTA_SHORT',
+      centralNet,
+      personalNet,
+      requestedQty,
+      shortage,
+      canBorrow: true,
+      message: `โควต้าคงเหลือไม่พอ (เหลือ ${personalNet.toLocaleString()} ชิ้น · ขาด ${shortage.toLocaleString()} ชิ้น) — กรุณาขอยืมโควต้าก่อน`,
+    };
+  }
+
+  return {
+    allowed: true,
+    tier: 'OK',
+    centralNet,
+    personalNet,
+    requestedQty,
+    shortage: 0,
+    canBorrow: false,
+    message: '',
+  };
+}

@@ -62,6 +62,8 @@ const POSITION_REGION_MAP = {
   'DIR-SALE-GOV': { code: '15', name: 'โรงงานและหน่วยงานราชการ' },
   'COUNTER-SALE': { code: '16', name: 'เคาน์เตอร์เซลล์' },
   'COUNTER-HEAD': { code: '16', name: 'เคาน์เตอร์เซลล์' },
+  'PROMO-STAFF':  { code: '13', name: 'ภาคปุ๋ยเทพ 1' },
+  'PROMO-ISAN-1': { code: '13', name: 'ภาคปุ๋ยเทพ 1' },
 };
 
 const REGION_NAME_ALIAS_TO_CODE = {
@@ -206,6 +208,13 @@ async function loadOrgRoster(scope) {
 
 router.use(requireAuth);
 router.use('/quota-loans', require('./giveaway-quota-loans'));
+router.use('/ic-quarantine', (req, res, next) => {
+  try {
+    return require('../services/giveaway-ic-quarantine').router(req, res, next);
+  } catch (err) {
+    return res.status(503).json({ code: 'IC_QUARANTINE_UNAVAILABLE', message: 'ระบบพักยอดใบเบิก WinSpeed ยังไม่พร้อมใช้งาน' });
+  }
+});
 
 // R12 item 8: ยืมได้สูงสุดกี่ % ของโควต้าคงเหลือของผู้ให้ยืม (wf.SystemSetting, ค่าเริ่มต้น 100)
 async function borrowMaxPct(queryFn = wfQuery) {
@@ -451,7 +460,44 @@ router.get('/budget-lines', async (req, res) => {
       WHERE ${conds.join(' AND ')}
       ORDER BY CASE WHEN v.SalesUserId IS NULL THEN 1 ELSE 0 END ASC, v.Brand, v.ItemName
     `, inputs);
-    res.json((r.recordset || []).map(row => ({ ...row, EditToken: budgetEditToken(row) })));
+    const {
+      getCentralAvailableStock,
+      committedOnOpenDraftsByUserGood,
+    } = require('../services/giveaway-quota');
+    const enriched = [];
+    const centralCache = new Map();
+    for (const row of r.recordset || []) {
+      const gid = row.GoodId != null ? String(row.GoodId) : null;
+      let central = null;
+      let ownOpenDraftQty = 0;
+      if (gid) {
+        if (!centralCache.has(gid)) {
+          centralCache.set(gid, await getCentralAvailableStock(wfQuery, gid, { periodYear: year }));
+        }
+        central = centralCache.get(gid);
+        if (row.SalesUserId != null) {
+          ownOpenDraftQty = await committedOnOpenDraftsByUserGood(wfQuery, Number(row.SalesUserId), gid);
+        }
+      }
+      const remainingQty = Number(row.RemainingQty || 0);
+      const centralNetStock = central?.stockVerified
+        ? Number(central.centralNetAvailable)
+        : (row.WarehouseStockQty != null ? Math.max(0, Number(row.WarehouseStockQty) - (central?.unmatchedApp || 0) - (central?.openDraftsAllUsers || 0)) : null);
+      const netAvailable = centralNetStock != null
+        ? Math.max(0, Math.min(remainingQty - ownOpenDraftQty, centralNetStock))
+        : Math.max(0, remainingQty - ownOpenDraftQty);
+      enriched.push({
+        ...row,
+        QuarantinedQty: Number(row.QuarantinedQty || 0),
+        CentralNetStock: centralNetStock,
+        UnmatchedAppQty: central?.unmatchedApp ?? 0,
+        OpenDraftQty: central?.openDraftsAllUsers ?? 0,
+        OwnOpenDraftQty: ownOpenDraftQty,
+        NetAvailable: netAvailable,
+        EditToken: budgetEditToken(row),
+      });
+    }
+    res.json(enriched);
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
@@ -597,34 +643,67 @@ router.get('/stock-reconcile', async (req, res) => {
       ORDER BY g.GoodCode ASC
     `);
 
-    const rows = (stockRows || [])
-      .map(s => {
-        const gid = String(s.GoodId);
-        const q = quotaByGood.get(gid);
-        const warehouseStockQty = Number(s.WarehouseStockQty || 0);
-        const totalBudgetQty = Number(q?.TotalBudgetQty || 0);
-        const totalWithdrawnQty = Number(q?.TotalWithdrawnQty || 0);
-        const totalRemainingQuota = Number(q?.TotalRemainingQuota || 0);
-        const winSpeed703WithdrawnQty = Number(ws703ByGood.get(gid) || 0);
-        return {
-          GoodId: gid,
-          GoodCode: s.GoodCode,
-          GoodName: s.GoodName,
-          Unit: s.Unit || 'ชิ้น',
-          WarehouseStockQty: warehouseStockQty,
-          TotalBudgetQty: totalBudgetQty,
-          TotalWithdrawnQty: totalWithdrawnQty,
-          TotalRemainingQuota: totalRemainingQuota,
-          WinSpeed703WithdrawnQty: winSpeed703WithdrawnQty,
-          StockVsQuotaDiff: warehouseStockQty - totalRemainingQuota,
-        };
-      })
-      .filter(r =>
-        r.WarehouseStockQty !== 0
-        || r.TotalBudgetQty !== 0
-        || r.TotalWithdrawnQty !== 0
-        || r.WinSpeed703WithdrawnQty !== 0
-      );
+    const { getCentralAvailableStock } = require('../services/giveaway-quota');
+    let orphanIcWithdrawals = [];
+    let quarantineSummary = { pendingCount: 0, pendingQty: 0, sourceCancelledCount: 0, clearedCount: 0 };
+    try {
+      const iq = require('../services/giveaway-ic-quarantine');
+      if (typeof iq.getOrphanIcWithdrawals === 'function') {
+        orphanIcWithdrawals = await iq.getOrphanIcWithdrawals(wfQuery, year);
+      }
+      if (typeof iq.getPendingQuarantineSummary === 'function') {
+        quarantineSummary = await iq.getPendingQuarantineSummary(wfQuery, year);
+      }
+    } catch {
+      // Optional module may still be loading in partial test runs
+    }
+    const orphanByGood = new Map();
+    for (const o of orphanIcWithdrawals || []) {
+      const ogid = o.GoodId != null ? String(o.GoodId) : null;
+      if (!ogid) continue;
+      orphanByGood.set(ogid, (orphanByGood.get(ogid) || 0) + Number(o.Qty || 0));
+    }
+
+    const rows = [];
+    for (const s of stockRows || []) {
+      const gid = String(s.GoodId);
+      const q = quotaByGood.get(gid);
+      const warehouseStockQty = Number(s.WarehouseStockQty || 0);
+      const totalBudgetQty = Number(q?.TotalBudgetQty || 0);
+      const totalWithdrawnQty = Number(q?.TotalWithdrawnQty || 0);
+      const totalRemainingQuota = Number(q?.TotalRemainingQuota || 0);
+      const winSpeed703WithdrawnQty = Number(ws703ByGood.get(gid) || 0);
+      const orphanIcQty = Number(orphanByGood.get(gid) || 0);
+      if (
+        warehouseStockQty === 0
+        && totalBudgetQty === 0
+        && totalWithdrawnQty === 0
+        && winSpeed703WithdrawnQty === 0
+        && orphanIcQty === 0
+      ) continue;
+      const central = await getCentralAvailableStock(wfQuery, gid, { periodYear: year });
+      const unmatchedAppQty = Number(central?.unmatchedApp || 0);
+      const openDraftQty = Number(central?.openDraftsAllUsers || 0);
+      const centralNetStock = central?.stockVerified
+        ? Number(central.centralNetAvailable)
+        : Math.max(0, warehouseStockQty - unmatchedAppQty - openDraftQty);
+      rows.push({
+        GoodId: gid,
+        GoodCode: s.GoodCode,
+        GoodName: s.GoodName,
+        Unit: s.Unit || 'ชิ้น',
+        WarehouseStockQty: warehouseStockQty,
+        TotalBudgetQty: totalBudgetQty,
+        TotalWithdrawnQty: totalWithdrawnQty,
+        TotalRemainingQuota: totalRemainingQuota,
+        WinSpeed703WithdrawnQty: winSpeed703WithdrawnQty,
+        UnmatchedAppQty: unmatchedAppQty,
+        OpenDraftQty: openDraftQty,
+        CentralNetStock: centralNetStock,
+        OrphanIcQty: orphanIcQty,
+        StockVsQuotaDiff: warehouseStockQty - totalRemainingQuota,
+      });
+    }
 
     res.json({
       periodYear: year,
@@ -632,6 +711,8 @@ router.get('/stock-reconcile', async (req, res) => {
       calendarCutoffDate: cfg.calendarCutoffDate,
       syncEnabled: cfg.enabled,
       lastSyncedAt,
+      orphanIcWithdrawals,
+      quarantineSummary,
       rows,
     });
   } catch (e) {
@@ -738,11 +819,60 @@ router.post('/withdrawals', requireRole('SALES', 'COUNTER_SALES', 'ADMIN', 'MANA
 
     const hasExt = await hasExtendedBudgetSchema();
     const hasIssueDate = await hasColumn(wfQuery, 'wf.GiveawayWithdrawal', 'IssueDate');
+    const { acquireGiveawayLocksTx, checkGiveawayQuota, quotaErrorMessage } = require('../services/giveaway-quota');
     const st = await wfTransaction(async tx => {
       await requireBudgetAuditIdentity(req.user);
       const txQuery = (text, inputs = {}) => budgetTxQuery(tx, text, inputs);
-      // Serialize withdrawals with budget edits and quota transfers in this region/year.
-      await txQuery('SELECT Id FROM wf.GiveawayBudget WITH (UPDLOCK,HOLDLOCK) WHERE Region=@rg AND PeriodYear=@y ORDER BY Id', { rg: { type: sql.NVarChar(60), value: region }, y: { type: sql.Int, value: year } });
+      // Acquire deterministic per-GoodId lock + budget rows before enforcing Tier 1 & Tier 2 zero-negative checks.
+      const candidateBudgets = (await txQuery(
+        `SELECT Id FROM wf.GiveawayBudget WITH (UPDLOCK,HOLDLOCK)
+         WHERE PeriodYear=@y AND (Region=@rg OR (@su IS NOT NULL AND SalesUserId=@su))
+         ORDER BY Id`,
+        { rg: { type: sql.NVarChar(60), value: region }, y: { type: sql.Int, value: year }, su: { type: sql.Int, value: su } }
+      )).recordset || [];
+      await acquireGiveawayLocksTx(txQuery, {
+        goodIds: effGoodId ? [effGoodId] : [],
+        budgetIds: candidateBudgets.map(b => b.Id),
+      });
+
+      const requestedQty = Number(qty);
+      const quota = await checkGiveawayQuota({
+        queryFn: txQuery,
+        salesUserId: su,
+        periodYear: year,
+        lines: [{
+          isGiveaway: true,
+          goodId: effGoodId,
+          goodName: effGoodName || effItem,
+          pieceQty: requestedQty,
+        }],
+      });
+      if (!quota.ok) {
+        const p = quota.problems[0] || {};
+        if (p.reason === 'CENTRAL_STOCK_INSUFFICIENT') {
+          throw Object.assign(new Error(quotaErrorMessage(quota.problems)), {
+            status: 409,
+            code: 'GIVEAWAY_CENTRAL_STOCK_INSUFFICIENT',
+            canBorrow: false,
+            problems: quota.problems,
+          });
+        }
+        if (p.reason === 'NO_BUDGET_LINE') {
+          throw Object.assign(new Error(quotaErrorMessage(quota.problems)), {
+            status: 409,
+            code: 'GIVEAWAY_NO_BUDGET_LINE',
+            canBorrow: Boolean(p.canBorrow),
+            problems: quota.problems,
+          });
+        }
+        throw Object.assign(new Error(quotaErrorMessage(quota.problems)), {
+          status: 409,
+          code: 'GIVEAWAY_QUOTA_INSUFFICIENT',
+          canBorrow: Boolean(p.canBorrow),
+          problems: quota.problems,
+        });
+      }
+
       let inserted;
     if (hasExt && hasIssueDate) {
       inserted = await txQuery(`
@@ -812,8 +942,19 @@ router.post('/withdrawals', requireRole('SALES', 'COUNTER_SALES', 'ADMIN', 'MANA
         it: { type: sql.NVarChar(100), value: effItem }, su: { type: sql.Int, value: su } }
     )).recordset?.[0];
     }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
-    res.json({ ok: true, status: st, isOverBudget: st ? Number(st.RemainingQty) < 0 : false });
-  } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
+    res.json({ ok: true, status: st, isOverBudget: false });
+  } catch (e) {
+    if (e.status) {
+      return res.status(e.status).json({
+        message: e.message,
+        ...(e.code ? { code: e.code } : {}),
+        ...(e.canBorrow !== undefined ? { canBorrow: e.canBorrow } : {}),
+        ...(e.problems ? { problems: e.problems } : {}),
+      });
+    }
+    console.error(e);
+    res.status(500).json({ message: e.message });
+  }
 });
 
 // POST /api/giveaway/budgets — สร้างหรือปรับปรุงงบ (เชื่อมสินค้า 98 รายการ & ระบุรายภาคหรือรายพนักงาน)
@@ -982,6 +1123,21 @@ router.put('/budgets/:id', requireCapability('giveaway.budget'), async (req, res
     }
 
     const hasExt = await hasExtendedBudgetSchema();
+    const { acquireGiveawayLocksTx, committedOnOpenDraftsByUserGood } = require('../services/giveaway-quota');
+    await acquireGiveawayLocksTx(txQuery, {
+      goodIds: [current.GoodId, effGoodId].filter(Boolean),
+      budgetIds: [id],
+    });
+    const openDrafts = current.GoodId && current.SalesUserId != null
+      ? await committedOnOpenDraftsByUserGood(txQuery, Number(current.SalesUserId), String(current.GoodId))
+      : 0;
+    const minRequired = Number(current.WithdrawnQty || 0) + openDrafts;
+    if (qtyNum < minRequired) {
+      throw Object.assign(
+        new Error(`ไม่สามารถลดงบต่ำกว่ายอดใช้ไปแล้วรวมร่างเปิดอยู่ (${minRequired} ชิ้น: เบิกแล้ว ${Number(current.WithdrawnQty || 0)} + ร่าง ${openDrafts})`),
+        { status: 409, code: 'GIVEAWAY_BUDGET_BELOW_USED', minRequired, withdrawnQty: Number(current.WithdrawnQty || 0), openDraftQty: openDrafts }
+      );
+    }
     await require('../services/giveaway-quota-loans').protectLoanBudget(
       (text,inputs)=>budgetTxQuery(tx,text,require('../services/rebate-sql').normalizeInputs(sql,inputs)),
       id,current,{SalesUserId:effSalesUserId,GoodId:effGoodId});
@@ -1039,12 +1195,20 @@ router.put('/budgets/:id', requireCapability('giveaway.budget'), async (req, res
       ipAddress: req.ip,
     });
 
-    const warning = qtyNum < Number(current.WithdrawnQty || 0)
-      ? `งบใหม่ (${qtyNum}) น้อยกว่ายอดเบิกแล้ว (${Number(current.WithdrawnQty)}) — โควต้าคงเหลือจะติดลบ` : null;
+    const warning = null;
     return { ok:true, id, warning };
     }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
     res.json(result);
-  } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message, code: e.code }); }
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({
+      message: e.message,
+      code: e.code,
+      ...(e.minRequired !== undefined ? { minRequired: e.minRequired } : {}),
+      ...(e.withdrawnQty !== undefined ? { withdrawnQty: e.withdrawnQty } : {}),
+      ...(e.openDraftQty !== undefined ? { openDraftQty: e.openDraftQty } : {}),
+    });
+  }
 });
 
 // DELETE /api/giveaway/budgets/:id — ลบรายการโควต้า (บันทึก Audit Log เสมอ)
@@ -1062,14 +1226,23 @@ router.delete('/budgets/:id', requireCapability('giveaway.budget'), async (req, 
     if (!current) throw budgetConflict();
     requireBudgetEditToken(current, req.body?.expectedToken);
 
+    const { acquireGiveawayLocksTx, committedOnOpenDraftsByUserGood } = require('../services/giveaway-quota');
+    const delTxQuery = (text, inputs = {}) => budgetTxQuery(tx, text, inputs);
+    await acquireGiveawayLocksTx(delTxQuery, {
+      goodIds: current.GoodId ? [String(current.GoodId)] : [],
+      budgetIds: [id],
+    });
+    const openDrafts = current.GoodId && current.SalesUserId != null
+      ? await committedOnOpenDraftsByUserGood(delTxQuery, Number(current.SalesUserId), String(current.GoodId))
+      : 0;
+    const usedTotal = Number(current.WithdrawnQty || 0) + openDrafts;
     await require('../services/giveaway-quota-loans').protectLoanBudget(
       (text,inputs)=>budgetTxQuery(tx,text,require('../services/rebate-sql').normalizeInputs(sql,inputs)),id,current,null);
-    if (Number(current.WithdrawnQty || 0) > 0 && !force) {
-      return { conflict: {
-        message: `รายการ "${current.GoodName || current.ItemName}" มียอดเบิกแล้ว ${Number(current.WithdrawnQty).toLocaleString()} ชิ้น กรุณายืนยันอีกครั้งหากต้องการลบ`,
-        withdrawnQty: Number(current.WithdrawnQty),
-        requiresConfirm: true,
-      } };
+    if (usedTotal > 0) {
+      throw Object.assign(
+        new Error(`ไม่สามารถลบรายการโควต้าได้ เนื่องจากมียอดเบิกแล้วหรือค้างในบิลร่าง (${usedTotal} ชิ้น: เบิกแล้ว ${Number(current.WithdrawnQty || 0)} + ร่าง ${openDrafts})`),
+        { status: 409, code: 'GIVEAWAY_BUDGET_BELOW_USED', withdrawnQty: Number(current.WithdrawnQty || 0), openDraftQty: openDrafts }
+      );
     }
 
     const deleted = await tx.request().input('id', sql.Int, id).query(`DELETE FROM wf.GiveawayBudget WHERE Id = @id`);
@@ -1093,7 +1266,16 @@ router.delete('/budgets/:id', requireCapability('giveaway.budget'), async (req, 
     }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
     if (result.conflict) return res.status(409).json(result.conflict);
     res.json(result);
-  } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message, code: e.code }); }
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({
+      message: e.message,
+      code: e.code,
+      ...(e.minRequired !== undefined ? { minRequired: e.minRequired } : {}),
+      ...(e.withdrawnQty !== undefined ? { withdrawnQty: e.withdrawnQty } : {}),
+      ...(e.openDraftQty !== undefined ? { openDraftQty: e.openDraftQty } : {}),
+    });
+  }
 });
 
 // GET /api/giveaway/budget-history?region=&year= — audit trail of quota settings and borrow moves (R12 item 8)
@@ -1189,117 +1371,12 @@ router.get('/available-lenders', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ message: e.message }); }
 });
 
-// POST /api/giveaway/borrow-requests — Request to borrow quota
-router.post('/borrow-requests', requireCapability('giveaway.borrow'), async (req, res) => {
-  try {
-    const { lenderId, region, requesterRegion, lenderRegion, brand, itemName, qty, reason } = req.body;
-    if (!lenderId || !brand || !itemName || !qty) {
-      return res.status(400).json({ message: 'ข้อมูลจำเป็นไม่ครบถ้วน (lenderId, brand, itemName, qty)' });
-    }
-
-    // U-6: Block borrowing from yourself
-    if (Number(businessIds(req.user).effective) === Number(lenderId)) {
-      return res.status(400).json({ message: 'ไม่สามารถขอยืมโควตาจากตนเองได้' });
-    }
-    if(!Number.isSafeInteger(Number(lenderId))||Number(lenderId)<=0||Number(lenderId)>2147483647)
-      return res.status(400).json({message:'รหัสผู้ให้ยืมไม่ถูกต้อง'});
-    await require('../services/giveaway-loan-organization').requireCounterparty(wfQuery,req.user,Number(lenderId));
-
-    const year = YEAR(req.body.periodYear);
-    const borrowQty = Number(qty);
-    if (isNaN(borrowQty) || borrowQty <= 0) {
-      return res.status(400).json({ message: 'จำนวนที่ขอยืมต้องมากกว่า 0' });
-    }
-
-    // U-6: ภาคของผู้ขอและผู้ให้ยืมมาจากงบในระบบ ไม่เชื่อค่าที่หน้าจอส่งมา (ใช้ค่าที่ส่งมาเฉพาะเมื่อไม่มีงบ)
-    const lenderLine = (await wfQuery(
-      `SELECT TOP 1 Region, RemainingQty FROM wf.v_GiveawayBudgetStatus WHERE SalesUserId=@u AND PeriodYear=@y AND Brand=@br AND ItemName=@it`,
-      { u: { type: sql.Int, value: Number(lenderId) }, y: { type: sql.Int, value: year }, br: { type: sql.NVarChar(50), value: brand }, it: { type: sql.NVarChar(100), value: itemName } }
-    )).recordset?.[0];
-    if (!lenderLine) {
-      return res.status(400).json({ message: `ผู้ให้ยืมไม่มีงบของแถม ${brand} ${itemName} ในปี ${year}` });
-    }
-    const requesterLine = (await wfQuery(
-      `SELECT TOP 1 Region FROM wf.GiveawayBudget WHERE SalesUserId=@u AND PeriodYear=@y ORDER BY CASE WHEN Brand=@br AND ItemName=@it THEN 0 ELSE 1 END`,
-      { u: { type: sql.Int, value: Number(businessIds(req.user).effective) }, y: { type: sql.Int, value: year }, br: { type: sql.NVarChar(50), value: brand }, it: { type: sql.NVarChar(100), value: itemName } }
-    )).recordset?.[0];
-    const lenRegion = String(lenderLine.Region || '').trim();
-    const reqRegion = String(requesterLine?.Region || requesterRegion || region || '').trim();
-    if (!reqRegion) {
-      return res.status(400).json({ message: 'ไม่พบภาคของผู้ขอยืม (ยังไม่มีงบของแถมในปีนี้) กรุณาระบุภาค' });
-    }
-    if (reqRegion === lenRegion) {
-      return res.status(400).json({ message: 'ผู้ขอและผู้ให้ยืมอยู่ภาคเดียวกัน ไม่ต้องยืมโควต้า' });
-    }
-
-    // R12 item 8: เพดานการยืม
-    const pct = await borrowMaxPct();
-    const limit = borrowLimit(lenderLine.RemainingQty, pct);
-    if (borrowQty > limit) {
-      return res.status(400).json({ message: `ขอยืมได้ไม่เกิน ${limit} ชิ้น (${pct}% ของโควต้าคงเหลือ ${Number(lenderLine.RemainingQty)} ชิ้น)` });
-    }
-
-    // Check if columns RequesterRegion and LenderRegion exist in schema
-    let hasRegionCols = false;
-    try {
-      const colCheck = await wfQuery(`SELECT COL_LENGTH('wf.GiveawayBorrowRequest', 'RequesterRegion') AS HasCol`);
-      hasRegionCols = !!colCheck.recordset?.[0]?.HasCol;
-    } catch (_) {}
-
-    const r = await wfTransaction(async tx => {
-      await requireBudgetAuditIdentity(req.user);
-      const txQuery = (text, inputs = {}) => budgetTxQuery(tx, text, inputs);
-      let inserted;
-      const loans=require('../services/giveaway-quota-loans');
-      await loans.lockPrincipals(txQuery,req.user,loans.identity(req.user));
-      await require('../services/giveaway-loan-organization').requireCounterparty(txQuery,req.user,Number(lenderId));
-    if (hasRegionCols) {
-      inserted = await txQuery(`
-        INSERT INTO wf.GiveawayBorrowRequest (RequesterId, LenderId, Region, RequesterRegion, LenderRegion, PeriodYear, Brand, ItemName, Qty, Reason, Status)
-        OUTPUT INSERTED.Id
-        VALUES (@req, @len, @rg, @reqRg, @lenRg, @y, @br, @it, @qty, @rs, 'PENDING')
-      `, {
-        req: { type: sql.Int, value: businessIds(req.user).effective },
-        len: { type: sql.Int, value: Number(lenderId) },
-        rg: { type: sql.NVarChar(60), value: reqRegion || lenRegion },
-        reqRg: { type: sql.NVarChar(60), value: reqRegion || lenRegion },
-        lenRg: { type: sql.NVarChar(60), value: lenRegion || reqRegion },
-        y: { type: sql.Int, value: year },
-        br: { type: sql.NVarChar(50), value: brand },
-        it: { type: sql.NVarChar(100), value: itemName },
-        qty: { type: sql.Decimal(12,2), value: borrowQty },
-        rs: { type: sql.NVarChar(200), value: reason || '' }
-      });
-    } else {
-      // Store region metadata in Reason tag for backwards compatibility when columns aren't in live DB
-      const reasonMeta = `[REQ_RG:${reqRegion || lenRegion}][LEN_RG:${lenRegion || reqRegion}] ${reason || ''}`.trim();
-      inserted = await txQuery(`
-        INSERT INTO wf.GiveawayBorrowRequest (RequesterId, LenderId, Region, PeriodYear, Brand, ItemName, Qty, Reason, Status)
-        OUTPUT INSERTED.Id
-        VALUES (@req, @len, @rg, @y, @br, @it, @qty, @rs, 'PENDING')
-      `, {
-        req: { type: sql.Int, value: businessIds(req.user).effective },
-        len: { type: sql.Int, value: Number(lenderId) },
-        rg: { type: sql.NVarChar(60), value: reqRegion || lenRegion },
-        y: { type: sql.Int, value: year },
-        br: { type: sql.NVarChar(50), value: brand },
-        it: { type: sql.NVarChar(100), value: itemName },
-        qty: { type: sql.Decimal(12,2), value: borrowQty },
-        rs: { type: sql.NVarChar(200), value: reasonMeta }
-      });
-    }
-
-      const id = inserted.recordset?.[0]?.Id;
-      if (!id) throw new Error('BORROW_REQUEST_INSERT_ID_MISSING');
-      await logChangeEvent(tx, { entityType: 'GIVEAWAY_BORROW_REQUEST', entityId: String(id), action: 'CREATE', afterJson: { requesterId: businessIds(req.user).effective, lenderId: Number(lenderId), requesterRegion: reqRegion, lenderRegion: lenRegion, periodYear: year, brand, itemName, qty: borrowQty }, reasonCode: 'GIVEAWAY_BORROW', reasonText: reason ? String(reason).slice(0, 500) : null, userId: String(businessIds(req.user).effective), ipAddress: req.ip });
-      return inserted;
-    }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
-
-    res.json({ ok: true, id: r.recordset[0].Id });
-  } catch (e) {
-    console.error('[giveaway-borrow-requests] error:', e);
-    res.status(e.status || 500).json({ message: 'เกิดข้อผิดพลาดในการบันทึกคำขอยืมโควตา: ' + e.message });
-  }
+// POST /api/giveaway/borrow-requests — Disabled legacy region-based borrow (use /api/giveaway/quota-loans/requests)
+router.post('/borrow-requests', requireCapability('giveaway.borrow'), async (_req, res) => {
+  return res.status(410).json({
+    code: 'LEGACY_BORROW_DISABLED',
+    message: 'ระบบยืมโควต้าแบบเดิมปิดใช้งานแล้ว กรุณาใช้ระบบยืม/คืนโควต้ารายบุคคล (/api/giveaway/quota-loans/requests)',
+  });
 });
 
 // GET /api/giveaway/borrow-requests — Get pending borrow requests for the current user (either requester, lender, or approver)

@@ -548,6 +548,163 @@ async function promoteDriftedDraftInTx({
     `, lineInputs);
   }
 
+  // 2.5 Validate/deduct catalog giveaway lines (1005) on auto-promotion.
+  //     Because the booking is already physically weighed/approved in WinSpeed,
+  //     never silently drop the deduction: quarantine any excess + record a
+  //     MANUAL_REVIEW GIVEAWAY_IC_OVER_QUOTA incident so RemainingQty stays >= 0.
+  const promoteGwLines = sortedLines.filter(l => Boolean(l.IsGiveaway));
+  if (promoteGwLines.length > 0) {
+    const {
+      acquireGiveawayLocksTx,
+      classifyGiveawayCatalogGood,
+      checkGiveawayQuota,
+      linePieces,
+      currentBuddhistYear,
+    } = require('./giveaway-quota');
+    const { matchGiveawayItem, findMatchingQuota } = require('./giveaway-matcher');
+    const { recordIncidentTx, ORIGIN_SOURCES } = require('./rule-incidents');
+    const recIncFn = deps.recordIncidentTx || recordIncidentTx;
+
+    const catalogGwLines = [];
+    for (const gl of promoteGwLines) {
+      const gid = gl.GoodId != null ? String(gl.GoodId) : null;
+      if (!gid) continue;
+      const cat = await classifyGiveawayCatalogGood(queryTx, gid);
+      if (cat.found && (!cat.isCatalogGiveaway || cat.isBagGiveaway)) continue;
+      catalogGwLines.push(gl);
+    }
+
+    if (catalogGwLines.length > 0) {
+      const gwGoodIds = catalogGwLines.map(l => String(l.GoodId));
+      await acquireGiveawayLocksTx(queryTx, { goodIds: gwGoodIds });
+
+      const targetSalesUserId = toSafePositiveInt(so.SalesUserId || traceStamp.userId);
+      const periodYear = currentBuddhistYear(now);
+      const hasWdGoodCol = Boolean((await queryTx(`SELECT COL_LENGTH('wf.GiveawayWithdrawal', 'GoodId') AS Len`))?.recordset?.[0]?.Len);
+      const hasWdIssueDateCol = Boolean((await queryTx(`SELECT COL_LENGTH('wf.GiveawayWithdrawal', 'IssueDate') AS Len`))?.recordset?.[0]?.Len);
+      const hasWdQuarantineCol = Boolean((await queryTx(`SELECT COL_LENGTH('wf.GiveawayWithdrawal', 'QuarantinedQty') AS Len`))?.recordset?.[0]?.Len);
+
+      let regRow = targetSalesUserId
+        ? (await queryTx(
+            `SELECT TOP 1 Region, EmpId, EmpCode FROM wf.GiveawayBudget WHERE SalesUserId=@su AND PeriodYear=@y`,
+            { su: { type: sql.Int, value: targetSalesUserId }, y: { type: sql.Int, value: periodYear } }
+          ))?.recordset?.[0]
+        : null;
+      if (!regRow && targetSalesUserId) {
+        try {
+          const uRow = (await queryTx(`
+            SELECT TOP 1 u.EmpId, e.EmpCode, sr.RegionName AS Region
+            FROM wf.AppUser u WITH (NOLOCK)
+            LEFT JOIN dbo.EMEmp e WITH (NOLOCK) ON e.EmpID = u.EmpId
+            OUTER APPLY (
+              SELECT TOP 1 x.RegionCode FROM wf.UserSaleArea x
+              WHERE x.UserId = u.Id ORDER BY x.IsPrimary DESC, x.Id ASC
+            ) ua
+            LEFT JOIN wf.SaleRegion sr ON sr.RegionCode = ua.RegionCode
+            WHERE u.Id = @su
+          `, { su: { type: sql.Int, value: targetSalesUserId } }))?.recordset?.[0];
+          if (uRow) {
+            regRow = {
+              Region: uRow.Region || 'ส่วนกลาง',
+              EmpId: uRow.EmpId != null ? String(uRow.EmpId) : null,
+              EmpCode: uRow.EmpCode || null,
+            };
+          }
+        } catch { /* fallback below */ }
+      }
+      if (!regRow) regRow = { Region: 'ส่วนกลาง', EmpId: null, EmpCode: null };
+
+      const budgetRows = (await queryTx(
+        `SELECT * FROM wf.GiveawayBudget WHERE Region=@rg AND PeriodYear=@y`,
+        { rg: { type: sql.NVarChar(60), value: regRow.Region }, y: { type: sql.Int, value: periodYear } }
+      ))?.recordset || [];
+      const userSpecific = targetSalesUserId
+        ? budgetRows.filter(r => Number(r.SalesUserId) === targetSalesUserId)
+        : [];
+      const budgetPool = userSpecific.length > 0
+        ? [...userSpecific, ...budgetRows.filter(r => r.SalesUserId == null)]
+        : budgetRows;
+
+      for (const gl of catalogGwLines) {
+        const goodId = String(gl.GoodId);
+        const rawQty = linePieces(gl);
+        if (rawQty <= 0) continue;
+
+        const qCheck = await checkGiveawayQuota({
+          queryFn: queryTx,
+          salesUserId: targetSalesUserId,
+          periodYear,
+          excludeSoId: id,
+          lines: [{ isGiveaway: true, goodId, goodName: gl.GoodName, pieceQty: rawQty }],
+        });
+
+        let quarantinedQty = 0;
+        if (!qCheck.ok) {
+          const p = qCheck.problems[0] || {};
+          const avail = Math.max(0, Number(p.available || 0));
+          quarantinedQty = Math.max(0, rawQty - Math.min(rawQty, avail));
+          if (quarantinedQty === 0) quarantinedQty = rawQty;
+        }
+        const deductedQty = Math.max(0, rawQty - quarantinedQty);
+
+        const matched = matchGiveawayItem({ goodId, goodName: gl.GoodName });
+        const budgetLine = findMatchingQuota({ goodId, goodName: gl.GoodName }, budgetPool);
+        if (budgetLine) {
+          matched.brand = budgetLine.Brand;
+          matched.itemName = budgetLine.ItemName;
+        }
+
+        let incidentId = null;
+        if (quarantinedQty > 0) {
+          const incRes = await recIncFn(tx, {
+            key: `GIVEAWAY_IC_OVER_QUOTA:PROMOTE:${newSoidStr}:${goodId}`,
+            type: 'GIVEAWAY_IC_OVER_QUOTA',
+            soid: reservedSoid,
+            docuNo: resolvedDocuNo,
+            detail: `บิล ${resolvedDocuNo} (auto-promote จากร่าง #${id}) ของแถม ${gl.GoodCode || goodId} ${gl.GoodName || ''} จำนวน ${rawQty} ชิ้น — เกินโควต้า ตัดจริง ${deductedQty} ชิ้น พักยอดรอตรวจ ${quarantinedQty} ชิ้น`,
+            occurredAt: now,
+            originSource: ORIGIN_SOURCES?.SALE_APP_UNCONFIRMED_DRAFT || 'SALE_APP_UNCONFIRMED_DRAFT',
+          });
+          incidentId = toSafePositiveInt(incRes?.incidentId ?? incRes?.Id ?? incRes?.id);
+        }
+
+        if (hasWdGoodCol && hasWdIssueDateCol) {
+          const wdInputs = {
+            su: { type: sql.Int, value: targetSalesUserId },
+            ei: { type: sql.NVarChar(20), value: regRow.EmpId || null },
+            ec: { type: sql.NVarChar(20), value: regRow.EmpCode || null },
+            rg: { type: sql.NVarChar(60), value: regRow.Region },
+            y: { type: sql.Int, value: periodYear },
+            mo: { type: sql.Int, value: now.getMonth() + 1 },
+            br: { type: sql.NVarChar(50), value: matched.brand },
+            it: { type: sql.NVarChar(100), value: matched.itemName },
+            gid: { type: sql.VarChar(50), value: goodId },
+            gc: { type: sql.NVarChar(50), value: budgetLine?.GoodCode ?? gl.GoodCode ?? null },
+            gn: { type: sql.NVarChar(200), value: budgetLine?.GoodName ?? gl.GoodName ?? null },
+            qy: { type: sql.Decimal(12, 2), value: rawQty },
+            cu: { type: sql.NVarChar(20), value: so.CustId ? String(so.CustId) : null },
+            so: { type: sql.Int, value: reservedSoid },
+            nt: { type: sql.NVarChar(300), value: `ตัดโควต้าอัตโนมัติจากบิล ${resolvedDocuNo}` },
+          };
+          if (hasWdQuarantineCol) {
+            wdInputs.qqty = { type: sql.Decimal(12, 2), value: quarantinedQty };
+            wdInputs.qstatus = { type: sql.NVarChar(24), value: quarantinedQty > 0 ? 'PENDING' : null };
+            wdInputs.qinc = { type: sql.Int, value: incidentId };
+            await queryTx(`
+              INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, IssueDate, Brand, ItemName, GoodId, GoodCode, GoodName, Qty, CustId, SoId, Note, Source, ReconciledStatus, QuarantinedQty, QuarantineStatus, QuarantineIncidentId)
+              VALUES (@su, @ei, @ec, @rg, @y, @mo, CONVERT(DATE, DATEADD(hour, 7, GETUTCDATE())), @br, @it, @gid, @gc, @gn, @qy, @cu, @so, @nt, 'APP', N'UNMATCHED', @qqty, @qstatus, @qinc)
+            `, wdInputs);
+          } else {
+            await queryTx(`
+              INSERT INTO wf.GiveawayWithdrawal (SalesUserId, EmpId, EmpCode, Region, PeriodYear, IssueMonth, IssueDate, Brand, ItemName, GoodId, GoodCode, GoodName, Qty, CustId, SoId, Note, Source, ReconciledStatus)
+              VALUES (@su, @ei, @ec, @rg, @y, @mo, CONVERT(DATE, DATEADD(hour, 7, GETUTCDATE())), @br, @it, @gid, @gc, @gn, @qy, @cu, @so, @nt, 'APP', N'UNMATCHED')
+            `, wdInputs);
+          }
+        }
+      }
+    }
+  }
+
   // 3. Carry over wf.CouponReservation (CarrierSoId, CarrierDocuNo, LineNum, ExpiresAt=NULL)
   for (const { resId, listNo } of couponLineNoMap) {
     await queryTx(`

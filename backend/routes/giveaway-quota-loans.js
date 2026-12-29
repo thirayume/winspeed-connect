@@ -9,6 +9,7 @@ const {actorPerspective}=require('../services/business-identity');
 const loans=require('../services/giveaway-quota-loans');
 router.use(requireCapability('giveaway.borrow'));
 const messages={QUOTA_LOAN_INSUFFICIENT:'โควต้าของผู้ให้ยืมไม่พอ กรุณาตรวจยอดล่าสุด',
+ QUOTA_LOAN_CENTRAL_STOCK_INSUFFICIENT:'สต็อกคลังกลางสุทธิไม่พอ ไม่สามารถยืมโควต้าได้',
  QUOTA_LOAN_RETURN_ALREADY_SPENT:'โควต้าคงเหลือไม่พอคืน กรุณาคืนเฉพาะยอดที่ยังใช้ได้',
  QUOTA_LOAN_RETURN_EXCEEDS_OUTSTANDING:'จำนวนคืนเกินยอดยืมค้าง หรือรายการนี้คืนครบแล้ว',
  QUOTA_LOAN_STALE:'รายการเปลี่ยนแล้ว กรุณารีเฟรชก่อนทำรายการ',
@@ -19,6 +20,14 @@ function error(res,e){const code=/^QUOTA_LOAN_[A-Z_]+$/.test(e.code||'')?e.code:
 async function scopes(user,q){return [await getVisibleScope(user,q),await getVisibleScope(actorPerspective(user),q)];}
 const visible=(ss,id)=>ss.every(s=>inScope(s,{userId:Number(id)}));
 const qread=rebateQuery(db.wfQuery,db.sql);
+router.get('/lenders',async(req,res)=>{
+ try{
+  loans.identity(req.user);
+  const {goodId,periodYear,excludeUserId}=req.query;
+  const result=await loans.listLenders(qread,req.user,{goodId,periodYear,excludeUserId});
+  res.json(result);
+ }catch(e){error(res,e);}
+});
 router.get('/options',async(req,res)=>{
  try{
   const ids=loans.identity(req.user),ss=await scopes(req.user,qread),window=await readGlobalDataWindow();

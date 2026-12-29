@@ -27,7 +27,7 @@ test('borrow resolution rejects a record outside the real actor scope before a w
  const r=await app.call('PATCH','/api/giveaway/borrow-requests/5/resolve',{body:{approve:true}});assert.equal(r.status,404);
  assert.equal(db.calls.some(c=>/UPDATE wf\.GiveawayBorrowRequest/.test(c.text)),false);
 });
-test('borrow creation fails closed when actor audit context is missing',async()=>{
+test('legacy borrow creation endpoint is disabled with 410 LEGACY_BORROW_DISABLED',async()=>{
  withContext=false;const r=await app.call('POST','/api/giveaway/borrow-requests',{body:{lenderId:3,brand:'TEST',itemName:'TEST',qty:1}});
- assert.equal(r.status,503);assert.equal(db.calls.some(c=>/INSERT INTO wf\.GiveawayBorrowRequest/.test(c.text)),false);
+ assert.equal(r.status,410);assert.equal(r.body.code,'LEGACY_BORROW_DISABLED');assert.equal(db.calls.some(c=>/INSERT INTO wf\.GiveawayBorrowRequest/.test(c.text)),false);
 });

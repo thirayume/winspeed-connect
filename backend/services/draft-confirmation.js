@@ -7,7 +7,13 @@ const {resolveApprovalPolicy}=require('./approval');
 const {calculateConfirmationPickupDue,normalizeDateString,getBangkokDateString,diffBangkokCalendarDays}=require('./so-pickup-policy');
 const {advanceAppliedClaimAtConfirm}=require('./rebate-claim-apply');
 const {matchGiveawayItem,findMatchingQuota}=require('./giveaway-matcher');
-const {linePieces,classifyGiveawayCatalogGood}=require('./giveaway-quota');
+const {
+  linePieces,
+  classifyGiveawayCatalogGood,
+  checkGiveawayQuota,
+  quotaErrorMessage,
+  acquireGiveawayLocksTx,
+} = require('./giveaway-quota');
 const {captureBookingOrigin}=require('./initial-booking-ai');
 const {assertPricesAboveCost,assertPriceBookLinesSellable}=require('./cost-authority');
 const {hasRole,canConfirmWithoutCounterVerify}=require('./role-capabilities');
@@ -152,6 +158,32 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
      const previous=so.WfRef;so.WfRef=await allocateWorkflowRef(confirmationTx,so.SoPrefix);
      await confirmationQuery('UPDATE wf.SalesOrder SET WfRef=@ref,UpdatedBy=@updatedBy,UpdatedActorUserId=@updatedActor,UpdatedAt=GETUTCDATE() WHERE Id=@id',{ref:{type:sql.NVarChar(30),value:so.WfRef},updatedBy:{type:sql.Int,value:confirmStamp.userId},updatedActor:{type:sql.Int,value:confirmStamp.actorUserId},id:{type:sql.Int,value:so.Id}});
      await audit(confirmationTx,so.Id,user.sub,'WFREF_REASSIGNED','DRAFT','DRAFT',previous+' -> '+so.WfRef,ip);
+   }
+ }
+ // Enforce Tier 1 (personal) & Tier 2 (central net stock) giveaway quota AFTER the drifted
+ // auto-promote early-return above so physically weighed drafts still promote & quarantine excess.
+ if (lines.some(l => l.IsGiveaway)) {
+   const gwGoodIds = lines.filter(l => l.IsGiveaway && (l.GoodId || l.goodId)).map(l => String(l.GoodId || l.goodId));
+   await acquireGiveawayLocksTx(confirmationQuery, { goodIds: gwGoodIds });
+   const confirmQuota = await checkGiveawayQuota({
+     queryFn: confirmationQuery,
+     salesUserId: so.SalesUserId || req.user?.sub,
+     lines,
+     excludeSoId: so.Id,
+   });
+   if (!confirmQuota.ok) {
+     const p = confirmQuota.problems[0] || {};
+     const code = p.reason === 'CENTRAL_STOCK_INSUFFICIENT'
+       ? 'GIVEAWAY_CENTRAL_STOCK_INSUFFICIENT'
+       : p.reason === 'NO_BUDGET_LINE'
+         ? 'GIVEAWAY_NO_BUDGET_LINE'
+         : 'GIVEAWAY_QUOTA_INSUFFICIENT';
+     throw Object.assign(new Error(quotaErrorMessage(confirmQuota.problems)), {
+       status: 409,
+       code,
+       canBorrow: Boolean(p.canBorrow),
+       problems: confirmQuota.problems,
+     });
    }
  }
  const pickupResult=await calculateConfirmationPickupDue({explicitDate:explicitPickup || (so.PickupDueType==='EXPLICIT' ? normalizeDateString(so.PickupDueDate,{isWallClock:true}) : null),confirmedAt:new Date()});
@@ -690,11 +722,36 @@ async function deductGiveawayWithdrawalsAtConfirm({ confirmationQuery, lines = [
 
     let y = new Date().getFullYear();
     if (y < 2500) y += 543;
-    let regRow = (await confirmationQuery(`SELECT TOP 1 Region, EmpId, EmpCode FROM wf.GiveawayBudget WHERE SalesUserId=@su AND PeriodYear=@y`, { su: { type: sql.Int, value: targetSalesUserId }, y: { type: sql.Int, value: y } })).recordset[0];
+    let regRow = (await confirmationQuery(`SELECT TOP 1 Region, EmpId, EmpCode FROM wf.GiveawayBudget WHERE SalesUserId=@su AND PeriodYear=@y`, { su: { type: sql.Int, value: targetSalesUserId }, y: { type: sql.Int, value: y } })).recordset?.[0];
     if (!regRow && req.user?.sub) {
-      regRow = (await confirmationQuery(`SELECT TOP 1 Region, EmpId, EmpCode FROM wf.GiveawayBudget WHERE SalesUserId=@su AND PeriodYear=@y`, { su: { type: sql.Int, value: req.user.sub }, y: { type: sql.Int, value: y } })).recordset[0];
+      regRow = (await confirmationQuery(`SELECT TOP 1 Region, EmpId, EmpCode FROM wf.GiveawayBudget WHERE SalesUserId=@su AND PeriodYear=@y`, { su: { type: sql.Int, value: req.user.sub }, y: { type: sql.Int, value: y } })).recordset?.[0];
     }
-    if (regRow) {
+    if (!regRow && targetSalesUserId) {
+      try {
+        const userRow = (await confirmationQuery(`
+          SELECT TOP 1 u.EmpId, e.EmpCode, sr.RegionName AS Region
+          FROM wf.AppUser u WITH (NOLOCK)
+          LEFT JOIN dbo.EMEmp e WITH (NOLOCK) ON e.EmpID = u.EmpId
+          OUTER APPLY (
+            SELECT TOP 1 x.RegionCode FROM wf.UserSaleArea x
+            WHERE x.UserId = u.Id ORDER BY x.IsPrimary DESC, x.Id ASC
+          ) ua
+          LEFT JOIN wf.SaleRegion sr ON sr.RegionCode = ua.RegionCode
+          WHERE u.Id = @su
+        `, { su: { type: sql.Int, value: targetSalesUserId } })).recordset?.[0];
+        if (userRow) {
+          regRow = {
+            Region: userRow.Region || 'ส่วนกลาง',
+            EmpId: userRow.EmpId != null ? String(userRow.EmpId) : null,
+            EmpCode: userRow.EmpCode || null,
+          };
+        }
+      } catch { /* fallback below */ }
+    }
+    if (!regRow) {
+      regRow = { Region: 'ส่วนกลาง', EmpId: null, EmpCode: null };
+    }
+    {
       // U-4: เขียนชื่อตรา/รายการ/รหัสสินค้าตามบรรทัดงบจริงเพื่อให้ยอดเบิกตัดงบบรรทัดเดียวกับที่ตรวจโควต้า
       const budgetRows = (await confirmationQuery(
         `SELECT * FROM wf.GiveawayBudget WHERE Region=@rg AND PeriodYear=@y`,

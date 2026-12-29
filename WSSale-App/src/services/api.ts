@@ -9,7 +9,7 @@ import type {
   SalesOrder, SOStatus,
   RebatePool, RebateLedger, RebateClaim, RebateSummary,
   GiveawayRegion, GiveawayBudgetLine, GiveawayWithdrawal, GiveawayItem,
-  GiveawayIcSyncResult, GiveawayStockReconcileResponse,
+  GiveawayIcSyncResult, GiveawayStockReconcileResponse, GiveawayIcQuarantineResponse,
   Quotation, QuotationLine, PaperBoard,
   PaginatedResult, UnlockRequest, AppUser, AdminUser, AgingRow,
   TruckStats, TruckHistoryItem, CustomerFilterOptions, CustomerRequest, CustomerRequestStatus,
@@ -1414,6 +1414,22 @@ export const syncGiveawayWinSpeedIc = () =>
 export const fetchGiveawayStockReconcile = (year?: number) =>
   req<GiveawayStockReconcileResponse>(`/giveaway/stock-reconcile${year ? `?year=${year}` : ''}`);
 
+export const fetchGiveawayIcQuarantine = (params?: { year?: number; status?: string }) => {
+  const qs = new URLSearchParams();
+  if (params?.year) qs.set('year', String(params.year));
+  if (params?.status) qs.set('status', params.status);
+  return req<GiveawayIcQuarantineResponse>(`/giveaway/ic-quarantine${qs.toString() ? `?${qs}` : ''}`);
+};
+
+export const resolveGiveawayIcQuarantine = (
+  withdrawalId: number,
+  payload: { action: 'APPLY_TO_QUOTA' | 'REASSIGN_USER' | 'ACK_SOURCE_CANCELLED'; targetUserId?: number; note: string }
+) =>
+  req<{ ok: boolean; status?: string; message?: string }>(`/giveaway/ic-quarantine/${withdrawalId}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
 export const fetchGiveawayItems = (params?: string | { brand?: string; includeInactive?: boolean }) => {
   const sp = new URLSearchParams();
   if (typeof params === 'string') {
@@ -1426,26 +1442,58 @@ export const fetchGiveawayItems = (params?: string | { brand?: string; includeIn
   return req<GiveawayItem[]>(`/giveaway/items${qs}`);
 };
 
-export const fetchGiveawayBorrowRequests = () => req<unknown[]>('/giveaway/borrow-requests');
 export type GiveawayLoanOption = { Id:number; SalesUserId:number; Region:string; DisplayName:string; GoodId:string;
-  GoodName:string; ItemName:string; RemainingQty:number; canBorrowInto:boolean };
+  GoodName:string; ItemName:string; RemainingQty:number; canBorrowInto:boolean; GoodCode?:string|null;
+  PositionCode?:string|null; PositionName?:string|null; OpenDraftQty?:number; LendableQty?:number;
+  CentralNetStock?:number|null; PeriodYear?:number; BudgetQty?:number; WithdrawnQty?:number; EmpCode?:string|null; EmpName?:string|null; RegionCode?:string|null };
+export type GiveawayLoanCentralStock = {
+  wsStock: number;
+  unmatchedApp: number;
+  openDraftsAllUsers: number;
+  centralNetAvailable: number;
+  stockVerified: boolean;
+};
+export type GiveawayLoanLenderRow = {
+  BudgetId?: number;
+  LenderBudgetId?: number;
+  SalesUserId: number;
+  EmpCode?: string | null;
+  DisplayName: string;
+  EmpName?: string | null;
+  PositionCode?: string | null;
+  PositionName?: string | null;
+  Region: string;
+  RegionCode?: string | null;
+  GoodId: string;
+  GoodCode?: string | null;
+  GoodName?: string | null;
+  PeriodYear: number;
+  BudgetQty?: number;
+  WithdrawnQty?: number;
+  RemainingQty: number;
+  OpenDraftQty: number;
+  LendableQty?: number;
+  NetAvailable?: number;
+};
 export type GiveawayQuotaLoan = { id:number; status:string; revision:number; quantity:number; returnedQty:number;
   outstanding:number; lenderName:string; borrowerName:string; goodName:string; reason:string|null; isOpening:boolean;
-  canDecide:boolean; canCancel:boolean; canRepay:boolean };
+  canDecide:boolean; canCancel:boolean; canRepay:boolean; borrowerBudgetId?:number|null; goodCode?:string|null };
 export const fetchGiveawayLoanOptions = (year:number,borrowerBudgetId?:number) =>
   req<{database:string;items:GiveawayLoanOption[]}>(`/giveaway/quota-loans/options?year=${year}${borrowerBudgetId?`&borrowerBudgetId=${borrowerBudgetId}`:''}`);
+export const fetchGiveawayQuotaLoanLenders = (params: { goodId: string | number; periodYear: number; excludeUserId?: number | null }) => {
+  const qs = new URLSearchParams();
+  qs.set('goodId', String(params.goodId));
+  qs.set('periodYear', String(params.periodYear));
+  if (params.excludeUserId != null) qs.set('excludeUserId', String(params.excludeUserId));
+  return req<{ database?: string; centralStock: GiveawayLoanCentralStock; lenders: GiveawayLoanLenderRow[] }>(`/giveaway/quota-loans/lenders?${qs.toString()}`);
+};
 export const fetchGiveawayQuotaLoans = (before?:number) => req<{database:string;items:GiveawayQuotaLoan[];nextCursor?:number|null}>(`/giveaway/quota-loans${before?`?before=${before}`:''}`);
-export const createGiveawayQuotaLoan = (input:{requestId:string;expectedDatabase:string;lenderBudgetId:number;borrowerBudgetId:number;quantity:string;reason:string}) =>
+export const createGiveawayQuotaLoan = (input:{requestId:string;expectedDatabase:string;lenderBudgetId:number;borrowerBudgetId?:number|null;borrowerUserId?:number;quantity:string|number;reason:string}) =>
   req<{Id:number;replayed:boolean}>('/giveaway/quota-loans/requests',{method:'POST',body:JSON.stringify(input)});
 export const decideGiveawayQuotaLoan = (id:number,input:{expectedDatabase:string;revision:number;action:'approve'|'reject'|'cancel';reason:string}) =>
   req(`/giveaway/quota-loans/${id}/decision`,{method:'POST',body:JSON.stringify(input)});
 export const repayGiveawayQuotaLoan = (id:number,input:{requestId:string;expectedDatabase:string;quantity:string;reason:string}) =>
   req(`/giveaway/quota-loans/${id}/repay`,{method:'POST',body:JSON.stringify(input)});
-export const resolveGiveawayBorrowRequest = (id: number, approve: boolean, note?: string) => 
-  req<{ ok: boolean; status: string }>(`/giveaway/borrow-requests/${id}/resolve`, {
-    method: 'PATCH',
-    body: JSON.stringify({ approve, note })
-  });
 
 export const createGiveawayWithdrawal = (payload: {
   region: string; brand?: string; itemName?: string; goodId?: string; goodCode?: string; goodName?: string;

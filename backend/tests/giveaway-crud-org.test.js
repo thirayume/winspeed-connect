@@ -160,35 +160,38 @@ test('POST /api/giveaway/budgets links master goodId/goodCode/goodName and sales
   assert.equal(ins.inputs.rc, '02');
 });
 
-test('PUT /api/giveaway/budgets/:id warns when new qty is below withdrawn qty', async () => {
+test('PUT /api/giveaway/budgets/:id rejects lowering qty below withdrawn qty + open drafts (409 GIVEAWAY_BUDGET_BELOW_USED)', async () => {
   const before = db.calls.length;
   const r = await app.call('PUT', '/api/giveaway/budgets/101', {
     body: { budgetQty: 80, reason: 'ลดโควต้า', expectedToken: require('../routes/giveaway').__testing.budgetEditToken(state.budgetRow) },
     user: { sub: 25, role: 'MANAGER' },
   });
-  assert.equal(r.status, 200);
-  assert.equal(r.body.ok, true);
-  assert.match(r.body.warning || '', /น้อยกว่ายอดเบิกแล้ว/);
+  assert.equal(r.status, 409);
+  assert.equal(r.body.code, 'GIVEAWAY_BUDGET_BELOW_USED');
+  assert.match(r.body.message || '', /ไม่สามารถลดงบต่ำกว่ายอดใช้ไปแล้ว/);
   const upd = db.calls.slice(before).find(c => /UPDATE wf\.GiveawayBudget/i.test(c.text));
-  assert.ok(upd);
-  assert.equal(upd.inputs.bq, 80);
+  assert.equal(upd, undefined, 'must not update budget below used');
 });
 
-test('DELETE /api/giveaway/budgets/:id enforces 409 confirm guard when WithdrawnQty > 0', async () => {
+test('DELETE /api/giveaway/budgets/:id hard-blocks with 409 GIVEAWAY_BUDGET_BELOW_USED when WithdrawnQty > 0 (even with force=true)', async () => {
+  const before = db.calls.length;
+  const token = require('../routes/giveaway').__testing.budgetEditToken(state.budgetRow);
   const blocked = await app.call('DELETE', '/api/giveaway/budgets/101', {
-    body: { expectedToken: require('../routes/giveaway').__testing.budgetEditToken(state.budgetRow) },
+    body: { expectedToken: token },
     user: { sub: 25, role: 'MANAGER' },
   });
   assert.equal(blocked.status, 409);
-  assert.equal(blocked.body.requiresConfirm, true);
+  assert.equal(blocked.body.code, 'GIVEAWAY_BUDGET_BELOW_USED');
   assert.equal(blocked.body.withdrawnQty, 120);
 
   const forced = await app.call('DELETE', '/api/giveaway/budgets/101?force=true', {
-    body: { expectedToken: require('../routes/giveaway').__testing.budgetEditToken(state.budgetRow) },
+    body: { expectedToken: token },
     user: { sub: 25, role: 'MANAGER' },
   });
-  assert.equal(forced.status, 200);
-  assert.equal(forced.body.ok, true);
+  assert.equal(forced.status, 409);
+  assert.equal(forced.body.code, 'GIVEAWAY_BUDGET_BELOW_USED');
+  const del = db.calls.slice(before).find(c => /DELETE FROM wf\.GiveawayBudget/i.test(c.text));
+  assert.equal(del, undefined, 'must not delete budget with used qty even with force=true');
 });
 
 test('GET /api/giveaway/withdrawals and /budget-history include region aliases for central region', async () => {

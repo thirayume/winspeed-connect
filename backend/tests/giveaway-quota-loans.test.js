@@ -13,6 +13,13 @@ function fixture(){
   if(/DB_NAME\(\)/.test(text))return rows([{DatabaseName:'fixture'}]);
   if(/AS HasBorrow/.test(text))return rows([...new Set([p.effective,p.actor])].map(Id=>({Id,IsActive:1,MustChangePassword:0,HasBorrow:1,
    CanManage:[99,199].includes(Id)?1:0,HasAdmin:[99,199].includes(Id)?1:0,HasCLevel:0,HasManager:0,...state.principals?.[Id]})));
+  if(/sp_getapplock/.test(text))return rows([{LockResult:0}]);
+  if(/COL_LENGTH\('wf\.GiveawayQuotaLoan', 'GoodId'\)/.test(text))return rows([{Len:50}]);
+  if(/FROM wf\.GiveawayGoodAlias/.test(text))return rows([]);
+  if(/FROM dbo\.ICStockDetail/.test(text))return rows([]);
+  if(/FROM wf\.GiveawayWithdrawal/.test(text))return rows([{UnmatchedApp:0}]);
+  if(/FROM wf\.SalesOrderLine l/.test(text))return rows([]);
+  if(/SELECT DISTINCT u\.Id/.test(text))return rows((state.counterpartyDenied?[]:[1,2,22,99]).map(Id=>({Id})));
   if(/SELECT Id, EmpId, PositionCode FROM wf.AppUser/.test(text))return rows([{Id:p.id,PositionCode:'QA-SALES'}]);
   if(/SELECT PositionCode,ReportsTo,RecordScope/.test(text))return rows([{PositionCode:'QA-SALES',ReportsTo:'QA-MGR',RecordScope:'ORG',IsActive:1}]);
   if(/;WITH tree AS/.test(text))return rows([{Id:p.id}]);

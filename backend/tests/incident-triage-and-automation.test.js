@@ -52,13 +52,13 @@ test('POLICY_DEFINITIONS includes AUTO_AI_ON_DRAFT_PROMOTE_ENABLED boolean defau
   assert.equal(validateSetting('AUTO_AI_ON_DRAFT_PROMOTE_ENABLED', 'maybe').valid, false);
 });
 
-test('All 27 INCIDENT_TYPES carry exact triageTier (17 MANUAL_REVIEW / 5 AUTO_VERIFY / 5 STAT_ONLY)', () => {
+test('All 28 INCIDENT_TYPES carry exact triageTier (18 MANUAL_REVIEW / 5 AUTO_VERIFY / 5 STAT_ONLY)', () => {
   const entries = Object.entries(INCIDENT_TYPES);
-  assert.equal(entries.length, 27);
+  assert.equal(entries.length, 28);
   const manual = entries.filter(([, v]) => v.triageTier === TRIAGE_TIERS.MANUAL_REVIEW).map(([k]) => k);
   const autoV = entries.filter(([, v]) => v.triageTier === TRIAGE_TIERS.AUTO_VERIFY).map(([k]) => k);
   const statOnly = entries.filter(([, v]) => v.triageTier === TRIAGE_TIERS.STAT_ONLY).map(([k]) => k);
-  assert.equal(manual.length, 17, `manual=${manual.join(',')}`);
+  assert.equal(manual.length, 18, `manual=${manual.join(',')}`);
   assert.equal(autoV.length, 5, `autoV=${autoV.join(',')}`);
   assert.equal(statOnly.length, 5, `statOnly=${statOnly.join(',')}`);
   assert.deepEqual(new Set(autoV), new Set([

@@ -30,6 +30,7 @@ const db = h.installDbStub(({ text, inputs }) => {
   if(text.includes('SELECT Id, EmpId, PositionCode'))return [{Id:inputs.id,EmpId:null,PositionCode:Number(inputs.id)===25?'QA-GIVEAWAY-MGR':[34,40,41].includes(Number(inputs.id))?'QA-GIVEAWAY-SALES':null}];
   if(text.includes('SELECT PositionCode,ReportsTo,RecordScope,IsActive'))return [{PositionCode:inputs.pos,ReportsTo:inputs.pos==='QA-GIVEAWAY-MGR'?null:'QA-GIVEAWAY-MGR',RecordScope:'ORG',IsActive:1}];
   if(text.includes(';WITH tree AS'))return (Number(inputs.id)===25?[25,34,40,41]:[inputs.id]).map(Id=>({Id,EmpId:null}));
+  if(text.includes('SELECT DISTINCT u.Id'))return [25,34,40,41].map(Id=>({Id}));
   if(text.includes(';WITH leads AS'))return [25,34,40,41].map(Id=>({Id}));
   // shared
   if (/GIVEAWAY_BORROW_MAX_PCT/.test(text)) return state.borrowPct == null ? [] : [{ SettingValue: String(state.borrowPct) }];
@@ -40,7 +41,7 @@ const db = h.installDbStub(({ text, inputs }) => {
   // so.js approval route
   if (/FROM wf\.v_AllSalesOrders/.test(text)) return state.so ? [state.so] : [];
   if (/COL_LENGTH\('wf\.SalesOrderLine', 'GiveawayApprovalStatus'\)/.test(text)) return [{ HasColumns: 1 }];
-  if (/FROM wf\.SalesOrderLine WHERE SoId = @soId/.test(text)) return state.draftLines;
+  if (/FROM wf\.SalesOrderLine (?:WITH \(UPDLOCK, HOLDLOCK\) )?WHERE SoId = @soId/.test(text)) return state.draftLines;
   if (/SET GiveawayApprovalStatus='APPROVED'/.test(text)) return [{ Affected: 1 }];
   // giveaway.js borrow
   if (/SELECT \* FROM wf\.GiveawayBorrowRequest WITH \(UPDLOCK, ROWLOCK\)/.test(text)) return state.borrow ? [state.borrow] : [];
@@ -165,56 +166,23 @@ test('U-6: an unrelated SALES user cannot reject someone else\'s request', async
   assert.ok(db.calls.some(c => c.kind === 'tx' && /INSERT INTO wf\.ChangeEvent/.test(c.text) && c.inputs.entityType === 'GIVEAWAY_BORROW_REQUEST'));
 });
 
-test('U-6: borrowing from yourself is blocked', async () => {
-  const r = await app.call('POST', '/api/giveaway/borrow-requests', { body: { lenderId: 41, brand: 'รถเกษตร', itemName: 'เสื้อยืดแขนยาว', qty: 10 }, user: { sub: 41, role: 'SALES' } });
-  assert.equal(r.status, 400);
+test('U-6: legacy POST /api/giveaway/borrow-requests is disabled with 410 LEGACY_BORROW_DISABLED', async () => {
+  const r = await app.call('POST', '/api/giveaway/borrow-requests', { body: { lenderId: 40, brand: 'รถเกษตร', itemName: 'เสื้อยืดแขนยาว', qty: 10 }, user: { sub: 41, role: 'SALES' } });
+  assert.equal(r.status, 410);
+  assert.equal(r.body.code, 'LEGACY_BORROW_DISABLED');
 });
 
-test('U-6: the server stores the regions from the budgets, not from the client', async () => {
-  state.lenderLine = { Region: 'ภาคกลาง', RemainingQty: 1000 }; state.requesterLine = { Region: 'ภาคเหนือ' }; state.borrowPct = null;
-  const before = db.calls.length;
-  const r = await app.call('POST', '/api/giveaway/borrow-requests', {
-    body: { lenderId: 40, region: 'ภาคใต้', requesterRegion: 'ภาคใต้', lenderRegion: 'ภาคใต้', brand: 'รถเกษตร', itemName: 'เสื้อยืดแขนยาว', qty: 100 },
-    user: { sub: 41, role: 'SALES' },
-  });
-  assert.equal(r.status, 200);
-  const ins = db.calls.slice(before).find(c => /INSERT INTO wf\.GiveawayBorrowRequest/.test(c.text));
-  assert.equal(ins.inputs.reqRg, 'ภาคเหนือ');
-  assert.equal(ins.inputs.lenRg, 'ภาคกลาง');
-});
-
-// ── R12 item 8: borrow cap setting ──────────────────────────────────────────
-test('R12-8: GIVEAWAY_BORROW_MAX_PCT caps the request (and defaults to 100%)', async () => {
-  state.lenderLine = { Region: 'ภาคกลาง', RemainingQty: 100 }; state.requesterLine = { Region: 'ภาคเหนือ' };
-  state.borrowPct = 50;
-  const body = { lenderId: 40, brand: 'รถเกษตร', itemName: 'เสื้อยืดแขนยาว', qty: 60 };
-  const capped = await app.call('POST', '/api/giveaway/borrow-requests', { body, user: { sub: 41, role: 'SALES' } });
-  assert.equal(capped.status, 400);
-  assert.match(capped.body.message, /50%/);
-  state.borrowPct = null;
-  const full = await app.call('POST', '/api/giveaway/borrow-requests', { body: { ...body, qty: 100 }, user: { sub: 41, role: 'SALES' } });
-  assert.equal(full.status, 200);
-});
-
-test('R12-8: the cap is enforced again at approval', async () => {
-  state.borrow = pendingBorrow({ Qty: 100 }); state.lenderBudget = { Id: 1, BudgetQty: 500 }; state.lenderWithdrawn = 300; // remaining 200
-  state.requesterBudget = { Id: 2, BudgetQty: 0 }; state.borrowPct = 40;                                                  // 40% of 200 = 80 < 100
-  const r = await app.call('PATCH', '/api/giveaway/borrow-requests/5/resolve', { body: { approve: true }, user: { sub: 25, role: 'MANAGER' } });
-  assert.equal(r.status, 400);
-  state.borrowPct = null;
-});
-
-// ── Giveaway negative quota (overdraft) toggle ───────────────────────────────
-test('GIVEAWAY_ALLOW_NEGATIVE_QUOTA allows over-quota drafts when true and blocks when false', async () => {
+// ── Giveaway negative quota (permanently locked false) ──────────────────────
+test('GIVEAWAY_ALLOW_NEGATIVE_QUOTA is permanently locked to false even if DB setting is true', async () => {
   const queryFn = (text, inputs) => db.stub.wfQuery(text, inputs);
   state.quotaRows = [quotaRow(50)]; state.otherDrafts = [];
 
   state.allowNegativeQuota = 'true';
-  const overdraftOk = await checkGiveawayQuota({ queryFn, salesUserId: 34, lines: [gwLine(80)] });
-  assert.equal(overdraftOk.ok, true);
-  assert.equal(overdraftOk.allowNegative, true);
-  assert.equal(overdraftOk.hasOverdraft, true);
-  assert.equal(overdraftOk.problems[0].overdraftPieces, 30);
+  const blockedWhenTrue = await checkGiveawayQuota({ queryFn, salesUserId: 34, lines: [gwLine(80)] });
+  assert.equal(blockedWhenTrue.ok, false);
+  assert.equal(blockedWhenTrue.allowNegative, false);
+  assert.equal(blockedWhenTrue.hasOverdraft, true);
+  assert.equal(blockedWhenTrue.problems[0].overdraftPieces, 30);
 
   state.allowNegativeQuota = 'false';
   const blocked = await checkGiveawayQuota({ queryFn, salesUserId: 34, lines: [gwLine(80)] });

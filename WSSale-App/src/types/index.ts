@@ -270,6 +270,12 @@ export type EMGood = {
   TotalQtyTon?: number;
   TotalQtyTonThisYear?: number;
   RemainingQty?: number;
+  NetAvailable?: number | null;
+  CentralNetStock?: number | null;
+  UnmatchedAppQty?: number | null;
+  OpenDraftQty?: number | null;
+  OwnOpenDraftQty?: number | null;
+  QuarantinedQty?: number | null;
   Inactive?: 'A' | 'I';
   // ของแถม: บรรทัดงบที่ตัวจับคู่ฝั่งเซิร์ฟเวอร์เลือกให้ (R11 U-8)
   Brand?: string;
@@ -911,6 +917,12 @@ export type GiveawayBudgetLine = {
   WithdrawnQty: number;
   RemainingQty: number;
   WarehouseStockQty?: number | null;
+  CentralNetStock?: number | null;
+  UnmatchedAppQty?: number | null;
+  OpenDraftQty?: number | null;
+  OwnOpenDraftQty?: number | null;
+  QuarantinedQty?: number | null;
+  NetAvailable?: number | null;
   EmpId: string | null;
   EmpCode: string | null;
 };
@@ -937,7 +949,54 @@ export type GiveawayWithdrawal = {
   WinSpeedListNo?: number | null;
   ReconciledStatus?: 'UNMATCHED' | 'SETTLED' | 'MATCHED_APP' | 'CANCELLED_IN_WS' | string | null;
   MatchedWithdrawalId?: number | null;
+  QuarantinedQty?: number | null;
+  EffectiveDeductedQty?: number | null;
+  QuarantineStatus?: 'PENDING' | 'RESOLVED' | 'SOURCE_CANCELLED' | string | null;
   CreatedAt: string;
+};
+
+export type GiveawayIcQuarantineItem = {
+  Id: number;
+  WinSpeedDocuId?: number | null;
+  WinSpeedDocuNo?: string | null;
+  WinSpeedDocuType?: number | null;
+  WinSpeedListNo?: number | null;
+  IssueDate?: string | null;
+  PeriodYear: number;
+  SalesUserId?: number | null;
+  EmpCode?: string | null;
+  EmpName?: string | null;
+  DisplayName?: string | null;
+  Region?: string | null;
+  GoodId?: string | null;
+  GoodCode?: string | null;
+  GoodName?: string | null;
+  Brand?: string | null;
+  ItemName?: string | null;
+  Qty: number;
+  QuarantinedQty: number;
+  EffectiveDeductedQty?: number | null;
+  QuarantineStatus: 'PENDING' | 'SOURCE_CANCELLED' | 'CLEARED' | 'RESOLVED' | string;
+  QuarantineIncidentId?: number | null;
+  IncidentStatus?: string | null;
+  IncidentResolutionCode?: string | null;
+  ReconciledStatus?: string | null;
+  CurrentRemainingQty?: number | null;
+  QuarantineResolvedAt?: string | null;
+  QuarantineResolvedBy?: string | number | null;
+  QuarantineResolutionNote?: string | null;
+};
+
+export type GiveawayIcQuarantineSummary = {
+  pendingCount: number;
+  pendingQty: number;
+  sourceCancelledCount: number;
+  clearedCount?: number;
+};
+
+export type GiveawayIcQuarantineResponse = {
+  items: GiveawayIcQuarantineItem[];
+  summary: GiveawayIcQuarantineSummary;
 };
 
 export type GiveawayIcSyncResult = {
@@ -961,11 +1020,27 @@ export type GiveawayStockReconcileRow = {
   GoodName: string;
   Unit: string;
   WarehouseStockQty: number;
+  CentralNetStock?: number | null;
+  UnmatchedAppQty?: number | null;
+  OpenDraftQty?: number | null;
+  OrphanIcQty?: number | null;
   TotalBudgetQty: number;
   TotalWithdrawnQty: number;
   TotalRemainingQuota: number;
   WinSpeed703WithdrawnQty: number;
   StockVsQuotaDiff: number;
+};
+
+export type GiveawayOrphanIcWithdrawal = {
+  GoodId: string;
+  GoodCode: string;
+  GoodName: string;
+  SalesUserId?: number | null;
+  EmpCode?: string | null;
+  Region?: string | null;
+  Qty: number;
+  DocuNos?: string | string[] | null;
+  Count: number;
 };
 
 export type GiveawayStockReconcileResponse = {
@@ -975,6 +1050,8 @@ export type GiveawayStockReconcileResponse = {
   syncEnabled: boolean;
   lastSyncedAt: string | null;
   rows: GiveawayStockReconcileRow[];
+  orphanIcWithdrawals?: GiveawayOrphanIcWithdrawal[];
+  quarantineSummary?: GiveawayIcQuarantineSummary;
 };
 
 export type GiveawayOrgRoster = {

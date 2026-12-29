@@ -12,7 +12,7 @@ import { useUnsavedChanges } from '../../hooks/useUnsavedChanges';
 import { unsavedMessage } from '../../utils/unsaved-changes';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { X, Plus, Minus, Truck, Package, Search, FileText, CheckCircle2, ShoppingCart, ChevronUp, ChevronDown, Ticket, AlertTriangle, Gift, Sparkles, Clock, Info, Users, Lock, GripVertical, ArrowUp, ArrowDown } from 'lucide-react';
-import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchBagGiveawayGoods, fetchPosTabSettings, DEFAULT_POS_TAB_SETTINGS, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, getSalesAttributionPreview, checkTruckOnScale, type CustomerTopGood, type PriceBook, type SalesAttributionPreview, type PosTabSettingsResponse, type TruckOnScaleCheckResult } from '../../services/api';
+import { fetchCustomers, fetchGoods, fetchGiveawayGoods, fetchBagGiveawayGoods, fetchPosTabSettings, DEFAULT_POS_TAB_SETTINGS, fetchPrices, createSO, updateSO, fetchSalesOrder, fetchTruckPlates, fetchTruckTypes, fetchControlTickets, fetchControlTicketDetails, listUsers, getRebateBalance, getRebateAvailability, apiFetch, fetchTransports, fetchQuotation, fetchPriceBooks, fetchEffectivePrices, fetchAtpStock, cancelCouponReservation, fetchPriceIndicator, fetchCustomerCreditStatus, fetchCustomerTopGoods, fetchTrip, getSalesAttributionPreview, checkTruckOnScale, fetchGiveawayQuotaLoanLenders, type CustomerTopGood, type PriceBook, type SalesAttributionPreview, type PosTabSettingsResponse, type TruckOnScaleCheckResult } from '../../services/api';
 import type { EffectivePriceRow, AtpStockRow, PriceLevel } from '../../services/api';
 import { ThaiDatePicker } from '../ui/ThaiDatePicker';
 import { socketService } from '../../services/socket';
@@ -31,7 +31,7 @@ import { ThaiNumberInput } from '../ui/ThaiNumberInput';
 import { getCustomerGroupKey } from '../../utils/customer-identity';
 import { isActiveUserOption } from '../../utils/activeRecords';
 import { findGiveawayCatalogMatch, isGiveawayCatalogGood } from '../../utils/giveawayCatalog';
-import { isFertilizerGiveaway } from '../../utils/giveaway';
+import { isFertilizerGiveaway, isBagGiveawayLine, formatTonTrimmed, evaluateGiveawayAvailability, resolveGiveawayPersonalNet, resolveGiveawayCentralNet, type GiveawayAvailabilityCheck } from '../../utils/giveaway';
 import { resolveCustomerBillType } from '../../utils/customer-bill-type';
 import { filterTruckPlates } from '../../utils/truck-picker';
 import { isControlTicketPlate, isPromoControlTicketPlate, PROMO_CONTROL_TICKET_PRESETS } from '../../utils/plate';
@@ -279,21 +279,23 @@ export function CreateSODialog({
   const [goodSearch, setGoodSearch] = useState('');
   const [debouncedCustSearch, setDebouncedCustSearch] = useState('');
   
-  // Giveaway Quota State
+  // Giveaway Quota State (strict zero-negative policy)
   const [myQuota, setMyQuota] = useState<GiveawayQuota[]>([]);
-  const [allowNegativeGiveaway, setAllowNegativeGiveaway] = useState(true);
   const [borrowModalOpen, setBorrowModalOpen] = useState(false);
-  const [borrowReq, setBorrowReq] = useState({ brand: '', itemName: '', requiredQty: 0 });
+  const [borrowReq, setBorrowReq] = useState<{ goodId?: string; brand: string; itemName: string; requiredQty: number }>({ brand: '', itemName: '', requiredQty: 0 });
   const [giveawayOverdraftModal, setGiveawayOverdraftModal] = useState<{
     isOpen: boolean;
     good: EMGood | null;
     totalPieces: number;
     remaining: number;
+    centralNet: number | null;
+    tier: 'CENTRAL_STOCK_SHORT' | 'PERSONAL_QUOTA_SHORT' | null;
+    message: string;
     pendingAction?:
       | { type: 'add'; good: EMGood }
       | { type: 'update'; tempId: string; patch: Partial<DraftLine> }
       | { type: 'swap-giveaway'; tempId: string; giveawayGood: EMGood };
-  }>({ isOpen: false, good: null, totalPieces: 0, remaining: 0 });
+  }>({ isOpen: false, good: null, totalPieces: 0, remaining: 0, centralNet: null, tier: null, message: '' });
 
   // Customer Top Goods & Trucks
   const [customerTopGoods, setCustomerTopGoods] = useState<CustomerTopGood[]>([]);
@@ -666,9 +668,6 @@ export function CreateSODialog({
     fetchPriceBooks().then(setPriceBooks).catch(console.error);
     apiFetch<{ raw?: Record<string, any>; settings?: Record<string, any> }>('/master/system-settings')
       .then(res => {
-        if (res?.settings && res.settings.GIVEAWAY_ALLOW_NEGATIVE_QUOTA !== undefined) {
-          setAllowNegativeGiveaway(Boolean(res.settings.GIVEAWAY_ALLOW_NEGATIVE_QUOTA));
-        }
         const rawMin = res?.raw?.TRIP_MULTI_CUST_APPROVAL_MIN_CUSTOMERS ?? res?.settings?.TRIP_MULTI_CUST_APPROVAL_MIN_CUSTOMERS;
         const parsedMin = parseInt(String(rawMin ?? '2'), 10);
         if (Number.isInteger(parsedMin) && parsedMin >= 2) setMinCustThreshold(parsedMin);
@@ -1231,7 +1230,9 @@ export function CreateSODialog({
     }));
   }
 
-  // จำนวนของแถมรวมทุกบิลในหน้าจอ (ชิ้น) หากเกินโควต้า จะแสดงตัวเลือกระหว่าง "ยอมติดลบก่อน" หรือ "ขอยืมโควต้า"
+  // ตรวจโควต้าของแถม 2 ชั้นแบบเข้มงวด (ห้ามติดลบทุกกรณี):
+  // ชั้น 1: สต็อคกลางคงเหลือสุทธิไม่พอ -> ห้ามเบิกและห้ามขอยืม
+  // ชั้น 2: โควต้าส่วนตัวสุทธิไม่พอ -> ห้ามเบิก ให้ขอยืมโควต้าเท่านั้น
   function giveawayQuotaAllows(
     goodId: string,
     totalPieces: number,
@@ -1241,15 +1242,54 @@ export function CreateSODialog({
       | { type: 'swap-giveaway'; tempId: string; giveawayGood: EMGood }
   ): boolean {
     const good = giveawayGoods.find(g => g.GoodID === goodId) || goods.find(g => g.GoodID === goodId);
-    const remaining = Number(good?.RemainingQty || 0);
-    if (totalPieces <= remaining) return true;
+    const personalNet = resolveGiveawayPersonalNet(good);
+    const centralNet = resolveGiveawayCentralNet(good);
+    const check: GiveawayAvailabilityCheck = evaluateGiveawayAvailability({
+      requestedQty: totalPieces,
+      personalNetAvailable: personalNet,
+      centralNetStock: centralNet,
+    });
+    if (check.allowed) return true;
     setGiveawayOverdraftModal({
       isOpen: true,
       good: good || null,
       totalPieces,
-      remaining,
+      remaining: personalNet,
+      centralNet,
+      tier: check.tier,
+      message: check.message,
       pendingAction,
     });
+    // Live double-check central stock via /quota-loans/lenders when modal opens
+    if (good?.GoodID) {
+      const currentYear = new Date().getFullYear() + 543;
+      fetchGiveawayQuotaLoanLenders({
+        goodId: String(good.GoodID),
+        periodYear: currentYear,
+        excludeUserId: salesUserId ? Number(salesUserId) : currentUser?.id,
+      })
+        .then(res => {
+          const liveCentral = res?.centralStock?.centralNetAvailable;
+          if (typeof liveCentral === 'number' && Number.isFinite(liveCentral)) {
+            const recheck = evaluateGiveawayAvailability({
+              requestedQty: totalPieces,
+              personalNetAvailable: personalNet,
+              centralNetStock: liveCentral,
+            });
+            setGiveawayOverdraftModal(prev =>
+              prev.isOpen && prev.good?.GoodID === good.GoodID
+                ? {
+                    ...prev,
+                    centralNet: liveCentral,
+                    tier: recheck.allowed ? prev.tier : recheck.tier,
+                    message: recheck.allowed ? prev.message : recheck.message,
+                  }
+                : prev
+            );
+          }
+        })
+        .catch(() => {});
+    }
     return false;
   }
 
@@ -2719,19 +2759,27 @@ export function CreateSODialog({
                               </div>
                               <div className="text-[9px] text-gray-500 mt-0.5">หน่วยนับ: {g.UnitName || 'ใบ'} · ไม่ต้องขออนุมัติ</div>
                             </div>
-                          ) : (
-                            <div>
-                              <div className={`text-[11px] font-bold ${(g.RemainingQty || 0) > 0 ? 'text-emerald-600' : 'text-red-500'}`}>
-                                โควต้าคงเหลือ: {(g.RemainingQty || 0).toLocaleString()} {g.UnitName || 'ชิ้น'}
-                              </div>
-                              {g.StockQty != null && (
-                                <div className={`text-[10px] font-semibold mt-0.5 ${Number(g.StockQty) <= 0 ? 'text-red-600' : Number(g.StockQty) < Number(g.RemainingQty || 0) ? 'text-amber-600' : 'text-slate-600'}`}>
-                                  คลัง: {Number(g.StockQty).toLocaleString()} {g.UnitName || 'ชิ้น'}
+                          ) : (() => {
+                            const personalNet = resolveGiveawayPersonalNet(g);
+                            const centralNet = resolveGiveawayCentralNet(g);
+                            const centralEmpty = centralNet != null && centralNet <= 0;
+                            return (
+                              <div>
+                                <div className={`text-[11px] font-bold ${centralEmpty ? 'text-red-600' : personalNet > 0 ? 'text-emerald-600' : 'text-amber-600'}`}>
+                                  โควต้าสุทธิ: {personalNet.toLocaleString()} {g.UnitName || 'ชิ้น'}
                                 </div>
-                              )}
-                              <div className="text-[9px] text-gray-400 mt-0.5">หน่วยนับ: {g.UnitName || 'ชิ้น'}</div>
-                            </div>
-                          )}
+                                {centralNet != null && (
+                                  <div
+                                    className={`text-[10px] font-semibold mt-0.5 ${centralEmpty ? 'text-red-600' : centralNet < personalNet ? 'text-amber-600' : 'text-slate-600'}`}
+                                    title={g.StockQty != null ? `คลัง WinSpeed: ${Number(g.StockQty).toLocaleString()} · APP รอตัด: ${Number(g.UnmatchedAppQty || 0).toLocaleString()} · Draft ค้าง: ${Number(g.OpenDraftQty || 0).toLocaleString()}` : undefined}
+                                  >
+                                    สต็อคกลางสุทธิ: {centralNet.toLocaleString()} {g.UnitName || 'ชิ้น'}
+                                  </div>
+                                )}
+                                <div className="text-[9px] text-gray-400 mt-0.5">หน่วยนับ: {g.UnitName || 'ชิ้น'}</div>
+                              </div>
+                            );
+                          })()}
                         </div>
                       </button>
                     );
@@ -3936,6 +3984,8 @@ export function CreateSODialog({
       <GiveawayBorrowModal
         isOpen={borrowModalOpen}
         onClose={() => setBorrowModalOpen(false)}
+        goodId={borrowReq.goodId}
+        borrowerUserId={salesUserId ? Number(salesUserId) : currentUser?.id}
         brand={borrowReq.brand}
         itemName={borrowReq.itemName}
         requiredQty={borrowReq.requiredQty}
@@ -4179,20 +4229,32 @@ export function CreateSODialog({
         );
       })()}
 
-      {/* Giveaway Overdraft vs Borrow Decision Modal */}
-      {giveawayOverdraftModal.isOpen && giveawayOverdraftModal.good && (
+      {/* Giveaway Strict 2-Tier Block / Borrow Modal */}
+      {giveawayOverdraftModal.isOpen && giveawayOverdraftModal.good && (() => {
+        const isCentralShort = giveawayOverdraftModal.tier === 'CENTRAL_STOCK_SHORT';
+        const closeModal = () => setGiveawayOverdraftModal({
+          isOpen: false,
+          good: null,
+          totalPieces: 0,
+          remaining: 0,
+          centralNet: null,
+          tier: null,
+          message: '',
+        });
+        const deficit = Math.max(0, giveawayOverdraftModal.totalPieces - Math.max(0, giveawayOverdraftModal.remaining));
+        return (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-gray-100 flex flex-col animate-in fade-in zoom-in-95 duration-150">
-            <div className="p-4 border-b border-amber-100 bg-amber-50 flex items-center justify-between">
+            <div className={`p-4 border-b flex items-center justify-between ${isCentralShort ? 'border-red-100 bg-red-50' : 'border-amber-100 bg-amber-50'}`}>
               <div className="flex items-center gap-2">
-                <Gift className="w-5 h-5 text-amber-700" />
-                <h3 className="font-bold text-amber-900 text-sm">
-                  โควต้าของแถมไม่เพียงพอ
+                <Gift className={`w-5 h-5 ${isCentralShort ? 'text-red-700' : 'text-amber-700'}`} />
+                <h3 className={`font-bold text-sm ${isCentralShort ? 'text-red-900' : 'text-amber-900'}`}>
+                  {isCentralShort ? 'สต็อคกลางคงเหลือสุทธิไม่พอ' : 'โควต้าของแถมไม่เพียงพอ'}
                 </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setGiveawayOverdraftModal({ isOpen: false, good: null, totalPieces: 0, remaining: 0 })}
+                onClick={closeModal}
                 className="text-gray-400 hover:text-gray-600 p-1 rounded-lg"
               >
                 <X size={18} />
@@ -4205,79 +4267,73 @@ export function CreateSODialog({
                 <div className="font-bold text-base text-[#0C447C]">{giveawayOverdraftModal.good.GoodName}</div>
               </div>
 
-              <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3 text-xs space-y-1.5 text-amber-900">
+              <div className={`border rounded-xl p-3 text-xs space-y-1.5 ${isCentralShort ? 'bg-red-50/70 border-red-200 text-red-900' : 'bg-amber-50/70 border-amber-200 text-amber-900'}`}>
+                {giveawayOverdraftModal.centralNet != null && (
+                  <div className="flex justify-between font-medium">
+                    <span>สต็อคกลางคงเหลือสุทธิ:</span>
+                    <span className={`font-bold ${isCentralShort ? 'text-red-700' : ''}`}>
+                      {giveawayOverdraftModal.centralNet.toLocaleString()} ชิ้น
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between font-medium">
-                  <span>โควต้าคงเหลือ:</span>
-                  <span className="font-bold">{giveawayOverdraftModal.remaining} ชิ้น</span>
+                  <span>โควต้าส่วนตัวสุทธิ:</span>
+                  <span className="font-bold">{giveawayOverdraftModal.remaining.toLocaleString()} ชิ้น</span>
                 </div>
                 <div className="flex justify-between font-medium">
-                  <span>จำนวนที่ต้องการเพิ่ม:</span>
-                  <span className="font-bold">{giveawayOverdraftModal.totalPieces} ชิ้น</span>
+                  <span>จำนวนที่ต้องการรวม:</span>
+                  <span className="font-bold">{giveawayOverdraftModal.totalPieces.toLocaleString()} ชิ้น</span>
                 </div>
-                <div className="flex justify-between font-bold text-red-600 pt-1 border-t border-amber-200">
-                  <span>จำนวนที่ขาด:</span>
-                  <span>{giveawayOverdraftModal.totalPieces - giveawayOverdraftModal.remaining} ชิ้น</span>
-                </div>
+                {!isCentralShort && (
+                  <div className="flex justify-between font-bold text-red-600 pt-1 border-t border-amber-200">
+                    <span>จำนวนที่ขาด:</span>
+                    <span>{deficit.toLocaleString()} ชิ้น</span>
+                  </div>
+                )}
               </div>
 
-              <p className="text-xs text-gray-600 leading-relaxed">
-                {allowNegativeGiveaway ? (
-                  <>ท่านสามารถเลือก <strong>"ยอมติดลบก่อน"</strong> เพื่อออกบิลต่อได้ทันที (ยอดคงเหลือของภาคจะติดลบ) หรือเลือก <strong>"ขอยืมโควต้า"</strong> เพื่อส่งคำขอยืมจากภาคอื่น</>
+              <p className={`text-xs leading-relaxed font-medium ${isCentralShort ? 'text-red-700' : 'text-gray-600'}`}>
+                {isCentralShort ? (
+                  giveawayOverdraftModal.message ||
+                  `สต็อคกลางคงเหลือสุทธิไม่พอ (เหลือ ${Math.max(0, giveawayOverdraftModal.centralNet ?? 0).toLocaleString()} ชิ้น) — ไม่สามารถเบิกหรือขอยืมได้`
                 ) : (
-                  <>นโยบายระบบปัจจุบัน<strong>ไม่อนุญาตให้โควต้าของแถมติดลบ</strong> กรุณากด <strong>"ขอยืมโควต้าจากภาคอื่น"</strong> ก่อนดำเนินการต่อ</>
+                  <>ตามนโยบายระบบ <strong>ห้ามเบิกโควต้าติดลบทุกกรณี</strong> กรุณากด <strong>&quot;ขอยืมโควต้า&quot;</strong> เพื่อขอโอนโควต้าจากพนักงานขายหรือทีมส่งเสริมการขายก่อนดำเนินการต่อ</>
                 )}
               </p>
 
               <div className="flex flex-col gap-2 pt-2">
-                {allowNegativeGiveaway && (
+                {!isCentralShort && (
                   <button
                     type="button"
                     onClick={() => {
                       const g = giveawayOverdraftModal.good!;
-                      const act = giveawayOverdraftModal.pendingAction;
-                      setGiveawayOverdraftModal({ isOpen: false, good: null, totalPieces: 0, remaining: 0 });
-                      if (act?.type === 'update') {
-                        applyActiveLineUpdate(act.tempId, act.patch);
-                      } else if (act?.type === 'swap-giveaway') {
-                        applySwapLineToGiveawayCatalog(act.tempId, act.giveawayGood);
-                      } else {
-                        doAddGoodDirect(g);
-                      }
+                      closeModal();
+                      setBorrowReq({
+                        goodId: String(g.GoodID),
+                        brand: g.Brand || 'ทั่วไป',
+                        itemName: g.ItemName || g.GoodName || '',
+                        requiredQty: deficit > 0 ? deficit : 1,
+                      });
+                      setBorrowModalOpen(true);
                     }}
-                    className="w-full py-2.5 px-4 rounded-xl font-bold text-xs bg-amber-600 hover:bg-amber-700 text-white shadow-sm transition-colors text-center cursor-pointer"
+                    className="w-full py-2.5 px-4 rounded-xl font-bold text-xs bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition-colors text-center cursor-pointer"
                   >
-                    ✓ ยอมติดลบก่อน (ออกบิลต่อได้ทันที)
+                    ขอยืมโควต้า
                   </button>
                 )}
                 <button
                   type="button"
-                  onClick={() => {
-                    const g = giveawayOverdraftModal.good!;
-                    const deficit = giveawayOverdraftModal.totalPieces - giveawayOverdraftModal.remaining;
-                    setGiveawayOverdraftModal({ isOpen: false, good: null, totalPieces: 0, remaining: 0 });
-                    setBorrowReq({
-                      brand: g.Brand || 'ทั่วไป',
-                      itemName: g.ItemName || g.GoodName || '',
-                      requiredQty: deficit > 0 ? deficit : 1,
-                    });
-                    setBorrowModalOpen(true);
-                  }}
-                  className="w-full py-2.5 px-4 rounded-xl font-bold text-xs bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition-colors text-center cursor-pointer"
-                >
-                  🤝 ขอยืมโควต้าจากภาคอื่น
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGiveawayOverdraftModal({ isOpen: false, good: null, totalPieces: 0, remaining: 0 })}
+                  onClick={closeModal}
                   className="w-full py-2 rounded-xl font-bold text-xs text-gray-500 hover:bg-gray-100 transition-colors text-center cursor-pointer"
                 >
-                  ยกเลิก
+                  {isCentralShort ? 'ปิด' : 'ยกเลิก'}
                 </button>
               </div>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </>
   );
 }

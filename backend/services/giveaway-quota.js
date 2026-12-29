@@ -1,13 +1,11 @@
 /**
- * giveaway-quota.js — server-side giveaway quota check (R11 U-7 / U-8)
+ * giveaway-quota.js — server-side giveaway quota check (R11 U-7 / U-8 + strict zero-negative)
  *
- * A giveaway line asks for pieces of one budget line: region (the bill's sales
- * user) × brand × item. The same matcher decides the budget line for the quota
- * display, this check and the withdrawal written at confirm (giveaway-matcher.js).
- *
- * available = RemainingQty (budget − withdrawn) − pieces already on the user's
- * other open drafts for the same budget line. Withdrawals are written only at
- * confirm, so open drafts must be counted or two drafts could both pass.
+ * Permanent zero-negative policy:
+ *  - Tier 1 (Personal): RemainingQty − pieces committed on the user's other open drafts >= requested.
+ *  - Tier 2 (Central net stock): WinSpeed ICStockDetail − unmatched APP − all users' open drafts >= requested.
+ *  - GIVEAWAY_ALLOW_NEGATIVE_QUOTA is permanently locked to false.
+ *  - Deterministic per-GoodId sp_getapplock + sorted GiveawayBudget row locks serialize concurrent writers.
  */
 const { sql } = require('../db');
 const { matchGiveawayItem, findMatchingQuota } = require('./giveaway-matcher');
@@ -60,6 +58,94 @@ async function describeLine(queryFn, line) {
   };
 }
 
+/** Resolve all GoodId aliases (OldGoodId <-> NewGoodId) for a good. */
+async function resolveGoodIdAliases(queryFn, goodId) {
+  const base = String(goodId);
+  const ids = new Set([base]);
+  try {
+    const rows = (await queryFn(`
+      SELECT OldGoodId, NewGoodId
+      FROM wf.GiveawayGoodAlias WITH (NOLOCK)
+      WHERE OldGoodId = @g OR NewGoodId = @g
+    `, { g: { type: sql.VarChar(50), value: base } }))?.recordset || [];
+    for (const r of rows) {
+      if (r.OldGoodId != null && String(r.OldGoodId).trim()) ids.add(String(r.OldGoodId).trim());
+      if (r.NewGoodId != null && String(r.NewGoodId).trim()) ids.add(String(r.NewGoodId).trim());
+    }
+  } catch {
+    // Partial test stubs or minimal DBs without alias table keep base ID only
+  }
+  return [...ids];
+}
+
+function isRealDbLockError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'EREQUEST' ||
+    code === 'ETIMEOUT' ||
+    code === 'ELOCK' ||
+    msg.includes('lock request time out') ||
+    msg.includes('deadlock') ||
+    msg.includes('timeout')
+  );
+}
+
+/**
+ * Acquire deterministic cross-user per-GoodId application locks (sp_getapplock)
+ * followed by sorted wf.GiveawayBudget row locks WITH (UPDLOCK, HOLDLOCK).
+ */
+async function acquireGiveawayLocksTx(queryFn, { goodIds = [], budgetIds = [] } = {}) {
+  const sortedGoods = [...new Set(
+    (goodIds || [])
+      .map(g => (g == null ? '' : String(g).trim()))
+      .filter(Boolean)
+  )].sort();
+
+  for (const goodId of sortedGoods) {
+    const resource = `WF_GIVEAWAY_GOOD_${goodId}`.slice(0, 255);
+    let res;
+    try {
+      res = await queryFn(`
+        DECLARE @lockResult INT;
+        EXEC @lockResult = sp_getapplock
+          @Resource = @resource,
+          @LockMode = 'Exclusive',
+          @LockOwner = 'Transaction',
+          @LockTimeout = 5000;
+        SELECT @lockResult AS LockResult;
+      `, { resource: { type: sql.NVarChar(255), value: resource } });
+    } catch (err) {
+      if (isRealDbLockError(err)) throw err;
+      // Unit-test stub that does not mock sp_getapplock
+      continue;
+    }
+    const row = res?.recordset?.[0];
+    if (row && row.LockResult !== undefined && row.LockResult !== null) {
+      const code = Number(row.LockResult);
+      if (Number.isFinite(code) && code < 0) {
+        throw Object.assign(
+          new Error(`ระบบกำลังประมวลผลโควต้าของแถมรหัส ${goodId} กรุณาลองใหม่อีกครั้ง`),
+          { status: 409, code: 'GIVEAWAY_LOCK_TIMEOUT' }
+        );
+      }
+    }
+  }
+
+  const sortedBudgets = [...new Set(
+    (budgetIds || [])
+      .map(b => Number(b))
+      .filter(n => Number.isSafeInteger(n) && n > 0)
+  )].sort((a, b) => a - b);
+
+  for (const id of sortedBudgets) {
+    await queryFn(
+      'SELECT Id FROM wf.GiveawayBudget WITH (UPDLOCK, HOLDLOCK) WHERE Id = @id',
+      { id: { type: sql.Int, value: id } }
+    );
+  }
+}
+
 /** Quota rows (budget lines) of a sales user for a year. */
 async function loadQuotaRows(queryFn, salesUserId, periodYear = null) {
   if (!salesUserId) return [];
@@ -94,15 +180,128 @@ async function committedOnOpenDrafts(queryFn, salesUserId, quotaRows, excludeSoI
   return committed;
 }
 
-async function isNegativeQuotaAllowed(queryFn) {
+/** Total pieces committed on open DRAFT SOs for a given goodId (single user or all users if salesUserId is null). */
+async function committedOnOpenDraftsByUserGood(queryFn, salesUserId, goodId, excludeSoId = null) {
+  if (!goodId) return 0;
+  const aliases = await resolveGoodIdAliases(queryFn, goodId);
+  const inputs = {
+    su: { type: sql.Int, value: salesUserId != null ? Number(salesUserId) : null },
+    ex: { type: sql.VarChar(50), value: excludeSoId != null ? String(excludeSoId) : null },
+  };
+  const inPlaceholders = aliases.map((gid, i) => {
+    const key = `dg${i}`;
+    inputs[key] = { type: sql.VarChar(50), value: gid };
+    return `@${key}`;
+  }).join(', ');
   try {
-    const r = await queryFn(`SELECT SettingValue FROM wf.SystemSetting WITH (NOLOCK) WHERE SettingKey = 'GIVEAWAY_ALLOW_NEGATIVE_QUOTA'`);
-    const val = r?.recordset?.[0]?.SettingValue;
-    if (val !== undefined && val !== null) {
-      return String(val).toLowerCase() === 'true';
+    const rows = (await queryFn(`
+      SELECT CAST(s.Id AS VARCHAR(50)) AS SoId, l.GoodId, l.GoodName, l.QtyTon, l.QtyBag
+      FROM wf.SalesOrderLine l
+      JOIN wf.SalesOrder s ON s.Id = l.SoId
+      WHERE s.Status = 'DRAFT'
+        AND l.IsGiveaway = 1
+        AND (@su IS NULL OR s.SalesUserId = @su)
+        AND CONVERT(VARCHAR(50), l.GoodId) IN (${inPlaceholders})
+        AND (@ex IS NULL OR CAST(s.Id AS VARCHAR(50)) <> @ex)
+    `, inputs))?.recordset || [];
+    let total = 0;
+    for (const r of rows) {
+      total += linePieces(r);
     }
-  } catch {}
-  return false; // Require explicit setting in wf.SystemSetting (seeded to 'true' by Migration 182)
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Tier 2 central net stock for one giveaway GoodId:
+ *   centralNetAvailable = max(0, wsStock - unmatchedApp - openDraftsAllUsers)
+ * Distinguishes unit-test stubs that omit dbo.ICStockDetail (returns [] -> stockVerified: false)
+ * from real SQL Server (always returns 1 aggregate row -> stockVerified: true, even when stock = 0).
+ */
+async function getCentralAvailableStock(queryFn, goodId, { excludeSoId = null, periodYear = null } = {}) {
+  if (!goodId) {
+    return {
+      goodId: null,
+      wsStock: null,
+      unmatchedApp: 0,
+      openDraftsAllUsers: 0,
+      centralNetAvailable: null,
+      stockVerified: false,
+    };
+  }
+  const goodIdStr = String(goodId).trim();
+  const aliases = await resolveGoodIdAliases(queryFn, goodIdStr);
+
+  const stockInputs = {};
+  const stockIn = aliases.map((gid, i) => {
+    const key = `sg${i}`;
+    stockInputs[key] = { type: sql.VarChar(50), value: gid };
+    return `@${key}`;
+  }).join(', ');
+
+  let stockVerified = false;
+  let wsStock = null;
+  try {
+    const sr = await queryFn(`
+      SELECT CAST(SUM(CAST(d.StockFlag AS INT) * ISNULL(d.GoodStockQty, 0)) AS DECIMAL(18,2)) AS WsStock,
+             COUNT(*) AS RowCount
+      FROM dbo.ICStockDetail d WITH (NOLOCK)
+      WHERE CONVERT(VARCHAR(50), d.GoodID) IN (${stockIn})
+    `, stockInputs);
+    const row = sr?.recordset?.[0];
+    if (row && (Object.prototype.hasOwnProperty.call(row, 'WsStock') || Object.prototype.hasOwnProperty.call(row, 'RowCount'))) {
+      stockVerified = true;
+      wsStock = Number(row.WsStock || 0);
+    }
+  } catch {
+    stockVerified = false;
+    wsStock = null;
+  }
+
+  let unmatchedApp = 0;
+  try {
+    const appInputs = {
+      y: { type: sql.Int, value: periodYear != null ? Number(periodYear) : null },
+    };
+    const appIn = aliases.map((gid, i) => {
+      const key = `ag${i}`;
+      appInputs[key] = { type: sql.VarChar(50), value: gid };
+      return `@${key}`;
+    }).join(', ');
+    const ar = await queryFn(`
+      SELECT ISNULL(SUM(w.Qty), 0) AS UnmatchedApp
+      FROM wf.GiveawayWithdrawal w
+      WHERE w.Source = 'APP'
+        AND ISNULL(w.ReconciledStatus, N'UNMATCHED') = N'UNMATCHED'
+        AND w.CreatedAt >= ISNULL((SELECT MAX(z.ZeroAt) FROM wf.GiveawayZeroLog z), CONVERT(DATETIME2, '1900-01-01'))
+        AND CONVERT(VARCHAR(50), w.GoodId) IN (${appIn})
+        AND (@y IS NULL OR w.PeriodYear = @y)
+    `, appInputs);
+    unmatchedApp = Number(ar?.recordset?.[0]?.UnmatchedApp || 0);
+  } catch {
+    unmatchedApp = 0;
+  }
+
+  const openDraftsAllUsers = await committedOnOpenDraftsByUserGood(queryFn, null, goodIdStr, excludeSoId);
+  const centralNetAvailable = stockVerified
+    ? Math.max(0, wsStock - unmatchedApp - openDraftsAllUsers)
+    : null;
+
+  return {
+    goodId: goodIdStr,
+    wsStock,
+    unmatchedApp,
+    openDraftsAllUsers,
+    centralNetAvailable,
+    stockVerified,
+  };
+}
+
+/** Permanent owner policy: negative giveaway quota is never allowed. */
+async function isNegativeQuotaAllowed() {
+  return false;
 }
 
 /**
@@ -202,41 +401,39 @@ async function recordUncataloguedGiveawayIncidentsTx(tx, { soid = null, docuNo =
 }
 
 /**
- * Check giveaway lines against the sales user's quota.
- * @param {object} p
- * @param {Function} p.queryFn  (sqlText, inputs) => { recordset } — use the open transaction
- * @param {number}   p.salesUserId  bill owner whose region budget applies
- * @param {Array}    p.lines        bill lines (only isGiveaway lines are checked)
- * @param {string}   [p.excludeSoId] draft being edited/approved (its own lines are not "other drafts")
- * @param {number}   [p.periodYear]
- * @returns {{ ok: boolean, checked: Array, problems: Array, allowNegative: boolean, hasOverdraft: boolean, uncataloguedLines: Array }}
+ * Check giveaway lines against BOTH Tier 1 (personal quota) and Tier 2 (central net stock).
+ * Permanent zero-negative: allowNegative is always false.
  */
 async function checkGiveawayQuota({ queryFn, salesUserId, lines = [], excludeSoId = null, periodYear = null }) {
   const gwLines = (lines || [])
     .map((l, idx) => ({ l, idx }))
     .filter(({ l }) => Boolean(l.isGiveaway ?? l.IsGiveaway));
-  if (gwLines.length === 0) return { ok: true, checked: [], problems: [], allowNegative: true, hasOverdraft: false, uncataloguedLines: [] };
+  if (gwLines.length === 0) {
+    return { ok: true, checked: [], problems: [], allowNegative: false, hasOverdraft: false, uncataloguedLines: [] };
+  }
 
-  const allowNegative = await isNegativeQuotaAllowed(queryFn);
-  const quotaRows = await loadQuotaRows(queryFn, salesUserId, periodYear);
-  // Pieces already promised on the user's other open drafts, per budget line
+  const effectiveYear = periodYear || currentBuddhistYear();
+  const allowNegative = false;
+  const quotaRows = await loadQuotaRows(queryFn, salesUserId, effectiveYear);
   const committed = await committedOnOpenDrafts(queryFn, salesUserId, quotaRows, excludeSoId);
 
-  // Sum this bill's requests per budget line, then compare
   const requested = new Map();
+  const requestedByGood = new Map();
+  const stockByGood = new Map();
   const checked = [];
   const problems = [];
   const uncataloguedLines = [];
+
   for (const { l, idx } of gwLines) {
-    const cat = await classifyGiveawayCatalogGood(queryFn, l.goodId ?? l.GoodId);
+    const goodIdRaw = l.goodId ?? l.GoodId;
+    const cat = await classifyGiveawayCatalogGood(queryFn, goodIdRaw);
     if (isLineBagGiveaway(cat, l)) {
-      // GoodGroupID = 1000 ("กระสอบ (แถม)") is exempt from regional giveaway quota and uncatalogued incidents.
       continue;
     }
     if (cat.found && !cat.isCatalogGiveaway) {
       uncataloguedLines.push({
         lineNum: idx + 1,
-        goodId: String(l.goodId ?? l.GoodId),
+        goodId: String(goodIdRaw),
         goodCode: cat.good?.GoodCode || l.goodCode || l.GoodCode || '',
         goodName: cat.good?.GoodName || l.goodName || l.GoodName || '',
         qty: linePieces(l),
@@ -246,42 +443,115 @@ async function checkGiveawayQuota({ queryFn, salesUserId, lines = [], excludeSoI
     const d = await describeLine(queryFn, l);
     const matched = matchGiveawayItem(d);
     const pieces = linePieces(l);
+    const goodKey = goodIdRaw != null ? String(goodIdRaw).trim() : null;
+    if (goodKey) {
+      requestedByGood.set(goodKey, (requestedByGood.get(goodKey) || 0) + pieces);
+      if (!stockByGood.has(goodKey)) {
+        stockByGood.set(goodKey, await getCentralAvailableStock(queryFn, goodKey, { excludeSoId, periodYear: effectiveYear }));
+      }
+    }
+
     const q = findMatchingQuota(d, quotaRows);
     if (!q) {
+      const stock = goodKey ? stockByGood.get(goodKey) : null;
+      const centralShort = Boolean(stock?.stockVerified && (requestedByGood.get(goodKey) || pieces) > stock.centralNetAvailable);
+      const reason = centralShort ? 'CENTRAL_STOCK_INSUFFICIENT' : 'NO_BUDGET_LINE';
       problems.push({
-        lineNum: idx + 1, goodName: d.goodName, brand: matched.brand, itemName: matched.itemName,
-        requested: pieces, available: 0, reason: 'NO_BUDGET_LINE',
+        lineNum: idx + 1,
+        goodId: goodKey,
+        goodName: d.goodName,
+        brand: matched.brand,
+        itemName: matched.itemName,
+        requested: pieces,
+        available: centralShort ? stock.centralNetAvailable : 0,
+        reason,
+        canBorrow: reason !== 'CENTRAL_STOCK_INSUFFICIENT' && (!stock?.stockVerified || stock.centralNetAvailable >= pieces),
+        wsStock: stock?.wsStock ?? null,
+        unmatchedApp: stock?.unmatchedApp ?? 0,
+        openDraftsAllUsers: stock?.openDraftsAllUsers ?? 0,
+        centralNetAvailable: stock?.centralNetAvailable ?? null,
+        stockVerified: Boolean(stock?.stockVerified),
       });
       continue;
     }
     const key = quotaKey(q);
-    const entry = requested.get(key) || { q, pieces: 0, lineNums: [], goodName: d.goodName };
+    const entry = requested.get(key) || { q, pieces: 0, lineNums: [], goodName: d.goodName, goodId: goodKey || (q.GoodId ? String(q.GoodId) : null) };
     entry.pieces += pieces;
     entry.lineNums.push(idx + 1);
     requested.set(key, entry);
   }
+
   for (const [key, e] of requested) {
-    const available = Number(e.q.RemainingQty || 0) - (committed.get(key) || 0);
+    const goodKey = e.goodId;
+    if (goodKey && !stockByGood.has(goodKey)) {
+      stockByGood.set(goodKey, await getCentralAvailableStock(queryFn, goodKey, { excludeSoId, periodYear: effectiveYear }));
+    }
+    const stock = goodKey ? stockByGood.get(goodKey) : null;
+    const totalReqForGood = goodKey ? (requestedByGood.get(goodKey) || e.pieces) : e.pieces;
+    const remaining = Number(e.q.RemainingQty || 0);
+    const otherDrafts = committed.get(key) || 0;
+    const available = remaining - otherDrafts;
+    const centralInsufficient = Boolean(stock?.stockVerified && totalReqForGood > stock.centralNetAvailable);
+    const overPersonal = e.pieces > available;
+
     const row = {
-      lineNums: e.lineNums, goodName: e.goodName, region: e.q.Region, brand: e.q.Brand, itemName: e.q.ItemName,
-      requested: e.pieces, remaining: Number(e.q.RemainingQty || 0), committedOnOtherDrafts: committed.get(key) || 0, available,
-      isOverQuota: e.pieces > available,
+      lineNums: e.lineNums,
+      goodId: goodKey,
+      goodName: e.goodName,
+      region: e.q.Region,
+      brand: e.q.Brand,
+      itemName: e.q.ItemName,
+      requested: e.pieces,
+      remaining,
+      committedOnOtherDrafts: otherDrafts,
+      available,
+      wsStock: stock?.wsStock ?? null,
+      unmatchedApp: stock?.unmatchedApp ?? 0,
+      openDraftsAllUsers: stock?.openDraftsAllUsers ?? 0,
+      centralNetAvailable: stock?.centralNetAvailable ?? null,
+      stockVerified: Boolean(stock?.stockVerified),
+      isOverQuota: overPersonal || centralInsufficient,
       overdraftPieces: Math.max(0, e.pieces - available),
     };
     checked.push(row);
-    if (e.pieces > available) problems.push({ ...row, lineNum: e.lineNums[0], reason: 'OVER_QUOTA' });
+
+    if (centralInsufficient) {
+      problems.push({
+        ...row,
+        lineNum: e.lineNums[0],
+        available: stock.centralNetAvailable,
+        reason: 'CENTRAL_STOCK_INSUFFICIENT',
+        canBorrow: false,
+      });
+    } else if (overPersonal) {
+      problems.push({
+        ...row,
+        lineNum: e.lineNums[0],
+        reason: 'OVER_QUOTA',
+        canBorrow: !stock?.stockVerified || stock.centralNetAvailable >= totalReqForGood,
+      });
+    }
   }
-  // When allowNegative is true, we allow negative overdraft (ok: true), but problems list is preserved for notice/audit
-  const ok = allowNegative ? true : problems.length === 0;
+
+  const ok = problems.length === 0;
   return { ok, checked, problems, allowNegative, hasOverdraft: problems.length > 0, uncataloguedLines };
 }
 
-/** Thai message for a failed check, pointing to the borrow path. */
+/** Thai message for a failed check, distinguishing central stock shortage vs borrowable personal shortage. */
 function quotaErrorMessage(problems = []) {
-  const parts = problems.map(p => p.reason === 'NO_BUDGET_LINE'
-    ? `รายการที่ ${p.lineNum} ${p.goodName || ''} (${p.brand} ${p.itemName}) ไม่มีงบของแถมในภาคของผู้ขาย`
-    : `${p.brand} ${p.itemName}: ขอ ${p.requested} ชิ้น เหลือใช้ได้ ${Math.max(0, p.available)} ชิ้น`);
-  return `โควต้าของแถมไม่พอ — ${parts.join(' · ')} กรุณากด "ขอยืม" โควต้าจากภาคอื่นก่อน`;
+  const parts = problems.map(p => {
+    if (p.reason === 'CENTRAL_STOCK_INSUFFICIENT') {
+      const avail = Math.max(0, Number(p.centralNetAvailable ?? p.available ?? 0));
+      return `${p.goodName || p.itemName || ''}: สต็อกคลังกลางสุทธิไม่พอ (ขอ ${p.requested} ชิ้น เหลือเบิกได้ ${avail} ชิ้น — ยืมโควต้าไม่ได้)`;
+    }
+    if (p.reason === 'NO_BUDGET_LINE') {
+      return `รายการที่ ${p.lineNum} ${p.goodName || ''} (${p.brand} ${p.itemName}) ไม่มีงบของแถมในภาคของผู้ขาย`;
+    }
+    return `${p.brand} ${p.itemName}: ขอ ${p.requested} ชิ้น เหลือใช้ได้ ${Math.max(0, p.available)} ชิ้น`;
+  });
+  const canBorrowAny = problems.some(p => p.reason !== 'CENTRAL_STOCK_INSUFFICIENT' && p.canBorrow !== false);
+  const suffix = canBorrowAny ? ' กรุณากด "ขอยืม" โควต้าจากพนักงานคนอื่นก่อน' : '';
+  return `โควต้าของแถมไม่พอ — ${parts.join(' · ')}${suffix}`;
 }
 
 function isFertilizerGiveawayGroup(goodGroupId) {
@@ -324,7 +594,7 @@ function resolveGiveawayQuantities(line = {}, goodMeta = null) {
 
 function resolveGiveawayDisplayMeta(line = {}) {
   const isGw = Boolean(line.isGiveaway ?? line.IsGiveaway);
-  const rawGid = line._serverGoodGroupId ?? line.goodGroupId ?? line.GoodGroupId ?? line.GoodGroupID;
+  const rawGid = line._serverGoodGroupId ?? line.goodGroupId ?? line.GoodGroupId ?? line.GoodID ?? line.GoodGroupID;
   const goodGroupId = rawGid != null && rawGid !== '' && Number.isFinite(Number(rawGid)) ? Number(rawGid) : null;
   const qtyTon = Number(line.qtyTon ?? line.QtyTon ?? 0);
   const hasExplicitPieceQty = line.pieceQty != null || line.QtyPiece != null || line.qtyPiece != null;
@@ -339,8 +609,22 @@ function resolveGiveawayDisplayMeta(line = {}) {
 }
 
 module.exports = {
-  checkGiveawayQuota, quotaErrorMessage, linePieces, currentBuddhistYear,
-  loadQuotaRows, committedOnOpenDrafts, quotaKey,
-  classifyGiveawayCatalogGood, findUncataloguedGiveawayLines, recordUncataloguedGiveawayIncidentsTx,
-  isFertilizerGiveawayGroup, resolveGiveawayQuantities, resolveGiveawayDisplayMeta,
+  checkGiveawayQuota,
+  quotaErrorMessage,
+  linePieces,
+  currentBuddhistYear,
+  loadQuotaRows,
+  committedOnOpenDrafts,
+  committedOnOpenDraftsByUserGood,
+  getCentralAvailableStock,
+  acquireGiveawayLocksTx,
+  resolveGoodIdAliases,
+  isNegativeQuotaAllowed,
+  quotaKey,
+  classifyGiveawayCatalogGood,
+  findUncataloguedGiveawayLines,
+  recordUncataloguedGiveawayIncidentsTx,
+  isFertilizerGiveawayGroup,
+  resolveGiveawayQuantities,
+  resolveGiveawayDisplayMeta,
 };

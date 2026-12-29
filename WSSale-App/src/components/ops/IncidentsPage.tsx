@@ -748,9 +748,16 @@ export function IncidentsPage() {
                     }`}>{r.Severity}</span>
                   </td>
                   <td className="px-3 py-2 font-medium text-gray-800">
-                    <div>{r.TypeLabel}</div>
-                    {(r.OriginSource || r.ResolutionCode) && (
+                    <div>
+                      {r.TypeLabel || (r.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA' ? 'ใบเบิกของแถม IC เกินโควต้า (พักยอด)' : r.IncidentType)}
+                    </div>
+                    {(r.OriginSource || r.ResolutionCode || r.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA') && (
                       <div className="flex flex-wrap gap-1 mt-1">
+                        {r.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA' && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap bg-rose-50 text-rose-800 border-rose-200">
+                            MANUAL_REVIEW
+                          </span>
+                        )}
                         <OriginBadge origin={r.OriginSource} />
                         <ResolutionBadge code={r.ResolutionCode} />
                       </div>

@@ -105,7 +105,7 @@ export function SystemSettingsModal({
   const [settleWindowDays, setSettleWindowDays] = useState<string>('3');
   const [goLiveCutoff, setGoLiveCutoff] = useState<string>('2026-01-01');
   const [borrowMaxPct, setBorrowMaxPct] = useState<string>('100');
-  const [allowNegativeGiveaway, setAllowNegativeGiveaway] = useState<boolean>(true);
+  const [icStrictEffectiveDate, setIcStrictEffectiveDate] = useState<string>('');
   // owner 2026-10-09: price colour threshold, legacy-document cut-off, rebate-claim accounting year
   const [discountStandard, setDiscountStandard] = useState<string>('200');
   const [discountMax, setDiscountMax] = useState<string>('300');
@@ -258,7 +258,7 @@ export function SystemSettingsModal({
             setSettleWindowDays(String(raw.COUPON_SETTLEMENT_WINDOW_DAYS ?? set.COUPON_SETTLEMENT_WINDOW_DAYS ?? '3'));
             setGoLiveCutoff(String(raw.GLOBAL_DATA_START_DATE ?? set.GLOBAL_DATA_START_DATE ?? raw.COUPON_GOLIVE_CUTOFF_DATE ?? set.COUPON_GOLIVE_CUTOFF_DATE ?? '2026-01-01'));
             setBorrowMaxPct(String(raw.GIVEAWAY_BORROW_MAX_PCT ?? set.GIVEAWAY_BORROW_MAX_PCT ?? '100'));
-            setAllowNegativeGiveaway(String(raw.GIVEAWAY_ALLOW_NEGATIVE_QUOTA ?? set.GIVEAWAY_ALLOW_NEGATIVE_QUOTA ?? 'true') === 'true');
+            setIcStrictEffectiveDate(String(raw.GIVEAWAY_IC_STRICT_EFFECTIVE_DATE ?? set.GIVEAWAY_IC_STRICT_EFFECTIVE_DATE ?? ''));
             setDiscountStandard(String(raw.REBATE_STANDARD_LIMIT_PER_TON ?? set.REBATE_STANDARD_LIMIT_PER_TON ?? '200'));
             setDiscountMax(String(raw.REBATE_MAX_LIMIT_PER_TON ?? set.REBATE_MAX_LIMIT_PER_TON ?? '300'));
             setPriceStep(String(raw.PRICE_STEP_PER_TON ?? set.PRICE_STEP_PER_TON ?? '100'));
@@ -474,7 +474,6 @@ export function SystemSettingsModal({
         WEIGHT_TOLERANCE_MAX_PCT: maxP,
         COUPON_SETTLEMENT_WINDOW_DAYS: windowDays,
         GIVEAWAY_BORROW_MAX_PCT: borrowPct,
-        GIVEAWAY_ALLOW_NEGATIVE_QUOTA: allowNegativeGiveaway ? 'true' : 'false',
         REBATE_STANDARD_LIMIT_PER_TON: stdDiscount,
         REBATE_MAX_LIMIT_PER_TON: maxDiscount,
         PRICE_STEP_PER_TON: step,
@@ -1711,23 +1710,35 @@ export function SystemSettingsModal({
                       </div>
                     </div>
 
-                    <div className="bg-amber-50/60 border border-amber-200 rounded-xl p-3.5">
-                      <label className="flex items-start gap-3 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={allowNegativeGiveaway}
-                          onChange={e => setAllowNegativeGiveaway(e.target.checked)}
-                          className="mt-0.5 w-4 h-4 text-[#0C447C] rounded border-gray-300 focus:ring-[#0C447C]"
-                        />
-                        <div>
-                          <div className="font-bold text-gray-800 text-xs sm:text-sm">
-                            อนุญาตให้โควต้าของแถมติดลบได้ก่อน (Giveaway Quota Overdraft)
+                    <div className="bg-slate-50 border border-slate-300 rounded-xl p-3.5 space-y-2.5">
+                      <div className="flex items-start gap-3">
+                        <div className="mt-0.5 p-1.5 rounded-lg bg-red-100 text-red-700 shrink-0">
+                          <Lock size={15} />
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold text-gray-800 text-xs sm:text-sm">
+                              อนุญาตให้โควต้าของแถมติดลบได้ก่อน (GIVEAWAY_ALLOW_NEGATIVE_QUOTA)
+                            </span>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-red-100 text-red-800 border border-red-200">
+                              <Lock size={10} /> ปิดถาวรตามนโยบาย (ห้ามเบิกติดลบ)
+                            </span>
                           </div>
-                          <p className="text-xs text-gray-600 mt-0.5">
-                            เมื่อเปิดใช้งาน หากโควต้าของแถมไม่เพียงพอ ระบบจะอนุญาตให้ออกบิลโดยยอมให้ยอดติดลบ หรือเลือกกดขอยืมโควต้าจากภาคอื่นได้
+                          <p className="text-xs text-gray-600 mt-1">
+                            ระบบบังคับตรวจ 2 ชั้นอย่างเคร่งครัด: (1) สต็อคกลางสุทธิ (WinSpeed − APP รอตัด − Draft ค้าง) ต้องเพียงพอ และ (2) โควต้าคงเหลือสุทธิของผู้เบิกต้องเพียงพอ หากไม่พอต้องขอยืมโควต้าก่อนเท่านั้น
                           </p>
                         </div>
-                      </label>
+                      </div>
+                      {icStrictEffectiveDate && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 text-xs">
+                          <span className="font-semibold text-gray-700">
+                            วันเริ่มบังคับคิวพัก IC เกินโควต้า (GIVEAWAY_IC_STRICT_EFFECTIVE_DATE)
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-blue-50 text-[#0C447C] border border-blue-200 font-bold">
+                            <Calendar size={12} /> {formatThaiDate(icStrictEffectiveDate)}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>

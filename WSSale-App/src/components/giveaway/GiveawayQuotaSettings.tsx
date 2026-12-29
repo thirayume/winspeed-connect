@@ -149,7 +149,16 @@ export function GiveawayQuotaSettings({
       onSaved();
       loadHistory();
     } catch (e: unknown) {
-      setMsg({ ok: false, text: (e as Error).message || 'บันทึกไม่สำเร็จ' });
+      const errObj = e as { message?: string; data?: { code?: string; usedQty?: number; withdrawnQty?: number } };
+      if (errObj?.data?.code === 'GIVEAWAY_BUDGET_BELOW_USED') {
+        const used = errObj.data.usedQty ?? errObj.data.withdrawnQty ?? Number(line.WithdrawnQty || 0);
+        setMsg({
+          ok: false,
+          text: `${errObj.message || 'ไม่สามารถลดโควต้าต่ำกว่ายอดที่ใช้ไปแล้วได้'} (เบิกใช้ไปแล้ว ${formatNumber(used, 0)} ชิ้น)`,
+        });
+      } else {
+        setMsg({ ok: false, text: errObj?.message || 'บันทึกไม่สำเร็จ' });
+      }
     } finally {
       setBusy(false);
     }
@@ -256,7 +265,16 @@ export function GiveawayQuotaSettings({
       onSaved();
       loadHistory();
     } catch (e: unknown) {
-      setMsg({ ok: false, text: (e as Error).message || 'แก้ไขไม่สำเร็จ' });
+      const errObj = e as { message?: string; data?: { code?: string; usedQty?: number; withdrawnQty?: number } };
+      if (errObj?.data?.code === 'GIVEAWAY_BUDGET_BELOW_USED') {
+        const used = errObj.data.usedQty ?? errObj.data.withdrawnQty ?? Number(editingRow.WithdrawnQty || 0);
+        setMsg({
+          ok: false,
+          text: `${errObj.message || 'ไม่สามารถลดโควต้าต่ำกว่ายอดที่ใช้ไปแล้วได้'} (เบิกใช้ไปแล้ว ${formatNumber(used, 0)} ชิ้น)`,
+        });
+      } else {
+        setMsg({ ok: false, text: errObj?.message || 'แก้ไขไม่สำเร็จ' });
+      }
     } finally {
       setBusy(false);
     }

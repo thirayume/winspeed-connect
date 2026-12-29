@@ -189,9 +189,17 @@ const POLICY_DEFINITIONS = Object.freeze(Object.assign(Object.create(null), {
   },
   GIVEAWAY_ALLOW_NEGATIVE_QUOTA: {
     policyName: 'GIVEAWAY_QUOTA_OVERDRAFT_POLICY',
-    type: 'BOOL',
-    default: true,
-    description: 'อนุญาตให้ออกบิลของแถมได้แม้โควต้าไม่พอ (ยอดโควต้าติดลบ)',
+    type: 'BOOLEAN',
+    default: false,
+    readOnly: true,
+    lockedFalse: true,
+    description: 'ปิดถาวร: ห้ามเบิก/ออกบิลของแถมจนโควต้าติดลบ (นโยบาย zero-negative)',
+  },
+  GIVEAWAY_IC_STRICT_EFFECTIVE_DATE: {
+    policyName: 'GIVEAWAY_POLICY',
+    type: 'DATE',
+    default: '2026-12-30',
+    description: 'วันเริ่มบังคับใช้การพักยอดเกินโควต้าและแจ้งเตือน GIVEAWAY_IC_OVER_QUOTA สำหรับใบเบิก WinSpeed 703 (YYYY-MM-DD)',
   },
   GIVEAWAY_IC_SYNC_ENABLED: {
     policyName: 'GIVEAWAY_POLICY',
@@ -680,6 +688,14 @@ function validateSetting(key, val) {
     case 'BOOLEAN': {
       const lower = strVal.toLowerCase();
       if (lower === 'true' || lower === '1') {
+        if (def.lockedFalse) {
+          return {
+            valid: false,
+            status: 400,
+            code: 'POLICY_LOCKED_FALSE',
+            error: `การตั้งค่า ${key} ถูกล็อกถาวรเป็น false ตามนโยบายห้ามโควต้าของแถมติดลบ`,
+          };
+        }
         return { valid: true, formattedValue: 'true', policyName: def.policyName };
       }
       if (lower === 'false' || lower === '0') {
@@ -779,12 +795,14 @@ async function validateReasonCode(txOrReq, reasonCode, reasonText, context = 'PO
  */
 function validateSettingsPayload(updates, currentSettings = {}) {
   const errors = [];
+  const errorCodes = [];
   const validated = {};
 
   for (const [key, val] of Object.entries(updates)) {
     const result = validateSetting(key, val);
     if (!result.valid) {
       errors.push(result.error);
+      if (result.code) errorCodes.push(result.code);
     } else {
       validated[key] = {
         value: result.formattedValue,
@@ -794,7 +812,7 @@ function validateSettingsPayload(updates, currentSettings = {}) {
   }
 
   if (errors.length > 0) {
-    return { valid: false, errors };
+    return { valid: false, errors, ...(errorCodes[0] ? { code: errorCodes[0] } : {}) };
   }
 
   // Cross-field validation: Rebate Ratios must sum to 100%
@@ -1065,7 +1083,11 @@ async function updatePolicySettings({ updates, expectedRevision, userId, reasonC
     // 4. Validate payload
     const validation = validateSettingsPayload(updates, currentMap);
     if (!validation.valid) {
-      throw { status: 400, message: validation.errors.join('; ') };
+      throw {
+        status: 400,
+        ...(validation.code ? { code: validation.code } : {}),
+        message: validation.errors.join('; '),
+      };
     }
 
     const updatedKeys = [];

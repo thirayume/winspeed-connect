@@ -2324,7 +2324,15 @@ router.patch('/unlock-requests/:reqId/resolve', requireRole('APPROVER', 'ADMIN',
       });
     broadcast('so_updated', { id: reqRow.SoId, action: 'unlock_resolved' });
     res.json({ id: reqRow.Id, status: approve ? 'APPROVED' : 'REJECTED' });
-  } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({
+      message: e.message,
+      ...(e.code ? { code: e.code } : {}),
+      ...(e.canBorrow !== undefined ? { canBorrow: e.canBorrow } : {}),
+      ...(e.problems ? { problems: e.problems } : {}),
+    });
+  }
 });
 
 // Rebate Pool price decisions stay disabled until the booking, shipment and
@@ -2859,37 +2867,59 @@ router.patch('/:id/giveaway-lines/:lineNum/approve', requireSoManagerOrAbove, re
     const idType = isDraft ? sql.Int : sql.VarChar(50);
     const idValue = isDraft ? Number(so.Id) : String(so.Id);
 
-    // R11 U-7/U-8: ตรวจโควต้าอีกครั้งตอนอนุมัติ — บิลอื่นอาจใช้โควต้าไปแล้วหลังบันทึกบิลนี้
-    if (isDraft) {
-      const draftLines = (await wfQuery(
-        `SELECT LineNum, GoodId, GoodName, QtyTon, QtyBag, IsGiveaway FROM wf.SalesOrderLine WHERE SoId = @soId ORDER BY LineNum`,
-        { soId: { type: sql.Int, value: Number(so.Id) } }
-      )).recordset || [];
-      const quota = await checkGiveawayQuota({ queryFn: wfQuery, salesUserId: so.SalesUserId, lines: draftLines, excludeSoId: so.Id });
-      if (!quota.ok) {
-        return res.status(400).json({ message: quotaErrorMessage(quota.problems), code: 'GIVEAWAY_OVER_QUOTA', problems: quota.problems });
+    // R11 U-7/U-8: ตรวจโควต้าอีกครั้งตอนอนุมัติภายใต้ SERIALIZABLE tx + per-GoodId lock
+    const { acquireGiveawayLocksTx } = require('../services/giveaway-quota');
+    await wfTransaction(async tx => {
+      const txQ = txQueryFn(tx);
+      if (isDraft) {
+        const draftLines = (await txQ(
+          `SELECT LineNum, GoodId, GoodName, QtyTon, QtyBag, IsGiveaway FROM wf.SalesOrderLine WITH (UPDLOCK, HOLDLOCK) WHERE SoId = @soId ORDER BY LineNum`,
+          { soId: { type: sql.Int, value: Number(so.Id) } }
+        )).recordset || [];
+        const gwGoodIds = draftLines.filter(l => l.IsGiveaway && l.GoodId).map(l => String(l.GoodId));
+        await acquireGiveawayLocksTx(txQ, { goodIds: gwGoodIds });
+        const quota = await checkGiveawayQuota({ queryFn: txQ, salesUserId: so.SalesUserId, lines: draftLines, excludeSoId: so.Id });
+        if (!quota.ok) {
+          const p = quota.problems[0] || {};
+          throw Object.assign(new Error(quotaErrorMessage(quota.problems)), {
+            status: 400,
+            code: p.reason === 'CENTRAL_STOCK_INSUFFICIENT' ? 'GIVEAWAY_CENTRAL_STOCK_INSUFFICIENT' : 'GIVEAWAY_OVER_QUOTA',
+            canBorrow: Boolean(p.canBorrow),
+            problems: quota.problems,
+          });
+        }
       }
-    }
 
-    const r = await wfQuery(`
-      UPDATE ${targetTable}
-      SET GiveawayApprovalStatus='APPROVED',
-          GiveawayApprovedBy=@uid,
-          GiveawayApprovedAt=GETUTCDATE(),
-          GiveawayApprovalNote=@note
-      WHERE ${idColumn}=@soId AND ${lineColumn}=@lineNum AND IsGiveaway=1;
-      SELECT @@ROWCOUNT AS Affected;
-    `, {
-      soId: { type: idType, value: idValue },
-      lineNum: { type: sql.Int, value: lineNum },
-      uid: { type: sql.Int, value: req.user.sub },
-      note: { type: sql.NVarChar(300), value: note },
-    });
-    if (!Number(r.recordset?.[0]?.Affected || 0)) return res.status(404).json({ message: 'ไม่พบบรรทัดของแถมที่ต้องอนุมัติ' });
-    await audit(null, so.Id, req.user.sub, 'GIVEAWAY_APPROVED', so.Status, so.Status, `Line ${lineNum}${note ? `: ${note}` : ''}`, req.ip);
+      const r = await txQ(`
+        UPDATE ${targetTable}
+        SET GiveawayApprovalStatus='APPROVED',
+            GiveawayApprovedBy=@uid,
+            GiveawayApprovedAt=GETUTCDATE(),
+            GiveawayApprovalNote=@note
+        WHERE ${idColumn}=@soId AND ${lineColumn}=@lineNum AND IsGiveaway=1;
+        SELECT @@ROWCOUNT AS Affected;
+      `, {
+        soId: { type: idType, value: idValue },
+        lineNum: { type: sql.Int, value: lineNum },
+        uid: { type: sql.Int, value: req.user.sub },
+        note: { type: sql.NVarChar(300), value: note },
+      });
+      if (!Number(r.recordset?.[0]?.Affected || 0)) {
+        throw Object.assign(new Error('ไม่พบบรรทัดของแถมที่ต้องอนุมัติ'), { status: 404 });
+      }
+      await audit(tx, so.Id, req.user.sub, 'GIVEAWAY_APPROVED', so.Status, so.Status, `Line ${lineNum}${note ? `: ${note}` : ''}`, req.ip);
+    }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
     broadcast('so_updated', { id: so.Id, action: 'giveaway_approved' });
     res.json({ id: so.Id, lineNum, status: 'APPROVED' });
-  } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({
+      message: e.message,
+      ...(e.code ? { code: e.code } : {}),
+      ...(e.canBorrow !== undefined ? { canBorrow: e.canBorrow } : {}),
+      ...(e.problems ? { problems: e.problems } : {}),
+    });
+  }
 });
 
 /**
@@ -3301,10 +3331,20 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
         soReq.input('enteredActorUserId', sql.Int,           enteredActorUserId);
         salesOwnerIds.add(resolvedSalesUserId);
 
-        // R11 U-7/U-8: ของแถมต้องไม่เกินโควต้าของภาคผู้ขาย (นับรวมบิลร่างอื่นที่ยังไม่ยืนยัน)
+        // R11 U-7/U-8: ของแถมต้องไม่เกินโควต้าของภาคผู้ขาย (นับรวมบิลร่างอื่นที่ยังไม่ยืนยัน) + per-GoodId lock
+        const createGwGoodIds = (lines || []).filter(l => l.isGiveaway && (l.goodId || l.GoodId)).map(l => String(l.goodId || l.GoodId));
+        if (createGwGoodIds.length > 0) {
+          await require('../services/giveaway-quota').acquireGiveawayLocksTx(txQueryFn(tx), { goodIds: createGwGoodIds });
+        }
         const quota = await checkGiveawayQuota({ queryFn: txQueryFn(tx), salesUserId: resolvedSalesUserId, lines });
         if (!quota.ok) {
-          throw Object.assign(new Error(quotaErrorMessage(quota.problems)), { status: 400, code: 'GIVEAWAY_OVER_QUOTA', problems: quota.problems });
+          const p = quota.problems[0] || {};
+          throw Object.assign(new Error(quotaErrorMessage(quota.problems)), {
+            status: 400,
+            code: p.reason === 'CENTRAL_STOCK_INSUFFICIENT' ? 'GIVEAWAY_CENTRAL_STOCK_INSUFFICIENT' : 'GIVEAWAY_OVER_QUOTA',
+            canBorrow: Boolean(p.canBorrow),
+            problems: quota.problems,
+          });
         }
         // ยอดของใบนี้ ใช้ตรวจวงเงินเครดิตหลัง commit — ของแถมไม่นับเป็นยอดขาย
         creditChecks.push({
@@ -4170,6 +4210,70 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           });
         }
 
+        // Bypass 3: Unlocked native 103 edits must enforce giveaway quota & central net stock on deltas
+        // and reconcile wf.GiveawayWithdrawal rows atomically.
+        const nativeTxQ = txQueryFn(tx);
+        const {
+          acquireGiveawayLocksTx,
+          classifyGiveawayCatalogGood,
+          linePieces: gwLinePieces,
+        } = require('../services/giveaway-quota');
+        const beforeCatalogGwByGood = new Map();
+        for (const bl of beforeLines || []) {
+          if (!Boolean(bl.IsGiveaway ?? bl.isGiveaway)) continue;
+          const bgid = bl.GoodId ?? bl.goodId;
+          if (!bgid) continue;
+          const bcat = await classifyGiveawayCatalogGood(nativeTxQ, bgid);
+          if (bcat.found && (!bcat.isCatalogGiveaway || bcat.isBagGiveaway)) continue;
+          const k = String(bgid);
+          beforeCatalogGwByGood.set(k, (beforeCatalogGwByGood.get(k) || 0) + gwLinePieces(bl));
+        }
+        const afterCatalogGwByGood = new Map();
+        const afterCatalogGwLines = [];
+        for (const al of lines || []) {
+          if (!Boolean(al.isGiveaway ?? al.IsGiveaway)) continue;
+          const agid = al.goodId ?? al.GoodId;
+          if (!agid) continue;
+          const acat = await classifyGiveawayCatalogGood(nativeTxQ, agid);
+          if (acat.found && (!acat.isCatalogGiveaway || acat.isBagGiveaway)) continue;
+          const k = String(agid);
+          afterCatalogGwByGood.set(k, (afterCatalogGwByGood.get(k) || 0) + gwLinePieces(al));
+          afterCatalogGwLines.push(al);
+        }
+        const allNativeGwGoods = [...new Set([...beforeCatalogGwByGood.keys(), ...afterCatalogGwByGood.keys()])];
+        if (allNativeGwGoods.length > 0) {
+          await acquireGiveawayLocksTx(nativeTxQ, { goodIds: allNativeGwGoods });
+          const deltaLines = [];
+          for (const gid of allNativeGwGoods) {
+            const delta = (afterCatalogGwByGood.get(gid) || 0) - (beforeCatalogGwByGood.get(gid) || 0);
+            if (delta > 0) {
+              const sample = afterCatalogGwLines.find(l => String(l.goodId ?? l.GoodId) === gid);
+              deltaLines.push({
+                isGiveaway: true,
+                goodId: gid,
+                goodName: sample?.goodName || sample?.GoodName || gid,
+                pieceQty: delta,
+              });
+            }
+          }
+          if (deltaLines.length > 0) {
+            const nativeQuota = await checkGiveawayQuota({
+              queryFn: nativeTxQ,
+              salesUserId: so.SalesUserId || req.user.sub,
+              lines: deltaLines,
+            });
+            if (!nativeQuota.ok) {
+              const p = nativeQuota.problems[0] || {};
+              throw Object.assign(new Error(quotaErrorMessage(nativeQuota.problems)), {
+                status: 409,
+                code: p.reason === 'CENTRAL_STOCK_INSUFFICIENT' ? 'GIVEAWAY_CENTRAL_STOCK_INSUFFICIENT' : 'GIVEAWAY_QUOTA_INSUFFICIENT',
+                canBorrow: Boolean(p.canBorrow),
+                problems: nativeQuota.problems,
+              });
+            }
+          }
+        }
+
         await tx.request().input('id', sql.VarChar(50), so.Id).query(`DELETE FROM dbo.SODTRemark WHERE SOID=@id; DELETE FROM dbo.SODT WHERE SOID=@id; DELETE FROM wf.SalesOrderLineExt WHERE SOID=@id;`);
 
         const hasGiveawayApproval = await hasGiveawayApprovalColumns();
@@ -4347,6 +4451,27 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         }
         await tx.request().input('SOID',sql.VarChar(50),String(so.Id)).execute('wf.usp_RefreshBookingHeader');
         await tx.request().input('SOID',sql.VarChar(50),String(so.Id)).execute('wf.usp_WriteBookingDescription');
+
+        if (allNativeGwGoods.length > 0) {
+          await restoreGiveawayWithdrawalsForSoTx(tx, so);
+          if (afterCatalogGwLines.length > 0) {
+            const { deductGiveawayWithdrawalsAtConfirm } = require('../services/draft-confirmation');
+            await deductGiveawayWithdrawalsAtConfirm({
+              confirmationQuery: nativeTxQ,
+              lines: afterCatalogGwLines.map(al => ({
+                GoodId: al.goodId ?? al.GoodId,
+                GoodCode: al.goodCode ?? al.GoodCode,
+                GoodName: al.goodName ?? al.GoodName,
+                QtyTon: 0,
+                QtyBag: gwLinePieces(al),
+                IsGiveaway: 1,
+              })),
+              so: { ...so, CustId: custId, SalesUserId: so.SalesUserId || req.user.sub },
+              req,
+              newSoid: so.Id,
+            });
+          }
+        }
 
         if (stagedBooking) {
           const savedSnap = await finalizeRevisedBookingPriceSnapshots(rebateTxQ, {
@@ -4538,10 +4663,20 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
       }
       const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
 
-      // R11 U-7/U-8: แก้จำนวนของแถมต้องตรวจโควต้าใหม่ (ไม่นับบรรทัดเดิมของบิลนี้)
+      // R11 U-7/U-8: แก้จำนวนของแถมต้องตรวจโควต้าใหม่ (ไม่นับบรรทัดเดิมของบิลนี้) + per-GoodId lock
+      const editGwGoodIds = (lines || []).filter(l => l.isGiveaway && (l.goodId || l.GoodId)).map(l => String(l.goodId || l.GoodId));
+      if (editGwGoodIds.length > 0) {
+        await require('../services/giveaway-quota').acquireGiveawayLocksTx(txQueryFn(tx), { goodIds: editGwGoodIds });
+      }
       const editQuota = await checkGiveawayQuota({ queryFn: txQueryFn(tx), salesUserId: nextSalesUserId, lines, excludeSoId: so.Id });
       if (!editQuota.ok) {
-        throw Object.assign(new Error(quotaErrorMessage(editQuota.problems)), { status: 400, code: 'GIVEAWAY_OVER_QUOTA', problems: editQuota.problems });
+        const p = editQuota.problems[0] || {};
+        throw Object.assign(new Error(quotaErrorMessage(editQuota.problems)), {
+          status: 400,
+          code: p.reason === 'CENTRAL_STOCK_INSUFFICIENT' ? 'GIVEAWAY_CENTRAL_STOCK_INSUFFICIENT' : 'GIVEAWAY_OVER_QUOTA',
+          canBorrow: Boolean(p.canBorrow),
+          problems: editQuota.problems,
+        });
       }
 
       // R9-3: Read TripId from wf.SalesOrder (row lock) and keep it unless payload explicitly sets tripId
@@ -5410,7 +5545,15 @@ router.patch('/:id/load', requireRole('WAREHOUSE', 'ADMIN', 'C_LEVEL'), async (r
     broadcast('so_updated', { id: so.Id, action: 'loaded' });
     if (tripId) broadcast('trip_updated', { tripId, action: resumeFromHold ? 'hold_resumed' : 'loaded' });
     res.json({ id: so.Id, status: 'LOADED', truckTypeId: resolvedTruckType?.Id || null });
-  } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({
+      message: e.message,
+      ...(e.code ? { code: e.code } : {}),
+      ...(e.canBorrow !== undefined ? { canBorrow: e.canBorrow } : {}),
+      ...(e.problems ? { problems: e.problems } : {}),
+    });
+  }
 });
 
 const WGHD_PLACEHOLDER_PLATES = new Set(['ยังไม่ระบุรถ', 'ไม่ระบุทะเบียนรถ', 'ตั๋วคุม', 'ไม่ต้องระบุรถ']);
@@ -6006,7 +6149,15 @@ router.patch('/:id/ship', requireRole('WAREHOUSE', 'WEIGHBRIDGE', 'MANAGER', 'AD
       weightEval: evalRes,
       recovered: recovery.rebateRecovered || recovery.outboxRecovered
     });
-  } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({
+      message: e.message,
+      ...(e.code ? { code: e.code } : {}),
+      ...(e.canBorrow !== undefined ? { canBorrow: e.canBorrow } : {}),
+      ...(e.problems ? { problems: e.problems } : {}),
+    });
+  }
 });
 
 // ── POST /api/so/:id/weigh-item — บันทึกผลการชั่งวนรายรายการสินค้า ──
@@ -6063,7 +6214,15 @@ router.post('/:id/weigh-item', requireRole('WAREHOUSE', 'WEIGHBRIDGE', 'ADMIN', 
     });
 
     res.json({ ok: true, passNo: passCnt + 1, grossScaleKg: gross, incrementalNetKg: incNet });
-  } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({
+      message: e.message,
+      ...(e.code ? { code: e.code } : {}),
+      ...(e.canBorrow !== undefined ? { canBorrow: e.canBorrow } : {}),
+      ...(e.problems ? { problems: e.problems } : {}),
+    });
+  }
 });
 
 // ── GET /api/so/:id/weigh-history — ประวัติใบชั่งและการชั่งวนรายรายการ ──
@@ -6090,7 +6249,15 @@ router.get('/:id/weigh-history', requireSoInScope, async (req, res) => {
     const weightEval = await evaluateWeight(soId, netKg);
 
     res.json({ ticket, itemLogs, weightEval });
-  } catch (e) { console.error(e); res.status(e.status || 500).json({ message: e.message }); }
+  } catch (e) {
+    console.error(e);
+    res.status(e.status || 500).json({
+      message: e.message,
+      ...(e.code ? { code: e.code } : {}),
+      ...(e.canBorrow !== undefined ? { canBorrow: e.canBorrow } : {}),
+      ...(e.problems ? { problems: e.problems } : {}),
+    });
+  }
 });
 
 // ── PATCH /api/so/:id/sync-imported — เลิกใช้ เพราะเข้า Winspeed อัตโนมัติตั้งแต่ CONFIRM แล้ว ─
@@ -6246,9 +6413,7 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
             await markNativeOrderDeletedExt(tx, so);
           }
 
-          const reqGw = tx.request();
-          reqGw.input('nt', sql.NVarChar(300), `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}`);
-          await reqGw.query(`DELETE FROM wf.GiveawayWithdrawal WHERE Note = @nt`);
+          await restoreGiveawayWithdrawalsForSoTx(tx, so);
 
           // Auto-cancel attached coupon reservations
           await tx.request()
@@ -6316,9 +6481,7 @@ router.post('/bulk-cancel-delete', requireCapability('so.cancel'), async (req, r
             await markNativeOrderDeletedExt(tx, so);
           }
 
-          const reqGw = tx.request();
-          reqGw.input('nt', sql.NVarChar(300), `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}`);
-          await reqGw.query(`DELETE FROM wf.GiveawayWithdrawal WHERE Note = @nt`);
+          await restoreGiveawayWithdrawalsForSoTx(tx, so);
 
             await tx.request()
               .input('soIdStr', sql.VarChar(50), String(so.Id))
@@ -6428,6 +6591,44 @@ async function releaseRebateOnCancel(tx, so, isDraft) {
 }
 
 /** One cancellation for the Cancel button and for an approved cancel request, so both leave WinSpeed the same. */
+async function restoreGiveawayWithdrawalsForSoTx(tx, so) {
+  const soIdNum = /^\d+$/.test(String(so.Id ?? '')) ? Number(so.Id) : null;
+  const noteVal = `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}`;
+  const reqFind = tx.request();
+  reqFind.input('nt', sql.NVarChar(300), noteVal);
+  reqFind.input('soIdNum', sql.Int, soIdNum);
+  const found = (await reqFind.query(`
+    SELECT Id FROM wf.GiveawayWithdrawal
+    WHERE Source = 'APP' AND (Note = @nt OR (@soIdNum IS NOT NULL AND SoId = @soIdNum))
+  `)).recordset || [];
+  const ids = found.map(r => Number(r.Id)).filter(n => Number.isSafeInteger(n) && n > 0);
+  if (ids.length > 0) {
+    try {
+      const hasMatchedCol = Boolean((await tx.request().query(`SELECT COL_LENGTH('wf.GiveawayWithdrawal', 'MatchedWithdrawalId') AS Len`)).recordset?.[0]?.Len);
+      if (hasMatchedCol) {
+        for (const wid of ids) {
+          await tx.request()
+            .input('wid', sql.Int, wid)
+            .query(`
+              UPDATE wf.GiveawayWithdrawal
+              SET MatchedWithdrawalId = NULL,
+                  ReconciledStatus = N'UNMATCHED',
+                  UpdatedAt = GETUTCDATE()
+              WHERE Source = 'WINSPEED_IC' AND MatchedWithdrawalId = @wid
+            `);
+        }
+      }
+    } catch { /* minimal DB or partial stub without IC sync columns */ }
+  }
+  const reqGw = tx.request();
+  reqGw.input('nt', sql.NVarChar(300), noteVal);
+  reqGw.input('soIdNum', sql.Int, soIdNum);
+  await reqGw.query(`
+    DELETE FROM wf.GiveawayWithdrawal
+    WHERE Note = @nt OR (Source = 'APP' AND @soIdNum IS NOT NULL AND SoId = @soIdNum)
+  `);
+}
+
 async function cancelBillInTx(tx, so, { reasonCode, reasonText, user, ip }) {
   await require('../services/so-rebate-transaction').releaseTicketsForCancelledBooking(tx,so,{reason:reasonText,userId:user?.sub||null});
   await require('../services/coupon-authorization-hold').assertCarrierHasNoActiveAuthorization(tx,so.Id,so.WfRef);
@@ -6479,10 +6680,8 @@ async function cancelBillInTx(tx, so, { reasonCode, reasonText, user, ip }) {
 
   await releaseRebateOnCancel(tx, so, isDraft);
 
-  // Auto-restore Giveaway Quota
-  const reqGw = tx.request();
-  reqGw.input('nt', sql.NVarChar(300), `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}`);
-  await reqGw.query(`DELETE FROM wf.GiveawayWithdrawal WHERE Note = @nt`);
+  // Auto-restore Giveaway Quota (matches SoId + Note and un-links any paired WINSPEED_IC row)
+  await restoreGiveawayWithdrawalsForSoTx(tx, so);
 
   // Auto-cancel attached coupon reservations
   await tx.request()
@@ -6641,9 +6840,7 @@ router.delete('/:id', requireCapability('so.cancel'), requireSoInScope, async (r
         await supersedeStaleTripApprovalsOnMembershipChange(tx, deletedTripId);
       }
 
-      const reqGw = tx.request();
-      reqGw.input('nt', sql.NVarChar(300), `ตัดโควต้าอัตโนมัติจากบิล ${so.WfRef || so.Id}`);
-      await reqGw.query(`DELETE FROM wf.GiveawayWithdrawal WHERE Note = @nt`);
+      await restoreGiveawayWithdrawalsForSoTx(tx, so);
 
       // Auto-cancel attached coupon reservations
       await tx.request()

@@ -294,7 +294,9 @@
     "tests/report-template-signatures.test.js",
     "tests/pricelist-signatories.test.js",
     "tests/internal-api-security.test.js",
-    "tests/papertrail-qr-flag.test.js"
+    "tests/papertrail-qr-flag.test.js",
+    "tests/giveaway-strict-zero-negative.test.js",
+    "tests/giveaway-ic-sync-quarantine.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -481,6 +483,8 @@
     "tests/report-template-signatures.test.js",
     "tests/pricelist-signatories.test.js",
     "tests/internal-api-security.test.js",
-    "tests/papertrail-qr-flag.test.js"
+    "tests/papertrail-qr-flag.test.js",
+    "tests/giveaway-strict-zero-negative.test.js",
+    "tests/giveaway-ic-sync-quarantine.test.js"
   ]
 }
