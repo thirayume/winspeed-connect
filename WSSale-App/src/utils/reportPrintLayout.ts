@@ -5,6 +5,10 @@
 
 export const REPORT_FONT_STANDARD_PT = 10;
 export const REPORT_FONT_WIDE_FLOOR_PT = 10;
+export const REPORT_FONT_AUTO_MIN_PT = 9;
+export const REPORT_FONT_FIT_ALL_MIN_PT = 8;
+
+export type ReportColumnFitMode = 'auto' | 'lock10' | 'fit-all';
 
 const FONT_FLOOR_REFERENCE_PT = 12;
 
@@ -61,6 +65,7 @@ export interface ComputeReportColumnBandsParams<
   isLandscape?: boolean;
   printMarginMm?: number;
   includeIndex?: boolean;
+  fitMode?: ReportColumnFitMode;
 }
 
 export interface ReportColumnBand<
@@ -86,6 +91,8 @@ export interface ReportColumnBandResult<
   pageHeightMm: number;
   usableWidthMm: number;
   fontPt: number;
+  fitMode: ReportColumnFitMode;
+  wasAutoScaled: boolean;
   standardMaxCols: number;
   wideMaxCols: number;
   bandCount: number;
@@ -211,12 +218,20 @@ function isNowrapStandardColumn(col: PrintReportColumn): boolean {
   );
 }
 
-function minWidthMmForFlexibleColumn(col: PrintReportColumn): number {
+function minWidthMmForFlexibleColumn(
+  col: PrintReportColumn,
+  fontPt: number = REPORT_FONT_STANDARD_PT,
+): number {
+  const scale = fontPt / REPORT_FONT_STANDARD_PT;
   const k = col.key;
-  if (k === 'CustName' || k === 'VendorName') return 32;
-  if (k === 'GoodName' || k === 'ItemName') return 28;
-  if (k === 'SalesName' || k === 'SalesEmpName') return 18;
-  return 16;
+  if (k === 'CustName' || k === 'VendorName') return 32 * scale;
+  if (k === 'GoodName' || k === 'ItemName') return 28 * scale;
+  if (k === 'SalesName' || k === 'SalesEmpName') return 18 * scale;
+  return 16 * scale;
+}
+
+function indexMinMmForFont(includeIndex: boolean, fontPt: number): number {
+  return includeIndex ? Math.max(6.5, INDEX_MIN_WIDTH_MM * (fontPt / REPORT_FONT_STANDARD_PT)) : 0;
 }
 
 function formatFixedWithCommas(value: number, precision: number): string {
@@ -240,7 +255,9 @@ function estimateKanitTextWidthMm(text: string, fontPt: number): number {
     else if (ch >= 'a' && ch <= 'z') glyphMm += 1.9;
     else glyphMm += 2.15;
   }
-  return (glyphMm + 2.8 + 1.6) * scale;
+  // 2.2mm covers 3px*2 horizontal cell padding (~1.59mm) + 1px border (~0.26mm) + rounding;
+  // 0.8mm extra safety margin keeps real Chromium Kanit tabular-nums strictly 0px overflow.
+  return (glyphMm + 2.2 + 0.8) * scale;
 }
 
 function formatValueForWidthEstimate(col: PrintReportColumn, raw: unknown): string {
@@ -354,7 +371,7 @@ function requiredWidthMmForStandardColumn(
   if (isNowrapStandardColumn(col)) {
     return estimateNowrapColumnWidthMm(col, rows, totals, fontPt);
   }
-  return minWidthMmForFlexibleColumn(col);
+  return minWidthMmForFlexibleColumn(col, fontPt);
 }
 
 function computeNormalizedWidths(
@@ -377,19 +394,30 @@ function computeNormalizedWidths(
     const hasName = cols.some(c => c.key === 'GoodName');
     const hasStatus = cols.some(c => c.key === 'StatusMarker');
     const hasRemark = cols.some(c => c.key === 'Remark');
-    const valCount = cols.filter(c => c.key !== 'GoodName' && c.key !== 'StatusMarker' && c.key !== 'Remark').length;
+    const isValCol = (c: PrintReportColumn) =>
+      c.key !== 'GoodName' && c.key !== 'StatusMarker' && c.key !== 'Remark';
+    const valCount = cols.filter(isValCol).length;
     const statusW = hasStatus ? (valCount <= 8 ? 7 : 5.5) : 0;
     const remarkW = hasRemark ? 12 : 0;
     const nameW = hasName
       ? (valCount <= 5 ? 32 : valCount <= 8 ? 25 : valCount <= 12 ? 20 : 17)
       : 0;
     const remaining = Math.max(20, 100 - statusW - remarkW - nameW);
-    const perValW = valCount > 0 ? remaining / valCount : 0;
-    weights = cols.map(c => {
+    const valWeights = cols.map(c => {
+      if (!isValCol(c)) return 0;
+      if (Array.isArray(rows) && (c.type === 'money' || Boolean(c.periodKey))) {
+        return Math.max(12, estimateNowrapColumnWidthMm(c, rows, totals, fontPt));
+      }
+      return c.isAverage ? 1.2 : 1;
+    });
+    const valWeightSum = valWeights.reduce((acc, w) => acc + w, 0) || valCount || 1;
+    weights = cols.map((c, idx) => {
       if (c.key === 'GoodName') return nameW;
       if (c.key === 'StatusMarker') return statusW;
       if (c.key === 'Remark') return remarkW;
-      if (c.type === 'money' || Boolean(c.periodKey)) return perValW;
+      if (c.type === 'money' || Boolean(c.periodKey)) {
+        return (valWeights[idx] / valWeightSum) * remaining;
+      }
       return 10;
     });
   } else {
@@ -400,7 +428,7 @@ function computeNormalizedWidths(
   const safeWeights = weights.map(w => (w > 0 ? w : 1));
   const totalWeight = indexWeight + safeWeights.reduce((acc, w) => acc + w, 0) || 100;
   const minIndexPct = includeIndex && !isSheetReport && usableWidthMm > 0
-    ? (INDEX_MIN_WIDTH_MM / usableWidthMm) * 100
+    ? (indexMinMmForFont(includeIndex, fontPt) / usableWidthMm) * 100
     : 0;
   const indexPctNum = includeIndex
     ? Number(Math.max(minIndexPct, Math.min(4.0, (indexWeight / totalWeight) * 100)).toFixed(2))
@@ -525,6 +553,7 @@ export function computeReportColumnBands<
     isLandscape = false,
     printMarginMm = 6,
     includeIndex = !isSheetReport,
+    fitMode = 'auto',
   } = params;
 
   const paperSize = normalizePaperSize(rawPaperSize);
@@ -538,19 +567,66 @@ export function computeReportColumnBands<
   const wideMaxCols = Math.max(standardMaxCols + 1, 1 + Math.floor(usableAfterFrozen / WIDE_DATA_COL_MM + 0.001));
 
   const totalCols = columns.length;
-  const fontPt = totalCols <= standardMaxCols ? REPORT_FONT_STANDARD_PT : REPORT_FONT_WIDE_FLOOR_PT;
-  const indexMinMm = includeIndex ? INDEX_MIN_WIDTH_MM : 0;
-  const totalRequiredMm = isSheetReport
-    ? 0
-    : indexMinMm + columns.reduce((acc, c) => acc + requiredWidthMmForStandardColumn(c, fontPt, rows, totals), 0);
+  const candidateFonts: number[] =
+    fitMode === 'lock10'
+      ? [REPORT_FONT_STANDARD_PT]
+      : fitMode === 'fit-all'
+        ? [10, 9.5, 9, 8.5, REPORT_FONT_FIT_ALL_MIN_PT]
+        : [10, 9.5, REPORT_FONT_AUTO_MIN_PT];
 
-  const buildSingleBandResult = (): ReportColumnBandResult<TColumn, TMonthGroup> => {
+  const wideMaxColsForFont = (candidateFontPt: number): number => {
+    const scale = candidateFontPt / REPORT_FONT_STANDARD_PT;
+    const frozenAllowance = FROZEN_ALLOWANCE_MM * scale;
+    const dataColMm = WIDE_DATA_COL_MM * scale;
+    return Math.max(
+      wideMaxCols,
+      1 + Math.floor(Math.max(dataColMm, usableWidthMm - frozenAllowance) / dataColMm + 0.001),
+    );
+  };
+
+  const fitsSingleBandAtFont = (candidateFontPt: number): boolean => {
+    if (totalCols > wideMaxColsForFont(candidateFontPt)) return false;
+
+    if (!isSheetReport) {
+      const reqMm =
+        indexMinMmForFont(includeIndex, candidateFontPt) +
+        columns.reduce((acc, c) => acc + requiredWidthMmForStandardColumn(c, candidateFontPt, rows, totals), 0);
+      return reqMm <= usableWidthMm;
+    }
+
+    const { pctWidths } = computeNormalizedWidths(
+      columns,
+      true,
+      includeIndex,
+      usableWidthMm,
+      candidateFontPt,
+      rows,
+      totals,
+    );
+    const scale = candidateFontPt / REPORT_FONT_STANDARD_PT;
+    for (let i = 0; i < columns.length; i += 1) {
+      const col = columns[i];
+      const isValueCol = col.key !== 'GoodName' && col.key !== 'StatusMarker' && col.key !== 'Remark';
+      if (!isValueCol) continue;
+      const allocMm = (parseFloat(pctWidths[i]) / 100) * usableWidthMm;
+      const isPriceOrMoney = col.type === 'money' || Boolean(col.periodKey);
+      const minMm = Array.isArray(rows) && isPriceOrMoney
+        ? estimateNowrapColumnWidthMm(col, rows, totals, candidateFontPt)
+        : 16 * scale;
+      if (allocMm + 0.01 < minMm) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const buildSingleBandResult = (selectedFontPt: number): ReportColumnBandResult<TColumn, TMonthGroup> => {
     const { pctWidths, indexWidthPct } = computeNormalizedWidths(
       columns,
       isSheetReport,
       includeIndex,
       usableWidthMm,
-      fontPt,
+      selectedFontPt,
       rows,
       totals,
     );
@@ -561,7 +637,9 @@ export function computeReportColumnBands<
       pageWidthMm,
       pageHeightMm,
       usableWidthMm,
-      fontPt,
+      fontPt: selectedFontPt,
+      fitMode,
+      wasAutoScaled: selectedFontPt < REPORT_FONT_STANDARD_PT,
       standardMaxCols,
       wideMaxCols,
       bandCount: 1,
@@ -580,9 +658,13 @@ export function computeReportColumnBands<
     };
   };
 
-  if (totalCols <= wideMaxCols && (isSheetReport || totalRequiredMm <= usableWidthMm)) {
-    return buildSingleBandResult();
+  for (const candidateFontPt of candidateFonts) {
+    if (fitsSingleBandAtFont(candidateFontPt)) {
+      return buildSingleBandResult(candidateFontPt);
+    }
   }
+
+  const indexMinMm = indexMinMmForFont(includeIndex, REPORT_FONT_WIDE_FLOOR_PT);
 
   const frozenCols = selectFrozenColumns(columns, isSheetReport);
   const frozenKeySet = new Set(frozenCols.map(c => c.key));
@@ -713,7 +795,7 @@ export function computeReportColumnBands<
   }
 
   if (drafts.length === 0) {
-    return buildSingleBandResult();
+    return buildSingleBandResult(REPORT_FONT_WIDE_FLOOR_PT);
   }
 
   const bandCount = drafts.length;
@@ -746,6 +828,8 @@ export function computeReportColumnBands<
     pageHeightMm,
     usableWidthMm,
     fontPt: REPORT_FONT_WIDE_FLOOR_PT,
+    fitMode,
+    wasAutoScaled: false,
     standardMaxCols,
     wideMaxCols,
     bandCount,

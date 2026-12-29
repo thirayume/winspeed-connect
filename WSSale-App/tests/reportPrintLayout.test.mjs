@@ -18,6 +18,8 @@ import {
 import {
   REPORT_FONT_STANDARD_PT,
   REPORT_FONT_WIDE_FLOOR_PT,
+  REPORT_FONT_AUTO_MIN_PT,
+  REPORT_FONT_FIT_ALL_MIN_PT,
   estimateNowrapColumnWidthMm,
   computeReportColumnBands,
   filterSheetColumnsAverageOnly,
@@ -503,4 +505,285 @@ test('AR Credit & Aging stress case splits into >=2 bands repeating CustName wit
       }
     });
   }
+});
+
+function makeSixToSevenBigArAgingFixture() {
+  const columns = [
+    { key: 'CustName', label: 'ชื่อลูกค้า', type: 'text' },
+    { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
+    { key: 'HoldStatus', label: 'สถานะเครดิต', type: 'text' },
+    { key: 'CreditLimit', label: 'วงเงิน', type: 'money' },
+    { key: 'TotalAR', label: 'ยอดหนี้รวม', type: 'money' },
+    { key: 'CurrentAR', label: 'ยังไม่ครบกำหนด', type: 'money' },
+    { key: 'Overdue1_30', label: '1-30 วัน', type: 'money' },
+    { key: 'Overdue31_60', label: '31-60 วัน', type: 'money' },
+    { key: 'Overdue61_90', label: '61-90 วัน', type: 'money' },
+    { key: 'Overdue91_120', label: '91-120 วัน', type: 'money' },
+    { key: 'Overdue121_180', label: '121-180 วัน', type: 'money' },
+    { key: 'Overdue180Plus', label: '>180 วัน', type: 'money' },
+  ];
+  const rows = [
+    {
+      CustName: 'บริษัท เกษตรพัฒนาการค้า จำกัด',
+      SalesName: 'สมชาย ใจดี',
+      HoldStatus: 'NORMAL',
+      CreditLimit: 58800000,
+      TotalAR: 42000000,
+      CurrentAR: 16800000,
+      Overdue1_30: 12500000,
+      Overdue31_60: 11200000,
+      Overdue61_90: 10500000,
+      Overdue91_120: 9800000,
+      Overdue121_180: 0,
+      Overdue180Plus: 0,
+    },
+  ];
+  const totals = {
+    CreditLimit: 250000000,
+    TotalAR: 180000000,
+    CurrentAR: 120000000,
+    Overdue1_30: 60000000,
+    Overdue31_60: 45000000,
+    Overdue61_90: 25000000,
+    Overdue91_120: 18000000,
+    Overdue121_180: 0,
+    Overdue180Plus: 0,
+  };
+  return { columns, rows, totals };
+}
+
+function makeFourteenColPricelistFixture() {
+  // 1 (GoodName) + 12 (4 months x 3 cols) + 1 (StatusMarker) = 14 columns
+  const counts = [3, 3, 3, 3];
+  const monthGroups = [];
+  const monthColumns = [];
+  counts.forEach((cnt, mIdx) => {
+    const periodKey = `2026-${String(mIdx + 9).padStart(2, '0')}`;
+    const groupCols = [];
+    for (let j = 0; j < cnt; j += 1) {
+      const isAverage = j === cnt - 1;
+      const key = isAverage ? `${periodKey}_avg` : `${periodKey}_w${j + 1}`;
+      const label = isAverage ? 'เฉลี่ย' : `รอบ ${j + 1}`;
+      groupCols.push({
+        key,
+        periodKey,
+        label,
+        fullLabel: `${periodKey} ${label}`,
+        isAverage,
+        isCurrent: mIdx === counts.length - 1,
+      });
+      monthColumns.push({
+        key,
+        label,
+        type: 'money',
+        periodKey,
+        isAverage,
+        isCurrent: mIdx === counts.length - 1,
+      });
+    }
+    monthGroups.push({
+      periodKey,
+      label: `เดือน ${mIdx + 1}/2569`,
+      shortLabel: `ด.${mIdx + 1}`,
+      offset: mIdx - 3,
+      offsetLabel: mIdx === 3 ? 'ปัจจุบัน' : `-${3 - mIdx}`,
+      isCurrent: mIdx === 3,
+      bookCount: cnt - 1,
+      columns: groupCols,
+    });
+  });
+  const columns = [
+    { key: 'GoodName', label: 'ชื่อสินค้า', type: 'text' },
+    ...monthColumns,
+    { key: 'StatusMarker', label: 'สถานะ', type: 'text' },
+  ];
+  return { columns, monthGroups };
+}
+
+test('auto fitMode shrinks 1-2 col overflow AR Aging to 9-9.5pt single band while lock10 splits into 2 bands', () => {
+  assert.equal(REPORT_FONT_AUTO_MIN_PT, 9);
+  assert.equal(REPORT_FONT_FIT_ALL_MIN_PT, 8);
+  const { columns, rows, totals } = makeSixToSevenBigArAgingFixture();
+
+  const autoRes = computeReportColumnBands({
+    columns,
+    rows,
+    totals,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+    fitMode: 'auto',
+  });
+  assert.equal(autoRes.fitMode, 'auto');
+  assert.equal(autoRes.bandCount, 1);
+  assert.equal(autoRes.wasAutoScaled, true);
+  assert.ok(autoRes.fontPt === 9.5 || autoRes.fontPt === 9, `Expected 9.5 or 9pt, got ${autoRes.fontPt}`);
+  const band = autoRes.bands[0];
+  assert.ok(Math.abs(parseFloat(band.indexWidthPct) + sumPctStrings(band.pctWidths) - 100) < 0.05);
+  band.columns.forEach((col, i) => {
+    if (col.type === 'money') {
+      const allocMm = (parseFloat(band.pctWidths[i]) / 100) * autoRes.usableWidthMm;
+      const reqMm = estimateNowrapColumnWidthMm(col, rows, totals, autoRes.fontPt);
+      assert.ok(allocMm + 0.05 >= reqMm, `${col.key}: alloc ${allocMm.toFixed(2)}mm < req ${reqMm.toFixed(2)}mm`);
+    }
+  });
+
+  const lockRes = computeReportColumnBands({
+    columns,
+    rows,
+    totals,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+    fitMode: 'lock10',
+  });
+  assert.equal(lockRes.fitMode, 'lock10');
+  assert.equal(lockRes.fontPt, 10);
+  assert.equal(lockRes.wasAutoScaled, false);
+  assert.ok(lockRes.bandCount >= 2);
+  lockRes.bands.forEach(b => assert.equal(b.columns[0].key, 'CustName'));
+});
+
+test('AR Aging extreme 9x250M stress case splits in auto (10pt) and fits 1 band in fit-all (8-8.5pt)', () => {
+  const columns = [
+    { key: 'CustName', label: 'ชื่อลูกค้า', type: 'text' },
+    { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
+    { key: 'HoldStatus', label: 'สถานะเครดิต', type: 'text' },
+    { key: 'CreditLimit', label: 'วงเงิน', type: 'money' },
+    { key: 'TotalAR', label: 'ยอดหนี้รวม', type: 'money' },
+    { key: 'CurrentAR', label: 'ยังไม่ครบกำหนด', type: 'money' },
+    { key: 'Overdue1_30', label: '1-30 วัน', type: 'money' },
+    { key: 'Overdue31_60', label: '31-60 วัน', type: 'money' },
+    { key: 'Overdue61_90', label: '61-90 วัน', type: 'money' },
+    { key: 'Overdue91_120', label: '91-120 วัน', type: 'money' },
+    { key: 'Overdue121_180', label: '121-180 วัน', type: 'money' },
+    { key: 'Overdue180Plus', label: '>180 วัน', type: 'money' },
+  ];
+  const rows = [
+    {
+      CustName: 'บริษัท มหาชนเกษตรไทย จำกัด',
+      SalesName: 'สมชาย ใจดี',
+      HoldStatus: 'NORMAL',
+      CreditLimit: 125450000,
+      TotalAR: 98750000,
+      CurrentAR: 58800000,
+      Overdue1_30: 62100000,
+      Overdue31_60: 71200000,
+      Overdue61_90: 84500000,
+      Overdue91_120: 59300000,
+      Overdue121_180: 68400000,
+      Overdue180Plus: 91200000,
+    },
+  ];
+  const totals = Object.fromEntries(
+    columns.filter(c => c.type === 'money').map(c => [c.key, 250000000]),
+  );
+
+  const autoRes = computeReportColumnBands({
+    columns,
+    rows,
+    totals,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+    fitMode: 'auto',
+  });
+  assert.ok(autoRes.bandCount >= 2, `Expected >= 2 bands in auto, got ${autoRes.bandCount}`);
+  assert.equal(autoRes.fontPt, 10);
+  assert.equal(autoRes.wasAutoScaled, false);
+
+  const fitAllRes = computeReportColumnBands({
+    columns,
+    rows,
+    totals,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+    fitMode: 'fit-all',
+  });
+  assert.equal(fitAllRes.fitMode, 'fit-all');
+  assert.equal(fitAllRes.bandCount, 1);
+  assert.equal(fitAllRes.wasAutoScaled, true);
+  assert.ok(fitAllRes.fontPt === 8.5 || fitAllRes.fontPt === 8, `Expected 8.5 or 8pt, got ${fitAllRes.fontPt}`);
+  const band = fitAllRes.bands[0];
+  assert.ok(Math.abs(parseFloat(band.indexWidthPct) + sumPctStrings(band.pctWidths) - 100) < 0.05);
+  band.columns.forEach((col, i) => {
+    if (col.type === 'money') {
+      const allocMm = (parseFloat(band.pctWidths[i]) / 100) * fitAllRes.usableWidthMm;
+      const reqMm = estimateNowrapColumnWidthMm(col, rows, totals, fitAllRes.fontPt);
+      assert.ok(allocMm + 0.05 >= reqMm, `${col.key}: alloc ${allocMm.toFixed(2)}mm < req ${reqMm.toFixed(2)}mm`);
+    }
+  });
+});
+
+test('14-col Pricelist fits 1 band in auto (9-9.5pt) vs 2 bands in lock10 (10pt)', () => {
+  const { columns, monthGroups } = makeFourteenColPricelistFixture();
+  assert.equal(columns.length, 14);
+
+  const autoRes = computeReportColumnBands({
+    columns,
+    monthGroups,
+    isSheetReport: true,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+    fitMode: 'auto',
+  });
+  assert.equal(autoRes.bandCount, 1);
+  assert.equal(autoRes.wasAutoScaled, true);
+  assert.ok(autoRes.fontPt === 9.5 || autoRes.fontPt === 9, `Expected 9.5 or 9pt, got ${autoRes.fontPt}`);
+
+  // Also verify with real rows where list cols are integer (precision: 0) and avg cols are 2-decimal (precision: 2).
+  const typedCols = columns.map(c =>
+    c.type === 'money' ? { ...c, precision: c.isAverage ? 2 : 0 } : c,
+  );
+  const sampleRows = [{
+    GoodName: 'ปุ๋ยเคมีสูตร 15-15-15',
+    StatusMarker: 'ปกติ',
+    ...Object.fromEntries(typedCols.filter(c => c.type === 'money').map(c => [c.key, c.isAverage ? 15300.5 : 15200])),
+  }];
+  const autoWithRows = computeReportColumnBands({
+    columns: typedCols,
+    rows: sampleRows,
+    monthGroups,
+    isSheetReport: true,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+    fitMode: 'auto',
+  });
+  assert.equal(autoWithRows.bandCount, 1, '14-col Pricelist with precision 0 list cols & precision 2 avg cols must fit 1 band in auto');
+  assert.equal(autoWithRows.wasAutoScaled, true);
+  assert.ok(autoWithRows.fontPt === 9.5 || autoWithRows.fontPt === 9, `Expected 9.5 or 9pt, got ${autoWithRows.fontPt}`);
+
+  const lockRes = computeReportColumnBands({
+    columns,
+    monthGroups,
+    isSheetReport: true,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+    fitMode: 'lock10',
+  });
+  assert.ok(lockRes.bandCount >= 2);
+  assert.equal(lockRes.fontPt, 10);
+  assert.equal(lockRes.wasAutoScaled, false);
+});
+
+test('19-col 5-month Pricelist still splits into 2 bands at 10pt even under fit-all', () => {
+  const { columns, monthGroups } = makeFiveMonthPricelistFixture();
+  assert.equal(columns.length, 19);
+
+  const fitAllRes = computeReportColumnBands({
+    columns,
+    monthGroups,
+    isSheetReport: true,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+    fitMode: 'fit-all',
+  });
+  assert.ok(fitAllRes.bandCount >= 2, `Expected >= 2 bands, got ${fitAllRes.bandCount}`);
+  assert.equal(fitAllRes.fontPt, 10);
+  assert.equal(fitAllRes.wasAutoScaled, false);
 });

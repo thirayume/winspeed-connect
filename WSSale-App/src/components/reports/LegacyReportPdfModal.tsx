@@ -34,6 +34,7 @@ import {
   computeReportColumnBands,
   filterSheetColumnsAverageOnly,
   type ReportColumnBand,
+  type ReportColumnFitMode,
 } from '../../utils/reportPrintLayout';
 import { ReportContext } from './ReportContext';
 import { ReportGroupHeading } from './ReportGroupHeading';
@@ -317,9 +318,9 @@ function ReportBandTable({
   const profitHeaderSpans = isProfitReport ? buildProfitHeaderSpans(bandCols) : [];
   const isUnbilled103 = data.type === 'unbilled-103-by-trip';
   const isNetAdjReport = data.type === 'net-sales-detail' || data.type === 'cn-returns';
-  const effectiveCellPad = bandCols.length >= 10 ? '2.5px 3px' : cellPad;
+  const effectiveCellPad = fontPt <= 8.5 ? '2px 2.5px' : bandCols.length >= 10 ? '2.5px 3px' : cellPad;
   const cellFontStyle = { fontSize: `${fontPt}pt`, lineHeight: 1.25, padding: effectiveCellPad };
-  const subFontPt = Math.max(9.5, fontPt - 0.5);
+  const subFontPt = Math.max(7.5, Number((fontPt - 0.5).toFixed(1)));
   const borderStyle = `1px solid ${ECO_BW_PALETTE.border}`;
   const isLastBand = band.bandIndex === band.bandCount - 1;
   const remainingTotalCells = bandCols
@@ -335,6 +336,7 @@ function ReportBandTable({
   return (
     <table
       {...(dataReportRowsAttr ? { 'data-report-rows': true } : {})}
+      data-font-pt={fontPt}
       className="w-full text-left border-collapse report-eco-table"
       style={{
         tableLayout: 'fixed',
@@ -1069,7 +1071,7 @@ function ReportFooterExtras({
   pricelistRightPositionName: string;
 }) {
   const sheetLayout = data.meta?.sheetLayout;
-  const noteFontPt = Math.max(9.5, Math.min(10, fontPt));
+  const noteFontPt = Math.max(9, Math.min(10, fontPt));
   const signatoryItems: PrintSignatoryItem[] = isPricelistSheet
     ? [
         { name: pricelistLeftName, title: pricelistLeftPositionName, showDate: true },
@@ -1364,6 +1366,7 @@ export function LegacyReportPdfModal({
   const isUnifiedSalesReport = data?.type === 'sales-performance';
   const [unifiedPrintScope, setUnifiedPrintScope] = useState<UnifiedSalesPrintScope>('all');
   const [sheetViewMode, setSheetViewMode] = useState<'all' | 'average'>('all');
+  const [columnFitMode, setColumnFitMode] = useState<ReportColumnFitMode>('auto');
   const [bandPageCounts, setBandPageCounts] = useState<Record<number, number>>({});
 
   const hideSalesColumn = Boolean(effectiveSalespersonName)
@@ -1450,8 +1453,9 @@ export function LegacyReportPdfModal({
         isLandscape,
         printMarginMm: SIDE_MARGIN_MM,
         includeIndex: !isSheetReport && !isProfitReport,
+        fitMode: columnFitMode,
       }),
-    [activeColumns, safeRows, totals, isSheetReport, activeMonthGroups, paperSize, isLandscape, isProfitReport],
+    [activeColumns, safeRows, totals, isSheetReport, activeMonthGroups, paperSize, isLandscape, isProfitReport, columnFitMode],
   );
 
   const pageWidth = bandResult.pageWidthMm;
@@ -1473,7 +1477,7 @@ export function LegacyReportPdfModal({
     setBandPageCounts(prev => (prev[bandIdx] === count ? prev : { ...prev, [bandIdx]: count }));
   }, []);
 
-  const bandSignature = `${effectiveSheetViewMode}:${bandResult.bandCount}:${reportFontPt}:${paperSize}:${isLandscape ? 'L' : 'P'}`;
+  const bandSignature = `${effectiveSheetViewMode}:${columnFitMode}:${bandResult.bandCount}:${reportFontPt}:${paperSize}:${isLandscape ? 'L' : 'P'}`;
   useEffect(() => {
     setBandPageCounts({});
   }, [bandSignature, data]);
@@ -2203,7 +2207,7 @@ export function LegacyReportPdfModal({
                 </span>
                 {!isUnifiedSalesReport && (
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-gray-100 text-gray-800 border border-gray-300">
-                    Kanit {reportFontPt}pt · ขาวดำประหยัดหมึก
+                    Kanit {reportFontPt}pt{bandResult.wasAutoScaled ? ' (ย่ออัตโนมัติ)' : ''} · ขาวดำประหยัดหมึก
                     {bandResult.bandCount > 1 ? ` · แบ่ง ${bandResult.bandCount} ชุดคอลัมน์` : ''}
                   </span>
                 )}
@@ -2236,36 +2240,62 @@ export function LegacyReportPdfModal({
                     </button>
                   ))}
                 </div>
-              ) : canToggleAverageOnly ? (
-                <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
-                  <span className="text-[11px] font-semibold text-gray-500 mr-1">มุมมองตารางเปรียบเทียบ:</span>
-                  <button
-                    type="button"
-                    onClick={() => setSheetViewMode('all')}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
-                      sheetViewMode === 'all'
-                        ? 'bg-gray-900 text-white border-gray-900'
-                        : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-                    }`}
-                  >
-                    ทุกลิสต์ย่อย (แบ่งชุดคอลัมน์)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSheetViewMode('average')}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
-                      sheetViewMode === 'average'
-                        ? 'bg-gray-900 text-white border-gray-900'
-                        : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-                    }`}
-                  >
-                    เฉพาะเฉลี่ยรายเดือน (10pt แผ่นเดียว)
-                  </button>
-                </div>
               ) : (
-                <p className="text-xs text-gray-500">
-                  รูปแบบเอกสาร {paperSize} จากข้อมูล WinSpeed (ตัวอักษร Kanit มาตรฐานประหยัดหมึกขาวดำ)
-                </p>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mt-1.5">
+                  {canToggleAverageOnly && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-gray-500 mr-0.5">มุมมองตารางเปรียบเทียบ:</span>
+                      <button
+                        type="button"
+                        onClick={() => setSheetViewMode('all')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          sheetViewMode === 'all'
+                            ? 'bg-gray-900 text-white border-gray-900'
+                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                        }`}
+                      >
+                        ทุกลิสต์ย่อย (แบ่งชุดคอลัมน์)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSheetViewMode('average')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          sheetViewMode === 'average'
+                            ? 'bg-gray-900 text-white border-gray-900'
+                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                        }`}
+                      >
+                        เฉพาะเฉลี่ยรายเดือน (10pt แผ่นเดียว)
+                      </button>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-gray-500 mr-0.5">โหมดจัดคอลัมน์:</span>
+                    {([
+                      { key: 'auto', label: 'อัตโนมัติ (10–9pt)' },
+                      { key: 'lock10', label: 'ล็อก 10pt (แบ่งชุด)' },
+                      { key: 'fit-all', label: 'พอดี 1 หน้า (Fit All)' },
+                    ] as const).map(opt => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => setColumnFitMode(opt.key)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          columnFitMode === opt.key
+                            ? 'bg-gray-900 text-white border-gray-900'
+                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                    {columnFitMode === 'fit-all' && bandResult.bandCount > 1 && (
+                      <span className="text-[11px] text-gray-500">
+                        (คอลัมน์เกินขีดจำกัด 8pt จึงแบ่งชุดที่ 10pt)
+                      </span>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
           </div>
