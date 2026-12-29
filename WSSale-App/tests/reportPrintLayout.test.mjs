@@ -1,0 +1,349 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  KANIT_FONT_FAMILY,
+  ECO_BW_PALETTE,
+  buildKanitFontFaceCss,
+  escapeHtml,
+  segmentThaiWords,
+  insertThaiWbrHtml,
+  formatSignatoryNameLine,
+  protectThaiSignatoryTitleHtml,
+  SIGNATORY_BOXES_CSS,
+  buildSignatoryBoxesHtml,
+} from '../src/utils/printTypography.ts';
+import {
+  REPORT_FONT_STANDARD_PT,
+  REPORT_FONT_WIDE_FLOOR_PT,
+  computeReportColumnBands,
+  filterSheetColumnsAverageOnly,
+} from '../src/utils/reportPrintLayout.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const publicFontsDir = path.resolve(__dirname, '../public/fonts');
+
+function sumPctStrings(pcts) {
+  return pcts.reduce((acc, s) => acc + parseFloat(String(s).replace('%', '')), 0);
+}
+
+function makeStandardColumns(count) {
+  return [
+    { key: 'CustName', label: 'ชื่อลูกค้า', type: 'text' },
+    ...Array.from({ length: Math.max(0, count - 1) }, (_, idx) => ({
+      key: `Col${idx + 1}`,
+      label: `คอลัมน์ ${idx + 1}`,
+      type: idx % 2 === 0 ? 'money' : 'quantity',
+    })),
+  ];
+}
+
+function makeFiveMonthPricelistFixture() {
+  // 1 (GoodName) + 17 (5 months: 3,4,3,4,3) + 1 (StatusMarker) = 19 columns
+  const counts = [3, 4, 3, 4, 3];
+  const monthGroups = [];
+  const monthColumns = [];
+
+  counts.forEach((cnt, mIdx) => {
+    const periodKey = `2026-${String(mIdx + 8).padStart(2, '0')}`;
+    const groupCols = [];
+    for (let j = 0; j < cnt; j += 1) {
+      const isAverage = j === cnt - 1;
+      const key = isAverage ? `${periodKey}_avg` : `${periodKey}_w${j + 1}`;
+      const label = isAverage ? 'เฉลี่ย' : `รอบ ${j + 1}`;
+      groupCols.push({
+        key,
+        periodKey,
+        label,
+        fullLabel: `${periodKey} ${label}`,
+        isAverage,
+        isCurrent: mIdx === counts.length - 1,
+      });
+      monthColumns.push({
+        key,
+        label,
+        type: 'money',
+        periodKey,
+        isAverage,
+        isCurrent: mIdx === counts.length - 1,
+      });
+    }
+    monthGroups.push({
+      periodKey,
+      label: `เดือน ${mIdx + 1}/2569`,
+      shortLabel: `ด.${mIdx + 1}`,
+      offset: mIdx - 4,
+      offsetLabel: mIdx === 4 ? 'ปัจจุบัน' : `-${4 - mIdx}`,
+      isCurrent: mIdx === 4,
+      bookCount: cnt - 1,
+      columns: groupCols,
+    });
+  });
+
+  const columns = [
+    { key: 'GoodName', label: 'ชื่อสินค้า', type: 'text' },
+    ...monthColumns,
+    { key: 'StatusMarker', label: 'สถานะ', type: 'text' },
+  ];
+
+  return { columns, monthGroups };
+}
+
+test('buildKanitFontFaceCss emits valid @font-face rules matching copied woff2 files', () => {
+  assert.ok(KANIT_FONT_FAMILY.includes('Kanit'));
+  assert.equal(ECO_BW_PALETTE.primaryHeaderBg, '#E5E7EB');
+  assert.equal(ECO_BW_PALETTE.textPrimary, '#111827');
+
+  const css = buildKanitFontFaceCss('https://example.local');
+  const matches = [...css.matchAll(/https:\/\/example\.local\/fonts\/([^')"]+\.woff2)/g)].map(m => m[1]);
+  assert.equal(matches.length, 8, 'Expected 4 weights x 2 subsets (thai + latin)');
+
+  for (const fileName of matches) {
+    const filePath = path.join(publicFontsDir, fileName);
+    assert.ok(fs.existsSync(filePath), `Missing font file in public/fonts: ${fileName}`);
+    assert.ok(fs.statSync(filePath).size > 1000, `Font file unexpectedly small: ${fileName}`);
+  }
+});
+
+test('segmentThaiWords and insertThaiWbrHtml segment Thai words, escape HTML, and protect numbers/dates/codes', () => {
+  // Thai word segmentation inserts <wbr> between words
+  const thaiSegs = segmentThaiWords('ปุ๋ยเคมีสูตรมาตรฐานสำหรับนาข้าว');
+  assert.ok(thaiSegs.length >= 4, `Expected multiple Thai word segments, got: ${JSON.stringify(thaiSegs)}`);
+  const thaiHtml = insertThaiWbrHtml('ปุ๋ยเคมีสูตรมาตรฐานสำหรับนาข้าว');
+  assert.ok(thaiHtml.includes('<wbr>'), 'Expected <wbr> in Thai compound phrase');
+
+  // HTML entities must be escaped before <wbr> output
+  const xssHtml = insertThaiWbrHtml('<script>alert("x")</script> ทดสอบราคาปุ๋ย');
+  assert.ok(!xssHtml.includes('<script>'));
+  assert.ok(xssHtml.includes('&lt;script&gt;'));
+  assert.ok(xssHtml.includes('&quot;x&quot;'));
+  assert.equal(escapeHtml(`A & B < "C" 'D'`), 'A &amp; B &lt; &quot;C&quot; &#39;D&#39;');
+
+  // Numbers, currency, dates, formulas, and short ASCII codes remain unbroken
+  for (const token of ['1,234.56', '฿1,250.00', '29/12/2026', '2026-12-29', '15-15-15', 'SO-2026-001', 'INV69/001', '12.5%']) {
+    assert.deepEqual(segmentThaiWords(token), [token], `Token must stay unbroken: ${token}`);
+    assert.equal(insertThaiWbrHtml(token), token, `Token must not contain <wbr>: ${token}`);
+  }
+
+  // Mixed Thai + formula/money/date keeps protected tokens intact while wrapping Thai words
+  const mixed = insertThaiWbrHtml('ปุ๋ยเคมีสูตร 15-15-15 ราคา 1,234.50 บาท วันที่ 29/12/2026');
+  assert.ok(mixed.includes('15-15-15'));
+  assert.ok(mixed.includes('1,234.50'));
+  assert.ok(mixed.includes('29/12/2026'));
+  assert.ok(mixed.includes('<wbr>'));
+});
+
+test('computeReportColumnBands keeps 5-col at 10pt (1 band) and 11-col at 10pt (1 band)', () => {
+  const five = computeReportColumnBands({
+    columns: makeStandardColumns(5),
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+  });
+  assert.equal(REPORT_FONT_STANDARD_PT, 10);
+  assert.equal(REPORT_FONT_WIDE_FLOOR_PT, 10);
+  assert.equal(five.fontPt, 10);
+  assert.equal(five.bandCount, 1);
+  assert.equal(five.bands.length, 1);
+  assert.ok(Math.abs(parseFloat(five.bands[0].indexWidthPct) + sumPctStrings(five.bands[0].pctWidths) - 100) < 0.1);
+
+  const eleven = computeReportColumnBands({
+    columns: makeStandardColumns(11),
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+  });
+  assert.equal(eleven.fontPt, 10);
+  assert.equal(eleven.bandCount, 1);
+  assert.equal(eleven.bands.length, 1);
+  assert.ok(Math.abs(parseFloat(eleven.bands[0].indexWidthPct) + sumPctStrings(eleven.bands[0].pctWidths) - 100) < 0.1);
+
+  // Portrait A4: <=6 -> 10pt 1 band, 7-8 -> 10pt 1 band, >8 -> 10pt multi-band
+  const portrait6 = computeReportColumnBands({
+    columns: makeStandardColumns(6),
+    paperSize: 'A4',
+    isLandscape: false,
+  });
+  assert.equal(portrait6.fontPt, 10);
+  assert.equal(portrait6.bandCount, 1);
+
+  const portrait8 = computeReportColumnBands({
+    columns: makeStandardColumns(8),
+    paperSize: 'A4',
+    isLandscape: false,
+  });
+  assert.equal(portrait8.fontPt, 10);
+  assert.equal(portrait8.bandCount, 1);
+
+  const portrait12 = computeReportColumnBands({
+    columns: makeStandardColumns(12),
+    paperSize: 'A4',
+    isLandscape: false,
+  });
+  assert.equal(portrait12.fontPt, 10);
+  assert.ok(portrait12.bandCount >= 2);
+  for (const band of portrait12.bands) {
+    assert.equal(band.columns[0].key, 'CustName', 'Frozen key column must repeat on every standard band');
+  }
+});
+
+test('computeReportColumnBands splits 19-col 5-month Pricelist at 10pt with repeated GoodName and unbroken month groups', () => {
+  const { columns, monthGroups } = makeFiveMonthPricelistFixture();
+  assert.equal(columns.length, 19);
+
+  const result = computeReportColumnBands({
+    columns,
+    monthGroups,
+    isSheetReport: true,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+  });
+
+  assert.equal(result.fontPt, REPORT_FONT_WIDE_FLOOR_PT);
+  assert.ok(result.fontPt >= 10);
+  assert.ok(result.bandCount >= 2);
+  assert.equal(result.bands.length, result.bandCount);
+
+  // Verify every band repeats GoodName, labels match ชุดคอลัมน์ X/N, and widths sum to ~100%
+  result.bands.forEach((band, idx) => {
+    assert.equal(band.columns[0].key, 'GoodName');
+    assert.equal(band.label, `ชุดคอลัมน์ ${idx + 1}/${result.bandCount}`);
+    assert.equal(band.indexWidthPct, '0%');
+    assert.ok(Math.abs(sumPctStrings(band.pctWidths) - 100) < 0.1);
+  });
+
+  // Every month group must appear completely inside exactly ONE band
+  for (const origMg of monthGroups) {
+    const hostingBands = result.bands.filter(b => b.monthGroups.some(m => m.periodKey === origMg.periodKey));
+    assert.equal(hostingBands.length, 1, `Month group ${origMg.periodKey} must stay unbroken in 1 band`);
+    const hosted = hostingBands[0].monthGroups.find(m => m.periodKey === origMg.periodKey);
+    assert.deepEqual(
+      hosted.columns.map(c => c.key),
+      origMg.columns.map(c => c.key),
+    );
+  }
+
+  // Trailing StatusMarker must appear on the final band
+  const lastBand = result.bands[result.bands.length - 1];
+  assert.ok(lastBand.columns.some(c => c.key === 'StatusMarker'));
+});
+
+test('filterSheetColumnsAverageOnly shrinks 19-col 5-month Pricelist to 7 cols fitting 10pt single band', () => {
+  const { columns, monthGroups } = makeFiveMonthPricelistFixture();
+  assert.equal(columns.length, 19);
+
+  const avgOnly = filterSheetColumnsAverageOnly(columns, monthGroups);
+  assert.equal(avgOnly.columns.length, 7);
+  assert.equal(avgOnly.monthGroups.length, 5);
+  assert.equal(avgOnly.columns[0].key, 'GoodName');
+  assert.equal(avgOnly.columns[avgOnly.columns.length - 1].key, 'StatusMarker');
+  for (const mg of avgOnly.monthGroups) {
+    assert.equal(mg.columns.length, 1);
+    assert.equal(mg.columns[0].isAverage, true);
+  }
+
+  const banded = computeReportColumnBands({
+    columns: avgOnly.columns,
+    monthGroups: avgOnly.monthGroups,
+    isSheetReport: true,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+  });
+  assert.equal(banded.fontPt, 10);
+  assert.equal(banded.bandCount, 1);
+});
+
+test('computeReportColumnBands enforces minimum nowrap width floors for DocuDate, DocuNo, and numeric columns at 10pt', () => {
+  const netSalesCols = [
+    { key: 'DocuDate', label: 'วันที่', type: 'date' },
+    { key: 'DocuNo', label: 'เลขที่เอกสาร', type: 'identifier' },
+    { key: 'CustName', label: 'ชื่อลูกค้า', type: 'text' },
+    { key: 'GoodName', label: 'ชื่อสินค้า', type: 'text' },
+    { key: 'SalesName', label: 'พนักงานขาย', type: 'text' },
+    { key: 'Qty', label: 'จำนวน', type: 'quantity' },
+    { key: 'PricePerTon', label: 'ราคา/ตัน', type: 'money' },
+    { key: 'NetAmt', label: 'ยอดสุทธิ', type: 'money' },
+    { key: 'Remark', label: 'หมายเหตุ', type: 'text' },
+  ];
+
+  const result = computeReportColumnBands({
+    columns: netSalesCols,
+    paperSize: 'A4',
+    isLandscape: true,
+    printMarginMm: 6,
+  });
+
+  assert.equal(result.fontPt, 10);
+  assert.equal(result.bandCount, 1);
+
+  const band = result.bands[0];
+  const totalPct = parseFloat(band.indexWidthPct) + sumPctStrings(band.pctWidths);
+  assert.ok(Math.abs(totalPct - 100) < 0.05, `Expected total pct ~100%, got ${totalPct}`);
+
+  const mmOf = key => {
+    const idx = band.columns.findIndex(c => c.key === key);
+    return (parseFloat(band.pctWidths[idx]) / 100) * result.usableWidthMm;
+  };
+
+  assert.ok(mmOf('DocuDate') >= 22, `Expected DocuDate >= 22mm, got ${mmOf('DocuDate').toFixed(2)}mm`);
+  assert.ok(mmOf('DocuNo') >= 23, `Expected DocuNo >= 23mm, got ${mmOf('DocuNo').toFixed(2)}mm`);
+  assert.ok(mmOf('Qty') >= 20, `Expected Qty >= 20mm, got ${mmOf('Qty').toFixed(2)}mm`);
+  assert.ok(mmOf('PricePerTon') >= 22, `Expected PricePerTon >= 22mm, got ${mmOf('PricePerTon').toFixed(2)}mm`);
+  assert.ok(mmOf('NetAmt') >= 24.5, `Expected NetAmt >= 24.5mm, got ${mmOf('NetAmt').toFixed(2)}mm`);
+});
+
+test('buildSignatoryBoxesHtml renders bordered 2, 3, and 4 column grids with protected Thai titles', () => {
+  assert.ok(SIGNATORY_BOXES_CSS.includes('.wf-sig-grid'));
+  assert.ok(SIGNATORY_BOXES_CSS.includes('margin: 0 auto;'));
+  assert.ok(SIGNATORY_BOXES_CSS.includes('.wf-sig-box'));
+  assert.ok(SIGNATORY_BOXES_CSS.includes('.wf-sig-pin-bottom'));
+  assert.equal(formatSignatoryNameLine(''), '( ........................ )');
+  assert.equal(formatSignatoryNameLine('  นายทดสอบ ซ้าย  '), '( นายทดสอบ ซ้าย )');
+
+  const twoHtml = buildSignatoryBoxesHtml(
+    [
+      { name: 'นายทดสอบ ซ้าย', title: 'ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด' },
+      { name: 'นายทดสอบ ขวา', title: 'กรรมการบริหาร ฝ่ายขายและการตลาด' },
+    ],
+    { maxWidthCss: '90%' },
+  );
+  assert.ok(twoHtml.includes('data-count="2"'));
+  assert.ok(twoHtml.includes('repeat(2, minmax(0, 1fr))'));
+  assert.ok(twoHtml.includes('margin: 0 auto'));
+  assert.ok(twoHtml.includes('max-width: 90%'));
+  assert.ok(twoHtml.includes('( นายทดสอบ ซ้าย )'));
+  assert.ok(twoHtml.includes('( นายทดสอบ ขวา )'));
+  assert.ok(twoHtml.includes('วันที่ ____/____/____'));
+  assert.ok(twoHtml.includes('ฝ่ายการตลาด'));
+  assert.ok(twoHtml.includes('ฝ่ายขายและการตลาด'));
+  assert.ok(!protectThaiSignatoryTitleHtml('ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด').includes('ฝ่ายการ<wbr>ตลาด'));
+  assert.ok(!protectThaiSignatoryTitleHtml('กรรมการบริหาร ฝ่ายขายและการตลาด').includes('ฝ่ายขาย<wbr>'));
+
+  const threeHtml = buildSignatoryBoxesHtml([
+    { heading: 'ผู้จัดทำ', name: '', title: 'ผู้จัดทำ' },
+    { heading: 'ผู้ตรวจสอบ', name: 'นายตรวจสอบ ทดสอบ', title: 'หัวหน้าบัญชี' },
+    { heading: 'ผู้อนุมัติ', name: '', title: 'กรรมการบริหาร', showDate: false },
+  ]);
+  assert.ok(threeHtml.includes('data-count="3"'));
+  assert.ok(threeHtml.includes('repeat(3, minmax(0, 1fr))'));
+  assert.ok(!threeHtml.includes('class="wf-sig-heading">ผู้จัดทำ'), 'Heading must be omitted when equal to title');
+  assert.ok(!threeHtml.includes('class="wf-sig-heading">ผู้<wbr>จัดทำ'), 'Heading must be omitted when equal to title');
+  assert.ok(threeHtml.replaceAll('<wbr>', '').includes('<div class="wf-sig-heading">ผู้ตรวจสอบ</div>'));
+  assert.ok(threeHtml.includes('( ........................ )'));
+  assert.equal((threeHtml.match(/class="wf-sig-date"/g) || []).length, 2, 'showDate: false must omit date on 3rd box');
+
+  const fourHtml = buildSignatoryBoxesHtml([
+    { name: 'A', title: 'ผู้จัดทำ' },
+    { name: 'B', title: 'ผู้ตรวจสอบ' },
+    { name: 'C', title: 'ฝ่ายการตลาด' },
+    { name: 'D', title: 'ผู้อนุมัติ' },
+  ]);
+  assert.ok(fourHtml.includes('data-count="4"'));
+  assert.ok(fourHtml.includes('repeat(4, minmax(0, 1fr))'));
+  assert.equal((fourHtml.match(/class="wf-sig-box"/g) || []).length, 4);
+  assert.equal(buildSignatoryBoxesHtml([]), '');
+});

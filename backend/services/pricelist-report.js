@@ -587,11 +587,13 @@ async function buildSheetReport({
     const sigs = await resolvePricelistSignatories(queryFn);
     signatures = {
       count: 2,
-      showPositionTitle: false,
+      showPositionTitle: true,
       leftName: sigs.left.resolvedName,
       rightName: sigs.right.resolvedName,
       leftPositionCode: sigs.left.positionCode,
       rightPositionCode: sigs.right.positionCode,
+      leftPositionName: sigs.left.positionName,
+      rightPositionName: sigs.right.positionName,
       leftLabel: 'ฝ่ายขาย',
       rightLabel: 'ผู้อนุมัติ',
     };
@@ -1033,9 +1035,12 @@ function formatPricelistSignerNameLine(name) {
 function appendPricelistSignatureBlock(aoa, merges, colsCount, signatures, leftSpan, rightSpan) {
   const leftNameLine = formatPricelistSignerNameLine(signatures?.leftName);
   const rightNameLine = formatPricelistSignerNameLine(signatures?.rightName);
+  const leftPosLine = String(signatures?.leftPositionName || '').trim();
+  const rightPosLine = String(signatures?.rightPositionName || '').trim();
   const lines = [
     [SIGNER_DOTTED_LINE, SIGNER_DOTTED_LINE],
     [leftNameLine, rightNameLine],
+    ...(leftPosLine || rightPosLine ? [[leftPosLine, rightPosLine]] : []),
     [SIGNER_DATE_LINE, SIGNER_DATE_LINE],
   ];
   for (const [leftText, rightText] of lines) {

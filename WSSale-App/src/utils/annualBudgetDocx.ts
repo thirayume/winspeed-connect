@@ -287,9 +287,6 @@ function buildLogoDrawingXml(): string {
 }
 
 function buildSignerCellXml(signer: AnnualBudgetMemoSigner, widthTwips: number): string {
-  const companyPara = signer.companyLine
-    ? `<w:p><w:pPr><w:spacing w:before="20" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>${runXml(signer.companyLine, { size: 28 })}</w:p>`
-    : '';
   const titlePara = signer.titleLine
     ? `<w:p><w:pPr><w:spacing w:before="20" w:after="0" w:line="240" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>${runXml(signer.titleLine, { size: 28 })}</w:p>`
     : '';
@@ -306,7 +303,6 @@ function buildSignerCellXml(signer: AnnualBudgetMemoSigner, widthTwips: number):
     ${runXml(signer.nameLine, { size: 28 })}
   </w:p>
   ${titlePara}
-  ${companyPara}
 </w:tc>`;
 }
 

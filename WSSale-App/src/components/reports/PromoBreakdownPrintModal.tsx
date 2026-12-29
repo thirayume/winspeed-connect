@@ -11,6 +11,13 @@ import {
   type PromoBreakdownConfig,
 } from '../../utils/budgetPlan';
 import { useDocumentIsoStamp } from '../../utils/isoStamp';
+import {
+  buildKanitFontFaceCss,
+  ECO_BW_PALETTE,
+  escapeHtml,
+  insertThaiWbrHtml,
+  KANIT_FONT_FAMILY,
+} from '../../utils/printTypography';
 
 interface PromoBreakdownPrintModalProps {
   plan: any;
@@ -19,211 +26,160 @@ interface PromoBreakdownPrintModalProps {
   onClose: () => void;
 }
 
-function escapeHtml(value: string): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+const MAX_REGIONS_PER_BAND = 8;
+
+function cssString(value: string): string {
+  return JSON.stringify(String(value ?? '').replace(/[\r\n]+/g, ' '));
 }
 
-const MAX_ROWS_PART1_PAGE = 28;
-const MAX_ROWS_PART2_PAGE = 27;
+function chunkArray<T>(arr: T[], size: number): T[][] {
+  if (arr.length === 0) return [[]];
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) {
+    out.push(arr.slice(i, i + size));
+  }
+  return out;
+}
 
 function buildPrintableHtml(
   periodBe: number,
   regions: string[],
   pb: PromoBreakdownConfig,
   summary: ReturnType<typeof computePromoBreakdownSummary>,
-  isoStampLabel?: string,
+  isoStampLabel: string | undefined,
+  origin: string,
 ): string {
-  const thRegions = regions
-    .map(r => `<th class="col-num">${escapeHtml(r)}</th>`)
-    .join('');
-
-  const theadHtml = `
-    <thead>
-      <tr>
-        <th class="col-label">รายการ</th>
-        ${thRegions}
-        <th class="col-num">รวม</th>
-      </tr>
-    </thead>`;
-
-  const capRow = `
-    <tr class="cap-row">
-      <td class="col-label bold">งบฯ ปี ${periodBe}</td>
-      ${regions.map(r => `<td class="col-num bold">${formatReportNumber(summary.byRegion[r]?.cap || 0, '-')}</td>`).join('')}
-      <td class="col-num bold">${formatReportNumber(summary.grand.cap, '-')}</td>
-    </tr>`;
-
-  const bagItemRowHtml = pb.bagItems.length
-    ? pb.bagItems.map(item => {
-        const rowTotal = regions.reduce((s, r) => s + Number(item.qtyByRegion[r] || 0), 0);
-        return `
-          <tr class="item-row">
-            <td class="col-label indent-2">${escapeHtml(item.label)}</td>
-            ${regions.map(r => `<td class="col-num">${formatReportNumber(item.qtyByRegion[r] || 0, '-')}</td>`).join('')}
-            <td class="col-num bold">${formatReportNumber(rowTotal, '-')}</td>
-          </tr>`;
-      })
-    : [
-        `<tr class="item-row"><td class="col-label indent-2 muted">ไม่มีรายการกระเป๋า</td>${regions.map(() => `<td class="col-num">-</td>`).join('')}<td class="col-num">-</td></tr>`,
-      ];
-
-  const bagSummaryRowsHtml = `
-    <tr class="sum-row">
-      <td class="col-label indent-2">${escapeHtml(formatPromoUnitPriceLabel(pb.bagUnitPrice, 'ใบ'))}</td>
-      ${regions.map(r => `<td class="col-num">${formatReportNumber(summary.byRegion[r]?.bagQty || 0, '-')}</td>`).join('')}
-      <td class="col-num">${formatReportNumber(summary.grand.bagQty, '-')}</td>
-    </tr>
-    <tr class="sum-row">
-      <td class="col-label indent-2">มูลค่า (บาท)</td>
-      ${regions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.bagAmount || 0)}</td>`).join('')}
-      <td class="col-num">${formatThaiMoney(summary.grand.bagAmount)}</td>
-    </tr>`;
-
+  // Uniform 10pt Kanit normal across standard and wide banded tables
+  const fontPt = 10;
+  const regionBands = chunkArray(regions, MAX_REGIONS_PER_BAND);
+  const bandCount = regionBands.length;
   const eventsByRegion = new Map(regions.map(r => [r, pb.salesEvents.filter(e => e.region === r)]));
-  const maxEvents = Math.max(0, ...regions.map(r => eventsByRegion.get(r)?.length || 0));
-  const eventDetailRowsArr = Array.from({ length: maxEvents }, (_, idx) => {
-    const cells = regions
-      .map(r => {
-        const ev = eventsByRegion.get(r)?.[idx];
-        if (!ev) return `<td class="col-event"></td>`;
-        return `<td class="col-event"><div class="ev-cell"><span class="ev-name">${escapeHtml(ev.custName)}</span><span class="ev-amt">${formatThaiMoney(ev.amount)}</span></div></td>`;
-      })
-      .join('');
-    return `<tr class="event-row"><td class="col-label indent-2">${idx === 0 ? 'รายชื่อลูกค้า' : ''}</td>${cells}<td class="col-num"></td></tr>`;
-  });
 
-  // Build dynamic multi-page list:
-  // Part 1: 1.1 กระเป๋ากระสอบ (may span multiple pages if many items)
-  // Part 2: 1.2 เสื้อยืดแขนยาว + 1.3 จัดงานขายฯ (+ customer rows, may span multiple pages) + 2. + 3. + รวม + หมายเหตุ
-  const pages: { bodyHtml: string; footerHtml?: string }[] = [];
+  const bandsHtml = regionBands
+    .map((bandRegions, bandIdx) => {
+      const bandLabel = bandCount > 1 ? ` (ชุดคอลัมน์ ${bandIdx + 1}/${bandCount})` : '';
+      const spanAll = bandRegions.length + 2;
+      const maxEvents = Math.max(0, ...bandRegions.map(r => eventsByRegion.get(r)?.length || 0));
 
-  // --- Paginate Part 1 (Bags) ---
-  let bagCursor = 0;
-  let part1PageIdx = 0;
-  while (bagCursor < bagItemRowHtml.length || part1PageIdx === 0) {
-    const isFirstPart1 = part1PageIdx === 0;
-    const prefixRows = isFirstPart1
-      ? [
-          capRow,
-          `<tr class="sec-row"><td class="col-label" colspan="${regions.length + 2}">1. ส่งเสริมการขาย</td></tr>`,
-          `<tr class="sec-row"><td class="col-label indent-1" colspan="${regions.length + 2}">1.1 กระเป๋ากระสอบ</td></tr>`,
-          `<tr><td class="col-label indent-2 bold" colspan="${regions.length + 2}">${escapeHtml(pb.bagSectionSubtitle || 'ขนาด 12x3x17')}</td></tr>`,
-        ]
-      : [
-          `<tr class="sec-row"><td class="col-label indent-1" colspan="${regions.length + 2}">1.1 กระเป๋ากระสอบ (ต่อ) — ${escapeHtml(pb.bagSectionSubtitle || 'ขนาด 12x3x17')}</td></tr>`,
-        ];
+      const labelWidthPct = bandRegions.length >= 7 ? 20 : 22;
+      const totalWidthPct = bandRegions.length >= 7 ? 10 : 12;
+      const eachRegionPct =
+        bandRegions.length > 0
+          ? ((100 - labelWidthPct - totalWidthPct) / bandRegions.length).toFixed(2)
+          : '0';
 
-    const availableSlots = Math.max(4, MAX_ROWS_PART1_PAGE - prefixRows.length);
-    const remaining = bagItemRowHtml.length - bagCursor;
-    // Leave room for 2 summary rows on the last bag page
-    const canFinishOnThisPage = remaining <= availableSlots - 2;
-    const take = canFinishOnThisPage ? remaining : Math.max(1, availableSlots);
-    const chunk = bagItemRowHtml.slice(bagCursor, bagCursor + take);
-    bagCursor += take;
-    const isLastPart1 = bagCursor >= bagItemRowHtml.length && canFinishOnThisPage;
+      const colgroupHtml = `
+        <colgroup>
+          <col style="width: ${labelWidthPct}%;" />
+          ${bandRegions.map(() => `<col style="width: ${eachRegionPct}%;" />`).join('')}
+          <col style="width: ${totalWidthPct}%;" />
+        </colgroup>`;
 
-    pages.push({
-      bodyHtml: prefixRows.join('') + chunk.join('') + (isLastPart1 ? bagSummaryRowsHtml : ''),
-    });
+      const thRegions = bandRegions
+        .map(r => `<th class="col-num wrap">${insertThaiWbrHtml(r)}</th>`)
+        .join('');
 
-    if (!isLastPart1 && bagCursor >= bagItemRowHtml.length) {
-      // Bag items fit exact remaining slots without the 2 summary rows -> emit summary on next page
-      pages.push({
-        bodyHtml:
-          `<tr class="sec-row"><td class="col-label indent-1" colspan="${regions.length + 2}">1.1 กระเป๋ากระสอบ (สรุปยอด)</td></tr>` +
-          bagSummaryRowsHtml,
-      });
-      break;
-    }
-    if (isLastPart1) break;
-    part1PageIdx++;
-  }
+      const capRow = `
+        <tr class="cap-row">
+          <td class="col-label bold">งบฯ ปี ${periodBe}</td>
+          ${bandRegions.map(r => `<td class="col-num bold">${formatReportNumber(summary.byRegion[r]?.cap || 0, '-')}</td>`).join('')}
+          <td class="col-num bold">${formatReportNumber(summary.grand.cap, '-')}</td>
+        </tr>`;
 
-  // --- Paginate Part 2 (1.2 Shirts, 1.3 Events, 2. Radio, 3. Other, Grand Total) ---
-  const part2LeadRows = [
-    `<tr class="sec-row"><td class="col-label indent-1" colspan="${regions.length + 2}">1.2 เสื้อยืดแขนยาว</td></tr>`,
-    `<tr><td class="col-label indent-2">${escapeHtml(formatPromoUnitPriceLabel(pb.shirtUnitPrice, 'ตัว'))}</td>${regions.map(r => `<td class="col-num">${formatReportNumber(summary.byRegion[r]?.shirtQty || 0, '-')}</td>`).join('')}<td class="col-num bold">${formatReportNumber(summary.grand.shirtQty, '-')}</td></tr>`,
-    `<tr class="sum-row"><td class="col-label indent-2">มูลค่า (บาท)</td>${regions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.shirtAmount || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.shirtAmount)}</td></tr>`,
-    `<tr class="sec-row sum-row"><td class="col-label indent-1">1.3 จัดงานขายฯ</td>${regions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.eventAmount || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.eventAmount)}</td></tr>`,
-  ];
+      const bagItemRowsHtml = pb.bagItems.length
+        ? pb.bagItems
+            .map(item => {
+              const rowTotal = regions.reduce((s, r) => s + Number(item.qtyByRegion[r] || 0), 0);
+              return `
+                <tr class="item-row">
+                  <td class="col-label indent-2 wrap">${insertThaiWbrHtml(item.label)}</td>
+                  ${bandRegions.map(r => `<td class="col-num">${formatReportNumber(item.qtyByRegion[r] || 0, '-')}</td>`).join('')}
+                  <td class="col-num bold">${formatReportNumber(rowTotal, '-')}</td>
+                </tr>`;
+            })
+            .join('')
+        : `<tr class="item-row"><td class="col-label indent-2 muted">ไม่มีรายการกระเป๋า</td>${bandRegions.map(() => `<td class="col-num">-</td>`).join('')}<td class="col-num">-</td></tr>`;
 
-  const part2TailRows = [
-    `<tr class="sec-row"><td class="col-label">2. โฆษณา/วิทยุ</td>${regions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.radioAmount || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.radioAmount)}</td></tr>`,
-    `<tr class="sec-row"><td class="col-label">3. อื่นๆ</td>${regions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.otherAmount || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.otherAmount)}</td></tr>`,
-    `<tr class="grand-row"><td class="col-label">รวม</td>${regions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.total || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.total)}</td></tr>`,
-  ];
+      const bagSummaryRowsHtml = `
+        <tr class="sum-row">
+          <td class="col-label indent-2 wrap">${insertThaiWbrHtml(formatPromoUnitPriceLabel(pb.bagUnitPrice, 'ใบ'))}</td>
+          ${bandRegions.map(r => `<td class="col-num">${formatReportNumber(summary.byRegion[r]?.bagQty || 0, '-')}</td>`).join('')}
+          <td class="col-num">${formatReportNumber(summary.grand.bagQty, '-')}</td>
+        </tr>
+        <tr class="sum-row">
+          <td class="col-label indent-2">มูลค่า (บาท)</td>
+          ${bandRegions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.bagAmount || 0)}</td>`).join('')}
+          <td class="col-num">${formatThaiMoney(summary.grand.bagAmount)}</td>
+        </tr>`;
 
-  const remarkFooterHtml = `
-    <div class="remark-box">
-      <strong>หมายเหตุ :</strong> ${escapeHtml(pb.remark || '-')}
-    </div>`;
+      const shirtRowsHtml = `
+        <tr class="sec-row"><td class="col-label indent-1" colspan="${spanAll}">1.2 เสื้อยืดแขนยาว</td></tr>
+        <tr class="item-row">
+          <td class="col-label indent-2 wrap">${insertThaiWbrHtml(formatPromoUnitPriceLabel(pb.shirtUnitPrice, 'ตัว'))}</td>
+          ${bandRegions.map(r => `<td class="col-num">${formatReportNumber(summary.byRegion[r]?.shirtQty || 0, '-')}</td>`).join('')}
+          <td class="col-num bold">${formatReportNumber(summary.grand.shirtQty, '-')}</td>
+        </tr>
+        <tr class="sum-row">
+          <td class="col-label indent-2">มูลค่า (บาท)</td>
+          ${bandRegions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.shirtAmount || 0)}</td>`).join('')}
+          <td class="col-num">${formatThaiMoney(summary.grand.shirtAmount)}</td>
+        </tr>`;
 
-  let evCursor = 0;
-  let part2PageIdx = 0;
-  while (true) {
-    const isFirstPart2 = part2PageIdx === 0;
-    const prefix = isFirstPart2
-      ? part2LeadRows
-      : [
-          `<tr class="sec-row sum-row"><td class="col-label indent-1" colspan="${regions.length + 2}">1.3 จัดงานขายฯ · รายชื่อลูกค้า (ต่อ)</td></tr>`,
-        ];
+      const eventRowsHtml = Array.from({ length: maxEvents }, (_, idx) => {
+        const cells = bandRegions
+          .map(r => {
+            const ev = eventsByRegion.get(r)?.[idx];
+            if (!ev) return `<td class="col-event"></td>`;
+            return `<td class="col-event"><div class="ev-cell"><span class="ev-name">${insertThaiWbrHtml(ev.custName)}</span><span class="ev-amt">${formatThaiMoney(ev.amount)}</span></div></td>`;
+          })
+          .join('');
+        return `<tr class="event-row"><td class="col-label indent-2">${idx === 0 ? 'รายชื่อลูกค้า' : ''}</td>${cells}<td class="col-num"></td></tr>`;
+      }).join('');
 
-    const available = Math.max(3, MAX_ROWS_PART2_PAGE - prefix.length);
-    const remainingEv = eventDetailRowsArr.length - evCursor;
-    // Tail rows (2., 3., รวม) take 3 rows + remark box (~2 rows equiv) = 5 slots
-    const tailNeed = 5;
-    const canFinishPart2 = remainingEv <= available - tailNeed;
-    const takeEv = canFinishPart2 ? remainingEv : Math.max(1, available);
-    const chunkEv = eventDetailRowsArr.slice(evCursor, evCursor + takeEv);
-    evCursor += takeEv;
+      const tailRowsHtml = `
+        <tr class="sec-row"><td class="col-label">2. โฆษณา/วิทยุ</td>${bandRegions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.radioAmount || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.radioAmount)}</td></tr>
+        <tr class="sec-row"><td class="col-label">3. อื่นๆ</td>${bandRegions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.otherAmount || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.otherAmount)}</td></tr>
+        <tr class="grand-row"><td class="col-label">รวม</td>${bandRegions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.total || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.total)}</td></tr>`;
 
-    if (canFinishPart2) {
-      pages.push({
-        bodyHtml: prefix.join('') + chunkEv.join('') + part2TailRows.join(''),
-        footerHtml: remarkFooterHtml,
-      });
-      break;
-    }
-
-    pages.push({
-      bodyHtml: prefix.join('') + chunkEv.join(''),
-    });
-
-    if (evCursor >= eventDetailRowsArr.length) {
-      pages.push({
-        bodyHtml: part2TailRows.join(''),
-        footerHtml: remarkFooterHtml,
-      });
-      break;
-    }
-    part2PageIdx++;
-  }
-
-  const totalPages = pages.length;
-  const pagesHtml = pages
-    .map(
-      (pg, idx) => `
-      <section class="page">
-        <div class="header-row">
-          <div class="page-no"></div>
-          <div class="doc-title">ประมาณการงบค่าใช้จ่ายส่งเสริมการขายและโฆษณาประชาสัมพันธ์ ปี ${periodBe}</div>
-          <div class="page-no">หน้า ${idx + 1}/${totalPages}</div>
-        </div>
-        <table>
-          ${theadHtml}
-          <tbody>
-            ${pg.bodyHtml}
-          </tbody>
-        </table>
-        ${pg.footerHtml || ''}
-        ${isoStampLabel ? `<div class="iso-stamp" data-testid="doc-iso-stamp">${escapeHtml(isoStampLabel)}</div>` : ''}
-      </section>`,
-    )
+      return `
+        <section class="band${bandIdx > 0 ? ' band-break' : ''}">
+          <div class="header-row">
+            <div class="doc-title">ประมาณการงบค่าใช้จ่ายส่งเสริมการขายและโฆษณาประชาสัมพันธ์ ปี ${periodBe}${escapeHtml(bandLabel)}</div>
+          </div>
+          <table>
+            ${colgroupHtml}
+            <thead>
+              <tr>
+                <th class="col-label">รายการ</th>
+                ${thRegions}
+                <th class="col-num">รวม</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${capRow}
+              <tr class="sec-row"><td class="col-label" colspan="${spanAll}">1. ส่งเสริมการขาย</td></tr>
+              <tr class="sec-row"><td class="col-label indent-1" colspan="${spanAll}">1.1 กระเป๋ากระสอบ</td></tr>
+              <tr class="sub-sec-row"><td class="col-label indent-2 bold wrap" colspan="${spanAll}">${insertThaiWbrHtml(pb.bagSectionSubtitle || 'ขนาด 12x3x17')}</td></tr>
+              ${bagItemRowsHtml}
+              ${bagSummaryRowsHtml}
+              ${shirtRowsHtml}
+              <tr class="sec-row sum-row"><td class="col-label indent-1">1.3 จัดงานขายฯ</td>${bandRegions.map(r => `<td class="col-num">${formatThaiMoney(summary.byRegion[r]?.eventAmount || 0)}</td>`).join('')}<td class="col-num">${formatThaiMoney(summary.grand.eventAmount)}</td></tr>
+              ${eventRowsHtml}
+            </tbody>
+            <tfoot>
+              ${tailRowsHtml}
+            </tfoot>
+          </table>
+          <div class="remark-box">
+            <strong>หมายเหตุ :</strong> ${insertThaiWbrHtml(pb.remark || '-')}
+          </div>
+          ${isoStampLabel ? `<div class="iso-stamp" data-testid="doc-iso-stamp">${escapeHtml(isoStampLabel)}</div>` : ''}
+        </section>`;
+    })
     .join('');
+
+  const bottomLeft = `ประมาณการงบค่าใช้จ่ายส่งเสริมการขายและโฆษณาประชาสัมพันธ์ ปี ${periodBe}`;
+  const bottomRightPrefix = isoStampLabel ? `${isoStampLabel}  ·  หน้า ` : 'หน้า ';
 
   return `<!DOCTYPE html>
 <html lang="th">
@@ -231,139 +187,185 @@ function buildPrintableHtml(
 <meta charset="utf-8" />
 <title>ประมาณการงบค่าใช้จ่ายส่งเสริมการขายและโฆษณาประชาสัมพันธ์ ปี ${periodBe}</title>
 <style>
+  ${buildKanitFontFaceCss(origin)}
   @page {
     size: A4 landscape;
-    margin: 6mm 7mm;
+    margin: 6mm 6mm 11mm 6mm;
+    @bottom-left {
+      content: ${cssString(bottomLeft)};
+      font-family: ${KANIT_FONT_FAMILY};
+      font-size: 8.5pt;
+      color: ${ECO_BW_PALETTE.textSecondary};
+    }
+    @bottom-right {
+      content: ${cssString(bottomRightPrefix)} counter(page) " / " counter(pages);
+      font-family: ${KANIT_FONT_FAMILY};
+      font-size: 8.5pt;
+      color: ${ECO_BW_PALETTE.textSecondary};
+    }
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
     padding: 0;
-    font-family: "TH Sarabun New", "Sarabun", "Tahoma", sans-serif;
-    color: #111827;
+    font-family: ${KANIT_FONT_FAMILY};
+    font-weight: 400;
+    color: ${ECO_BW_PALETTE.textPrimary};
     background: #ffffff;
-    font-size: 11.5pt;
-    line-height: 1.25;
+    font-size: ${fontPt}pt;
+    line-height: 1.28;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
-  .page {
-    page-break-after: always;
-    break-after: page;
-  }
-  .page:last-child {
-    page-break-after: auto;
-    break-after: auto;
+  .band-break {
+    break-before: page;
+    page-break-before: always;
   }
   .header-row {
     display: flex;
-    justify-content: space-between;
+    justify-content: center;
     align-items: baseline;
-    margin-bottom: 4px;
+    margin-bottom: 6px;
+    padding-bottom: 3px;
+    border-bottom: 2px solid ${ECO_BW_PALETTE.borderStrong};
   }
   .doc-title {
-    flex: 1;
     text-align: center;
-    font-size: 15pt;
+    font-size: 13pt;
     font-weight: 700;
-  }
-  .page-no {
-    font-size: 10.5pt;
-    color: #374151;
-    min-width: 64px;
-    text-align: right;
+    color: ${ECO_BW_PALETTE.textPrimary};
   }
   table {
     width: 100%;
     border-collapse: collapse;
     table-layout: fixed;
+    font-size: ${fontPt}pt;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tfoot {
+    display: table-row-group;
+  }
+  tbody tr, tfoot tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  tr.sec-row, tr.sub-sec-row {
+    break-after: avoid;
+    page-break-after: avoid;
   }
   th, td {
-    border-bottom: 1px solid #d1d5db;
-    padding: 2px 5px;
-    vertical-align: middle;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    border: 1px solid ${ECO_BW_PALETTE.border};
+    padding: 2.5px 5px;
+    vertical-align: top;
   }
   thead th {
-    border-top: 1.5px solid #111827;
-    border-bottom: 1.5px solid #111827;
+    border-top: 1.5px solid ${ECO_BW_PALETTE.borderStrong};
+    border-bottom: 1.5px solid ${ECO_BW_PALETTE.borderStrong};
     font-weight: 700;
     text-align: center;
-    background: #f8fafc;
-    font-size: 10.5pt;
+    background: ${ECO_BW_PALETTE.primaryHeaderBg};
+    color: ${ECO_BW_PALETTE.textPrimary};
+    font-size: ${fontPt}pt;
   }
   th.col-label, td.col-label {
-    width: 185px;
     text-align: left;
   }
   th.col-num, td.col-num {
     text-align: right;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
-    font-size: 10.5pt;
+    font-size: ${fontPt}pt;
+  }
+  .wrap {
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-break: strict;
+    white-space: normal;
   }
   .indent-1 { padding-left: 12px; }
   .indent-2 { padding-left: 22px; }
   .bold { font-weight: 700; }
-  .muted { color: #9ca3af; }
+  .muted { color: ${ECO_BW_PALETTE.textSecondary}; font-style: italic; }
   .cap-row td {
-    border-bottom: 1.5px solid #111827;
-    background: #eff6ff;
+    border-bottom: 1.5px solid ${ECO_BW_PALETTE.borderStrong};
+    background: ${ECO_BW_PALETTE.highlightBg};
   }
   .sec-row td {
     font-weight: 700;
-    background: #f9fafb;
+    background: ${ECO_BW_PALETTE.subHeaderBg};
   }
   .sum-row td {
-    border-top: 1px solid #6b7280;
-    border-bottom: 1px solid #6b7280;
+    border-top: 1px solid ${ECO_BW_PALETTE.border};
+    border-bottom: 1px solid ${ECO_BW_PALETTE.border};
+    background: ${ECO_BW_PALETTE.subtotalBg};
     font-weight: 700;
   }
   .grand-row td {
-    border-top: 1.5px solid #111827;
-    border-bottom: 3px double #111827;
+    border-top: 1.5px solid ${ECO_BW_PALETTE.borderStrong};
+    border-bottom: 3px double ${ECO_BW_PALETTE.borderStrong};
+    background: ${ECO_BW_PALETTE.grandTotalBg};
+    color: ${ECO_BW_PALETTE.textPrimary};
     font-weight: 700;
-    font-size: 11.5pt;
+    font-size: ${fontPt}pt;
     padding-top: 4px;
     padding-bottom: 4px;
   }
   .col-event {
-    font-size: 9.5pt;
-    padding: 1.5px 4px;
+    font-size: ${fontPt}pt;
+    padding: 2px 4px;
     vertical-align: top;
   }
   .ev-cell {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
-    gap: 4px;
+    align-items: baseline;
+    gap: 1px 4px;
   }
   .ev-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-width: 0;
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-break: strict;
   }
   .ev-amt {
+    margin-left: auto;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     font-weight: 600;
   }
   .remark-box {
     margin-top: 8px;
-    border-top: 1px solid #9ca3af;
-    border-bottom: 1px solid #9ca3af;
-    padding: 4px 6px;
-    font-size: 10.5pt;
+    border-top: 1px solid ${ECO_BW_PALETTE.border};
+    border-bottom: 1px solid ${ECO_BW_PALETTE.border};
+    padding: 5px 6px;
+    font-size: ${fontPt}pt;
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-break: strict;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .iso-stamp {
     margin-top: 6px;
     text-align: right;
     font-size: 8.5pt;
-    color: #4b5563;
+    color: ${ECO_BW_PALETTE.textSecondary};
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  @media print {
+    .iso-stamp {
+      display: none;
+    }
   }
 </style>
 </head>
 <body>
-  ${pagesHtml}
+  ${bandsHtml}
 </body>
 </html>`;
 }
@@ -394,7 +396,15 @@ export function PromoBreakdownPrintModal({
     [pb, sortedAllocs],
   );
   const printableHtml = useMemo(
-    () => buildPrintableHtml(periodBe, regions, pb, summary, isoStampLabel),
+    () =>
+      buildPrintableHtml(
+        periodBe,
+        regions,
+        pb,
+        summary,
+        isoStampLabel,
+        typeof window !== 'undefined' ? window.location.origin : '',
+      ),
     [periodBe, regions, pb, summary, isoStampLabel],
   );
 
@@ -408,18 +418,31 @@ export function PromoBreakdownPrintModal({
     iframe.style.border = '0';
     document.body.appendChild(iframe);
     const doc = iframe.contentDocument || iframe.contentWindow?.document;
-    if (!doc || !iframe.contentWindow) {
+    const win = iframe.contentWindow;
+    if (!doc || !win) {
       iframe.remove();
       return;
     }
     doc.open();
     doc.write(printableHtml);
     doc.close();
-    setTimeout(() => {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-      setTimeout(() => iframe.remove(), 1200);
-    }, 250);
+
+    let printed = false;
+    const triggerPrint = () => {
+      if (printed) return;
+      printed = true;
+      win.focus();
+      win.print();
+      window.setTimeout(() => iframe.remove(), 1500);
+    };
+
+    const ready = win.document.fonts?.ready;
+    if (ready && typeof ready.then === 'function') {
+      Promise.resolve(ready).finally(() => window.setTimeout(triggerPrint, 60));
+      window.setTimeout(triggerPrint, 1800);
+    } else {
+      window.setTimeout(triggerPrint, 300);
+    }
   };
 
   return (
@@ -427,25 +450,25 @@ export function PromoBreakdownPrintModal({
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl h-[92vh] flex flex-col overflow-hidden">
         <div className="px-5 py-3 border-b flex items-center justify-between bg-slate-50">
           <div>
-            <h3 className="font-bold text-base text-[#0C447C]">
-              ตัวอย่างรายงาน (แนวนอน A4 หลายหน้าอัตโนมัติ) · ประมาณการงบส่งเสริมการขาย ปี {periodBe}
+            <h3 className="font-bold text-base text-slate-900">
+              ตัวอย่างรายงาน (แนวนอน A4 ขาว-ดำประหยัดหมึก) · ประมาณการงบส่งเสริมการขาย ปี {periodBe}
             </h3>
-            <p className="text-xs text-slate-500">
-              แบ่งหน้าอัตโนมัติ: ส่วน 1.1 กระเป๋ากระสอบ ตามด้วย 1.2 เสื้อยืดแขนยาว, 1.3 จัดงานขาย (รายลูกค้า), 2. โฆษณา/วิทยุ, 3. อื่นๆ และหมายเหตุ
+            <p className="text-xs text-slate-600">
+              ไหลต่อเนื่องเต็มหน้าอัตโนมัติพร้อมหัวตารางซ้ำทุกหน้า และแบ่งชุดคอลัมน์เมื่อจำนวนเขตมาก
             </p>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={handlePrint}
-              className="px-4 py-2 rounded-lg bg-[#0C447C] text-white text-sm font-semibold flex items-center gap-1.5 hover:opacity-95"
+              className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-sm font-semibold flex items-center gap-1.5"
             >
               <Printer size={16} /> สั่งพิมพ์ / บันทึก PDF
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="p-2 rounded-lg text-slate-500 hover:bg-slate-200"
+              className="p-2 rounded-lg text-slate-600 hover:bg-slate-200"
               aria-label="ปิดหน้าต่าง"
             >
               <X size={18} />

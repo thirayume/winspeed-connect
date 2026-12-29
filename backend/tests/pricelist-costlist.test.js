@@ -793,17 +793,23 @@ test('Reports: -2..+2 contiguous window validation, BE dd/mm/yyyy format, Sheet 
   assert.ok(singleSides.some(x => x.marker === '***'));
   assert.ok(compoundSides.some(x => x.marker === 'งดขาย'));
   assert.equal(layout.signatures.count, 2);
-  assert.equal(layout.signatures.showPositionTitle, false);
+  assert.equal(layout.signatures.showPositionTitle, true);
   assert.equal(layout.signatures.leftName, 'ผู้ลงนามทดสอบ ซ้าย');
   assert.equal(layout.signatures.rightName, 'ผู้อนุมัติทดสอบ ขวา');
+  assert.ok(layout.signatures.leftPositionName, 'Expected leftPositionName to be populated');
+  assert.ok(layout.signatures.rightPositionName, 'Expected rightPositionName to be populated');
   assert.equal(layout.specialPrices.length, 1);
 
   const wb = buildSheetWorkbook({ reportData: sheetReport });
   assert.equal(wb.Sheets.Sheet1['!pageSetup'].orientation, 'portrait');
-  const sheetText = JSON.stringify(XLSX.utils.sheet_to_json(wb.Sheets.Sheet1, { header: 1 }));
+  const sheetRows = XLSX.utils.sheet_to_json(wb.Sheets.Sheet1, { header: 1 });
+  const sheetText = JSON.stringify(sheetRows);
   assert.match(sheetText, /\( ผู้ลงนามทดสอบ ซ้าย \)/);
   assert.match(sheetText, /\( ผู้อนุมัติทดสอบ ขวา \)/);
-  assert.doesNotMatch(sheetText, /ผู้ช่วยกรรมการผู้จัดการ|กรรมการบริหาร|ฝ่ายขาย|ผู้อนุมัติ(?!ทดสอบ)/);
+  const nameRowIdx = sheetRows.findIndex(r => r.includes('( ผู้ลงนามทดสอบ ซ้าย )'));
+  assert.ok(nameRowIdx >= 0, 'Expected signer name row in Excel sheet');
+  assert.ok(sheetRows[nameRowIdx + 1]?.includes(layout.signatures.leftPositionName), 'Expected leftPositionName right below signer name');
+  assert.ok(sheetRows[nameRowIdx + 1]?.includes(layout.signatures.rightPositionName), 'Expected rightPositionName right below signer name');
   const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
   assert.ok(Buffer.isBuffer(buf) && buf.length > 500);
   const parsed = XLSX.read(buf, { type: 'buffer' });

@@ -3,6 +3,13 @@ import { Printer, X } from 'lucide-react';
 import { formatReportNumber, formatThaiMoney } from '../../utils/budgetPlan';
 import type { DisbursementMatrixModel } from '../../utils/budgetDisbursement';
 import { useDocumentIsoStamp } from '../../utils/isoStamp';
+import {
+  buildKanitFontFaceCss,
+  ECO_BW_PALETTE,
+  escapeHtml,
+  insertThaiWbrHtml,
+  KANIT_FONT_FAMILY,
+} from '../../utils/printTypography';
 
 type DisbursementColumn = DisbursementMatrixModel['columns'][number];
 
@@ -11,27 +18,11 @@ interface BudgetDisbursementPrintModalProps {
   onClose: () => void;
 }
 
-function escapeHtml(value: string): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+const MAX_DATA_COLS_PER_BAND = 8;
+
+function cssString(value: string): string {
+  return JSON.stringify(String(value ?? '').replace(/[\r\n]+/g, ' '));
 }
-
-const MAX_COLS_PER_PAGE = 9;
-const MAX_ROWS_PER_PAGE = 22;
-
-type BodyRowItem =
-  | { kind: 'month'; monthLabel: string }
-  | {
-      kind: 'tx';
-      description: string;
-      totalAmount: number;
-      amountsByCol: Record<string, number>;
-      qtyByCol?: Record<string, number>;
-      remark: string;
-    };
 
 function chunkArray<T>(arr: T[], size: number): T[][] {
   if (arr.length === 0) return [[]];
@@ -42,71 +33,54 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
   return out;
 }
 
-function paginateBodyRows(rows: BodyRowItem[], blankRowsCount: number): { rows: BodyRowItem[]; includeSummary: boolean }[] {
-  if (rows.length === 0) {
-    return [{ rows: [], includeSummary: true }];
-  }
-  const rowPages: { rows: BodyRowItem[]; includeSummary: boolean }[] = [];
-  let cursor = 0;
-  while (cursor < rows.length) {
-    let take = Math.min(MAX_ROWS_PER_PAGE, rows.length - cursor);
-    // Avoid leaving an orphaned month header as the very last row on a page when more tx rows follow
-    if (cursor + take < rows.length && rows[cursor + take - 1]?.kind === 'month' && take > 1) {
-      take -= 1;
-    }
-    const slice = rows.slice(cursor, cursor + take);
-    cursor += take;
-    const isLast = cursor >= rows.length;
-    if (isLast) {
-      const needTail = Math.max(0, blankRowsCount) + 2; // blanks + spent + remaining
-      if (slice.length + needTail <= MAX_ROWS_PER_PAGE + 2) {
-        rowPages.push({ rows: slice, includeSummary: true });
-      } else {
-        rowPages.push({ rows: slice, includeSummary: false });
-        rowPages.push({ rows: [], includeSummary: true });
-      }
-    } else {
-      rowPages.push({ rows: slice, includeSummary: false });
-    }
-  }
-  return rowPages;
-}
-
-function renderMatrixPageHtml(
+function renderMatrixBandHtml(
   model: DisbursementMatrixModel,
   cols: DisbursementColumn[],
-  colSetLabel: string,
-  bodyItems: BodyRowItem[],
-  includeSummary: boolean,
+  bandIdx: number,
+  bandCount: number,
   blankRowsCount: number,
-  pageNo: number,
-  totalPages: number,
+  fontPt: number,
   isoStampLabel?: string,
 ): string {
+  const colSetLabel = bandCount > 1 ? ` (ชุดคอลัมน์ ${bandIdx + 1}/${bandCount})` : '';
+
+  const labelPct = cols.length >= 7 ? 17 : 20;
+  const totalPct = cols.length >= 7 ? 8.5 : 10;
+  const remarkPct = cols.length >= 7 ? 10 : 12;
+  const eachColPct =
+    cols.length > 0 ? ((100 - labelPct - totalPct - remarkPct) / cols.length).toFixed(2) : '0';
+
+  const colgroupHtml = `
+    <colgroup>
+      <col style="width: ${labelPct}%;" />
+      <col style="width: ${totalPct}%;" />
+      ${cols.map(() => `<col style="width: ${eachColPct}%;" />`).join('')}
+      <col style="width: ${remarkPct}%;" />
+    </colgroup>`;
+
   const colHeaders = cols
     .map(
       c =>
-        `<th class="col-num ${c.isOther ? 'highlight-cell' : ''}">${escapeHtml(c.label)}${
-          c.subLabel ? `<div class="sub">${escapeHtml(c.subLabel)}</div>` : ''
+        `<th class="col-num wrap ${c.isOther ? 'highlight-cell' : ''}">${insertThaiWbrHtml(c.label)}${
+          c.subLabel ? `<div class="sub">${insertThaiWbrHtml(c.subLabel)}</div>` : ''
         }</th>`,
     )
     .join('');
 
-  const bodyRowsHtml = bodyItems
-    .map(item => {
-      if (item.kind === 'month') {
-        return `
-          <tr class="month-row">
-            <td class="col-label bold">${escapeHtml(item.monthLabel)}</td>
-            <td class="col-num">-</td>
-            ${cols.map(() => `<td class="col-num">-</td>`).join('')}
-            <td class="col-remark"></td>
-          </tr>`;
-      }
+  const bodyRowsParts: string[] = [];
+  for (const m of model.months) {
+    bodyRowsParts.push(`
+      <tr class="month-row">
+        <td class="col-label bold wrap">${insertThaiWbrHtml(m.monthLabel)}</td>
+        <td class="col-num">-</td>
+        ${cols.map(() => `<td class="col-num">-</td>`).join('')}
+        <td class="col-remark"></td>
+      </tr>`);
+    for (const r of m.rows) {
       const cells = cols
         .map(c => {
-          const val = item.amountsByCol[c.key] || 0;
-          const qty = item.qtyByCol?.[c.key] || 0;
+          const val = r.amountsByCol[c.key] || 0;
+          const qty = r.qtyByCol?.[c.key] || 0;
           return `<td class="col-num">${
             val > 0
               ? `${formatThaiMoney(val)}${qty > 0 ? `<div class="sub">(${formatReportNumber(qty)} ใบ)</div>` : ''}`
@@ -114,64 +88,61 @@ function renderMatrixPageHtml(
           }</td>`;
         })
         .join('');
-      return `
+      bodyRowsParts.push(`
         <tr class="tx-row">
-          <td class="col-label">${escapeHtml(item.description)}</td>
-          <td class="col-num">${item.totalAmount > 0 ? formatThaiMoney(item.totalAmount) : ''}</td>
+          <td class="col-label wrap">${insertThaiWbrHtml(r.description)}</td>
+          <td class="col-num">${r.totalAmount > 0 ? formatThaiMoney(r.totalAmount) : ''}</td>
           ${cells}
-          <td class="col-remark">${escapeHtml(item.remark)}</td>
-        </tr>`;
-    })
-    .join('');
+          <td class="col-remark wrap">${insertThaiWbrHtml(r.remark)}</td>
+        </tr>`);
+    }
+  }
 
-  const blankRowsHtml = includeSummary
-    ? Array.from({ length: Math.max(0, blankRowsCount) }, () => `
-        <tr class="blank-row">
-          <td class="col-label">&nbsp;</td>
-          <td class="col-num"></td>
-          ${cols.map(() => `<td class="col-num"></td>`).join('')}
-          <td class="col-remark"></td>
-        </tr>`).join('')
-    : '';
+  const blankRowsHtml = Array.from(
+    { length: Math.max(0, blankRowsCount) },
+    () => `
+      <tr class="blank-row">
+        <td class="col-label">&nbsp;</td>
+        <td class="col-num"></td>
+        ${cols.map(() => `<td class="col-num"></td>`).join('')}
+        <td class="col-remark"></td>
+      </tr>`,
+  ).join('');
 
-  const summaryRowsHtml = includeSummary
-    ? `
-      <tr class="summary-spent">
-        <td class="col-label" style="text-align:center;">รวมค่าใช้จ่าย</td>
-        <td class="col-num">${formatThaiMoney(model.totalSpent)}</td>
-        ${cols.map(c => `<td class="col-num">${formatThaiMoney(model.spentByCol[c.key] || 0)}</td>`).join('')}
-        <td class="col-remark"></td>
-      </tr>
-      <tr class="summary-remain">
-        <td class="col-label" style="text-align:center;">สุทธิคงเหลืองบประมาณ</td>
-        <td class="col-num ${model.totalRemaining < 0 ? 'neg' : ''}">${formatThaiMoney(model.totalRemaining)}</td>
-        ${cols
-          .map(c => {
-            const rem = model.remainingByCol[c.key];
-            if (rem == null) return `<td class="col-num">-</td>`;
-            return `<td class="col-num ${rem < 0 ? 'neg' : ''}">${formatThaiMoney(rem)}</td>`;
-          })
-          .join('')}
-        <td class="col-remark"></td>
-      </tr>`
-    : '';
+  const summaryRowsHtml = `
+    <tr class="summary-spent">
+      <td class="col-label" style="text-align:center;">รวมค่าใช้จ่าย</td>
+      <td class="col-num">${formatThaiMoney(model.totalSpent)}</td>
+      ${cols.map(c => `<td class="col-num">${formatThaiMoney(model.spentByCol[c.key] || 0)}</td>`).join('')}
+      <td class="col-remark"></td>
+    </tr>
+    <tr class="summary-remain">
+      <td class="col-label" style="text-align:center;">สุทธิคงเหลืองบประมาณ</td>
+      <td class="col-num ${model.totalRemaining < 0 ? 'neg' : ''}">${formatThaiMoney(model.totalRemaining)}</td>
+      ${cols
+        .map(c => {
+          const rem = model.remainingByCol[c.key];
+          if (rem == null) return `<td class="col-num">-</td>`;
+          return `<td class="col-num ${rem < 0 ? 'neg' : ''}">${formatThaiMoney(rem)}</td>`;
+        })
+        .join('')}
+      <td class="col-remark"></td>
+    </tr>`;
 
   return `
-    <section class="page">
+    <section class="band${bandIdx > 0 ? ' band-break' : ''}">
       <div class="top-bar">
         <div class="page-left"></div>
-        <div class="title-center">${escapeHtml(model.title)}</div>
-        <div class="badge-right">
-          <span>${escapeHtml(model.badgeText)}</span>
-          ${totalPages > 1 ? `<span class="page-no">หน้า ${pageNo}/${totalPages}</span>` : ''}
-        </div>
+        <div class="title-center">${insertThaiWbrHtml(model.title)}</div>
+        <div class="badge-right">${insertThaiWbrHtml(model.badgeText)}</div>
       </div>
-      <table>
+      <table style="font-size: ${fontPt}pt;">
+        ${colgroupHtml}
         <thead>
           <tr>
             <th rowspan="2" class="col-label" style="text-align:center;">รายการ</th>
-            <th colspan="${1 + cols.length}" class="highlight-cell" style="text-align:center;">
-              ${escapeHtml(model.groupHeader)}${colSetLabel ? ` ${escapeHtml(colSetLabel)}` : ''}
+            <th colspan="${1 + cols.length}" class="highlight-cell wrap" style="text-align:center;">
+              ${insertThaiWbrHtml(model.groupHeader)}${escapeHtml(colSetLabel)}
             </th>
             <th rowspan="2" class="col-remark">หมายเหตุ</th>
           </tr>
@@ -180,7 +151,7 @@ function renderMatrixPageHtml(
             ${colHeaders}
           </tr>
           <tr class="baseline-row">
-            <td class="col-label highlight-cell">${escapeHtml(model.budgetRowLabel)}</td>
+            <td class="col-label highlight-cell wrap">${insertThaiWbrHtml(model.budgetRowLabel)}</td>
             <td class="col-num bold">${formatThaiMoney(model.totalBudget)}</td>
             ${cols
               .map(
@@ -192,12 +163,14 @@ function renderMatrixPageHtml(
           </tr>
         </thead>
         <tbody>
-          ${bodyRowsHtml}
+          ${bodyRowsParts.join('')}
           ${blankRowsHtml}
-          ${summaryRowsHtml}
         </tbody>
+        <tfoot>
+          ${summaryRowsHtml}
+        </tfoot>
       </table>
-      ${includeSummary ? `<div class="footnote">${escapeHtml(model.footnote)}</div>` : ''}
+      <div class="footnote">${insertThaiWbrHtml(model.footnote)}</div>
       ${isoStampLabel ? `<div class="iso-stamp" data-testid="doc-iso-stamp">${escapeHtml(isoStampLabel)}</div>` : ''}
     </section>`;
 }
@@ -205,47 +178,21 @@ function renderMatrixPageHtml(
 function buildPrintableHtml(
   model: DisbursementMatrixModel,
   blankRowsCount: number,
-  isoStampLabel?: string,
+  isoStampLabel: string | undefined,
+  origin: string,
 ): string {
-  const flatItems: BodyRowItem[] = [];
-  for (const m of model.months) {
-    flatItems.push({ kind: 'month', monthLabel: m.monthLabel });
-    for (const r of m.rows) {
-      flatItems.push({
-        kind: 'tx',
-        description: r.description,
-        totalAmount: r.totalAmount,
-        amountsByCol: r.amountsByCol,
-        qtyByCol: r.qtyByCol,
-        remark: r.remark,
-      });
-    }
-  }
+  // Uniform 10pt Kanit normal across standard and wide banded tables
+  const fontPt = 10;
+  const colChunks = chunkArray(model.columns, MAX_DATA_COLS_PER_BAND);
+  const bandCount = colChunks.length;
 
-  const colChunks = chunkArray(model.columns, MAX_COLS_PER_PAGE);
-  const rowPages = paginateBodyRows(flatItems, blankRowsCount);
-  const totalPages = colChunks.length * rowPages.length;
+  const bandsHtml = colChunks
+    .map((cols, idx) =>
+      renderMatrixBandHtml(model, cols, idx, bandCount, blankRowsCount, fontPt, isoStampLabel),
+    )
+    .join('');
 
-  const pagesHtmlParts: string[] = [];
-  let pageNo = 1;
-  colChunks.forEach((cols, colIdx) => {
-    const colSetLabel = colChunks.length > 1 ? `(ชุดที่ ${colIdx + 1}/${colChunks.length})` : '';
-    rowPages.forEach(rp => {
-      pagesHtmlParts.push(
-        renderMatrixPageHtml(
-          model,
-          cols,
-          colSetLabel,
-          rp.rows,
-          rp.includeSummary,
-          blankRowsCount,
-          pageNo++,
-          totalPages,
-          isoStampLabel,
-        ),
-      );
-    });
-  });
+  const bottomRightPrefix = isoStampLabel ? `${isoStampLabel}  ·  หน้า ` : 'หน้า ';
 
   return `<!DOCTYPE html>
 <html lang="th">
@@ -253,140 +200,195 @@ function buildPrintableHtml(
 <meta charset="utf-8" />
 <title>${escapeHtml(model.title)}</title>
 <style>
+  ${buildKanitFontFaceCss(origin)}
   @page {
     size: A4 landscape;
-    margin: 6mm 7mm;
+    margin: 6mm 6mm 11mm 6mm;
+    @bottom-left {
+      content: ${cssString(model.title)};
+      font-family: ${KANIT_FONT_FAMILY};
+      font-size: 8.5pt;
+      color: ${ECO_BW_PALETTE.textSecondary};
+    }
+    @bottom-right {
+      content: ${cssString(bottomRightPrefix)} counter(page) " / " counter(pages);
+      font-family: ${KANIT_FONT_FAMILY};
+      font-size: 8.5pt;
+      color: ${ECO_BW_PALETTE.textSecondary};
+    }
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
     padding: 0;
-    font-family: "TH Sarabun New", "Sarabun", "Tahoma", sans-serif;
-    color: #111827;
+    font-family: ${KANIT_FONT_FAMILY};
+    font-weight: 400;
+    color: ${ECO_BW_PALETTE.textPrimary};
     background: #ffffff;
-    font-size: 11.5pt;
-    line-height: 1.25;
+    font-size: ${fontPt}pt;
+    line-height: 1.28;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
-  .page {
-    page-break-after: always;
-    break-after: page;
-  }
-  .page:last-child {
-    page-break-after: auto;
-    break-after: auto;
+  .band-break {
+    break-before: page;
+    page-break-before: always;
   }
   .top-bar {
     display: flex;
     justify-content: space-between;
     align-items: flex-end;
     margin-bottom: 6px;
+    padding-bottom: 3px;
+    border-bottom: 2px solid ${ECO_BW_PALETTE.borderStrong};
   }
   .page-left {
-    min-width: 90px;
+    min-width: 70px;
   }
   .title-center {
     flex: 1;
     text-align: center;
-    font-size: 14pt;
+    font-size: 13pt;
     font-weight: 700;
+    color: ${ECO_BW_PALETTE.textPrimary};
   }
   .badge-right {
-    font-size: 12.5pt;
+    font-size: 10.5pt;
     font-weight: 700;
-    color: #0C447C;
+    color: ${ECO_BW_PALETTE.textPrimary};
     white-space: nowrap;
     margin-left: 12px;
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-  }
-  .page-no {
-    font-size: 10.5pt;
-    font-weight: 600;
-    color: #374151;
   }
   table {
     width: 100%;
     border-collapse: collapse;
     table-layout: fixed;
+    font-size: ${fontPt}pt;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tfoot {
+    display: table-row-group;
+  }
+  tbody tr, tfoot tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  tr.month-row {
+    break-after: avoid;
+    page-break-after: avoid;
   }
   th, td {
-    border: 1px solid #374151;
-    padding: 3px 5px;
-    vertical-align: middle;
-    word-wrap: break-word;
+    border: 1px solid ${ECO_BW_PALETTE.border};
+    padding: 3px 4px;
+    vertical-align: top;
   }
   thead th {
-    background: #f8fafc;
+    background: ${ECO_BW_PALETTE.primaryHeaderBg};
+    color: ${ECO_BW_PALETTE.textPrimary};
     font-weight: 700;
     text-align: center;
-    font-size: 10.5pt;
+    font-size: ${fontPt}pt;
   }
   .highlight-cell {
-    background: #fde68a !important;
+    background: ${ECO_BW_PALETTE.highlightBg} !important;
+    color: ${ECO_BW_PALETTE.textPrimary};
+    font-weight: 700;
+  }
+  .wrap {
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-break: strict;
+    white-space: normal;
   }
   .col-label {
-    width: 17%;
     text-align: left;
   }
   .col-num {
     text-align: right;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .col-total {
-    width: 7.5%;
     text-align: right;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .col-remark {
-    width: 9.5%;
     text-align: center;
-    font-size: 10pt;
+    font-size: ${fontPt}pt;
   }
   .bold { font-weight: 700; }
-  .sub { font-size: 8.5pt; color: #4b5563; font-weight: 400; }
+  .sub {
+    font-size: 9pt;
+    color: ${ECO_BW_PALETTE.textSecondary};
+    font-weight: 400;
+  }
   .baseline-row td {
-    background: #fff7ed;
+    background: ${ECO_BW_PALETTE.highlightBg};
     font-weight: 700;
+    border-bottom: 1.5px solid ${ECO_BW_PALETTE.borderStrong};
   }
   .month-row td {
-    background: #f9fafb;
+    background: ${ECO_BW_PALETTE.subHeaderBg};
+    font-weight: 700;
   }
   .blank-row td {
-    height: 19px;
+    height: 22px;
   }
   .summary-spent td {
     font-weight: 700;
-    background: #f8fafc;
+    background: ${ECO_BW_PALETTE.subtotalBg};
+    border-top: 1px solid ${ECO_BW_PALETTE.border};
   }
   .summary-spent .col-num {
     text-decoration: underline;
   }
   .summary-remain td {
     font-weight: 700;
-    background: #f1f5f9;
+    background: ${ECO_BW_PALETTE.grandTotalBg};
+    color: ${ECO_BW_PALETTE.textPrimary};
+    border-top: 1.5px solid ${ECO_BW_PALETTE.borderStrong};
+    border-bottom: 3px double ${ECO_BW_PALETTE.borderStrong};
   }
   .summary-remain .col-num {
     text-decoration-line: underline;
     text-decoration-style: double;
   }
-  .neg { color: #dc2626; }
+  .neg {
+    font-weight: 700;
+    font-style: italic;
+  }
   .footnote {
     margin-top: 6px;
-    font-size: 11pt;
+    font-size: 9pt;
     font-weight: 600;
+    color: ${ECO_BW_PALETTE.textSecondary};
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-break: strict;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .iso-stamp {
     margin-top: 6px;
     text-align: right;
     font-size: 8.5pt;
-    color: #4b5563;
+    color: ${ECO_BW_PALETTE.textSecondary};
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  @media print {
+    .iso-stamp {
+      display: none;
+    }
   }
 </style>
 </head>
 <body>
-  ${pagesHtmlParts.join('')}
+  ${bandsHtml}
 </body>
 </html>`;
 }
@@ -396,7 +398,13 @@ export function BudgetDisbursementPrintModal({ model, onClose }: BudgetDisbursem
   const [blankRowsCount, setBlankRowsCount] = useState(3);
 
   const html = useMemo(
-    () => buildPrintableHtml(model, blankRowsCount, isoStampLabel),
+    () =>
+      buildPrintableHtml(
+        model,
+        blankRowsCount,
+        isoStampLabel,
+        typeof window !== 'undefined' ? window.location.origin : '',
+      ),
     [model, blankRowsCount, isoStampLabel],
   );
 
@@ -410,18 +418,31 @@ export function BudgetDisbursementPrintModal({ model, onClose }: BudgetDisbursem
     iframe.style.border = '0';
     document.body.appendChild(iframe);
     const doc = iframe.contentDocument || iframe.contentWindow?.document;
-    if (!doc || !iframe.contentWindow) {
+    const win = iframe.contentWindow;
+    if (!doc || !win) {
       iframe.remove();
       return;
     }
     doc.open();
     doc.write(html);
     doc.close();
-    setTimeout(() => {
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
-      setTimeout(() => iframe.remove(), 1200);
-    }, 250);
+
+    let printed = false;
+    const triggerPrint = () => {
+      if (printed) return;
+      printed = true;
+      win.focus();
+      win.print();
+      window.setTimeout(() => iframe.remove(), 1500);
+    };
+
+    const ready = win.document.fonts?.ready;
+    if (ready && typeof ready.then === 'function') {
+      Promise.resolve(ready).finally(() => window.setTimeout(triggerPrint, 60));
+      window.setTimeout(triggerPrint, 1800);
+    } else {
+      window.setTimeout(triggerPrint, 300);
+    }
   };
 
   return (
@@ -429,15 +450,15 @@ export function BudgetDisbursementPrintModal({ model, onClose }: BudgetDisbursem
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl h-[92vh] flex flex-col overflow-hidden">
         <div className="px-4 py-3 border-b bg-slate-50 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h4 className="font-bold text-sm text-[#0C447C]">
-              ตัวอย่างก่อนพิมพ์ · รายงานตัดคุมงบ/ตัดใช้ (A4 แนวนอน หลายหน้าอัตโนมัติ)
+            <h4 className="font-bold text-sm text-slate-900">
+              ตัวอย่างก่อนพิมพ์ · รายงานตัดคุมงบ/ตัดใช้ (A4 แนวนอน ขาว-ดำประหยัดหมึก)
             </h4>
-            <p className="text-[11px] text-slate-500">
-              แบ่งหน้าอัตโนมัติตามจำนวนรายการและคอลัมน์ แสดงหัวตารางซ้ำทุกหน้า เลข PV ในหมายเหตุ และสุทธิคงเหลืองบประมาณ
+            <p className="text-[11px] text-slate-600">
+              ไหลต่อเนื่องเต็มหน้าอัตโนมัติ แสดงหัวตารางและแถวงบตั้งต้นซ้ำทุกหน้า และแบ่งชุดคอลัมน์เมื่อมีหลายหมวด
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <label className="text-xs text-slate-600 flex items-center gap-1.5">
+            <label className="text-xs text-slate-700 flex items-center gap-1.5">
               แถวว่างเผื่อเขียนเพิ่ม:
               <select
                 value={blankRowsCount}
@@ -454,14 +475,15 @@ export function BudgetDisbursementPrintModal({ model, onClose }: BudgetDisbursem
             <button
               type="button"
               onClick={handlePrint}
-              className="px-3.5 py-1.5 rounded-lg bg-[#0C447C] text-white text-xs font-bold inline-flex items-center gap-1.5 hover:opacity-95"
+              className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold inline-flex items-center gap-1.5"
             >
               <Printer size={14} /> พิมพ์ / บันทึก PDF
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200"
+              className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-200"
+              aria-label="ปิดหน้าต่าง"
             >
               <X size={18} />
             </button>

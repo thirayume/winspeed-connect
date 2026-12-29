@@ -220,3 +220,38 @@ test('promoBreakdown unit price helpers parse legacy labels, reject ranges, and 
   assert.equal(summary.grand.bagAmount, 264000);
   assert.equal(summary.grand.shirtAmount, 333000);
 });
+
+test('buildAnnualBudgetMemoModel signers show name in parens and title underneath without companyLine', () => {
+  const m = buildAnnualBudgetMemoModel(makeMockPlan(2569));
+  // Zero companyLine on any signer
+  assert.equal(m.signers.requester.companyLine, undefined);
+  assert.equal(m.signers.approver.companyLine, undefined);
+  assert.equal(m.signers.acknowledger.companyLine, undefined);
+
+  // Filled requester name -> ( name ) + titleLine
+  assert.equal(m.signers.requester.nameLine, '( Mock Requester A )');
+  assert.equal(m.signers.requester.titleLine, 'ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด');
+
+  // Empty approver name -> dotted parens + separate titleLine (never title inside parens)
+  assert.equal(m.signers.approver.nameLine, '( ............................................ )');
+  assert.equal(m.signers.approver.titleLine, 'กรรมการบริหาร ฝ่ายขายและการตลาด');
+
+  // Filled acknowledger name -> ( name ) + titleLine
+  assert.equal(m.signers.acknowledger.nameLine, '( Mock Acknowledger C )');
+  assert.equal(m.signers.acknowledger.titleLine, 'กรรมการบริหาร ผู้ช่วย การเงิน/HR (แทนกรรมการบริหาร)');
+
+  // Empty acknowledger name falls back to dotted parens + default titleLine
+  const emptyPlan = makeMockPlan(2569);
+  emptyPlan.document.annualBudget.signers.acknowledger.name = '';
+  emptyPlan.document.annualBudget.signers.acknowledger.title = '';
+  const mEmpty = buildAnnualBudgetMemoModel(emptyPlan);
+  assert.equal(mEmpty.signers.acknowledger.nameLine, '( ............................................ )');
+  assert.equal(mEmpty.signers.acknowledger.titleLine, 'กรรมการบริหาร');
+
+  // DOCX export must not include company name inside the signature table
+  const docxBytes = buildAnnualBudgetDocxBytes(m, null);
+  const files = extractZipEntries(docxBytes);
+  const docXml = new TextDecoder().decode(files.get('word/document.xml'));
+  const occurrences = docXml.split(m.companyNameTh).length - 1;
+  assert.equal(occurrences, 1, 'companyNameTh should appear only once in letterhead, never in signer block');
+});

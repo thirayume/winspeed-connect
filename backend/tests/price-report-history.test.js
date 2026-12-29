@@ -39,19 +39,24 @@ test('full history is selectable in single-period mode and compare enforces max 
   assert.equal(oldSingle.meta.selectedPeriods.length,1);
   assert.equal(oldSingle.meta.selectedPeriods[0].id,101);
   assert.equal(oldSingle.meta.selectedPeriods[0].offset,-6);
-  assert.equal(oldSingle.meta.sheetLayout.signatures.showPositionTitle,false);
+  assert.equal(oldSingle.meta.sheetLayout.signatures.showPositionTitle,true);
   assert.equal(oldSingle.meta.sheetLayout.signatures.leftName,'ผู้ทดสอบ ซ้าย');
   assert.equal(oldSingle.meta.sheetLayout.signatures.rightName,'ผู้ทดสอบ ขวา');
 
-  // Excel output contains 2 signatory names with NO position title and NO ฝ่ายขาย / ผู้อนุมัติ
+  // Excel output contains 2 signatory names with position title underneath (no company name)
   const wb=buildSheetWorkbook({reportData:oldSingle});
-  const sheetText=JSON.stringify(XLSX.utils.sheet_to_json(wb.Sheets.Sheet1,{header:1}));
+  const sheetRows=XLSX.utils.sheet_to_json(wb.Sheets.Sheet1,{header:1});
+  const sheetText=JSON.stringify(sheetRows);
   assert.match(sheetText,/\( ผู้ทดสอบ ซ้าย \)/);
   assert.match(sheetText,/\( ผู้ทดสอบ ขวา \)/);
+  assert.match(sheetText,/ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด/);
+  assert.match(sheetText,/กรรมการบริหาร ฝ่ายขายและการตลาด/);
   assert.match(sheetText,/วันที่ ____\/____\/____/);
-  assert.doesNotMatch(sheetText,/ผู้ช่วยกรรมการผู้จัดการ/);
-  assert.doesNotMatch(sheetText,/กรรมการบริหาร/);
-  assert.doesNotMatch(sheetText,/ฝ่ายขาย|ผู้อนุมัติ/);
+  const sigRowIdx=sheetRows.findIndex(r=>Array.isArray(r)&&r.includes('( ผู้ทดสอบ ซ้าย )'));
+  assert.ok(sigRowIdx>=0,'signature name row present');
+  assert.equal(sheetRows[sigRowIdx+1]?.includes('ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด'),true);
+  assert.equal(sheetRows[sigRowIdx+1]?.includes('กรรมการบริหาร ฝ่ายขายและการตลาด'),true);
+  assert.equal(sheetRows[sigRowIdx+2]?.includes('วันที่ ____/____/____'),true);
 
   // 5 contiguous older periods allowed
   const win5=assertContiguousWindow(p.periods,{offsets:'-6,-5,-4,-3,-2'});

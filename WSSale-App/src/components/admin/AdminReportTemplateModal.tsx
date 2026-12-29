@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { X, Building2, Layers, CheckCircle2, History, Plus, Edit2, Save, AlertCircle, RefreshCw, ShieldCheck, Tag, FileSignature, Users, AlertTriangle } from 'lucide-react';
+import { ReportSignatoryBoxes } from '../reports/ReportSignatoryBoxes';
 import {
   fetchAdminReportHeaders,
   createAdminReportHeader,
@@ -1058,8 +1059,25 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
               return '';
             };
 
+            const computeEffectivePositionName = (
+              side: 'left' | 'right',
+              posCode: string,
+            ) => {
+              const code = posCode.trim();
+              if (!code) return '';
+              const fromList = sigPositions.find(p => p.PositionCode === code);
+              if (fromList?.PositionName) return fromList.PositionName;
+              const savedSide = signatories?.[side];
+              if (savedSide && code === (savedSide.positionCode || '').trim()) {
+                return savedSide.positionName || '';
+              }
+              return '';
+            };
+
             const leftEffective = computeEffectiveName('left', leftPositionCode, leftNameOverride);
             const rightEffective = computeEffectiveName('right', rightPositionCode, rightNameOverride);
+            const leftPosName = computeEffectivePositionName('left', leftPositionCode);
+            const rightPosName = computeEffectivePositionName('right', rightPositionCode);
 
             return (
               <form onSubmit={handleSavePricelistSignatories} className="space-y-4">
@@ -1105,27 +1123,19 @@ export function AdminReportTemplateModal({ isOpen, onClose, onTemplateUpdated, e
                           ตัวอย่างลายมือชื่อบนเอกสาร Pricelist (Live Preview)
                         </span>
                         <span className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full font-medium">
-                          แสดงเฉพาะชื่อ ไม่แสดงชื่อตำแหน่ง
+                          แสดงชื่อผู้ครองตำแหน่งคู่กับตำแหน่ง (ไม่แสดงชื่อบริษัท)
                         </span>
                       </div>
-                      <div className="grid grid-cols-2 gap-8 max-w-2xl mx-auto pt-4 pb-2 text-center text-xs text-gray-700">
-                        <div className="space-y-1.5">
-                          <div className="border-b border-dotted border-gray-400 pt-6 mb-2" />
-                          <div className="font-bold text-gray-900">
-                            ( {leftEffective || '.........................'} )
-                          </div>
-                          <div className="text-[11px] text-gray-500">วันที่ ____/____/____</div>
-                        </div>
-                        <div className="space-y-1.5">
-                          <div className="border-b border-dotted border-gray-400 pt-6 mb-2" />
-                          <div className="font-bold text-gray-900">
-                            ( {rightEffective || '.........................'} )
-                          </div>
-                          <div className="text-[11px] text-gray-500">วันที่ ____/____/____</div>
-                        </div>
+                      <div className="max-w-2xl mx-auto pt-3 pb-1">
+                        <ReportSignatoryBoxes
+                          items={[
+                            { name: leftEffective, title: leftPosName, showDate: true },
+                            { name: rightEffective, title: rightPosName, showDate: true },
+                          ]}
+                        />
                       </div>
                       <p className="text-center text-[11px] text-gray-500">
-                        บนใบ Pricelist (A4 &amp; Excel) จะแสดงเฉพาะชื่อผู้ครองตำแหน่ง ไม่แสดงชื่อตำแหน่ง
+                        บนใบ Pricelist (A4 &amp; Excel) จะแสดงชื่อผู้ครองตำแหน่งคู่กับตำแหน่ง (ไม่แสดงชื่อบริษัท)
                       </p>
                     </div>
 

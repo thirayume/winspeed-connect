@@ -96,7 +96,7 @@ test('pricelist_sheet, costlist_sheet, and budget-plan-approval default showSign
   const pl = await resolveReportTemplate('pricelist_sheet');
   assert.equal(pl.showSignatures, true);
   assert.ok(pl.pricelistSignatories, 'pricelist_sheet must attach pricelistSignatories');
-  assert.equal(pl.pricelistSignatories.showPositionTitle, false);
+  assert.equal(pl.pricelistSignatories.showPositionTitle, true);
   assert.equal(pl.pricelistSignatories.left.positionCode, 'AMD-MKT');
   assert.equal(pl.pricelistSignatories.right.positionCode, 'EXEC-SALE');
 

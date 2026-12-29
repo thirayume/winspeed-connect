@@ -144,7 +144,7 @@ test('resolves default AMD-MKT and EXEC-SALE active incumbents ordered by Id ASC
   clearSettingCache();
 
   const sigs = await resolvePricelistSignatories();
-  assert.equal(sigs.showPositionTitle, false);
+  assert.equal(sigs.showPositionTitle, true);
 
   assert.equal(sigs.left.side, 'left');
   assert.equal(sigs.left.positionCode, DEFAULT_LEFT_POSITION);
@@ -199,7 +199,7 @@ test('override takes precedence over position holder; empty holder yields source
 
 test('partial queryFn stub falls back gracefully to default Thai position names', async () => {
   const sigs = await resolvePricelistSignatories(async () => ({ recordset: [] }));
-  assert.equal(sigs.showPositionTitle, false);
+  assert.equal(sigs.showPositionTitle, true);
   assert.equal(sigs.left.positionCode, 'AMD-MKT');
   assert.equal(sigs.left.positionName, 'ผู้ช่วยกรรมการผู้จัดการ ฝ่ายการตลาด');
   assert.equal(sigs.left.source, 'EMPTY');

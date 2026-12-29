@@ -1,8 +1,13 @@
 @import url('https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;500;600;700&family=Inter:wght@400;500;600;700;800&display=swap');
+@import "@fontsource/kanit/400.css";
+@import "@fontsource/kanit/500.css";
+@import "@fontsource/kanit/600.css";
+@import "@fontsource/kanit/700.css";
 @import "tailwindcss";
 
 @theme inline {
   --font-sans: "Prompt", "Inter", system-ui, -apple-system, sans-serif;
+  --font-report: "Kanit", "Prompt", "Noto Sans Thai", sans-serif;
 
   /* Typography Scale Overrides for Tablet / 40yo readability */
   --text-xs: 0.875rem;
@@ -201,6 +206,12 @@
     white-space: nowrap;
     -webkit-overflow-scrolling: touch;
   }
+}
+
+.report-thai-wrap {
+  word-break: normal;
+  overflow-wrap: break-word;
+  line-break: strict;
 }
 
 /* Print Overrides: Prevent multi-page clipping from layout wrappers */

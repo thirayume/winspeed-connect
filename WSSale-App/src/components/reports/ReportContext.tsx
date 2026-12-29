@@ -1,15 +1,20 @@
 import type {ReportData} from '../../services/api';
 import {formatThaiDate} from '../../utils/date';
+import {ECO_BW_PALETTE, KANIT_FONT_FAMILY} from '../../utils/printTypography';
+import {ReportSignatoryBoxes} from './ReportSignatoryBoxes';
+import {ThaiWrapText} from './ThaiWrapText';
 export function ReportContext({
   data,
   hideSalesFilter = false,
   filterLabels,
   compact = false,
+  fontPt = 10,
 }: {
   data: ReportData;
   hideSalesFilter?: boolean;
   filterLabels?: Record<string, string>;
   compact?: boolean;
+  fontPt?: number;
 }) {
   const meta = data.meta;
   const visibleFilters = Object.entries(meta?.filters || {}).filter(
@@ -175,31 +180,124 @@ export function ReportContext({
     );
 
     return (
-      <div className="mb-1 text-[9px] leading-tight text-gray-700 space-y-0.5">
+      <div
+        className="mb-1.5 space-y-1 report-thai-wrap"
+        style={{
+          fontFamily: KANIT_FONT_FAMILY,
+          fontSize: `${fontPt}pt`,
+          lineHeight: 1.3,
+          fontWeight: 400,
+          color: ECO_BW_PALETTE.textPrimary,
+        }}
+      >
         {inlineParts.length > 0 && (
-          <div className="truncate whitespace-normal">{inlineParts.join(' · ')}</div>
+          <div className="report-thai-wrap whitespace-normal" style={{ color: ECO_BW_PALETTE.textSecondary }}>
+            <ThaiWrapText text={inlineParts.join(' · ')} />
+          </div>
         )}
         {hasAlerts && (
-          <div className="text-amber-800 space-x-2">
+          <div
+            className="report-thai-wrap font-semibold space-x-2"
+            style={{
+              color: ECO_BW_PALETTE.textPrimary,
+              borderLeft: `2px solid ${ECO_BW_PALETTE.borderStrong}`,
+              paddingLeft: '6px',
+            }}
+          >
             {!!meta?.costPendingCount && (
-              <span role="alert">ต้นทุนยังไม่ครบ {meta.costPendingCount} บรรทัด</span>
+              <span role="alert">
+                <ThaiWrapText text={`ต้นทุนยังไม่ครบ ${meta.costPendingCount} บรรทัด`} />
+              </span>
             )}
             {meta?.isTruncated && (
-              <span role="alert">ข้อมูลบางส่วน (ไม่เกิน {meta.voucherLimit?.toLocaleString('th-TH')} เอกสาร)</span>
+              <span role="alert">
+                <ThaiWrapText text={`ข้อมูลบางส่วน (ไม่เกิน ${meta.voucherLimit?.toLocaleString('th-TH')} เอกสาร)`} />
+              </span>
             )}
             {!!meta?.missingDetailCount && (
-              <span role="alert">ไม่มีบรรทัดรายละเอียด {meta.missingDetailCount} เอกสาร</span>
+              <span role="alert">
+                <ThaiWrapText text={`ไม่มีบรรทัดรายละเอียด ${meta.missingDetailCount} เอกสาร`} />
+              </span>
             )}
             {!!meta?.missingPlanDetailsCount && (
-              <span role="alert">แผนไม่มีรายละเอียด {meta.missingPlanDetailsCount} แผน</span>
+              <span role="alert">
+                <ThaiWrapText text={`แผนไม่มีรายละเอียด ${meta.missingPlanDetailsCount} แผน`} />
+              </span>
             )}
           </div>
         )}
         {hasTables && (
           <div className="space-y-1 pt-0.5">
-            {!!meta?.budgetSummary?.length && <table className="w-full border-collapse border text-[9px]"><thead><tr className="bg-slate-100"><th className="border px-1 py-0.5 text-left">ภาค / หน่วยงาน</th><th className="border px-1 py-0.5">วงเงินรายปี</th><th className="border px-1 py-0.5">ประมาณการ</th><th className="border px-1 py-0.5">วงเงินเหลือหลังประมาณการ</th></tr></thead><tbody>{meta.budgetSummary.map(s=><tr key={s.region}><td className="border px-1 py-0.5">{s.region}</td>{[s.allocatedAmount,s.estimatedAmount,s.allocatedAmount-s.estimatedAmount].map((v,i)=><td key={i} className={`border px-1 py-0.5 text-right ${v<0?'text-red-700':''}`}>{v.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})}</td>)}</tr>)}</tbody></table>}
-            {!!meta?.branchSummary?.length && <table className="w-full border-collapse border text-[9px]"><thead><tr className="bg-slate-100"><th className="border px-1 py-0.5 text-left">สายงานเจ้าของแผน</th><th className="border px-1 py-0.5">ประมาณการรวม (บาท)</th></tr></thead><tbody>{meta.branchSummary.map(b=><tr key={b.branchPositionCode}><td className="border px-1 py-0.5">{b.branchName} {b.branchPositionCode&&`(${b.branchPositionCode})`}</td><td className="border px-1 py-0.5 text-right">{b.estimatedAmount.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})}</td></tr>)}</tbody></table>}
-            {meta?.signatures && <div className="grid grid-cols-3 gap-2 pt-1">{[['prepared','ผู้จัดทำ'],['reviewed','ผู้ตรวจสอบ'],['approved','ผู้อนุมัติ']].map(([k,label])=><div key={k} className="border-t pt-1 text-center"><div>{label}</div><strong>{meta.signatures?.[k as 'prepared'|'reviewed'|'approved']||'รอดำเนินการ'}</strong><div>{meta.signatures?.[(k+'At') as 'preparedAt'|'reviewedAt'|'approvedAt']?formatThaiDate(meta.signatures[(k+'At') as 'preparedAt'],true):''}</div></div>)}</div>}
+            {!!meta?.budgetSummary?.length && (
+              <table
+                className="w-full border-collapse"
+                style={{ fontSize: `${fontPt}pt`, border: `1px solid ${ECO_BW_PALETTE.border}` }}
+              >
+                <thead>
+                  <tr style={{ backgroundColor: ECO_BW_PALETTE.primaryHeaderBg, color: ECO_BW_PALETTE.textPrimary }}>
+                    <th className="px-1.5 py-1 text-left font-semibold" style={{ border: `1px solid ${ECO_BW_PALETTE.border}` }}>ภาค / หน่วยงาน</th>
+                    <th className="px-1.5 py-1 text-right font-semibold whitespace-nowrap" style={{ border: `1px solid ${ECO_BW_PALETTE.border}` }}>วงเงินรายปี</th>
+                    <th className="px-1.5 py-1 text-right font-semibold whitespace-nowrap" style={{ border: `1px solid ${ECO_BW_PALETTE.border}` }}>ประมาณการ</th>
+                    <th className="px-1.5 py-1 text-right font-semibold whitespace-nowrap" style={{ border: `1px solid ${ECO_BW_PALETTE.border}` }}>วงเงินเหลือหลังประมาณการ</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {meta.budgetSummary.map(s => (
+                    <tr key={s.region}>
+                      <td className="px-1.5 py-1 report-thai-wrap" style={{ border: `1px solid ${ECO_BW_PALETTE.border}` }}>
+                        <ThaiWrapText text={s.region} />
+                      </td>
+                      {[s.allocatedAmount, s.estimatedAmount, s.allocatedAmount - s.estimatedAmount].map((v, i) => (
+                        <td
+                          key={i}
+                          className={`px-1.5 py-1 text-right tabular-nums whitespace-nowrap ${v < 0 ? 'font-bold underline' : ''}`}
+                          style={{ border: `1px solid ${ECO_BW_PALETTE.border}`, color: ECO_BW_PALETTE.textPrimary }}
+                        >
+                          {v.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {!!meta?.branchSummary?.length && (
+              <table
+                className="w-full border-collapse"
+                style={{ fontSize: `${fontPt}pt`, border: `1px solid ${ECO_BW_PALETTE.border}` }}
+              >
+                <thead>
+                  <tr style={{ backgroundColor: ECO_BW_PALETTE.primaryHeaderBg, color: ECO_BW_PALETTE.textPrimary }}>
+                    <th className="px-1.5 py-1 text-left font-semibold" style={{ border: `1px solid ${ECO_BW_PALETTE.border}` }}>สายงานเจ้าของแผน</th>
+                    <th className="px-1.5 py-1 text-right font-semibold whitespace-nowrap" style={{ border: `1px solid ${ECO_BW_PALETTE.border}` }}>ประมาณการรวม (บาท)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {meta.branchSummary.map(b => (
+                    <tr key={b.branchPositionCode}>
+                      <td className="px-1.5 py-1 report-thai-wrap" style={{ border: `1px solid ${ECO_BW_PALETTE.border}` }}>
+                        <ThaiWrapText text={`${b.branchName}${b.branchPositionCode ? ` (${b.branchPositionCode})` : ''}`} />
+                      </td>
+                      <td className="px-1.5 py-1 text-right tabular-nums whitespace-nowrap" style={{ border: `1px solid ${ECO_BW_PALETTE.border}` }}>
+                        {b.estimatedAmount.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {meta?.signatures && (
+              <div className="pt-1">
+                <ReportSignatoryBoxes
+                  fontPt={9.5}
+                  items={[
+                    { name: meta.signatures.prepared || '', title: 'ผู้จัดทำ', showDate: true },
+                    { name: meta.signatures.reviewed || '', title: 'ผู้ตรวจสอบ', showDate: true },
+                    { name: meta.signatures.approved || '', title: 'ผู้อนุมัติ', showDate: true },
+                  ]}
+                />
+              </div>
+            )}
           </div>
         )}
       </div>

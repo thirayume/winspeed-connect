@@ -1,9 +1,11 @@
 import type {ReportData} from '../../services/api';
+import {ECO_BW_PALETTE} from '../../utils/printTypography';
+import {ThaiWrapText} from './ThaiWrapText';
 export function reportGroupKey(data:ReportData,row:Record<string,unknown>){return JSON.stringify((data.meta?.groupBy||[]).map(k=>row[k]));}
 interface GroupSummary{count:number;amount:number;qtyTon:number;docNos:string[]}
 const cache=new WeakMap<ReportData,Map<string,GroupSummary>>();
 function groups(data:ReportData){let all=cache.get(data);if(!all){all=new Map();for(const r of data.rows){const key=reportGroupKey(data,r),g=all.get(key)||{count:0,amount:0,qtyTon:0,docNos:[]};g.count++;g.amount+=Number(r.Amount)||0;g.qtyTon+=Number(r.QtyTon)||0;const docNo=String(r.DocuNo||'').trim();if(docNo&&!g.docNos.includes(docNo))g.docNos.push(docNo);all.set(key,g);}cache.set(data,all);}return all;}
-export function ReportGroupHeading({data,row,previous,colSpan,compact=false}:{data:ReportData;row:Record<string,unknown>;previous?:Record<string,unknown>;colSpan:number;compact?:boolean}){
+export function ReportGroupHeading({data,row,previous,colSpan,compact=false,ecoBw=false,fontPt}:{data:ReportData;row:Record<string,unknown>;previous?:Record<string,unknown>;colSpan:number;compact?:boolean;ecoBw?:boolean;fontPt?:number}){
  const fields=data.meta?.groupBy;if(!fields?.length)return null;
  const key=reportGroupKey(data,row);if(previous&&reportGroupKey(data,previous)===key)return null;
  const summary=groups(data).get(key)!;
@@ -28,5 +30,33 @@ export function ReportGroupHeading({data,row,previous,colSpan,compact=false}:{da
    : summary.docNos.join(', ');
   docNosText = ` · ใบสั่งจอง: ${listed}`;
  }
- return <tr className="bg-blue-50 text-[#0C447C] border-y border-blue-200" data-testid="report-group" data-group-heading="true"><td colSpan={colSpan} className={compact ? 'py-0.5 px-1.5 text-[9px] font-bold leading-tight' : 'p-2 text-xs font-bold'}>{groupLabel}{docNosText} · {summary.count} รายการ{hasQtyTon ? ` · ${summary.qtyTon.toLocaleString('th-TH',{minimumFractionDigits:3,maximumFractionDigits:3})} ตัน` : ''} · ยอดสุทธิ {summary.amount.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})} บาท{hasQtyTon && summary.qtyTon > 0 ? ` · เฉลี่ยสุทธิ ${(summary.amount / summary.qtyTon).toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})} บาท/ตัน` : ''}</td></tr>;
+ const text = `${groupLabel}${docNosText} · ${summary.count} รายการ${hasQtyTon ? ` · ${summary.qtyTon.toLocaleString('th-TH',{minimumFractionDigits:3,maximumFractionDigits:3})} ตัน` : ''} · ยอดสุทธิ ${summary.amount.toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})} บาท${hasQtyTon && summary.qtyTon > 0 ? ` · เฉลี่ยสุทธิ ${(summary.amount / summary.qtyTon).toLocaleString('th-TH',{minimumFractionDigits:2,maximumFractionDigits:2})} บาท/ตัน` : ''}`;
+ if (ecoBw) {
+  return (
+   <tr
+    data-testid="report-group"
+    data-group-heading="true"
+    style={{
+     backgroundColor: ECO_BW_PALETTE.highlightBg,
+     color: ECO_BW_PALETTE.textPrimary,
+     borderTop: `1px solid ${ECO_BW_PALETTE.border}`,
+     borderBottom: `1px solid ${ECO_BW_PALETTE.border}`,
+    }}
+   >
+    <td
+     colSpan={colSpan}
+     className="report-thai-wrap font-semibold"
+     style={{
+      padding: '3px 5px',
+      fontSize: `${fontPt ?? 10}pt`,
+      lineHeight: 1.25,
+      border: `1px solid ${ECO_BW_PALETTE.border}`,
+     }}
+    >
+     <ThaiWrapText text={text} />
+    </td>
+   </tr>
+  );
+ }
+ return <tr className="bg-blue-50 text-[#0C447C] border-y border-blue-200" data-testid="report-group" data-group-heading="true"><td colSpan={colSpan} className={compact ? 'py-0.5 px-1.5 text-[9px] font-bold leading-tight' : 'p-2 text-xs font-bold'}>{text}</td></tr>;
 }

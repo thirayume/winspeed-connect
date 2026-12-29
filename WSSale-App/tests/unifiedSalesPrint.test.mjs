@@ -280,7 +280,7 @@ test('unassigned rows are excluded from salespersonCount headcount on group head
   assert.equal(formatPrintHeadcount(unassignedHeader.salespersonCount, unassignedHeader.hasUnassigned, 'คน'), 'ไม่ระบุพนักงานขาย');
 });
 
-test('compact landscape default row capacities are 32 summary / 30 customer rows per page', () => {
-  assert.equal(SUMMARY_ROWS_PER_LANDSCAPE_PAGE, 32);
-  assert.equal(CUSTOMER_ROWS_PER_LANDSCAPE_PAGE, 30);
+test('Kanit 10pt landscape default row capacities are 26 summary / 24 customer rows per page', () => {
+  assert.equal(SUMMARY_ROWS_PER_LANDSCAPE_PAGE, 26);
+  assert.equal(CUSTOMER_ROWS_PER_LANDSCAPE_PAGE, 24);
 });

@@ -131,17 +131,19 @@ function buildInitialCounts(rowCount: number, defaultLimit: number): number[] {
   return counts;
 }
 
-function outerHeightPx(el: Element | null): number {
+function outerHeightPx(el: HTMLElement | null): number {
   if (!el) return 0;
   const css = getComputedStyle(el);
   const px = (v: string) => parseFloat(v) || 0;
-  return el.getBoundingClientRect().height + px(css.marginTop) + px(css.marginBottom);
+  // Use unscaled offsetHeight so CSS transform: scale(...) on the preview wrapper never skews pagination.
+  return el.offsetHeight + px(css.marginTop) + px(css.marginBottom);
 }
 
 /**
  * Bidirectional DOM-measured report paginator.
- * Reserves exact space for Page 1 header vs Page 2+ running header, thead,
+ * Reserves exact space for Page 1 header (including ReportContext) vs Page 2+ running header, thead,
  * group headings paired with their first data row, tfoot, and final footer/signatures.
+ * Uses unscaled offsetHeight so responsive preview scaling never breaks measurements.
  * Capped at 6 convergence passes so layout never oscillates.
  */
 export function useReportPagination(
@@ -150,8 +152,11 @@ export function useReportPagination(
   pageHeightMm: number,
   defaultLimit: number,
   printMarginMm = 6,
+  layoutKey = '',
+  bottomMarginMm = 11,
 ) {
   const areaRef = useRef<HTMLDivElement>(null);
+  const fontsReadyRef = useRef(false);
   const passStateRef = useRef<{ key: string; passes: number; seen: Set<string> }>({
     key: '',
     passes: 0,
@@ -163,12 +168,16 @@ export function useReportPagination(
     template: ResolvedReportTemplateDto | null;
     pageHeightMm: number;
     printMarginMm: number;
+    bottomMarginMm: number;
+    layoutKey: string;
     counts: number[];
   }>(() => ({
     data,
     template,
     pageHeightMm,
     printMarginMm,
+    bottomMarginMm,
+    layoutKey,
     counts: buildInitialCounts(data.rows.length, defaultLimit),
   }));
 
@@ -177,7 +186,9 @@ export function useReportPagination(
       layout.data === data &&
       layout.template === template &&
       layout.pageHeightMm === pageHeightMm &&
-      layout.printMarginMm === printMarginMm;
+      layout.printMarginMm === printMarginMm &&
+      layout.bottomMarginMm === bottomMarginMm &&
+      layout.layoutKey === layoutKey;
     if (!matches) {
       return buildInitialCounts(data.rows.length, defaultLimit);
     }
@@ -187,7 +198,7 @@ export function useReportPagination(
       return buildInitialCounts(data.rows.length, defaultLimit);
     }
     return layout.counts;
-  }, [layout, data, template, pageHeightMm, printMarginMm, defaultLimit]);
+  }, [layout, data, template, pageHeightMm, printMarginMm, bottomMarginMm, layoutKey, defaultLimit]);
 
   const pages = useMemo(() => {
     if (data.rows.length === 0) return [[]] as ReportData['rows'][];
@@ -202,6 +213,7 @@ export function useReportPagination(
   }, [data, rowCounts]);
 
   const measure = useCallback(() => {
+    if (typeof window !== 'undefined' && window.matchMedia?.('print').matches) return;
     const area = areaRef.current;
     if (!area || data.rows.length === 0) return;
 
@@ -209,11 +221,12 @@ export function useReportPagination(
       .filter(el => !el.hasAttribute('data-testid') || el.getAttribute('data-testid') !== 'budget-project-appendix');
     if (elements.length === 0) return;
 
-    const cycleKey = `${pageHeightMm}:${printMarginMm}:${defaultLimit}:${data.rows.length}`;
+    const cycleKey = `${pageHeightMm}:${printMarginMm}:${bottomMarginMm}:${defaultLimit}:${layoutKey}:${data.rows.length}:${fontsReadyRef.current ? 'f1' : 'f0'}`;
     if (
       passStateRef.current.key !== cycleKey ||
       layout.data !== data ||
-      layout.template !== template
+      layout.template !== template ||
+      layout.layoutKey !== layoutKey
     ) {
       passStateRef.current = {
         key: cycleKey,
@@ -224,8 +237,8 @@ export function useReportPagination(
 
     if (passStateRef.current.passes >= 6) return;
 
-    // Exact printable content area height (excludes screen-preview padding, borders, shadows, min-height).
-    const printablePx = Math.floor((pageHeightMm - printMarginMm * 2) * (96 / 25.4)) - 6;
+    // Exact printable content area height (top margin + bottom margin reserved for @page margin box + 1.5mm guard).
+    const printablePx = Math.floor((pageHeightMm - printMarginMm - bottomMarginMm - 1.5) * (96 / 25.4));
 
     const firstPage = elements[0];
     const lastPage = elements[elements.length - 1];
@@ -235,34 +248,35 @@ export function useReportPagination(
     const page2HeaderEl = secondPage?.querySelector<HTMLElement>('[data-report-header="true"]') ?? null;
     const page1HeaderPx = outerHeightPx(page1HeaderEl);
     // When only 1 page is rendered initially, estimate compact 1-line running header for Page 2+.
-    const page2HeaderPx = page2HeaderEl ? outerHeightPx(page2HeaderEl) : Math.min(page1HeaderPx, 24);
+    const page2HeaderPx = page2HeaderEl ? outerHeightPx(page2HeaderEl) : Math.min(page1HeaderPx, 30);
 
     const firstTable = firstPage.querySelector<HTMLTableElement>('table[data-report-rows]');
-    const theadPx = firstTable?.tHead ? firstTable.tHead.getBoundingClientRect().height : 0;
+    const theadPx = firstTable?.tHead ? firstTable.tHead.offsetHeight : 0;
 
     // Measure table wrapper bottom/top margins once so they aren't lost in the budget.
-    const tableWrap = firstTable?.parentElement;
+    const tableWrap = firstTable?.parentElement ?? null;
     const wrapCss = tableWrap ? getComputedStyle(tableWrap) : null;
     const tableWrapMarginsPx = wrapCss
       ? (parseFloat(wrapCss.marginTop) || 0) + (parseFloat(wrapCss.marginBottom) || 0)
       : 0;
 
     const lastTable = lastPage.querySelector<HTMLTableElement>('table[data-report-rows]');
-    const tfootPx = lastTable?.tFoot ? lastTable.tFoot.getBoundingClientRect().height : 0;
+    const tfootPx = lastTable?.tFoot ? lastTable.tFoot.offsetHeight : 0;
 
     // Regular (non-last) thin page footer vs full final-page footer (with optional signatures/terms).
+    // Measure offsetHeight ONLY (never computed marginTop, since mt-auto flex-fills all remaining page height!).
     const regularFooterEl = elements.length > 1
       ? firstPage.querySelector<HTMLElement>('[data-report-footer="true"]')
       : null;
     const lastFooterEl = lastPage.querySelector<HTMLElement>('[data-report-footer="true"]');
-    const lastFooterPx = outerHeightPx(lastFooterEl);
-    const thinFooterPx = regularFooterEl ? outerHeightPx(regularFooterEl) : Math.min(lastFooterPx, 24);
+    const lastFooterPx = lastFooterEl ? lastFooterEl.offsetHeight : 0;
+    const thinFooterPx = regularFooterEl ? regularFooterEl.offsetHeight : Math.min(lastFooterPx, 28);
 
     const page1BudgetPx = Math.max(40, printablePx - page1HeaderPx - theadPx - tableWrapMarginsPx - thinFooterPx);
     const nextPageBudgetPx = Math.max(40, printablePx - page2HeaderPx - theadPx - tableWrapMarginsPx - thinFooterPx);
     const lastPageFooterPx = Math.max(0, tfootPx + Math.max(0, lastFooterPx - thinFooterPx));
 
-    // Measure every rendered data row, pairing preceding group headings and trailing continuation rows.
+    // Measure every rendered data row with unscaled offsetHeight, pairing group headings and trailing extras.
     const measuredRows: PaginationRowMetric[] = [];
     for (const pageEl of elements) {
       const table = pageEl.querySelector<HTMLTableElement>('table[data-report-rows]');
@@ -276,7 +290,7 @@ export function useReportPagination(
       for (const child of Array.from(tbody.children)) {
         const tr = child as HTMLElement;
         if (tr.hasAttribute('data-row-index')) {
-          const h = Math.max(1, tr.getBoundingClientRect().height);
+          const h = Math.max(1, tr.offsetHeight);
           measuredRows.push({
             heightPx: h,
             headingHeightPx: pendingHeadingPx,
@@ -286,12 +300,10 @@ export function useReportPagination(
           pendingHeadingPx = 0;
           pendingIsGroupStart = false;
         } else if (tr.hasAttribute('data-group-heading')) {
-          pendingHeadingPx += tr.getBoundingClientRect().height;
+          pendingHeadingPx += tr.offsetHeight;
           pendingIsGroupStart = true;
         } else {
-          // Profit group header / subtotal / invoice reference sub-row:
-          // attach trailing sub-rows to the preceding data row, leading rows to the next data row.
-          const extraH = tr.getBoundingClientRect().height;
+          const extraH = tr.offsetHeight;
           if (lastRowIndexInPage >= 0 && tr.hasAttribute('data-row-extra')) {
             measuredRows[lastRowIndexInPage].heightPx += extraH;
           } else if (extraH > 0) {
@@ -324,9 +336,11 @@ export function useReportPagination(
       template,
       pageHeightMm,
       printMarginMm,
+      bottomMarginMm,
+      layoutKey,
       counts: nextCounts,
     });
-  }, [data, template, pageHeightMm, printMarginMm, defaultLimit, layout.data, layout.template, rowCounts]);
+  }, [data, template, pageHeightMm, printMarginMm, bottomMarginMm, layoutKey, defaultLimit, layout.data, layout.template, layout.layoutKey, rowCounts]);
 
   useLayoutEffect(() => {
     measure();
@@ -340,18 +354,19 @@ export function useReportPagination(
       passStateRef.current.seen.clear();
       measure();
     };
-    document.fonts?.ready.then(() => {
-      if (active) measure();
-    });
+    if (document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (!active) return;
+        fontsReadyRef.current = true;
+        remeasure();
+      });
+    } else {
+      fontsReadyRef.current = true;
+    }
     window.addEventListener('resize', remeasure);
-    window.addEventListener('beforeprint', remeasure);
-    const media = window.matchMedia('print');
-    media.addEventListener('change', remeasure);
     return () => {
       active = false;
       window.removeEventListener('resize', remeasure);
-      window.removeEventListener('beforeprint', remeasure);
-      media.removeEventListener('change', remeasure);
     };
   }, [measure]);
 

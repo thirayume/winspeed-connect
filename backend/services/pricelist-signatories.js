@@ -173,7 +173,7 @@ async function resolvePricelistSignatories(queryFn = wfQuery) {
   }
 
   return {
-    showPositionTitle: false,
+    showPositionTitle: true,
     left: resolveSide({
       side: 'left',
       positionCode: leftPositionCode,

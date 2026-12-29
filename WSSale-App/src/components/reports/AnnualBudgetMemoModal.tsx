@@ -4,38 +4,81 @@ import { buildAnnualBudgetMemoModel, type AnnualBudgetMemoModel } from '../../ut
 import { downloadAnnualBudgetDocx } from '../../utils/annualBudgetDocx';
 import { getDocHeaderConfig } from '../../utils/docHeaderSettings';
 import { useDocumentIsoStamp } from '../../utils/isoStamp';
+import {
+  buildKanitFontFaceCss,
+  buildSignatoryBoxesHtml,
+  ECO_BW_PALETTE,
+  escapeHtml,
+  insertThaiWbrHtml,
+  KANIT_FONT_FAMILY,
+  SIGNATORY_BOXES_CSS,
+  type PrintSignatoryItem,
+} from '../../utils/printTypography';
+import { ReportSignatoryBoxes } from './ReportSignatoryBoxes';
+import { ThaiWrapText } from './ThaiWrapText';
 
 interface AnnualBudgetMemoModalProps {
   plan: any;
   onClose: () => void;
 }
 
-function escapeHtml(value: string): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+function extractSignerName(nameLine: string): string {
+  const inner = String(nameLine ?? '')
+    .replace(/^\(\s*/, '')
+    .replace(/\s*\)$/, '')
+    .trim();
+  if (!inner || /^[.\s…_]+$/.test(inner)) return '';
+  return inner;
+}
+
+function buildSignatoryItems(model: AnnualBudgetMemoModel): PrintSignatoryItem[] {
+  return [model.signers.requester, model.signers.approver, model.signers.acknowledger].map(s => ({
+    heading: s.heading,
+    name: extractSignerName(s.nameLine),
+    title: s.titleLine,
+    showDate: true,
+  }));
+}
+
+function formatMemoHtml(value: string): string {
+  return insertThaiWbrHtml(value)
+    .replace(/ฝ่าย<wbr>การ<wbr>ตลาด/g, 'ฝ่ายการตลาด')
+    .replace(/การ<wbr>ตลาด/g, 'การตลาด')
+    .replace(/ฝ่าย<wbr>ขาย<wbr>และ<wbr>การตลาด/g, 'ฝ่ายขายและการตลาด')
+    .replace(/ขาย<wbr>และ<wbr>การตลาด/g, 'ขายและการตลาด')
+    .replace(/และ<wbr>การตลาด/g, 'และการตลาด')
+    .replace(/(?:<wbr>|\s+)\*\*\*/g, '&nbsp;***');
+}
+
+function normalizeMemoPreviewText(value: string): string {
+  return String(value ?? '').replace(/\s+\*\*\*/g, '\u00A0***');
+}
+
+function cssString(value: string): string {
+  return JSON.stringify(String(value ?? '').replace(/[\r\n]+/g, ' '));
 }
 
 function buildPrintableA4Html(model: AnnualBudgetMemoModel, origin: string): string {
   const logoSrc =
     model.logoUrl && model.logoUrl.startsWith('data:') ? model.logoUrl : `${origin}/wf-logo.png`;
+  const signatoryItems = buildSignatoryItems(model);
 
   const itemsHtml = model.items
     .map(item => {
       const bulletsHtml = item.bullets?.length
-        ? `<ul class="bullets">${item.bullets.map(b => `<li>${escapeHtml(b.line)}</li>`).join('')}</ul>`
+        ? `<ul class="bullets">${item.bullets.map(b => `<li>${formatMemoHtml(b.line)}</li>`).join('')}</ul>`
         : '';
       return `<li class="memo-item">
         <span class="item-no">${item.no}.</span>
         <div class="item-body">
-          <div>${escapeHtml(item.text)}</div>
+          <div>${formatMemoHtml(item.text)}</div>
           ${bulletsHtml}
         </div>
       </li>`;
     })
     .join('');
+
+  const bottomRightPrefix = model.isoStampLabel ? `${model.isoStampLabel}  ·  หน้า ` : 'หน้า ';
 
   return `<!DOCTYPE html>
 <html lang="th">
@@ -43,56 +86,85 @@ function buildPrintableA4Html(model: AnnualBudgetMemoModel, origin: string): str
 <meta charset="utf-8" />
 <title>ขออนุมัติงบประมาณประจำปี พ.ศ. ${model.planYearBE}</title>
 <style>
+  ${buildKanitFontFaceCss(origin)}
+  ${SIGNATORY_BOXES_CSS}
   @page {
     size: A4 portrait;
-    margin: 14mm 16mm 14mm 16mm;
+    margin: 10mm 12mm 14mm 12mm;
+    @bottom-right {
+      content: ${cssString(bottomRightPrefix)} counter(page) " / " counter(pages);
+      font-family: ${KANIT_FONT_FAMILY};
+      font-size: 8.5pt;
+      color: ${ECO_BW_PALETTE.textSecondary};
+    }
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
     padding: 0;
-    font-family: "TH Sarabun New", "Sarabun", "Leelawadee UI", "Tahoma", sans-serif;
-    color: #1f2937;
+    font-family: ${KANIT_FONT_FAMILY};
+    font-weight: 400;
+    color: ${ECO_BW_PALETTE.textPrimary};
     background: #ffffff;
-    font-size: 14.5pt;
-    line-height: 1.38;
+    font-size: 10pt;
+    line-height: 1.42;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
   .page {
-    min-height: 266mm;
+    min-height: calc(297mm - 10mm - 14mm - 1.5mm);
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
+  }
+  .memo-body {
+    flex: 1 0 auto;
+  }
+  .memo-bottom {
+    margin-top: auto;
+    padding-top: 10px;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .letterhead {
     display: flex;
     align-items: center;
     gap: 14px;
-    margin-bottom: 16px;
+    margin-bottom: 14px;
   }
   .letterhead img {
-    width: 78px;
+    width: 72px;
     height: auto;
     object-fit: contain;
+    filter: grayscale(100%);
   }
   .letterhead-titles {
     flex: 1;
+    min-width: 0;
   }
   .company-th {
-    font-size: 21pt;
+    font-size: 13.5pt;
     font-weight: 700;
-    line-height: 1.1;
-    border-bottom: 1px solid #64748b;
+    line-height: 1.2;
+    color: ${ECO_BW_PALETTE.textPrimary};
+    border-bottom: 1.5px solid ${ECO_BW_PALETTE.borderStrong};
     padding-bottom: 2px;
-    margin-bottom: 2px;
+    margin-bottom: 3px;
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-break: strict;
   }
   .company-en {
-    font-size: 13pt;
-    letter-spacing: 0.04em;
-    color: #475569;
+    font-size: 10pt;
+    letter-spacing: 0.03em;
+    color: ${ECO_BW_PALETTE.textSecondary};
   }
   .opening {
     text-indent: 14mm;
     margin: 12px 0 10px 0;
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-break: strict;
+    text-wrap: pretty;
   }
   .memo-list {
     list-style: none;
@@ -103,13 +175,20 @@ function buildPrintableA4Html(model: AnnualBudgetMemoModel, origin: string): str
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    margin-bottom: 4px;
+    margin-bottom: 5px;
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .item-no {
-    min-width: 18px;
+    min-width: 20px;
   }
   .item-body {
     flex: 1;
+    min-width: 0;
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-break: strict;
+    text-wrap: pretty;
   }
   .bullets {
     margin: 3px 0 6px 18px;
@@ -117,70 +196,56 @@ function buildPrintableA4Html(model: AnnualBudgetMemoModel, origin: string): str
     list-style-type: disc;
   }
   .bullets li {
-    margin: 1px 0;
-  }
-  .signatures {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 12px;
-    margin-top: 24px;
-    text-align: center;
-    font-size: 13.5pt;
-  }
-  .sig-heading {
-    margin-bottom: 34px;
-  }
-  .sig-line {
-    line-height: 1.3;
+    margin: 2px 0;
   }
   .footer {
-    border-top: 0.5px solid #cbd5e1;
+    border-top: 1px solid ${ECO_BW_PALETTE.borderLight};
     padding-top: 6px;
-    margin-top: 18px;
+    margin-top: 10px;
     text-align: center;
     font-size: 8.5pt;
     line-height: 1.35;
-    color: #64748b;
+    color: ${ECO_BW_PALETTE.textSecondary};
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
   .iso-stamp {
     margin-top: 4px;
     text-align: right;
     font-size: 8.5pt;
-    color: #475569;
+    color: ${ECO_BW_PALETTE.textSecondary};
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media print {
+    .iso-stamp {
+      display: none;
+    }
   }
 </style>
 </head>
 <body>
   <div class="page">
-    <div>
+    <div class="memo-body">
       <header class="letterhead">
         <img src="${escapeHtml(logoSrc)}" alt="${escapeHtml(model.companyNameEn)}" />
         <div class="letterhead-titles">
-          <div class="company-th">${escapeHtml(model.companyNameTh)}</div>
+          <div class="company-th">${formatMemoHtml(model.companyNameTh)}</div>
           <div class="company-en">${escapeHtml(model.companyNameEn)}</div>
         </div>
       </header>
-      <p class="opening">${escapeHtml(model.openingParagraph)}</p>
+      <p class="opening">${formatMemoHtml(model.openingParagraph)}</p>
       <ol class="memo-list">${itemsHtml}</ol>
-      <section class="signatures">
-        ${[model.signers.requester, model.signers.approver, model.signers.acknowledger]
-          .map(
-            s => `<div>
-              <div class="sig-heading">${escapeHtml(s.heading)}</div>
-              <div class="sig-line">${escapeHtml(s.nameLine)}</div>
-              ${s.titleLine ? `<div class="sig-line">${escapeHtml(s.titleLine)}</div>` : ''}
-              ${s.companyLine ? `<div class="sig-line">${escapeHtml(s.companyLine)}</div>` : ''}
-            </div>`,
-          )
-          .join('')}
-      </section>
     </div>
-    <footer class="footer">
-      <div>${escapeHtml(model.footerLineTh)}</div>
-      <div>${escapeHtml(model.footerLineEn)}</div>
-      ${model.isoStampLabel ? `<div class="iso-stamp" data-testid="doc-iso-stamp">${escapeHtml(model.isoStampLabel)}</div>` : ''}
-    </footer>
+    <div class="memo-bottom">
+      <div class="wf-sig-pin-bottom">
+        ${buildSignatoryBoxesHtml(signatoryItems)}
+      </div>
+      <footer class="footer">
+        <div>${formatMemoHtml(model.footerLineTh)}</div>
+        <div>${escapeHtml(model.footerLineEn)}</div>
+        ${model.isoStampLabel ? `<div class="iso-stamp" data-testid="doc-iso-stamp">${escapeHtml(model.isoStampLabel)}</div>` : ''}
+      </footer>
+    </div>
   </div>
 </body>
 </html>`;
@@ -195,6 +260,7 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
     () => buildAnnualBudgetMemoModel(plan, headerConfig, { isoStampLabel }),
     [plan, headerConfig, isoStampLabel],
   );
+  const signatoryItems = useMemo(() => buildSignatoryItems(model), [model]);
 
   const handlePrintA4 = () => {
     const iframe = document.createElement('iframe');
@@ -207,20 +273,23 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
     document.body.appendChild(iframe);
 
     const doc = iframe.contentWindow?.document;
-    if (!doc || !iframe.contentWindow) {
+    const win = iframe.contentWindow;
+    if (!doc || !win) {
       document.body.removeChild(iframe);
       return;
     }
     doc.open();
-    doc.write(buildPrintableA4Html(model, window.location.origin));
+    doc.write(
+      buildPrintableA4Html(model, typeof window !== 'undefined' ? window.location.origin : ''),
+    );
     doc.close();
 
     let printed = false;
     const triggerPrint = () => {
       if (printed) return;
       printed = true;
-      iframe.contentWindow?.focus();
-      iframe.contentWindow?.print();
+      win.focus();
+      win.print();
       window.setTimeout(() => {
         if (document.body.contains(iframe)) {
           document.body.removeChild(iframe);
@@ -228,8 +297,13 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
       }, 1500);
     };
 
-    iframe.onload = triggerPrint;
-    window.setTimeout(triggerPrint, 300);
+    const ready = win.document.fonts?.ready;
+    if (ready && typeof ready.then === 'function') {
+      Promise.resolve(ready).finally(() => window.setTimeout(triggerPrint, 60));
+      window.setTimeout(triggerPrint, 1800);
+    } else {
+      window.setTimeout(triggerPrint, 300);
+    }
   };
 
   const handleExportDocx = async () => {
@@ -258,8 +332,8 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
             <h3 className="font-bold text-slate-900 text-base">
               แบบพิมพ์บันทึกขออนุมัติงบประมาณประจำปี พ.ศ. {model.planYearBE}
             </h3>
-            <p className="text-xs text-slate-500">
-              แสดงตัวอย่างหน้า A4 เดียวตามแบบมาตรฐานบริษัท · สามารถ Export เป็น MS Word (.docx) เพื่อแก้ไขข้อความเพิ่มเติมได้
+            <p className="text-xs text-slate-600">
+              แสดงตัวอย่างหน้า A4 ขาว-ดำประหยัดหมึกตามแบบมาตรฐานบริษัท · สามารถ Export เป็น MS Word (.docx) เพื่อแก้ไขข้อความเพิ่มเติมได้
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -267,7 +341,7 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
               type="button"
               disabled={downloadingDocx}
               onClick={handleExportDocx}
-              className="border border-blue-200 bg-blue-50 text-[#0C447C] hover:bg-blue-100 rounded-lg px-3 py-1.5 text-sm font-semibold flex items-center gap-1.5 disabled:opacity-60"
+              className="border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 rounded-lg px-3 py-1.5 text-sm font-semibold flex items-center gap-1.5 disabled:opacity-60"
             >
               <FileText size={16} />
               {downloadingDocx ? 'กำลังสร้าง .docx...' : 'Export MS Word (.docx)'}
@@ -275,7 +349,7 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
             <button
               type="button"
               onClick={handlePrintA4}
-              className="bg-[#0C447C] hover:bg-[#093562] text-white rounded-lg px-3 py-1.5 text-sm font-semibold flex items-center gap-1.5"
+              className="bg-slate-800 hover:bg-slate-900 text-white rounded-lg px-3 py-1.5 text-sm font-semibold flex items-center gap-1.5"
             >
               <Printer size={16} />
               พิมพ์เอกสาร (A4)
@@ -284,7 +358,7 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
               type="button"
               aria-label="ปิดตัวอย่างเอกสาร"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 hover:text-slate-800"
+              className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-200 hover:text-slate-900"
             >
               <X size={18} />
             </button>
@@ -292,23 +366,27 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
         </div>
 
         {docxError && (
-          <div className="px-4 py-2 bg-rose-50 text-rose-700 text-xs border-b border-rose-200">
+          <div className="px-4 py-2 bg-slate-100 text-slate-900 text-xs font-semibold border-b border-slate-300">
             {docxError}
           </div>
         )}
 
         <div className="flex-1 overflow-y-auto bg-slate-200/70 p-4 sm:p-8">
           <div
-            className="bg-white mx-auto shadow-lg border border-slate-300 text-slate-800 flex flex-col justify-between"
+            className="bg-white mx-auto shadow-lg border border-slate-300 flex flex-col"
             style={{
               width: 'min(100%, 210mm)',
               minHeight: '297mm',
-              padding: '15mm 16mm 13mm 16mm',
-              fontFamily: '"TH Sarabun New", "Sarabun", "Leelawadee UI", sans-serif',
+              padding: '10mm 12mm 14mm 12mm',
+              fontFamily: KANIT_FONT_FAMILY,
+              fontWeight: 400,
+              fontSize: '10pt',
+              lineHeight: 1.42,
+              color: ECO_BW_PALETTE.textPrimary,
             }}
           >
-            <div className="space-y-4">
-              <div className="flex items-center gap-4">
+            <div style={{ flex: '1 0 auto' }}>
+              <div className="flex items-center gap-3.5 mb-3.5">
                 <img
                   src={model.logoUrl || '/wf-logo.png'}
                   onError={e => {
@@ -316,32 +394,56 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
                     if (!img.src.endsWith('/wf-logo.png')) img.src = '/wf-logo.png';
                   }}
                   alt={model.companyNameEn}
-                  className="w-20 h-auto object-contain shrink-0"
+                  className="w-[72px] h-auto object-contain shrink-0 grayscale"
+                  style={{ filter: 'grayscale(100%)' }}
                 />
-                <div className="flex-1">
-                  <div className="text-2xl sm:text-[26px] font-bold tracking-tight text-slate-900 border-b border-slate-500 pb-0.5">
-                    {model.companyNameTh}
+                <div className="flex-1 min-w-0">
+                  <div
+                    className="font-bold pb-0.5 mb-0.5 report-thai-wrap"
+                    style={{
+                      fontSize: '13.5pt',
+                      lineHeight: 1.2,
+                      color: ECO_BW_PALETTE.textPrimary,
+                      borderBottom: `1.5px solid ${ECO_BW_PALETTE.borderStrong}`,
+                    }}
+                  >
+                    <ThaiWrapText text={model.companyNameTh} />
                   </div>
-                  <div className="text-sm sm:text-base tracking-wide text-slate-600 pt-0.5">
+                  <div
+                    style={{
+                      fontSize: '10pt',
+                      letterSpacing: '0.03em',
+                      color: ECO_BW_PALETTE.textSecondary,
+                    }}
+                  >
                     {model.companyNameEn}
                   </div>
                 </div>
               </div>
 
-              <p className="text-[15px] sm:text-base leading-relaxed indent-10 pt-2">
-                {model.openingParagraph}
+              <p
+                className="report-thai-wrap"
+                style={{ textIndent: '14mm', margin: '12px 0 10px 0', textWrap: 'pretty' }}
+              >
+                <ThaiWrapText text={normalizeMemoPreviewText(model.openingParagraph)} />
               </p>
 
-              <ol className="space-y-1.5 pl-6 text-[15px] sm:text-base leading-relaxed">
+              <ol className="list-none m-0" style={{ paddingLeft: '8mm' }}>
                 {model.items.map(item => (
-                  <li key={item.key} className="flex items-start gap-2">
-                    <span className="min-w-4 shrink-0">{item.no}.</span>
-                    <div className="flex-1">
-                      <div>{item.text}</div>
+                  <li key={item.key} className="flex items-start gap-2 mb-1.5">
+                    <span className="shrink-0" style={{ minWidth: '20px' }}>
+                      {item.no}.
+                    </span>
+                    <div className="flex-1 min-w-0 report-thai-wrap" style={{ textWrap: 'pretty' }}>
+                      <div>
+                        <ThaiWrapText text={normalizeMemoPreviewText(item.text)} />
+                      </div>
                       {item.bullets && item.bullets.length > 0 && (
-                        <ul className="list-disc pl-7 mt-1 mb-1.5 space-y-0.5 text-[14.5px] sm:text-[15px]">
+                        <ul className="list-disc pl-5 mt-1 mb-1.5 space-y-0.5">
                           {item.bullets.map(b => (
-                            <li key={b.region}>{b.line}</li>
+                            <li key={b.region}>
+                              <ThaiWrapText text={normalizeMemoPreviewText(b.line)} />
+                            </li>
                           ))}
                         </ul>
                       )}
@@ -349,32 +451,34 @@ export function AnnualBudgetMemoModal({ plan, onClose }: AnnualBudgetMemoModalPr
                   </li>
                 ))}
               </ol>
-
-              <div className="grid grid-cols-3 gap-4 pt-8 text-center text-sm sm:text-[15px]">
-                {[model.signers.requester, model.signers.approver, model.signers.acknowledger].map(
-                  (signer, idx) => (
-                    <div key={idx} className="space-y-1">
-                      <div className="pb-10 font-medium">{signer.heading}</div>
-                      <div>{signer.nameLine}</div>
-                      {signer.titleLine && <div className="text-slate-700">{signer.titleLine}</div>}
-                      {signer.companyLine && <div className="text-slate-700">{signer.companyLine}</div>}
-                    </div>
-                  ),
-                )}
-              </div>
             </div>
 
-            <div className="border-t border-slate-300 pt-2 mt-8 text-center text-[11px] leading-snug text-slate-500">
-              <div>{model.footerLineTh}</div>
-              <div>{model.footerLineEn}</div>
-              {model.isoStampLabel && (
-                <div
-                  data-testid="doc-iso-stamp"
-                  className="mt-1 text-right text-[10px] font-mono text-slate-600"
-                >
-                  {model.isoStampLabel}
+            <div className="mt-auto pt-3">
+              <div className="wf-sig-pin-bottom">
+                <ReportSignatoryBoxes items={signatoryItems} />
+              </div>
+              <div
+                className="pt-1.5 mt-2.5 text-center leading-snug"
+                style={{
+                  borderTop: `1px solid ${ECO_BW_PALETTE.borderLight}`,
+                  fontSize: '8.5pt',
+                  color: ECO_BW_PALETTE.textSecondary,
+                }}
+              >
+                <div>
+                  <ThaiWrapText text={model.footerLineTh} />
                 </div>
-              )}
+                <div>{model.footerLineEn}</div>
+                {model.isoStampLabel && (
+                  <div
+                    data-testid="doc-iso-stamp"
+                    className="mt-1 text-right font-mono"
+                    style={{ fontSize: '8.5pt', color: ECO_BW_PALETTE.textSecondary }}
+                  >
+                    {model.isoStampLabel}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>

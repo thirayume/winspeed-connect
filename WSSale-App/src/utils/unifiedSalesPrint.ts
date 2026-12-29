@@ -125,8 +125,8 @@ export type UnifiedSalesPrintPage = UnifiedSummaryPrintPage | UnifiedSalesperson
 
 export type UnifiedSalesPrintScope = 'all' | 'summary' | 'detail';
 
-export const SUMMARY_ROWS_PER_LANDSCAPE_PAGE = 32;
-export const CUSTOMER_ROWS_PER_LANDSCAPE_PAGE = 30;
+export const SUMMARY_ROWS_PER_LANDSCAPE_PAGE = 26;
+export const CUSTOMER_ROWS_PER_LANDSCAPE_PAGE = 24;
 
 function toNum(v: unknown): number {
   const n = Number(v);

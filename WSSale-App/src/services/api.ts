@@ -2580,6 +2580,8 @@ export interface SheetLayout {
     rightName?: string;
     leftPositionCode?: string;
     rightPositionCode?: string;
+    leftPositionName?: string;
+    rightPositionName?: string;
     showPositionTitle?: boolean;
     count?: number;
   };
@@ -3123,7 +3125,7 @@ export interface PricelistSignatorySide {
 }
 
 export interface PricelistSignatoriesDto {
-  showPositionTitle: false;
+  showPositionTitle: boolean;
   left: PricelistSignatorySide;
   right: PricelistSignatorySide;
 }
