@@ -216,6 +216,67 @@ router.use('/ic-quarantine', (req, res, next) => {
   }
 });
 
+// ── Phase 2: Native WinSpeed IC 703/6 Writer (Group 1005 ONLY) ─────────────────────────────
+router.get('/handout-queue', async (req, res) => {
+  try {
+    const svc = require('../services/native-giveaway-ic-703');
+    const result = await svc.listHandoutQueue(req.user, {
+      tab: req.query.tab,
+      soId: req.query.soId,
+      year: req.query.year ? YEAR(req.query.year) : undefined,
+    });
+    res.json(result);
+  } catch (e) {
+    if (e.status) return res.status(e.status).json({ message: e.message, code: e.code });
+    console.error('[giveaway/handout-queue]', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+router.post('/native-703/issue', requireCapability('giveaway.issue-native-703'), async (req, res) => {
+  try {
+    const svc = require('../services/native-giveaway-ic-703');
+    const result = await svc.issueNativeGiveaway703(req.user, req.body || {});
+    res.json(result);
+  } catch (e) {
+    if (e.status) {
+      return res.status(e.status).json({
+        message: e.message,
+        ...(e.code ? { code: e.code } : {}),
+        ...(e.canBorrow !== undefined ? { canBorrow: e.canBorrow } : {}),
+        ...(e.available !== undefined ? { available: e.available } : {}),
+        ...(e.centralNetAvailable !== undefined ? { centralNetAvailable: e.centralNetAvailable } : {}),
+      });
+    }
+    console.error('[giveaway/native-703/issue]', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+router.post('/native-703/:docuId/void', requireCapability('giveaway.issue-native-703'), async (req, res) => {
+  try {
+    const svc = require('../services/native-giveaway-ic-703');
+    const result = await svc.voidNativeGiveaway703(req.user, req.params.docuId, req.body?.reason);
+    res.json(result);
+  } catch (e) {
+    if (e.status) return res.status(e.status).json({ message: e.message, ...(e.code ? { code: e.code } : {}) });
+    console.error('[giveaway/native-703/void]', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
+router.get('/native-703/:docuId/print', async (req, res) => {
+  try {
+    const svc = require('../services/native-giveaway-ic-703');
+    const result = await svc.getNativeGiveaway703PrintData(req.params.docuId);
+    res.json(result);
+  } catch (e) {
+    if (e.status) return res.status(e.status).json({ message: e.message, ...(e.code ? { code: e.code } : {}) });
+    console.error('[giveaway/native-703/print]', e);
+    res.status(500).json({ message: e.message });
+  }
+});
+
 // R12 item 8: ยืมได้สูงสุดกี่ % ของโควต้าคงเหลือของผู้ให้ยืม (wf.SystemSetting, ค่าเริ่มต้น 100)
 async function borrowMaxPct(queryFn = wfQuery) {
   try {

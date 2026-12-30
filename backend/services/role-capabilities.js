@@ -91,6 +91,7 @@ const ACTIONS = Object.freeze({
   'coupon.settle': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'giveaway.borrow': ['SALES', 'COUNTER_SALES', 'APPROVER', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'giveaway.budget': ['MANAGER', 'ADMIN'],
+  'giveaway.issue-native-703': ['WAREHOUSE', 'COUNTER_SALES', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   // Owner (Migration 322): toggle fertilizer giveaway tab on POS separately from bag giveaway tab
   'so.giveaway-fertilizer': ['SALES', 'COUNTER_SALES', 'WAREHOUSE', 'WEIGHBRIDGE', 'ACCOUNTING', 'APPROVER', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'reports.manage': ['ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
@@ -140,6 +141,7 @@ function capabilitiesFor(role, { positionCode = null } = {}) {
       && (!['so.create-native-delivery','credit.approve-native'].includes(k) || process.env.NATIVE_DELIVERY_104_ENABLED === 'true')
       && (!['coupon.manual116','coupon.request116'].includes(k) || process.env.NATIVE_MANUAL_116_ENABLED === 'true')
       && (k !== 'invoice.post-native' || process.env.NATIVE_INVOICE_107_ENABLED === 'true')
+      && (k !== 'giveaway.issue-native-703' || process.env.NATIVE_GIVEAWAY_IC_703_ENABLED === 'true')
       && (k !== 'api-keys.manage' || process.env.EXTERNAL_API_ENABLED === 'true')),
     features: enabledFeatures(),
   };
@@ -187,6 +189,7 @@ const FEATURE_SWITCHES = Object.freeze({
   'credit.approve-native': ['NATIVE_DELIVERY_104_ENABLED'], 'coupon.manual116': ['NATIVE_MANUAL_116_ENABLED'],
   'coupon.request116': ['NATIVE_MANUAL_116_ENABLED'],
   'invoice.post-native': ['NATIVE_INVOICE_107_ENABLED'],
+  'giveaway.issue-native-703': ['NATIVE_GIVEAWAY_IC_703_ENABLED'],
   'api-keys.manage': ['EXTERNAL_API_ENABLED'],
   // Rebate Pool: price approval, evidence review, conversion and ticket actions exist only with the Pool on
   'rebate.approve-over-limit': [REBATE_POOL_SWITCH], 'rebate.evidence.verify': [REBATE_POOL_SWITCH],

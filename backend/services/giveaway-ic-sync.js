@@ -450,6 +450,107 @@ async function evaluateAndApplyQuarantineTx(tx, {
   };
 }
 
+async function scanWrongGroupSpGiveawayDocs({
+  strictEffectiveDate = DEFAULT_STRICT_EFFECTIVE_DATE,
+  deps = {},
+} = {}) {
+  const effectiveWfQuery = deps.wfQuery || wfQuery;
+  const effectiveWfTransaction = deps.wfTransaction || wfTransaction;
+  const effectiveAssertPrimary = deps.assertPrimaryDatabase || defaultAssertPrimary;
+  const effectiveRecordIncidentTx = deps.recordIncidentTx || defaultRecordIncidentTx;
+  const effStrictDate = isValidIsoDate(strictEffectiveDate) ? strictEffectiveDate.trim() : DEFAULT_STRICT_EFFECTIVE_DATE;
+
+  let wrongRows = [];
+  try {
+    wrongRows = (await effectiveWfQuery(`
+      SELECT
+        h.DocuID,
+        RTRIM(h.DocuNo) AS DocuNo,
+        CONVERT(VARCHAR(10), h.DocuDate, 120) AS DocuDate,
+        d.ListNo,
+        d.GoodID,
+        RTRIM(g.GoodCode) AS GoodCode,
+        RTRIM(g.GoodName1) AS GoodName,
+        g.GoodGroupID,
+        RTRIM(ISNULL(gg.GoodGroupName, N'')) AS GoodGroupName,
+        ISNULL(d.GoodStockQty, 0) AS Qty,
+        RTRIM(ISNULL(u.GoodUnitName, N'')) AS UnitName,
+        sd.savetime AS SaveTime
+      FROM dbo.ICStockHD h WITH (NOLOCK)
+      JOIN dbo.ICStockDT d WITH (NOLOCK) ON d.DocuID = h.DocuID
+      JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = d.GoodID
+      LEFT JOIN dbo.EMGoodGroup gg WITH (NOLOCK) ON gg.GoodGroupID = g.GoodGroupID
+      LEFT JOIN dbo.EMGoodUnit u WITH (NOLOCK) ON u.GoodUnitID = d.GoodUnitID2
+      LEFT JOIN dbo.ICStockDetail sd WITH (NOLOCK)
+        ON sd.DocuID = h.DocuID AND sd.DocuType = h.DocuType AND sd.ListNo = d.ListNo
+      WHERE h.DocuType = 703
+        AND RTRIM(h.DocuNo) LIKE 'SP%'
+        AND ISNULL(LTRIM(RTRIM(h.CancelFlag)), 'N') <> 'Y'
+        AND ISNULL(LTRIM(RTRIM(h.DocuStatus)), 'N') <> 'C'
+        AND g.GoodGroupID <> 1005
+        AND (
+          h.DocuDate >= @strictEffectiveDate
+          OR (LEN(ISNULL(sd.savetime, '')) >= 10 AND LEFT(sd.savetime, 10) >= @strictEffectiveDate)
+        )
+      ORDER BY h.DocuDate ASC, h.DocuID ASC, d.ListNo ASC
+    `, {
+      strictEffectiveDate: { type: sql.VarChar(10), value: effStrictDate },
+    }))?.recordset || [];
+  } catch {
+    // Gracefully skip if optional WinSpeed columns/tables are absent in minimal stubs
+    return { scanned: 0, recorded: 0 };
+  }
+
+  const seenKeys = new Set();
+  let recorded = 0;
+
+  for (const row of wrongRows) {
+    const docuId = Number(row.DocuID);
+    const listNo = Number(row.ListNo);
+    const docuNo = normStr(row.DocuNo);
+    const docuDate = normDate(row.DocuDate);
+    const saveDate = normDate(row.SaveTime);
+    const goodGroupId = row.GoodGroupID != null ? Number(row.GoodGroupID) : null;
+    if (!Number.isInteger(docuId) || docuId <= 0 || !Number.isInteger(listNo)) continue;
+    if (goodGroupId === 1005) continue;
+    // Defensive JS effective-date check for mocks ignoring SQL WHERE clause
+    const inWindow = (isValidIsoDate(docuDate) && docuDate >= effStrictDate)
+      || (isValidIsoDate(saveDate) && saveDate >= effStrictDate);
+    if (!inWindow) continue;
+    const dedupeKey = `${docuId}:${listNo}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    const goodCode = normStr(row.GoodCode);
+    const goodName = normStr(row.GoodName);
+    const goodGroupName = normStr(row.GoodGroupName);
+    const qty = Math.abs(Number(row.Qty || 0));
+    const unitName = normStr(row.UnitName) || 'หน่วย';
+    const goodLabel = goodCode ? `[${goodCode}] ${goodName}`.trim() : (goodName || String(row.GoodID || ''));
+    const groupLabel = goodGroupName ? `${goodGroupId} (${goodGroupName})` : String(goodGroupId ?? '-');
+    const detail = `ใบเบิกของแถม ${docuNo} #${listNo} วันที่ ${docuDate || '-'} คีย์สินค้า ${goodLabel} หมวด ${groupLabel} จำนวน ${qty} ${unitName} — ไม่ใช่หมวดของแถม (GoodGroupID 1005)! อาจตัดสต็อกสินค้าหลักผิดพลาด กรุณาตรวจสอบใน WinSpeed ทันที`.slice(0, 500);
+    const occurredAt = isValidIsoDate(docuDate) ? new Date(`${docuDate}T00:00:00+07:00`) : new Date();
+    const incidentKey = `GIVEAWAY_IC_WRONG_GROUP:${docuId}:${listNo}`;
+
+    await effectiveWfTransaction(async (tx) => {
+      await effectiveAssertPrimary(tx);
+      await effectiveRecordIncidentTx(tx, {
+        key: incidentKey,
+        type: 'GIVEAWAY_IC_WRONG_GROUP_CRITICAL',
+        soid: null,
+        docuNo,
+        wghdId: null,
+        detail,
+        occurredAt,
+        originSource: 'WINSPEED_DIRECT',
+      });
+    }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
+    recorded++;
+  }
+
+  return { scanned: wrongRows.length, recorded };
+}
+
 async function syncWinSpeedGiveawayIssues({
   actorUserId = null,
   cutoffDate = null,
@@ -475,6 +576,7 @@ async function syncWinSpeedGiveawayIssues({
       cancelled: 0,
       deleted: 0,
       quarantined: 0,
+      wrongGroupIncidents: 0,
       skippedRows: 0,
       totalScanned: 0,
       syncedAt: new Date().toISOString(),
@@ -612,13 +714,13 @@ async function syncWinSpeedGiveawayIssues({
 
       const existing = (await txRun(tx, `
         SELECT TOP 1
-          Id, Qty, ReconciledStatus, MatchedWithdrawalId,
+          Id, Source, Qty, ReconciledStatus, MatchedWithdrawalId,
           SalesUserId, EmpId, EmpCode, Region,
           GoodId, GoodCode, GoodName, Brand, ItemName,
           CONVERT(VARCHAR(10), IssueDate, 120) AS IssueDate,
           PeriodYear, IssueMonth, WinSpeedDocuNo, WinSpeedDocuType, Note${extraExistingCols}
         FROM wf.GiveawayWithdrawal WITH (UPDLOCK, HOLDLOCK)
-        WHERE Source = 'WINSPEED_IC'
+        WHERE (Source = 'WINSPEED_IC' OR Source = 'APP_NATIVE_IC')
           AND WinSpeedDocuId = @docuId
           AND WinSpeedListNo = @listNo
       `, {
@@ -628,7 +730,8 @@ async function syncWinSpeedGiveawayIssues({
 
       // Case 1: Existing row cancelled in WinSpeed
       if (existing && isCancelled) {
-        if (existing.ReconciledStatus === 'CANCELLED_IN_WS') {
+        const curRecStatus = String(existing.ReconciledStatus || '').toUpperCase();
+        if (curRecStatus === 'CANCELLED_IN_WS' || curRecStatus === 'VOIDED_IN_APP') {
           if (hasQuarantineCols && existing.QuarantineStatus === 'PENDING') {
             await txRun(tx, `
               UPDATE wf.GiveawayWithdrawal
@@ -997,14 +1100,14 @@ async function syncWinSpeedGiveawayIssues({
   // Only reached when the full dbo.ICStockHD/ICStockDT query succeeded without error.
   const activeExisting = (await effectiveWfQuery(`
     SELECT
-      Id, WinSpeedDocuId, WinSpeedDocuNo, WinSpeedDocuType, WinSpeedListNo,
+      Id, Source, WinSpeedDocuId, WinSpeedDocuNo, WinSpeedDocuType, WinSpeedListNo,
       Qty, ReconciledStatus, MatchedWithdrawalId, GoodCode,
       CONVERT(VARCHAR(10), IssueDate, 120) AS IssueDate${extraExistingCols}
     FROM wf.GiveawayWithdrawal WITH (NOLOCK)
-    WHERE Source = 'WINSPEED_IC'
+    WHERE (Source = 'WINSPEED_IC' OR Source = 'APP_NATIVE_IC')
       AND WinSpeedDocuId IS NOT NULL
       AND WinSpeedListNo IS NOT NULL
-      AND ISNULL(ReconciledStatus, '') NOT IN ('CANCELLED_IN_WS', 'DELETED_IN_WS')
+      AND ISNULL(ReconciledStatus, '') NOT IN ('CANCELLED_IN_WS', 'DELETED_IN_WS', 'VOIDED_IN_APP')
       AND (
         (RTRIM(ISNULL(GoodCode, '')) = @calCode AND IssueDate >= CONVERT(DATE, @calCutoff))
         OR (RTRIM(ISNULL(GoodCode, '')) <> @calCode AND IssueDate >= CONVERT(DATE, @cutoff))
@@ -1031,12 +1134,12 @@ async function syncWinSpeedGiveawayIssues({
 
       const locked = (await txRun(tx, `
         SELECT TOP 1
-          Id, ReconciledStatus, MatchedWithdrawalId, WinSpeedDocuNo, WinSpeedDocuType, WinSpeedListNo${extraExistingCols}
+          Id, Source, ReconciledStatus, MatchedWithdrawalId, WinSpeedDocuNo, WinSpeedDocuType, WinSpeedListNo${extraExistingCols}
         FROM wf.GiveawayWithdrawal WITH (UPDLOCK, HOLDLOCK)
         WHERE Id = @id
       `, { id: { type: sql.Int, value: Number(cand.Id) } }))?.recordset?.[0] || null;
       if (!locked) return;
-      if (['CANCELLED_IN_WS', 'DELETED_IN_WS'].includes(String(locked.ReconciledStatus || '').toUpperCase())) return;
+      if (['CANCELLED_IN_WS', 'DELETED_IN_WS', 'VOIDED_IN_APP'].includes(String(locked.ReconciledStatus || '').toUpperCase())) return;
 
       const delQuarantineSql = hasQuarantineCols
         ? `, QuarantineStatus = CASE WHEN QuarantineStatus = 'PENDING' THEN N'SOURCE_CANCELLED' ELSE QuarantineStatus END`
@@ -1055,11 +1158,13 @@ async function syncWinSpeedGiveawayIssues({
         entityId: String(locked.Id),
         action: 'DELETE_LINE_WINSPEED_IC',
         beforeJson: {
+          source: locked.Source || 'WINSPEED_IC',
           reconciledStatus: locked.ReconciledStatus,
           matchedWithdrawalId: locked.MatchedWithdrawalId ?? null,
           ...(hasQuarantineCols ? { quarantineStatus: locked.QuarantineStatus || null } : {}),
         },
         afterJson: {
+          source: locked.Source || 'WINSPEED_IC',
           reconciledStatus: 'DELETED_IN_WS',
           docuNo: locked.WinSpeedDocuNo,
           docuType: locked.WinSpeedDocuType,
@@ -1074,9 +1179,21 @@ async function syncWinSpeedGiveawayIssues({
     }, { isolationLevel: sql.ISOLATION_LEVEL.SERIALIZABLE });
   }
 
-  if (quarantined > 0 || cancelled > 0 || deleted > 0) {
-    tryBroadcast('incidents:updated', { source: 'giveaway_ic_sync', quarantined, cancelled, deleted }, deps.broadcast);
-    tryBroadcast('giveaway:updated', { source: 'giveaway_ic_sync', inserted, updated, quarantined, cancelled, deleted }, deps.broadcast);
+  // Non-blocking Phase 2 watchdog: flag SP* 703 docs keyed with non-1005 GoodGroupID
+  const wrongGroupScan = await scanWrongGroupSpGiveawayDocs({
+    strictEffectiveDate: effStrictDate,
+    deps: {
+      wfQuery: effectiveWfQuery,
+      wfTransaction: effectiveWfTransaction,
+      assertPrimaryDatabase: effectiveAssertPrimary,
+      recordIncidentTx: effectiveRecordIncidentTx,
+    },
+  });
+  const wrongGroupIncidents = Number(wrongGroupScan.recorded || 0);
+
+  if (quarantined > 0 || cancelled > 0 || deleted > 0 || wrongGroupIncidents > 0) {
+    tryBroadcast('incidents:updated', { source: 'giveaway_ic_sync', quarantined, cancelled, deleted, wrongGroupIncidents }, deps.broadcast);
+    tryBroadcast('giveaway:updated', { source: 'giveaway_ic_sync', inserted, updated, quarantined, cancelled, deleted, wrongGroupIncidents }, deps.broadcast);
   }
 
   return {
@@ -1087,6 +1204,7 @@ async function syncWinSpeedGiveawayIssues({
     cancelled,
     deleted,
     quarantined,
+    wrongGroupIncidents,
     skippedRows,
     totalScanned: rows.length,
     cutoffDate: effCutoff,
@@ -1104,5 +1222,6 @@ module.exports = {
   CALENDAR_GOOD_CODE,
   MATCH_WINDOW_DAYS,
   readGiveawayIcSyncConfig,
+  scanWrongGroupSpGiveawayDocs,
   syncWinSpeedGiveawayIssues,
 };

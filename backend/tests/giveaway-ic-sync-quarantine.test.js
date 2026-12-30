@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { INCIDENT_TYPES, TRIAGE_TIERS } = require('../services/rule-incidents');
-const { syncWinSpeedGiveawayIssues } = require('../services/giveaway-ic-sync');
+const { syncWinSpeedGiveawayIssues, scanWrongGroupSpGiveawayDocs } = require('../services/giveaway-ic-sync');
 const {
   listQuarantinedWithdrawals,
   resolveQuarantinedWithdrawal,
@@ -14,6 +14,7 @@ const {
 
 function makeQuarantineFakeDb({
   icRows = [],
+  wrongGroupRows = [],
   budgets = [],
   withdrawals = [],
   users = [],
@@ -72,6 +73,17 @@ function makeQuarantineFakeDb({
     }
     if (/FROM\s+wf\.SystemSetting/i.test(s)) {
       return { recordset: effectiveSettings };
+    }
+    if (/FROM\s+dbo\.ICStockHD/i.test(s) && /GoodGroupID\s*<>\s*1005/i.test(s)) {
+      const eff = p.strictEffectiveDate || '2026-12-30';
+      return {
+        recordset: wrongGroupRows.filter(r => {
+          if (Number(r.GoodGroupID) === 1005) return false;
+          const dd = String(r.DocuDate || '').slice(0, 10);
+          const st = String(r.SaveTime || '').slice(0, 10);
+          return dd >= eff || st >= eff;
+        }),
+      };
     }
     if (/FROM\s+dbo\.ICStockHD/i.test(s)) {
       if (throwOnIcQuery) throw new Error('WINSPEED_QUERY_FAILED');
@@ -191,23 +203,23 @@ function makeQuarantineFakeDb({
       return { recordset: filtered.map(w => ({ ...w })) };
     }
 
-    // Existing WINSPEED_IC row lookup (sync)
-    if (/FROM\s+wf\.GiveawayWithdrawal/i.test(s) && /Source\s*=\s*'WINSPEED_IC'/i.test(s) && /SELECT\s+TOP\s+1/i.test(s)) {
+    // Existing WINSPEED_IC / APP_NATIVE_IC row lookup (sync)
+    if (/FROM\s+wf\.GiveawayWithdrawal/i.test(s) && /APP_NATIVE_IC/i.test(s) && /SELECT\s+TOP\s+1/i.test(s)) {
       const hit = withdrawals.find(
-        w => w.Source === 'WINSPEED_IC'
+        w => ['WINSPEED_IC', 'APP_NATIVE_IC'].includes(w.Source)
           && Number(w.WinSpeedDocuId) === Number(p.docuId)
           && Number(w.WinSpeedListNo) === Number(p.listNo)
       );
       return { recordset: hit ? [{ ...hit }] : [] };
     }
 
-    // Active existing WINSPEED_IC rows (deletion sweep)
-    if (/FROM\s+wf\.GiveawayWithdrawal/i.test(s) && /Source\s*=\s*'WINSPEED_IC'/i.test(s) && /NOT\s+IN\s*\('CANCELLED_IN_WS',\s*'DELETED_IN_WS'\)/i.test(s)) {
+    // Active existing WINSPEED_IC / APP_NATIVE_IC rows (deletion sweep)
+    if (/FROM\s+wf\.GiveawayWithdrawal/i.test(s) && /APP_NATIVE_IC/i.test(s) && /NOT\s+IN\s*\('CANCELLED_IN_WS',\s*'DELETED_IN_WS'/i.test(s)) {
       const list = withdrawals.filter(
-        w => w.Source === 'WINSPEED_IC'
+        w => ['WINSPEED_IC', 'APP_NATIVE_IC'].includes(w.Source)
           && w.WinSpeedDocuId != null
           && w.WinSpeedListNo != null
-          && !['CANCELLED_IN_WS', 'DELETED_IN_WS'].includes(String(w.ReconciledStatus || '').toUpperCase())
+          && !['CANCELLED_IN_WS', 'DELETED_IN_WS', 'VOIDED_IN_APP'].includes(String(w.ReconciledStatus || '').toUpperCase())
       );
       return { recordset: list.map(w => ({ ...w })) };
     }
@@ -866,4 +878,154 @@ test('getOrphanIcWithdrawals groups WINSPEED_IC rows without matching GiveawayBu
   assert.equal(orphans[0].Qty, 500);
   assert.equal(orphans[0].Count, 2);
   assert.deepEqual(orphans[0].DocuNos, ['SP6912-011', 'SP6912-088']);
+});
+
+test('Phase 2: APP_NATIVE_IC is recognized (zero double-deduction), preserves Source, and VOIDED_IN_APP is never overwritten', async () => {
+  const db = makeQuarantineFakeDb({
+    budgets: [
+      { Id: 1, SalesUserId: 10, EmpCode: 'EMP-00034', Region: 'ภาคกลาง-ตะวันตก', PeriodYear: 2569, GoodId: '31001', BudgetQty: 200 },
+    ],
+    withdrawals: [
+      // Issued natively by Sale-App (DocuID 90001, ListNo 1)
+      {
+        Id: 301, Source: 'APP_NATIVE_IC', WinSpeedDocuId: 90001, WinSpeedListNo: 1,
+        WinSpeedDocuNo: 'SP6912-200', WinSpeedDocuType: 703,
+        SalesUserId: 10, EmpId: '100', EmpCode: 'EMP-00034', Region: 'ภาคกลาง-ตะวันตก',
+        PeriodYear: 2569, IssueMonth: 12, IssueDate: '2026-12-30',
+        GoodId: '31001', GoodCode: 'PM00001', GoodName: 'เสื้อแขนยาว',
+        Brand: 'ทั่วไป', ItemName: 'เสื้อแขนยาว', Qty: 50,
+        ReconciledStatus: 'UNMATCHED', MatchedWithdrawalId: null, QuarantinedQty: 0,
+      },
+      // Voided natively by Sale-App (CancelFlag=Y in WinSpeed) -> must stay VOIDED_IN_APP
+      {
+        Id: 302, Source: 'APP_NATIVE_IC', WinSpeedDocuId: 90002, WinSpeedListNo: 1,
+        WinSpeedDocuNo: 'SP6912-201', WinSpeedDocuType: 703,
+        SalesUserId: 10, EmpId: '100', EmpCode: 'EMP-00034', Region: 'ภาคกลาง-ตะวันตก',
+        PeriodYear: 2569, IssueMonth: 12, IssueDate: '2026-12-30',
+        GoodId: '31001', GoodCode: 'PM00001', GoodName: 'เสื้อแขนยาว',
+        Brand: 'ทั่วไป', ItemName: 'เสื้อแขนยาว', Qty: 20,
+        ReconciledStatus: 'VOIDED_IN_APP', MatchedWithdrawalId: null, QuarantinedQty: 0,
+      },
+    ],
+    icRows: [
+      {
+        DocuID: 90001, DocuType: 703, DocuNo: 'SP6912-200', DocuDate: '2026-12-30',
+        CancelFlag: 'N', DocuStatus: 'N', ListNo: 1,
+        GoodID: 31001, GoodCode: 'PM00001', GoodName: 'เสื้อแขนยาว', Qty: 50,
+        SaveEmpID: 100, EmpCode: 'EMP-00034', SalesUserId: 10, PositionCode: 'SALE-CENTRAL',
+      },
+      {
+        DocuID: 90002, DocuType: 703, DocuNo: 'SP6912-201', DocuDate: '2026-12-30',
+        CancelFlag: 'Y', DocuStatus: 'C', ListNo: 1,
+        GoodID: 31001, GoodCode: 'PM00001', GoodName: 'เสื้อแขนยาว', Qty: 20,
+        SaveEmpID: 100, EmpCode: 'EMP-00034', SalesUserId: 10, PositionCode: 'SALE-CENTRAL',
+      },
+    ],
+  });
+
+  const res = await syncWinSpeedGiveawayIssues({ force: true, deps: db.deps });
+  assert.equal(res.inserted, 0);
+  assert.equal(res.updated, 0);
+  assert.equal(res.cancelled, 0);
+  assert.equal(res.deleted, 0);
+  assert.equal(db.withdrawals.length, 2);
+  assert.equal(db.withdrawals.find(w => w.Id === 301).Source, 'APP_NATIVE_IC');
+  assert.equal(db.withdrawals.find(w => w.Id === 302).ReconciledStatus, 'VOIDED_IN_APP');
+});
+
+test('Phase 2: Editing or deleting an APP_NATIVE_IC line in WinSpeed Desktop reconciles cleanly', async () => {
+  const db = makeQuarantineFakeDb({
+    budgets: [
+      { Id: 1, SalesUserId: 10, EmpCode: 'EMP-00034', Region: 'ภาคกลาง-ตะวันตก', PeriodYear: 2569, GoodId: '31001', BudgetQty: 200 },
+    ],
+    withdrawals: [
+      {
+        Id: 311, Source: 'APP_NATIVE_IC', WinSpeedDocuId: 90010, WinSpeedListNo: 1,
+        WinSpeedDocuNo: 'SP6912-210', WinSpeedDocuType: 703,
+        SalesUserId: 10, EmpId: '100', EmpCode: 'EMP-00034', Region: 'ภาคกลาง-ตะวันตก',
+        PeriodYear: 2569, IssueMonth: 12, IssueDate: '2026-12-30',
+        GoodId: '31001', GoodCode: 'PM00001', GoodName: 'เสื้อแขนยาว',
+        Brand: 'รถเกษตร', ItemName: 'เสื้อแขนยาว', Qty: 50,
+        ReconciledStatus: 'UNMATCHED', MatchedWithdrawalId: null, QuarantinedQty: 0,
+      },
+      {
+        Id: 312, Source: 'APP_NATIVE_IC', WinSpeedDocuId: 90010, WinSpeedListNo: 2,
+        WinSpeedDocuNo: 'SP6912-210', WinSpeedDocuType: 703,
+        SalesUserId: 10, EmpId: '100', EmpCode: 'EMP-00034', Region: 'ภาคกลาง-ตะวันตก',
+        PeriodYear: 2569, IssueMonth: 12, IssueDate: '2026-12-30',
+        GoodId: '31001', GoodCode: 'PM00001', GoodName: 'เสื้อแขนยาว',
+        Brand: 'รถเกษตร', ItemName: 'เสื้อแขนยาว', Qty: 30,
+        ReconciledStatus: 'UNMATCHED', MatchedWithdrawalId: null, QuarantinedQty: 0,
+      },
+    ],
+    // WinSpeed Desktop edited ListNo 1 qty 50->40 and deleted ListNo 2
+    icRows: [
+      {
+        DocuID: 90010, DocuType: 703, DocuNo: 'SP6912-210', DocuDate: '2026-12-30',
+        CancelFlag: 'N', DocuStatus: 'N', ListNo: 1,
+        GoodID: 31001, GoodCode: 'PM00001', GoodName: 'เสื้อแขนยาว', Qty: 40,
+        SaveEmpID: 100, EmpCode: 'EMP-00034', SalesUserId: 10, PositionCode: 'SALE-CENTRAL',
+      },
+    ],
+  });
+
+  const res = await syncWinSpeedGiveawayIssues({ force: true, deps: db.deps });
+  assert.equal(res.inserted, 0);
+  assert.equal(res.updated, 1);
+  assert.equal(res.deleted, 1);
+  assert.equal(db.withdrawals.find(w => w.Id === 311).Qty, 40);
+  assert.equal(db.withdrawals.find(w => w.Id === 311).Source, 'APP_NATIVE_IC');
+  assert.equal(db.withdrawals.find(w => w.Id === 312).ReconciledStatus, 'DELETED_IN_WS');
+  assert.ok(db.changeEvents.some(e => e.action === 'DELETE_LINE_WINSPEED_IC' && e.afterJson.source === 'APP_NATIVE_IC'));
+});
+
+test('Phase 2: scanWrongGroupSpGiveawayDocs flags SP* non-1005 CRITICAL/MANUAL_REVIEW and respects strictEffectiveDate', async () => {
+  assert.equal(INCIDENT_TYPES.GIVEAWAY_IC_WRONG_GROUP_CRITICAL.severity, 'CRITICAL');
+  assert.equal(INCIDENT_TYPES.GIVEAWAY_IC_WRONG_GROUP_CRITICAL.triageTier, TRIAGE_TIERS.MANUAL_REVIEW);
+
+  const db = makeQuarantineFakeDb({
+    wrongGroupRows: [
+      // Historical doc BEFORE strictEffectiveDate (both DocuDate and SaveTime) -> ignored
+      {
+        DocuID: 48001, DocuNo: 'SP6912-041/1', DocuDate: '2026-12-04', ListNo: 1,
+        GoodID: 25065, GoodCode: '7-40000000BBCAR', GoodName: '40-0-0 เชิงผสม ตรารถเกษตร',
+        GoodGroupID: 1003, GoodGroupName: 'ปุ๋ยเคมีสำเร็จรูป', Qty: 100, UnitName: 'ตัน',
+        SaveTime: '2026-12-25 14:14:07',
+      },
+      // Backdated DocuDate BUT saved on/after strictEffectiveDate -> FLAGGED!
+      {
+        DocuID: 49999, DocuNo: 'SP6912-099/1', DocuDate: '2026-12-28', ListNo: 1,
+        GoodID: 25065, GoodCode: '7-40000000BBCAR', GoodName: '40-0-0 เชิงผสม ตรารถเกษตร',
+        GoodGroupID: 1003, GoodGroupName: 'ปุ๋ยเคมีสำเร็จรูป', Qty: 100, UnitName: 'ตัน',
+        SaveTime: '2026-12-30 10:15:00',
+      },
+      // Normal Group 1005 row -> never flagged
+      {
+        DocuID: 50000, DocuNo: 'SP6912-300', DocuDate: '2026-12-30', ListNo: 1,
+        GoodID: 31001, GoodCode: 'PM00001', GoodName: 'เสื้อแขนยาว',
+        GoodGroupID: 1005, GoodGroupName: 'ส่งเสริมการขาย', Qty: 10, UnitName: 'ตัว',
+        SaveTime: '2026-12-30 10:20:00',
+      },
+    ],
+  });
+
+  const direct = await scanWrongGroupSpGiveawayDocs({ strictEffectiveDate: '2026-12-30', deps: db.deps });
+  assert.equal(direct.recorded, 1);
+  assert.equal(db.incidents.length, 1);
+  const inc = db.incidents[0];
+  assert.equal(inc.IncidentKey, 'GIVEAWAY_IC_WRONG_GROUP:49999:1');
+  assert.equal(inc.IncidentType, 'GIVEAWAY_IC_WRONG_GROUP_CRITICAL');
+  assert.equal(inc.Severity, 'CRITICAL');
+  assert.equal(inc.TriageTier, 'MANUAL_REVIEW');
+  assert.equal(inc.OriginSource, 'WINSPEED_DIRECT');
+  assert.equal(inc.DocuNo, 'SP6912-099/1');
+  assert.match(inc.Detail, /7-40000000BBCAR/);
+  assert.match(inc.Detail, /1003/);
+  assert.match(inc.Detail, /100 ตัน/);
+  assert.match(inc.Detail, /ไม่ใช่หมวดของแถม/);
+
+  // Through syncWinSpeedGiveawayIssues: returns wrongGroupIncidents and emits incidents:updated
+  const syncRes = await syncWinSpeedGiveawayIssues({ force: true, deps: db.deps });
+  assert.equal(syncRes.wrongGroupIncidents, 1);
+  assert.ok(db.broadcasts.some(b => b.evt === 'incidents:updated' && b.data.wrongGroupIncidents === 1));
 });

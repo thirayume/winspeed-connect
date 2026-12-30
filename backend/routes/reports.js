@@ -846,6 +846,7 @@ const PRINT_FORM_DEFINITIONS = [
   ['native-doc-104', 'ใบสั่งจ่ายสินค้า WinSpeed (104)', 'logistics', 'native-winspeed', 'เอกสาร WinSpeed Native'],
   ['native-doc-116', 'ใบตัดตั๋ว / ใบขนส่ง WinSpeed (116)', 'logistics', 'native-winspeed', 'เอกสาร WinSpeed Native'],
   ['native-doc-107', 'ใบส่งของ / ใบกำกับภาษี WinSpeed (107)', 'finance', 'native-winspeed', 'เอกสาร WinSpeed Native'],
+  ['giveaway-issue-703', 'ใบเบิกของแถมส่งเสริมการขาย (IC 703)', 'logistics', 'warehouse-scale', 'ของแถม / คลัง'],
   ['org-hierarchy-chart', 'ผังโครงสร้างองค์กร (Organization Chart)', 'ops', 'admin', 'ผู้ดูแลระบบ'],
 ];
 for (const [key, title, category, sourceGroup, sourcePageLabel] of PRINT_FORM_DEFINITIONS) {
@@ -1054,6 +1055,7 @@ const DEFAULT_REPORT_ORDER = [
   'native-doc-104',
   'native-doc-116',
   'native-doc-107',
+  'giveaway-issue-703',
   'org-hierarchy-chart',
 ];
 const ORDERED_REPORT_KEYS = [

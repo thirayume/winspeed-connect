@@ -22,6 +22,7 @@ const EXPECTED_PRINT_FORMS = [
   ['native-doc-104', 'native-winspeed', 'เอกสาร WinSpeed Native'],
   ['native-doc-116', 'native-winspeed', 'เอกสาร WinSpeed Native'],
   ['native-doc-107', 'native-winspeed', 'เอกสาร WinSpeed Native'],
+  ['giveaway-issue-703', 'warehouse-scale', 'ของแถม / คลัง'],
   ['org-hierarchy-chart', 'admin', 'ผู้ดูแลระบบ'],
 ];
 
@@ -83,7 +84,7 @@ test.beforeEach(async () => {
   settingsStore.clear();
 });
 
-test('15 print forms are registered with valid SystemSetting keys, sourceGroup/sourcePageLabel, and Report Center stays at 38', async () => {
+test('16 print forms are registered with valid SystemSetting keys, sourceGroup/sourcePageLabel, and Report Center stays at 38', async () => {
   const { REPORTS, DEFAULT_REPORT_ORDER, ORDERED_REPORT_KEYS } = reportsRoute.__testing;
 
   // All keys fit SettingKey NVARCHAR(50) with 'REPORT_CFG_' (11 chars) => <= 39 chars
@@ -98,7 +99,7 @@ test('15 print forms are registered with valid SystemSetting keys, sourceGroup/s
   const visibleKeys = Object.keys(REPORTS).filter((k) => !REPORTS[k].hideFromReportCenter);
   const printFormKeys = Object.keys(REPORTS).filter((k) => REPORTS[k].isPrintForm);
   assert.equal(visibleKeys.length, 38);
-  assert.equal(printFormKeys.length, 15);
+  assert.equal(printFormKeys.length, 16);
 
   // Only pricelist_sheet and weigh-slip-fm-wh-018 carry a defaultIsoStamp
   const withDefault = Object.keys(REPORTS).filter((k) => REPORTS[k].defaultIsoStamp != null).sort();
@@ -114,7 +115,7 @@ test('15 print forms are registered with valid SystemSetting keys, sourceGroup/s
 
   const rCfg = await app.call('GET', '/api/reports/catalog-config', { user: { sub: 1, role: 'ADMIN' } });
   assert.equal(rCfg.status, 200, JSON.stringify(rCfg.body));
-  assert.equal(rCfg.body.reports.length, 53);
+  assert.equal(rCfg.body.reports.length, 54);
 
   const byKey = new Map(rCfg.body.reports.map((r) => [r.key, r]));
   for (const [key, expectedGroup, expectedLabel] of EXPECTED_PRINT_FORMS) {
@@ -186,7 +187,7 @@ test('GET /api/reports/iso-stamps allows SALES/WAREHOUSE/CO2 and immediately ref
 
   const rWh = await app.call('GET', '/api/reports/iso-stamps', { user: { sub: 3, role: 'WAREHOUSE' } });
   assert.equal(rWh.status, 200);
-  assert.equal(Object.keys(rWh.body.isoStamps).length, 53);
+  assert.equal(Object.keys(rWh.body.isoStamps).length, 54);
 
   // Admin updates ISO stamps AND explicitly clears weigh-slip-fm-wh-018 to null
   const keys = reportsRoute.__testing.ORDERED_REPORT_KEYS;

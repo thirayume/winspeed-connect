@@ -32,7 +32,8 @@ const SCREEN = {
   SO_CONFIRM: 990000001,   // ยืนยันใบสั่งขาย → sp_ConfirmSalesOrder เขียน dbo.SOHD
   SO_PICKING: 990000002,   // จัดสินค้า      → dbo.SOHD.PkgStatus = 'Y'
   SO_UNLOCK:  990000003,   // ปลดล็อก        → dbo.SOHD.PkgStatus = 'N'
-  SO_SHIP:    990000004,   // ชั่งออก/ส่งของ
+  SO_SHIP:         990000004,   // ชั่งออก/ส่งของ
+  IC_GIVEAWAY_703: 990000005,   // ออก/ยกเลิกใบเบิกของแถมส่งเสริมการขาย (IC 703/6)
 };
 
 const AUDIT_SYSTEM = 990;

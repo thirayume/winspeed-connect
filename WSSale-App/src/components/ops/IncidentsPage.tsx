@@ -577,6 +577,7 @@ export function IncidentsPage() {
             className="h-9 rounded-lg border border-gray-300 bg-white px-2.5 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#0C447C]/25 focus:border-[#0C447C]"
           >
             <option value="">ทุกระดับ</option>
+            <option value="CRITICAL">วิกฤต (CRITICAL)</option>
             <option value="HIGH">สูง (HIGH)</option>
             <option value="WARN">เตือน (WARN)</option>
             <option value="INFO">แจ้งทราบ (INFO)</option>
@@ -743,18 +744,29 @@ export function IncidentsPage() {
                   <td className="px-3 py-2 whitespace-nowrap text-gray-600">{when(r.OccurredAt)}</td>
                   <td className="px-3 py-2 whitespace-nowrap">
                     <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                      r.Severity === 'CRITICAL' ? 'bg-red-600 text-white ring-1 ring-red-700' :
                       r.Severity === 'HIGH' ? 'bg-rose-100 text-rose-800' :
                       r.Severity === 'WARN' ? 'bg-amber-100 text-amber-800' : 'bg-blue-100 text-blue-800'
                     }`}>{r.Severity}</span>
                   </td>
                   <td className="px-3 py-2 font-medium text-gray-800">
                     <div>
-                      {r.TypeLabel || (r.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA' ? 'ใบเบิกของแถม IC เกินโควต้า (พักยอด)' : r.IncidentType)}
+                      {r.TypeLabel || (
+                        r.IncidentType === 'GIVEAWAY_IC_WRONG_GROUP_CRITICAL'
+                          ? 'ใบเบิกของแถม (SP*) ใน WinSpeed คีย์สินค้าผิดหมวด (ไม่ใช่ 1005)'
+                          : r.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA'
+                            ? 'ใบเบิกของแถม IC เกินโควต้า (พักยอด)'
+                            : r.IncidentType
+                      )}
                     </div>
-                    {(r.OriginSource || r.ResolutionCode || r.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA') && (
+                    {(r.OriginSource || r.ResolutionCode || r.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA' || r.IncidentType === 'GIVEAWAY_IC_WRONG_GROUP_CRITICAL') && (
                       <div className="flex flex-wrap gap-1 mt-1">
-                        {r.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA' && (
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap bg-rose-50 text-rose-800 border-rose-200">
+                        {(r.IncidentType === 'GIVEAWAY_IC_OVER_QUOTA' || r.IncidentType === 'GIVEAWAY_IC_WRONG_GROUP_CRITICAL') && (
+                          <span className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${
+                            r.IncidentType === 'GIVEAWAY_IC_WRONG_GROUP_CRITICAL'
+                              ? 'bg-red-50 text-red-800 border-red-300'
+                              : 'bg-rose-50 text-rose-800 border-rose-200'
+                          }`}>
                             MANUAL_REVIEW
                           </span>
                         )}

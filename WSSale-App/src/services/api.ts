@@ -10,6 +10,8 @@ import type {
   RebatePool, RebateLedger, RebateClaim, RebateSummary,
   GiveawayRegion, GiveawayBudgetLine, GiveawayWithdrawal, GiveawayItem,
   GiveawayIcSyncResult, GiveawayStockReconcileResponse, GiveawayIcQuarantineResponse,
+  GiveawayHandoutQueueResponse, NativeGiveaway703IssuePayload,
+  NativeGiveaway703IssueResponse, NativeGiveaway703PrintData,
   Quotation, QuotationLine, PaperBoard,
   PaginatedResult, UnlockRequest, AppUser, AdminUser, AgingRow,
   TruckStats, TruckHistoryItem, CustomerFilterOptions, CustomerRequest, CustomerRequestStatus,
@@ -1429,6 +1431,29 @@ export const resolveGiveawayIcQuarantine = (
     method: 'POST',
     body: JSON.stringify(payload),
   });
+
+export const fetchGiveawayHandoutQueue = (params?: { tab?: 'PENDING' | 'ISSUED' | 'VOIDED'; soId?: number | string; year?: number }) => {
+  const qs = new URLSearchParams();
+  if (params?.tab) qs.set('tab', params.tab);
+  if (params?.soId != null && String(params.soId) !== '') qs.set('soId', String(params.soId));
+  if (params?.year) qs.set('year', String(params.year));
+  return req<GiveawayHandoutQueueResponse>(`/giveaway/handout-queue${qs.toString() ? `?${qs}` : ''}`);
+};
+
+export const issueNativeGiveaway703 = (payload: NativeGiveaway703IssuePayload) =>
+  req<NativeGiveaway703IssueResponse>('/giveaway/native-703/issue', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+export const voidNativeGiveaway703 = (docuId: number, payload: { reason: string }) =>
+  req<{ ok: boolean; docuId: number; docuNo: string; status: string }>(`/giveaway/native-703/${docuId}/void`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+export const fetchNativeGiveaway703Print = (docuId: number) =>
+  req<NativeGiveaway703PrintData>(`/giveaway/native-703/${docuId}/print`);
 
 export const fetchGiveawayItems = (params?: string | { brand?: string; includeInactive?: boolean }) => {
   const sp = new URLSearchParams();

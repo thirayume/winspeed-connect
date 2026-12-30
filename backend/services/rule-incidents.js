@@ -77,6 +77,8 @@ const INCIDENT_TYPES = Object.freeze({
   BOOKING_SHORT_LEAD_TIME: { label: 'เปิดบิลกระชั้นชิดก่อนรถเข้าตาชั่ง', severity: 'WARN', triageTier: TRIAGE_TIERS.STAT_ONLY },
   // Owner, 30 Dec 2026: WinSpeed IC 703 giveaway issue exceeds rep's available quota; excess is quarantined for manual review.
   GIVEAWAY_IC_OVER_QUOTA: { label: 'ใบเบิกของแถมจาก WinSpeed (703) เกินโควต้าพนักงาน (พักยอดรอตรวจ)', severity: 'HIGH', triageTier: TRIAGE_TIERS.MANUAL_REVIEW },
+  // Owner, 30 Dec 2026 (Phase 2): non-blocking watchdog when an SP* 703 issue doc in WinSpeed uses a non-1005 GoodGroupID (e.g. finished fertilizer 1003).
+  GIVEAWAY_IC_WRONG_GROUP_CRITICAL: { label: 'ใบเบิกของแถม (SP*) ใน WinSpeed คีย์สินค้าผิดหมวด (ไม่ใช่ 1005)', severity: 'CRITICAL', triageTier: TRIAGE_TIERS.MANUAL_REVIEW },
 });
 
 function getIncidentTriageTier(type) {

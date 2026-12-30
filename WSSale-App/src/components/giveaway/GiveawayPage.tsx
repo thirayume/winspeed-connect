@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
-import { Gift, RefreshCw, Plus, X, Package, ChevronLeft, Search, Link2, UserCheck, ShieldAlert } from 'lucide-react';
+import { Gift, RefreshCw, Plus, X, Package, ChevronLeft, Search, Link2, UserCheck, ShieldAlert, ClipboardCheck } from 'lucide-react';
 import {
   fetchGiveawayRegions,
   fetchGiveawayBudgetLines,
@@ -10,6 +10,7 @@ import {
   fetchGiveawayQuotaLoans,
   fetchGiveawayQuotaLoanLenders,
   fetchGiveawayIcQuarantine,
+  fetchGiveawayHandoutQueue,
   syncGiveawayWinSpeedIc,
   fetchGiveawayStockReconcile,
 } from '../../services/api';
@@ -18,6 +19,7 @@ import { useCan } from '../../utils/capabilities';
 import { GiveawayQuotaSettings } from './GiveawayQuotaSettings';
 import { GiveawayQuotaLoansPanel } from './GiveawayQuotaLoansPanel';
 import { GiveawayIcQuarantinePanel } from './GiveawayIcQuarantinePanel';
+import { GiveawayHandoutQueuePanel } from './GiveawayHandoutQueuePanel';
 import { GiveawayBorrowModal } from '../sales/GiveawayBorrowModal';
 import { SearchableSelect, type SearchableSelectOption } from '../ui/SearchableSelect';
 import { ThaiNumberInput } from '../ui/ThaiNumberInput';
@@ -68,10 +70,12 @@ export function GiveawayPage() {
   const [syncingIc, setSyncingIc] = useState(false);
   const [showReconcile, setShowReconcile] = useState(false);
   const [showQuarantineTop, setShowQuarantineTop] = useState(false);
+  const [showHandoutTop, setShowHandoutTop] = useState(false);
+  const [handoutPendingCount, setHandoutPendingCount] = useState(0);
   const [reconcileData, setReconcileData] = useState<GiveawayStockReconcileResponse | null>(null);
   const [reconcileLoading, setReconcileLoading] = useState(false);
   const [reconcileSearch, setReconcileSearch] = useState('');
-  const [tab, setTab] = useState<'budget' | 'log' | 'requests' | 'quarantine' | 'settings'>('budget');
+  const [tab, setTab] = useState<'budget' | 'log' | 'requests' | 'handout' | 'quarantine' | 'settings'>('budget');
   const can = useCan();
   const [showWd, setShowWd] = useState(false);
   const [showLoans, setShowLoans] = useState(false);
@@ -107,7 +111,7 @@ export function GiveawayPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [regList, loanRes, qRes] = await Promise.all([
+      const [regList, loanRes, qRes, hRes] = await Promise.all([
         fetchGiveawayRegions(),
         can('giveaway.borrow')
           ? fetchGiveawayQuotaLoans().catch(() => null)
@@ -115,6 +119,7 @@ export function GiveawayPage() {
         canViewQuarantine
           ? fetchGiveawayIcQuarantine({ year: periodYear, status: 'PENDING' }).catch(() => null)
           : Promise.resolve(null),
+        fetchGiveawayHandoutQueue({ tab: 'PENDING', year: periodYear }).catch(() => null),
       ]);
       setRegions(regList);
       if (loanRes?.items) {
@@ -122,6 +127,9 @@ export function GiveawayPage() {
       }
       if (qRes?.summary) {
         setQuarantineSummary(qRes.summary);
+      }
+      if (hRes?.summary) {
+        setHandoutPendingCount(Number(hRes.summary.pendingCount || 0));
       }
     } catch (e) {
       console.error(e);
@@ -215,6 +223,7 @@ export function GiveawayPage() {
               setShowReconcile(next);
               if (next) {
                 setShowQuarantineTop(false);
+                setShowHandoutTop(false);
                 void loadReconcile();
               }
             }}
@@ -222,13 +231,40 @@ export function GiveawayPage() {
           >
             เทียบสต็อกคลัง vs โควตา
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !showHandoutTop;
+              setShowHandoutTop(next);
+              if (next) {
+                setShowReconcile(false);
+                setShowQuarantineTop(false);
+              }
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+              showHandoutTop
+                ? 'bg-emerald-700 text-white border-emerald-700'
+                : 'border-emerald-300 bg-white text-emerald-800 hover:bg-emerald-50'
+            }`}
+          >
+            <ClipboardCheck size={13} />
+            คิวจ่ายของแถม (703)
+            {handoutPendingCount > 0 && (
+              <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-black leading-none ${showHandoutTop ? 'bg-white/25 text-white' : 'bg-emerald-600 text-white'}`}>
+                {handoutPendingCount}
+              </span>
+            )}
+          </button>
           {canViewQuarantine && (
             <button
               type="button"
               onClick={() => {
                 const next = !showQuarantineTop;
                 setShowQuarantineTop(next);
-                if (next) setShowReconcile(false);
+                if (next) {
+                  setShowReconcile(false);
+                  setShowHandoutTop(false);
+                }
               }}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
                 showQuarantineTop
@@ -298,6 +334,29 @@ export function GiveawayPage() {
           </button>
         </div>
       </div>
+
+      {showHandoutTop && (
+        <div className="border-b border-gray-200 bg-white px-4 py-3 sm:px-6 max-h-[60vh] overflow-y-auto shadow-inner">
+          <div className="flex justify-end mb-1">
+            <button
+              type="button"
+              onClick={() => setShowHandoutTop(false)}
+              className="p-1 text-gray-400 hover:text-gray-600 rounded"
+              aria-label="ปิดคิวจ่ายของแถม"
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <GiveawayHandoutQueuePanel
+            year={periodYear}
+            onChanged={() => {
+              void load();
+              if (selected) void openRegion(selected);
+              if (showReconcile) void loadReconcile();
+            }}
+          />
+        </div>
+      )}
 
       {showQuarantineTop && (
         <div className="border-b border-gray-200 bg-white px-4 py-3 sm:px-6 max-h-[55vh] overflow-y-auto shadow-inner">
@@ -632,6 +691,19 @@ export function GiveawayPage() {
                       คำขอยืมโควต้า{pendingLoanCount > 0 ? ` (${pendingLoanCount})` : ''}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setTab('handout')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 ${tab === 'handout' ? 'text-white' : 'text-gray-500 hover:bg-gray-100'}`}
+                    style={tab === 'handout' ? { background: '#047857' } : {}}
+                  >
+                    คิวจ่ายของแถม (703)
+                    {handoutPendingCount > 0 && (
+                      <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none ${tab === 'handout' ? 'bg-white/25 text-white' : 'bg-emerald-100 text-emerald-800'}`}>
+                        {handoutPendingCount}
+                      </span>
+                    )}
+                  </button>
                   {canViewQuarantine && (
                     <button
                       type="button"
@@ -785,12 +857,14 @@ export function GiveawayPage() {
                       <tbody className="divide-y divide-gray-50">
                         {log.map(w => {
                           const isSettledApp = w.Source === 'APP' && w.ReconciledStatus === 'SETTLED';
+                          const isVoidedNative = w.ReconciledStatus === 'VOIDED_IN_APP';
+                          const isNativeIc = w.Source === 'APP_NATIVE_IC';
                           const isCancelledWs = w.ReconciledStatus === 'CANCELLED_IN_WS' || w.ReconciledStatus === 'DELETED_IN_WS';
                           const isWsReturn = w.Source === 'WINSPEED_IC' && Number(w.WinSpeedDocuType) === 704;
                           const isWsIssue = w.Source === 'WINSPEED_IC' && !isWsReturn;
-                          const isMatchedWs = isWsIssue && w.ReconciledStatus === 'MATCHED_APP';
+                          const isMatchedWs = (isWsIssue || isNativeIc) && w.ReconciledStatus === 'MATCHED_APP';
                           const quarantined = Number(w.QuarantinedQty || 0);
-                          const rowCls = isCancelledWs ? 'opacity-50 line-through' : isSettledApp ? 'opacity-65 bg-slate-50/70' : '';
+                          const rowCls = (isCancelledWs || isVoidedNative) ? 'opacity-50 line-through' : isSettledApp ? 'opacity-65 bg-slate-50/70' : '';
                           const dateLabel = w.IssueDate
                             ? formatThaiDate(w.IssueDate)
                             : (w.IssueMonth ? TH_MONTHS[w.IssueMonth] : '-');
@@ -820,9 +894,17 @@ export function GiveawayPage() {
                                       พักยอด {quarantined.toLocaleString()}
                                     </span>
                                   )}
-                                  {isCancelledWs ? (
+                                  {isVoidedNative ? (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-gray-200 text-gray-700 font-semibold">
+                                      ยกเลิกใบ 703 แล้ว
+                                    </span>
+                                  ) : isCancelledWs ? (
                                     <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 font-semibold">
                                       ยกเลิกใน WinSpeed
+                                    </span>
+                                  ) : isNativeIc ? (
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold">
+                                      ออก 703 จากระบบ
                                     </span>
                                   ) : isWsReturn ? (
                                     <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">
@@ -887,6 +969,15 @@ export function GiveawayPage() {
                     onChanged={() => {
                       void load();
                       void openRegion(selected);
+                    }}
+                  />
+                ) : tab === 'handout' ? (
+                  <GiveawayHandoutQueuePanel
+                    year={periodYear}
+                    onChanged={() => {
+                      void load();
+                      void openRegion(selected);
+                      if (showReconcile) void loadReconcile();
                     }}
                   />
                 ) : tab === 'quarantine' ? (

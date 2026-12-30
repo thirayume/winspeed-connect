@@ -942,7 +942,7 @@ export type GiveawayWithdrawal = {
   Qty: number;
   CustId: string | null;
   Note: string | null;
-  Source: 'IMPORT' | 'APP' | 'WINSPEED_IC';
+  Source: 'IMPORT' | 'APP' | 'WINSPEED_IC' | 'APP_NATIVE_IC';
   WinSpeedDocuId?: number | null;
   WinSpeedDocuNo?: string | null;
   WinSpeedDocuType?: number | null;
@@ -997,6 +997,111 @@ export type GiveawayIcQuarantineSummary = {
 export type GiveawayIcQuarantineResponse = {
   items: GiveawayIcQuarantineItem[];
   summary: GiveawayIcQuarantineSummary;
+};
+
+export type GiveawayHandoutPendingRow = {
+  WithdrawalId: number;
+  SourceKind: 'STANDALONE' | 'SO_LINKED';
+  SoId?: number | null;
+  WfRef?: string | null;
+  DocuNo?: string | null;
+  IssueDate?: string | null;
+  PeriodYear: number;
+  QuotaOwnerUserId: number;
+  QuotaOwnerEmpCode?: string | null;
+  QuotaOwnerName?: string | null;
+  Region?: string | null;
+  GoodId: string;
+  GoodCode?: string | null;
+  GoodName?: string | null;
+  Brand?: string | null;
+  ItemName?: string | null;
+  Qty: number;
+  Note?: string | null;
+  CentralNetStock?: number | null;
+  PersonalRemainingQty?: number | null;
+};
+
+export type GiveawayHandoutReceiptLine = {
+  ListNo: number;
+  GoodId: string;
+  GoodCode?: string | null;
+  GoodName?: string | null;
+  Qty: number;
+  UnitName?: string | null;
+};
+
+export type GiveawayHandoutReceiptRow = {
+  ReceiptId: number;
+  DocuId: number;
+  DocuNo: string;
+  DocuDate: string;
+  SourceKind: 'STANDALONE' | 'SO_LINKED';
+  SoId?: number | null;
+  WfRef?: string | null;
+  QuotaOwnerUserId: number;
+  QuotaOwnerEmpCode?: string | null;
+  QuotaOwnerName?: string | null;
+  IssuerEmpCode?: string | null;
+  IssuerName?: string | null;
+  Status: 'ISSUED' | 'VOIDED' | string;
+  Remark?: string | null;
+  CreatedAtUtc?: string | null;
+  VoidedAtUtc?: string | null;
+  VoidReason?: string | null;
+  Lines: GiveawayHandoutReceiptLine[];
+};
+
+export type GiveawayHandoutQueueResponse = {
+  featureEnabled: boolean;
+  canIssueNative703: boolean;
+  isNativeTarget: boolean;
+  pending: GiveawayHandoutPendingRow[];
+  issued: GiveawayHandoutReceiptRow[];
+  voided: GiveawayHandoutReceiptRow[];
+  summary: {
+    pendingCount: number;
+    issuedCount: number;
+    voidedCount: number;
+  };
+};
+
+export type NativeGiveaway703IssuePayload = {
+  requestId: string;
+  sourceKind: 'STANDALONE' | 'SO_LINKED';
+  pairedAppWithdrawalId?: number;
+  soId?: number;
+  quotaOwnerUserId?: number;
+  lines?: Array<{ goodId: string | number; qty: number }>;
+  remark?: string;
+  docuDate?: string;
+};
+
+export type NativeGiveaway703IssueResponse = {
+  ok: boolean;
+  replayed?: boolean;
+  receiptId: number;
+  docuId: number;
+  docuNo: string;
+  docuDate: string;
+  status: 'ISSUED' | string;
+  lines: Array<{ listNo?: number; goodId?: string; goodCode?: string; goodName?: string; qty: number; unitName?: string }>;
+};
+
+export type NativeGiveaway703PrintData = {
+  docuId: number;
+  docuNo: string;
+  docuDate: string;
+  sourceKind: 'STANDALONE' | 'SO_LINKED' | string;
+  wfRef?: string | null;
+  status: 'ISSUED' | 'VOIDED' | string;
+  remark?: string | null;
+  owner: { empCode?: string | null; name?: string | null; region?: string | null };
+  issuer: { empCode?: string | null; name?: string | null };
+  lines: Array<{ listNo: number; goodCode?: string | null; goodName?: string | null; qty: number; unitName?: string | null }>;
+  company: { name?: string | null; taxId?: string | null };
+  isoStamp?: string | null;
+  voidInfo?: { at?: string | null; by?: string | null; reason?: string | null } | null;
 };
 
 export type GiveawayIcSyncResult = {

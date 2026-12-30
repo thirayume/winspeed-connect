@@ -58,6 +58,7 @@ const SOURCE_GROUP_META: Array<{ key: string; label: string }> = [
   { key: 'sales-trip', label: 'หน้าขาย & Sale Trip' },
   { key: 'quotation', label: 'หน้าใบเสนอราคา' },
   { key: 'warehouse-scale', label: 'คลังสินค้า & ตราชั่ง' },
+  { key: 'giveaway', label: 'ของแถม / คลัง' },
   { key: 'budget', label: 'งบประมาณ (Budget Plan)' },
   { key: 'accounting-rebate', label: 'บัญชี & รีเบท' },
   { key: 'native-winspeed', label: 'เอกสาร WinSpeed Native' },

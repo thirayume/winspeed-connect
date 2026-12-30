@@ -85,7 +85,7 @@ def main():
         if str(app.get(key, "")).strip().upper() in PLACEHOLDERS:
             stop(key + " is blank or a placeholder in config/.env.")
     for key in ("NATIVE_BOOKING_AI_ENABLED", "NATIVE_DELIVERY_104_ENABLED", "NATIVE_MANUAL_116_ENABLED",
-                "NATIVE_INVOICE_107_ENABLED", "NATIVE_COUPON_BRIDGE_ENABLED", "NATIVE_COUPON_BRIDGE_DIRECT_ENABLED",
+                "NATIVE_INVOICE_107_ENABLED", "NATIVE_GIVEAWAY_IC_703_ENABLED", "NATIVE_COUPON_BRIDGE_ENABLED", "NATIVE_COUPON_BRIDGE_DIRECT_ENABLED",
                 "EXTERNAL_API_ENABLED", "DISABLE_BACKGROUND_WORKERS"):
         if target.get(key, "").lower() not in ("true", "false"):
             stop("target file must set " + key + " to true or false.")

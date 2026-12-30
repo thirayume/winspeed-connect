@@ -6,8 +6,10 @@ import {
 } from 'lucide-react';
 import {
   fetchTripBoard, fetchEditRequests, moveToPicking, confirmLoading, unlockSO, createUnlockRequest,
+  fetchGiveawayHandoutQueue,
   type EditRequestRow, type TripBoardRow, type TripBooking, type TripCustomer, type TripLine,
 } from '../../services/api';
+import { GiveawayHandoutQueuePanel } from '../giveaway/GiveawayHandoutQueuePanel';
 import { useAuthStore } from '../../store/auth-store';
 import { useAppStore } from '../../store/app-store';
 import { useCan } from '../../utils/capabilities';
@@ -176,6 +178,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
     [role],
   );
   const canOpenSales = can('so.view');
+  const canIssueNative703 = can('giveaway.issue-native-703');
   const hideAmount = role === 'WAREHOUSE' || role === 'WEIGHBRIDGE';
 
   const defaultTab: StorePortalTab = useMemo(() => {
@@ -205,6 +208,9 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
   const [sequenceConfig, setSequenceConfig] = useState<{ order: SalesOrder; markLoaded?: boolean } | null>(null);
   const [planModalConfig, setPlanModalConfig] = useState<{ tripId: number | string; markLoaded?: boolean } | null>(null);
   const [expandedBookings, setExpandedBookings] = useState<Record<string, boolean>>({});
+  const [giveawayHandoutSoId, setGiveawayHandoutSoId] = useState<number | null>(null);
+  const [native703FeatureEnabled, setNative703FeatureEnabled] = useState(false);
+  const [pendingGiveawaySoids, setPendingGiveawaySoids] = useState<Set<number>>(new Set());
   const loadSeq = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -222,7 +228,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
     setLoading(true);
     setErr(null);
     try {
-      const [boardRes, reqsRes] = await Promise.all([
+      const [boardRes, reqsRes, handoutRes] = await Promise.all([
         fetchTripBoard({
           includeStandalone103: true,
           warehouseQueue: true,
@@ -232,10 +238,21 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
           dateTo: activeTab === 'SCHEDULED' && dateTo ? dateTo : undefined,
         }, { signal: controller.signal }),
         fetchEditRequests({ status: 'PENDING' }, { signal: controller.signal }).catch(() => ({ data: [] as EditRequestRow[] })),
+        canIssueNative703
+          ? fetchGiveawayHandoutQueue({ tab: 'PENDING' }).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (seq !== loadSeq.current) return;
       setRows(boardRes.data || []);
       setPendingEditReqs(reqsRes.data || []);
+      if (handoutRes) {
+        setNative703FeatureEnabled(Boolean(handoutRes.featureEnabled && handoutRes.isNativeTarget));
+        setPendingGiveawaySoids(new Set(
+          (handoutRes.pending || [])
+            .map(p => Number(p.SoId || 0))
+            .filter(id => id > 0)
+        ));
+      }
     } catch (e: any) {
       if (e?.name === 'AbortError' || seq !== loadSeq.current) return;
       setRows([]);
@@ -245,7 +262,7 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
       setLoading(false);
       setLoaded(true);
     }
-  }, [canViewQueue, activeTab, debouncedSearch, rangeMode, dateFrom, dateTo]);
+  }, [canViewQueue, canIssueNative703, activeTab, debouncedSearch, rangeMode, dateFrom, dateTo]);
 
   useEffect(() => {
     void loadData();
@@ -956,6 +973,17 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
                               )}
 
                               {/* Warehouse Operational Actions */}
+                              {canIssueNative703 && native703FeatureEnabled && soidNum > 0 && pendingGiveawaySoids.has(soidNum) && (
+                                <div className="pt-1 border-t border-gray-100">
+                                  <button
+                                    type="button"
+                                    onClick={() => setGiveawayHandoutSoId(soidNum)}
+                                    className="w-full py-1.5 px-3 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold flex items-center justify-center gap-1.5"
+                                  >
+                                    <Gift size={13} /> จ่ายของแถม (ออก 703)
+                                  </button>
+                                </div>
+                              )}
                               {canOperateWarehouse && soidNum > 0 && (
                                 <div className="flex flex-wrap gap-1.5 pt-1 border-t border-gray-100">
                                   {wfState === 'CONFIRMED' && (
@@ -1084,6 +1112,42 @@ export const StorePortal = ({ initialTab }: { initialTab?: StorePortalTab }) => 
           onSaved={() => { void loadData(); }}
           onClose={() => setPlanModalConfig(null)}
         />
+      )}
+
+      {giveawayHandoutSoId != null && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-2 sm:p-4"
+          onClick={() => setGiveawayHandoutSoId(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="จ่ายของแถมออกใบเบิก 703"
+            className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl bg-white shadow-2xl overflow-hidden"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-gray-200 bg-gray-50">
+              <div className="text-sm font-bold text-[#0C447C] flex items-center gap-2">
+                <Gift size={16} className="text-emerald-700" />
+                จ่ายของแถม (ออก 703) · SO #{giveawayHandoutSoId}
+              </div>
+              <button
+                type="button"
+                onClick={() => setGiveawayHandoutSoId(null)}
+                aria-label="ปิด"
+                className="rounded-lg p-1.5 text-gray-500 hover:bg-gray-200"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4">
+              <GiveawayHandoutQueuePanel
+                soId={giveawayHandoutSoId}
+                onChanged={() => { void loadData(); }}
+              />
+            </div>
+          </div>
+        </div>
       )}
 
       <AlertDialog

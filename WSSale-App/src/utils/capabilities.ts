@@ -23,6 +23,7 @@ const FALLBACK_ACTIONS: Record<string, string[]> = {
   'native.print-107': ['COUNTER_SALES', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'giveaway.borrow': ['SALES', 'COUNTER_SALES', 'APPROVER', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'giveaway.budget': ['MANAGER', 'ADMIN'],
+  'giveaway.issue-native-703': ['WAREHOUSE', 'COUNTER_SALES', 'ACCOUNTING', 'MANAGER', 'C_LEVEL', 'ADMIN'],
   'rebate.approve-over-limit': ['MANAGER', 'C_LEVEL', 'ADMIN'],
   'rebate.conversion.request': ['SALES'],
   'rebate.conversion.approve': ['MANAGER', 'C_LEVEL'],
