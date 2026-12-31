@@ -27,7 +27,7 @@ const db = h.installDbStub(({ kind, text, inputs }) => {
     if (/FROM wf\.OrgPosition WITH \(NOLOCK\) WHERE IsActive = 1 AND Tier IN \(1, 2, 3\)/i.test(text)) {
       return orgPositionsFixture;
     }
-    if (/FROM wf\.AppUser u WITH \(NOLOCK\) JOIN wf\.OrgPosition p WITH \(NOLOCK\)/i.test(text)) {
+    if (/FROM wf\.AppUser u WITH \(NOLOCK\)\s+JOIN wf\.OrgPosition p WITH \(NOLOCK\)/i.test(text)) {
       return orgManagersFixture;
     }
     if (/wf\.fn_UserHasPermission/i.test(text)) {
@@ -85,7 +85,7 @@ const db = h.installDbStub(({ kind, text, inputs }) => {
   if (/FROM wf\.OrgPosition WITH \(NOLOCK\) WHERE IsActive = 1 AND Tier IN \(1, 2, 3\)/i.test(text)) {
     return orgPositionsFixture;
   }
-  if (/FROM wf\.AppUser u WITH \(NOLOCK\) JOIN wf\.OrgPosition p WITH \(NOLOCK\)/i.test(text)) {
+  if (/FROM wf\.AppUser u WITH \(NOLOCK\)\s+JOIN wf\.OrgPosition p WITH \(NOLOCK\)/i.test(text)) {
     return orgManagersFixture;
   }
   if (/;WITH budgetBranches/i.test(text)) {
