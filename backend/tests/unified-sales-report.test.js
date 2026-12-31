@@ -950,3 +950,69 @@ test('unified sales SQL only subtracts QtyTon for DocuType 109 physical returns 
   assert.match(invSql, /ISNULL\(h\.StockEffc,\s*'N'\)\s*AS\s*StockEffc/i);
   assert.match(invSql, /WHEN h\.DocuType = 109 AND NOT \(ISNULL\(h\.ReturnType, ''\) = 'G' AND ISNULL\(h\.StockEffc, 'N'\) = 'Y'\) THEN CAST\(0 AS DECIMAL\(18, 4\)\)/i);
 });
+
+function findSubqueriesInsideAggregates(sourceText) {
+  const findings = [];
+  const aggRe = /\b(SUM|COUNT|AVG|MIN|MAX)\s*\(/gi;
+  let m;
+  while ((m = aggRe.exec(sourceText)) !== null) {
+    const start = m.index + m[0].length - 1;
+    let depth = 0;
+    let end = start;
+    for (let i = start; i < sourceText.length; i++) {
+      const ch = sourceText[i];
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (depth !== 0) continue;
+    const body = sourceText.slice(start + 1, end);
+    if (/\bEXISTS\s*\(/i.test(body) || /\(\s*SELECT\b/i.test(body)) {
+      const line = sourceText.slice(0, m.index).split('\n').length;
+      findings.push({ fn: m[1].toUpperCase(), line, snippet: body.trim().slice(0, 140) });
+    }
+  }
+  return findings;
+}
+
+test('SQL Server 2008 R2 Error 130 guard: no EXISTS or (SELECT inside aggregate calls across sales reports, and inv_lines feeds FreeGiveawayTon', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  for (const rel of [
+    '../services/unified-sales-report.js',
+    '../services/invoice-register-report.js',
+    '../services/product-profit-report.js',
+  ]) {
+    const full = path.join(__dirname, rel);
+    const src = fs.readFileSync(full, 'utf8');
+    const bad = findSubqueriesInsideAggregates(src);
+    assert.deepEqual(bad, [], `Found subquery inside aggregate in ${rel}: ${JSON.stringify(bad)}`);
+  }
+
+  const captured = [];
+  await runUnifiedSalesReport(
+    { from: '2026-11-01', to: '2026-11-30' },
+    {
+      viewerUser: { id: 1, role: 'ADMIN' },
+      readGlobalDataWindow: async () => ({ businessDate: '2026-01-01' }),
+      queryFn: async (sqlText) => {
+        captured.push(sqlText);
+        if (sqlText.includes('UNIFIED_SALES_ORG_POSITIONS')) return { recordset: SAMPLE_POSITIONS };
+        if (sqlText.includes('UNIFIED_SALES_APP_USERS')) return { recordset: SAMPLE_USERS };
+        return { recordset: [] };
+      },
+    }
+  );
+  const invSql = captured.find((t) => t.includes('UNIFIED_SALES_NET_INVOICES'));
+  assert.ok(invSql);
+  assert.deepEqual(findSubqueriesInsideAggregates(invSql), []);
+  assert.match(invSql, /\binv_lines\s+AS\s*\(/i);
+  assert.match(invSql, /\bAS\s+IsFreeGiveaway\b/i);
+  assert.match(invSql, /FROM\s+inv_lines\s+l\s+GROUP\s+BY\s+l\.SOInvID/i);
+  assert.match(invSql, /SUM\(CASE\s+WHEN\s+l\.IsFreeGiveaway\s*=\s*1\s+THEN\s+l\.GoodQty2\s+ELSE\s+CAST\(0\s+AS\s+DECIMAL\(18,\s*4\)\)\s+END\)\s+AS\s+FreeGiveawayTon/i);
+});

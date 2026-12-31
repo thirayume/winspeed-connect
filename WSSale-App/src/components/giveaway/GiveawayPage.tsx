@@ -59,6 +59,7 @@ export function GiveawayPage() {
   const [log, setLog] = useState<GiveawayWithdrawal[]>([]);
   const [dateReview, setDateReview] = useState<GiveawayWithdrawal[] | null>([]);
   const detailRequest = useRef(0);
+  const loadRequestRef = useRef(0);
   const [pendingLoanCount, setPendingLoanCount] = useState(0);
   const [quarantineSummary, setQuarantineSummary] = useState<GiveawayIcQuarantineSummary>({
     pendingCount: 0,
@@ -77,6 +78,7 @@ export function GiveawayPage() {
   const [reconcileSearch, setReconcileSearch] = useState('');
   const [tab, setTab] = useState<'budget' | 'log' | 'requests' | 'handout' | 'quarantine' | 'settings'>('budget');
   const can = useCan();
+  const canBorrow = can('giveaway.borrow');
   const [showWd, setShowWd] = useState(false);
   const [showLoans, setShowLoans] = useState(false);
   const [borrowFromWd, setBorrowFromWd] = useState<{
@@ -109,11 +111,12 @@ export function GiveawayPage() {
   }, [periodYear]);
 
   const load = useCallback(async () => {
+    const reqId = ++loadRequestRef.current;
     setLoading(true);
     try {
       const [regList, loanRes, qRes, hRes] = await Promise.all([
         fetchGiveawayRegions(),
-        can('giveaway.borrow')
+        canBorrow
           ? fetchGiveawayQuotaLoans().catch(() => null)
           : Promise.resolve(null),
         canViewQuarantine
@@ -121,6 +124,7 @@ export function GiveawayPage() {
           : Promise.resolve(null),
         fetchGiveawayHandoutQueue({ tab: 'PENDING', year: periodYear }).catch(() => null),
       ]);
+      if (reqId !== loadRequestRef.current) return;
       setRegions(regList);
       if (loanRes?.items) {
         setPendingLoanCount(loanRes.items.filter(i => i.status === 'PENDING').length);
@@ -132,10 +136,14 @@ export function GiveawayPage() {
         setHandoutPendingCount(Number(hRes.summary.pendingCount || 0));
       }
     } catch (e) {
+      if (reqId !== loadRequestRef.current) return;
       console.error(e);
+    } finally {
+      if (reqId === loadRequestRef.current) {
+        setLoading(false);
+      }
     }
-    setLoading(false);
-  }, [can, canViewQuarantine, periodYear]);
+  }, [canBorrow, canViewQuarantine, periodYear]);
 
   useEffect(() => {
     void load();
@@ -308,7 +316,7 @@ export function GiveawayPage() {
               {syncingIc ? 'กำลังซิงค์...' : 'ซิงค์ใบเบิก WinSpeed'}
             </button>
           )}
-          {can('giveaway.borrow') && (
+          {canBorrow && (
             <button
               type="button"
               onClick={() => setShowLoans(true)}
@@ -425,19 +433,19 @@ export function GiveawayPage() {
           ) : (
             <>
               <div className="overflow-x-auto">
-                <table className="w-full text-xs">
+                <table className="w-full text-[11px] leading-tight">
                   <thead>
-                    <tr className="text-gray-400 border-b border-gray-100 whitespace-nowrap">
-                      <th className="text-left py-1.5 pr-2">รหัส / รายการสินค้า</th>
-                      <th className="text-right py-1.5 px-2">สต็อกคลัง WinSpeed</th>
-                      <th className="text-right py-1.5 px-2">APP รอตัด</th>
-                      <th className="text-right py-1.5 px-2">Draft ค้าง</th>
-                      <th className="text-right py-1.5 px-2 text-[#0C447C]">สต็อคกลางสุทธิ</th>
-                      <th className="text-right py-1.5 px-2">โควตาตั้งต้น</th>
-                      <th className="text-right py-1.5 px-2">เบิกแล้วรวม</th>
-                      <th className="text-right py-1.5 px-2">IC ไม่มีแถวโควต้า</th>
-                      <th className="text-right py-1.5 px-2">โควตาคงเหลือรวม</th>
-                      <th className="text-right py-1.5 pl-2">ผลต่าง (คลัง - โควตา)</th>
+                    <tr className="text-gray-500 border-b border-gray-200 align-bottom">
+                      <th className="text-left py-1.5 px-1.5">รหัส /<br />รายการสินค้า</th>
+                      <th className="text-right py-1.5 px-1.5 leading-tight">สต็อกคลัง<br />WinSpeed</th>
+                      <th className="text-right py-1.5 px-1.5 leading-tight">APP<br />รอตัด</th>
+                      <th className="text-right py-1.5 px-1.5 leading-tight">Draft<br />ค้าง</th>
+                      <th className="text-right py-1.5 px-1.5 leading-tight text-[#0C447C]">สต็อคกลาง<br />สุทธิ</th>
+                      <th className="text-right py-1.5 px-1.5 leading-tight">โควตา<br />ตั้งต้น</th>
+                      <th className="text-right py-1.5 px-1.5 leading-tight">เบิกแล้ว<br />รวม</th>
+                      <th className="text-right py-1.5 px-1.5 leading-tight">IC ไม่มี<br />แถวโควต้า</th>
+                      <th className="text-right py-1.5 px-1.5 leading-tight">โควตา<br />คงเหลือรวม</th>
+                      <th className="text-right py-1.5 px-1.5 leading-tight">ผลต่าง<br />(คลัง-โควตา)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-50">
@@ -448,34 +456,34 @@ export function GiveawayPage() {
                         const orphanQty = Number(r.OrphanIcQty || 0);
                         return (
                           <tr key={r.GoodId} className={r.WarehouseStockQty < r.TotalRemainingQuota ? 'bg-amber-50/40' : ''}>
-                            <td className="py-1.5 pr-2 text-gray-700 whitespace-nowrap">
-                              <span className="font-mono text-[10px] mr-1.5 text-[#0C447C]">{r.GoodCode}</span>
+                            <td className="py-1.5 px-1.5 text-gray-700 min-w-[180px]">
+                              <span className="font-mono text-[10px] mr-1 text-[#0C447C]">{r.GoodCode}</span>
                               {r.GoodName}
                             </td>
-                            <td className={`py-1.5 px-2 text-right tabular-nums font-semibold ${r.WarehouseStockQty <= 0 ? 'text-red-600' : 'text-emerald-700'}`}>
+                            <td className={`py-1.5 px-1.5 text-right tabular-nums font-semibold whitespace-nowrap ${r.WarehouseStockQty <= 0 ? 'text-red-600' : 'text-emerald-700'}`}>
                               {Number(r.WarehouseStockQty).toLocaleString()}
                             </td>
-                            <td className="py-1.5 px-2 text-right tabular-nums text-gray-500">
+                            <td className="py-1.5 px-1.5 text-right tabular-nums text-gray-500 whitespace-nowrap">
                               {r.UnmatchedAppQty != null ? Number(r.UnmatchedAppQty).toLocaleString() : '-'}
                             </td>
-                            <td className="py-1.5 px-2 text-right tabular-nums text-gray-500">
+                            <td className="py-1.5 px-1.5 text-right tabular-nums text-gray-500 whitespace-nowrap">
                               {r.OpenDraftQty != null ? Number(r.OpenDraftQty).toLocaleString() : '-'}
                             </td>
                             <td
-                              className={`py-1.5 px-2 text-right tabular-nums font-bold ${centralNet != null && centralNet <= 0 ? 'text-red-600' : 'text-[#0C447C]'}`}
+                              className={`py-1.5 px-1.5 text-right tabular-nums font-bold whitespace-nowrap ${centralNet != null && centralNet <= 0 ? 'text-red-600' : 'text-[#0C447C]'}`}
                               title={`WinSpeed ${Number(r.WarehouseStockQty).toLocaleString()} − APP รอตัด ${Number(r.UnmatchedAppQty || 0).toLocaleString()} − Draft ค้าง ${Number(r.OpenDraftQty || 0).toLocaleString()}`}
                             >
                               {centralNet != null ? centralNet.toLocaleString() : '-'}
                             </td>
-                            <td className="py-1.5 px-2 text-right tabular-nums text-gray-600">{Number(r.TotalBudgetQty).toLocaleString()}</td>
-                            <td className="py-1.5 px-2 text-right tabular-nums text-gray-600">{Number(r.TotalWithdrawnQty).toLocaleString()}</td>
-                            <td className={`py-1.5 px-2 text-right tabular-nums font-semibold ${orphanQty > 0 ? 'text-amber-700' : 'text-gray-300'}`}>
+                            <td className="py-1.5 px-1.5 text-right tabular-nums text-gray-600 whitespace-nowrap">{Number(r.TotalBudgetQty).toLocaleString()}</td>
+                            <td className="py-1.5 px-1.5 text-right tabular-nums text-gray-600 whitespace-nowrap">{Number(r.TotalWithdrawnQty).toLocaleString()}</td>
+                            <td className={`py-1.5 px-1.5 text-right tabular-nums font-semibold whitespace-nowrap ${orphanQty > 0 ? 'text-amber-700' : 'text-gray-300'}`}>
                               {orphanQty > 0 ? orphanQty.toLocaleString() : '-'}
                             </td>
-                            <td className="py-1.5 px-2 text-right tabular-nums font-semibold text-gray-800">
+                            <td className="py-1.5 px-1.5 text-right tabular-nums font-semibold text-gray-800 whitespace-nowrap">
                               {Number(r.TotalRemainingQuota).toLocaleString()}
                             </td>
-                            <td className={`py-1.5 pl-2 text-right tabular-nums font-bold ${r.StockVsQuotaDiff < 0 ? 'text-amber-700' : r.StockVsQuotaDiff === 0 ? 'text-emerald-600' : 'text-slate-600'}`}>
+                            <td className={`py-1.5 px-1.5 text-right tabular-nums font-bold whitespace-nowrap ${r.StockVsQuotaDiff < 0 ? 'text-amber-700' : r.StockVsQuotaDiff === 0 ? 'text-emerald-600' : 'text-slate-600'}`}>
                               {r.StockVsQuotaDiff > 0 ? `+${Number(r.StockVsQuotaDiff).toLocaleString()}` : Number(r.StockVsQuotaDiff).toLocaleString()}
                             </td>
                           </tr>
@@ -681,7 +689,7 @@ export function GiveawayPage() {
                   >
                     ประวัติเบิก ({log.length})
                   </button>
-                  {can('giveaway.borrow') && (
+                  {canBorrow && (
                     <button
                       type="button"
                       onClick={() => setTab('requests')}

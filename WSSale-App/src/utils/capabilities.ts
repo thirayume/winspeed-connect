@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { useAuthStore } from '../store/auth-store';
 
 // R12 item 3: the backend role-capability map (backend/services/role-capabilities.js) is the
@@ -53,11 +54,11 @@ export function hasFeature(user: { capabilities?: { features?: string[] } } | nu
 /** const featureOn = useFeature(); if (featureOn('rebate-pool-103')) ... */
 export function useFeature() {
   const user = useAuthStore(s => s.user);
-  return (feature: string) => hasFeature(user, feature);
+  return useCallback((feature: string) => hasFeature(user, feature), [user]);
 }
 
 /** const can = useCan(); if (can('quotation.create')) ... */
 export function useCan() {
   const user = useAuthStore(s => s.user);
-  return (action: string) => canDo(user, action);
+  return useCallback((action: string) => canDo(user, action), [user]);
 }

@@ -1404,22 +1404,29 @@ async function runUnifiedSalesReport(queryFn, options = {}) {
          AND h.DocuDate < DATEADD(day, 1, @to)
          AND h.DocuDate >= @globalStartDate${invScope.sqlClause}
      ),
-     inv_qty AS (
+     inv_lines AS (
        SELECT
          d.SOInvID,
-         SUM(CAST(ISNULL(d.GoodQty2, 0) AS DECIMAL(18, 4))) AS SumQtyTon,
-         SUM(CASE WHEN ISNULL(d.GoodPrice2, 0) = 0 AND ISNULL(d.GoodAmnt, 0) = 0 AND g.GoodGroupID IN (1003, 1004)
+         CAST(ISNULL(d.GoodQty2, 0) AS DECIMAL(18, 4)) AS GoodQty2,
+         CASE WHEN ISNULL(d.GoodPrice2, 0) = 0 AND ISNULL(d.GoodAmnt, 0) = 0 AND g.GoodGroupID IN (1003, 1004)
            AND EXISTS (
              SELECT 1 FROM dbo.SODT d104 WITH (NOLOCK)
              JOIN wf.SalesOrderLineExt le WITH (NOLOCK) ON le.SOID = CONVERT(VARCHAR(50), d104.RefSOID) AND le.ListNo = d104.RefListNo
              LEFT JOIN wf.SalesOrderExt soe WITH (NOLOCK) ON soe.SOID = CONVERT(VARCHAR(50), d104.RefSOID)
              WHERE d104.SOID = d.RefID AND d104.ListNo = d.RefListNo AND d104.DocuType = 104
                AND ISNULL(le.IsGiveaway, 0) = 1 AND ISNULL(soe.IsPromoZeroControlTicket, 0) = 0
-           ) THEN CAST(ISNULL(d.GoodQty2, 0) AS DECIMAL(18, 4)) ELSE CAST(0 AS DECIMAL(18, 4)) END) AS FreeGiveawayTon
+           ) THEN 1 ELSE 0 END AS IsFreeGiveaway
        FROM dbo.SOInvDT d WITH (NOLOCK)
        LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = d.GoodID
        WHERE d.SOInvID IN (SELECT SOInvID FROM inv_headers)
-       GROUP BY d.SOInvID
+     ),
+     inv_qty AS (
+       SELECT
+         l.SOInvID,
+         SUM(l.GoodQty2) AS SumQtyTon,
+         SUM(CASE WHEN l.IsFreeGiveaway = 1 THEN l.GoodQty2 ELSE CAST(0 AS DECIMAL(18, 4)) END) AS FreeGiveawayTon
+       FROM inv_lines l
+       GROUP BY l.SOInvID
      )
      SELECT
        h.EmpID,
