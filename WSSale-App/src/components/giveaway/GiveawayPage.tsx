@@ -545,25 +545,52 @@ export function GiveawayPage() {
       )}
 
       {showLoans && (
-        <div role="dialog" aria-modal="true" aria-label="ยืมคืนโควต้าของแถม" className="fixed inset-0 z-50 overflow-y-auto bg-white p-4">
-          <button
-            type="button"
-            onClick={() => {
-              setShowLoans(false);
-              void load();
-              if (selected) void openRegion(selected);
-            }}
-            className="rounded-lg border border-gray-300 px-3 py-2 text-xs font-semibold hover:bg-gray-50"
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="ยืมคืนโควต้าของแถม"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => {
+            setShowLoans(false);
+            void load();
+            if (selected) void openRegion(selected);
+          }}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={e => e.stopPropagation()}
           >
-            ปิดยืม/คืน
-          </button>
-          <GiveawayQuotaLoansPanel
-            initialYear={periodYear}
-            onChanged={() => {
-              void load();
-              if (selected) void openRegion(selected);
-            }}
-          />
+            <div className="px-5 py-3.5 border-b border-gray-100 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <h2 className="text-base font-bold text-[#0C447C] truncate">ยืม/คืนโควต้าของแถม (ขาย & ส่งเสริมการขาย)</h2>
+                <p className="text-xs text-gray-500 truncate">
+                  ยืมได้ทั้งในภาคเดียวกัน ต่างภาค และข้ามทีมขาย/ส่งเสริมการขาย โดยต้องมีสต็อคกลางคงเหลือสุทธิเพียงพอ
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="ปิดยืม/คืน"
+                onClick={() => {
+                  setShowLoans(false);
+                  void load();
+                  if (selected) void openRegion(selected);
+                }}
+                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg hover:bg-gray-100 shrink-0"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto px-5 py-4">
+              <GiveawayQuotaLoansPanel
+                initialYear={periodYear}
+                hideHeader
+                onChanged={() => {
+                  void load();
+                  if (selected) void openRegion(selected);
+                }}
+              />
+            </div>
+          </div>
         </div>
       )}
 

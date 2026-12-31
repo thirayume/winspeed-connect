@@ -36,12 +36,14 @@ export function GiveawayQuotaLoansPanel({
   initialGoodId,
   initialRequiredQty,
   borrowerUserId,
+  hideHeader = false,
 }: {
   onChanged?: () => void;
   initialYear?: number;
   initialGoodId?: string | number | null;
   initialRequiredQty?: number | null;
   borrowerUserId?: number | null;
+  hideHeader?: boolean;
 }) {
   const user = useAuthStore(s => s.user);
   const effectiveBorrowerUserId = borrowerUserId ?? user?.id ?? null;
@@ -347,13 +349,15 @@ export function GiveawayQuotaLoansPanel({
   };
 
   return (
-    <section className="space-y-4 p-2 sm:p-4">
-      <div>
-        <h2 className="font-bold text-[#0C447C]">ยืม/คืนโควต้าของแถม (ขาย & ส่งเสริมการขาย)</h2>
-        <p className="text-xs sm:text-sm text-gray-600">
-          ยืมได้ทั้งในภาคเดียวกัน ต่างภาค และข้ามทีมขาย/ส่งเสริมการขาย — ผู้ยืมไม่จำเป็นต้องมีแถวโควต้าเดิมล่วงหน้า โดยต้องมีสต็อคกลางคงเหลือสุทธิเพียงพอ
-        </p>
-      </div>
+    <section className={hideHeader ? 'space-y-4 p-0' : 'space-y-4 p-2 sm:p-4'}>
+      {!hideHeader && (
+        <div>
+          <h2 className="font-bold text-[#0C447C]">ยืม/คืนโควต้าของแถม (ขาย & ส่งเสริมการขาย)</h2>
+          <p className="text-xs sm:text-sm text-gray-600">
+            ยืมได้ทั้งในภาคเดียวกัน ต่างภาค และข้ามทีมขาย/ส่งเสริมการขาย — ผู้ยืมไม่จำเป็นต้องมีแถวโควต้าเดิมล่วงหน้า โดยต้องมีสต็อคกลางคงเหลือสุทธิเพียงพอ
+          </p>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <label className="text-xs sm:text-sm font-medium text-gray-700">
