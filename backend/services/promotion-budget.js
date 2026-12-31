@@ -32,7 +32,74 @@ function validate(payload){
  return {periodYear,channel,branchPositionCode,title:text(payload.title,200,true),note:text(payload.note,500),assignedReviewerId:positive(payload.assignedReviewerId),assignedApproverId:positive(payload.assignedApproverId),document,lines,allocations};
 }
 function actor(user){return require('./business-identity').businessIds(user);}
-async function resolveAnnualSigners(q){
+function formatResolvedPositionTitle(signer, fallbackTitle = '') {
+ const posName = String(signer?.positionName || '').trim();
+ const reqName = String(signer?.requestedPositionName || '').trim();
+ if (signer?.usedFallback && posName && reqName) return `${posName} (แทน${reqName})`;
+ return posName || String(fallbackTitle || '').trim();
+}
+function shiftDateYear(dateStr, targetCe) {
+ const s = String(dateStr || '').trim();
+ const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+ if (!m) return s;
+ const y = Number(targetCe);
+ const mm = m[2];
+ let dd = m[3];
+ const isLeap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+ if (mm === '02' && dd === '29' && !isLeap) dd = '28';
+ return `${String(y).padStart(4, '0')}-${mm}-${dd}`;
+}
+function replaceYearInTitle(title, sourceBe, targetBe, fallback = '') {
+ const s = String(title || '').trim();
+ const from = String(sourceBe);
+ const to = String(targetBe);
+ if (s && from && s.includes(from)) return s.split(from).join(to);
+ return String(fallback || s);
+}
+function zeroPromoBreakdownStructure(pb, regions = []) {
+ if (!pb || typeof pb !== 'object') return undefined;
+ const regionSet = new Set();
+ for (const r of Array.isArray(regions) ? regions : []) {
+  const name = typeof r === 'string' ? r : (r?.region ?? r?.Region ?? '');
+  if (String(name).trim()) regionSet.add(String(name).trim());
+ }
+ for (const item of Array.isArray(pb.bagItems) ? pb.bagItems : []) {
+  for (const k of Object.keys(item?.qtyByRegion || {})) if (k.trim()) regionSet.add(k.trim());
+ }
+ for (const map of [pb.shirtQtyByRegion, pb.bagAmountByRegion, pb.shirtAmountByRegion, pb.radioByRegion, pb.otherByRegion]) {
+  for (const k of Object.keys(map || {})) if (k.trim()) regionSet.add(k.trim());
+ }
+ for (const ev of Array.isArray(pb.salesEvents) ? pb.salesEvents : []) {
+  if (String(ev?.region || '').trim()) regionSet.add(String(ev.region).trim());
+ }
+ const zeroMap = () => {
+  const out = {};
+  for (const r of regionSet) out[r] = 0;
+  return out;
+ };
+ return {
+  bagSectionSubtitle: pb.bagSectionSubtitle ?? 'ขนาด 12x3x17',
+  bagUnitPrice: pb.bagUnitPrice,
+  bagUnitPriceLabel: pb.bagUnitPriceLabel,
+  shirtUnitPrice: pb.shirtUnitPrice,
+  shirtUnitPriceLabel: pb.shirtUnitPriceLabel,
+  remark: pb.remark ?? '',
+  bagItems: (Array.isArray(pb.bagItems) ? pb.bagItems : []).map(item => ({
+   ...item,
+   qtyByRegion: zeroMap(),
+  })),
+  salesEvents: (Array.isArray(pb.salesEvents) ? pb.salesEvents : []).map(ev => ({
+   ...ev,
+   amount: 0,
+  })),
+  shirtQtyByRegion: zeroMap(),
+  bagAmountByRegion: zeroMap(),
+  shirtAmountByRegion: zeroMap(),
+  radioByRegion: zeroMap(),
+  otherByRegion: zeroMap(),
+ };
+}
+async function resolveAnnualSignersFull(q){
  // Sequential: called inside wfTransaction with `q = query(tx, db.sql)`.
  const posRes=await q(`SELECT PositionCode, PositionName, ReportsTo, Tier, OrgUnit, DefaultRole FROM wf.OrgPosition WITH (NOLOCK) WHERE IsActive = 1 AND Tier IN (1, 2, 3) ORDER BY Tier ASC, PositionName ASC, PositionCode ASC`);
  const userRes=await q(`SELECT u.Id, u.Username, u.DisplayName, u.Role, u.PositionCode, p.PositionName, p.Tier, p.OrgUnit FROM wf.AppUser u WITH (NOLOCK) JOIN wf.OrgPosition p WITH (NOLOCK) ON p.PositionCode = u.PositionCode WHERE u.IsActive = 1 AND p.IsActive = 1 AND p.Tier IN (1, 2, 3) ORDER BY p.Tier ASC, p.PositionName ASC, u.DisplayName ASC, u.Id ASC`);
@@ -41,16 +108,27 @@ async function resolveAnnualSigners(q){
  let getSettingValue=null;
  try{({getSettingValue}=require('./policy-contract'));}catch{}
  const safeSetting=async(key,fallback)=>{try{return (typeof getSettingValue==='function'?await getSettingValue(key):null)||fallback;}catch{return fallback;}};
- const [reqPos,reqFallbackPos,appPos,appFallbackPos]=await Promise.all([
-  safeSetting('BUDGET_SIGNER_REQUESTER_POSITION','AMD-MKT'),
-  safeSetting('BUDGET_SIGNER_REQUESTER_FALLBACK_POSITION',''),
-  safeSetting('BUDGET_SIGNER_APPROVER_POSITION','EXEC-SALE'),
-  safeSetting('BUDGET_SIGNER_APPROVER_FALLBACK_POSITION',''),
- ]);
+ const reqPos=await safeSetting('BUDGET_SIGNER_REQUESTER_POSITION','AMD-MKT');
+ const reqFallbackPos=await safeSetting('BUDGET_SIGNER_REQUESTER_FALLBACK_POSITION','');
+ const appPos=await safeSetting('BUDGET_SIGNER_APPROVER_POSITION','EXEC-SALE');
+ const appFallbackPos=await safeSetting('BUDGET_SIGNER_APPROVER_FALLBACK_POSITION','');
+ const ackPos=await safeSetting('BUDGET_SIGNER_ACKNOWLEDGER_POSITION','EXEC');
+ const ackFallbackPos=await safeSetting('BUDGET_SIGNER_ACKNOWLEDGER_FALLBACK_POSITION','EXEC-FIN-HR');
  const {resolvePositionWithFallback}=require('./org-position-resolver');
- const req=resolvePositionWithFallback(reqPos,reqFallbackPos,positions,managers);
- const app=resolvePositionWithFallback(appPos,appFallbackPos,positions,managers);
- return {reviewerId:positive(req?.holderUserId),approverId:positive(app?.holderUserId)};
+ const requester=resolvePositionWithFallback(reqPos,reqFallbackPos,positions,managers);
+ const approver=resolvePositionWithFallback(appPos,appFallbackPos,positions,managers);
+ const acknowledger=resolvePositionWithFallback(ackPos,ackFallbackPos,positions,managers);
+ return {
+  requester,
+  approver,
+  acknowledger,
+  reviewerId:positive(requester?.holderUserId),
+  approverId:positive(approver?.holderUserId),
+ };
+}
+async function resolveAnnualSigners(q){
+ const {reviewerId,approverId}=await resolveAnnualSignersFull(q);
+ return {reviewerId,approverId};
 }
 function query(tx,sql){return async(s,values={})=>{const r=tx.request();for(const [k,v]of Object.entries(values))r.input(k,v.type,v.value);return r.query(s);};}
 function params(sql,data){return Object.fromEntries(Object.entries(data).map(([k,v])=>[k,{type:typeof v==='number'?sql.Decimal(18,4):sql.NVarChar(sql.MAX),value:v}]));}
@@ -221,4 +299,167 @@ async function savePromoBreakdown(db,user,id,input={},ip){
  },{isolationLevel:db.sql.ISOLATION_LEVEL.SERIALIZABLE});
 }
 
-module.exports={year,validate,load,query,write,savePromoBreakdown,canRead,bad};
+async function clonePlan(db,user,sourceId,input={},ip){
+ sourceId=positive(sourceId);if(!sourceId)throw bad('เลขแผนไม่ถูกต้อง');
+ const ids=actor(user);if(!ids.effective||!ids.actor)throw bad('ยืนยันผู้ทำรายการไม่ได้',401);
+ if(ids.actor!==ids.effective){const context=require('./request-context');if(context.currentActorId()!==ids.actor||!await context.hasColumn(db.wfQuery,'wf.ChangeEvent','ActorUserId'))throw bad('ไม่สามารถบันทึกตัวตนผู้ทำแทนได้',503);}
+ if(input.expectedDatabase!=null&&String(input.expectedDatabase).toLowerCase()!==String(db.getDbName?.()||require('./active-database').primaryDatabase()||'').toLowerCase())throw Object.assign(bad('ฐานข้อมูลเปลี่ยน กรุณาโหลดแผนใหม่',409),{code:'BUDGET_DATABASE_CHANGED'});
+ const targetCe=year(input.periodYear);
+ const targetBe=targetCe+543;
+ const {businessDate}=await require('./global-data-window-store').readGlobalDataWindow();
+ if(targetCe<Number(businessDate.slice(0,4)))throw bad('ปีอยู่ก่อนวันเริ่มข้อมูล');
+ const copyAmounts=input.copyAmounts!==false;
+ const requestedPbMode=['full','structure','none'].includes(input.promoBreakdownMode)?input.promoBreakdownMode:'full';
+ const promoBreakdownMode=(!copyAmounts&&requestedPbMode==='full')?'structure':requestedPbMode;
+ const includeProjects=input.includeProjects!==false;
+ return db.wfTransaction(async tx=>{
+  const q=query(tx,db.sql);
+  const localScopes=[];
+  for(const u of new Set([user,require('./business-identity').actorPerspective(user)])){
+   localScopes.push(await require('./visible-scope').getVisibleScope(u,q,{includePositions:true}));
+  }
+  user={...user,budgetRecordScopes:[...(user.budgetRecordScopes||[]),...localScopes]};
+  const {hasPermission}=require('./secondary-budget-report-access'),perspective=require('./business-identity').actorPerspective;
+  const requirePermission=key=>{if(!hasPermission(user,key)||user.isImpersonating&&!hasPermission(perspective(user),key))throw bad('ไม่มีสิทธิ์ดำเนินการขั้นนี้',403);};
+  requirePermission('budget.plan.create');
+  const source=await load(q,sourceId,false,false);
+  if(year(source.PeriodYear)<Number(businessDate.slice(0,4)))throw bad('แผนอยู่ก่อนวันเริ่มข้อมูล',404);
+  if(!canRead(user,source))throw bad('ไม่มีสิทธิ์ในแผนนี้',403);
+  const sourceBe=year(source.PeriodYear)+543;
+  const targetChannel=String(input.channel||source.Channel||'ทั่วไป');
+  const targetBranch=input.branchPositionCode!=null&&String(input.branchPositionCode).trim()!==''?text(input.branchPositionCode,30,true):(source.BranchPositionCode||null);
+  if(!targetBranch)throw bad('กรุณาเลือกสายงานเจ้าของแผน');
+  if(!/^[A-Za-z0-9_-]+$/.test(targetBranch))throw bad('รหัสสายงานไม่ถูกต้อง');
+  if(!require('./budget-record-scope').branchVisible(user.budgetRecordScopes,targetBranch))throw bad('สายงานเจ้าของแผนอยู่นอกสิทธิ์',403);
+  const branch=(await q('SELECT PositionCode FROM wf.OrgPosition WITH(HOLDLOCK) WHERE PositionCode=@branch AND IsActive=1',{branch:{type:db.sql.VarChar(30),value:targetBranch}})).recordset;
+  if(!branch?.length)throw bad('สายงานเจ้าของแผนไม่มีอยู่หรือปิดใช้งานแล้ว');
+  const found=(await q('SELECT PlanId FROM wf.BudgetPlan WITH(UPDLOCK,HOLDLOCK) WHERE CASE WHEN PeriodYear>=2400 THEN PeriodYear-543 ELSE PeriodYear END=@year AND Channel=@channel AND BranchPositionCode=@branch',{year:{type:db.sql.Int,value:targetCe},channel:{type:db.sql.NVarChar(30),value:targetChannel},branch:{type:db.sql.VarChar(30),value:targetBranch}})).recordset;
+  if(found?.length)throw bad('มีแผนของสายงาน ปี และช่องทางนี้แล้ว (รวมร่างที่ลบหรือยกเลิก)',409);
+  const targetTitle=input.title&&String(input.title).trim()?text(input.title,200,true):replaceYearInTitle(source.Title,sourceBe,targetBe,'แผนงบประมาณประจำปี พ.ศ. '+targetBe);
+  const targetNote=input.note!==undefined?text(input.note,500):text(source.Note,500);
+  const reasonText=text(input.reason||`คัดลอกแผนจากแผน #${source.PlanId} (ปี พ.ศ. ${sourceBe}) ไปยังปี พ.ศ. ${targetBe}`,500,true);
+  const allocations=(source.allocations||[]).map(a=>({
+   region:a.Region,
+   amount:copyAmounts?Number(a.Amount||0):0,
+  }));
+  const srcDoc=source.document||{version:1,projects:[]};
+  let resolvedSigners=null;
+  let annualBudget;
+  if(srcDoc.annualBudget?.sections?.length){
+   resolvedSigners=await resolveAnnualSignersFull(q);
+   const srcSigners=srcDoc.annualBudget.signers||{};
+   const buildSigner=(slot,defaultRoleLabel)=>{
+    const prev=srcSigners[slot]||{};
+    const resolved=resolvedSigners[slot];
+    if(resolved&&String(resolved.holderName||'').trim()){
+     return {
+      roleLabel:prev.roleLabel||defaultRoleLabel,
+      name:resolved.holderName,
+      title:formatResolvedPositionTitle(resolved,prev.title||''),
+     };
+    }
+    return {
+     roleLabel:prev.roleLabel||defaultRoleLabel,
+     name:prev.name||'',
+     title:prev.title||'',
+    };
+   };
+   annualBudget={
+    signers:{
+     requester:buildSigner('requester','ผู้ขอพิจารณาอนุมัติ'),
+     approver:buildSigner('approver','ผู้อนุมัติ กรรมการบริหารฝ่ายขาย'),
+     acknowledger:buildSigner('acknowledger','รับทราบ กรรมการบริหารบัญชีและการเงิน'),
+    },
+    sections:srcDoc.annualBudget.sections.map(sec=>{
+     const nextTitle=sec.key==='calendar_newyear'
+      ?(String(sec.title||'').includes(`พ.ศ. ${sourceBe+1}`)
+        ?String(sec.title).split(`พ.ศ. ${sourceBe+1}`).join(`พ.ศ. ${targetBe+1}`)
+        :String(sec.title||'').replace(/พ\.ศ\.\s*\d{4}/g,`พ.ศ. ${targetBe+1}`))
+      :sec.title;
+     return {
+      sectionNo:sec.sectionNo,
+      key:sec.key,
+      title:nextTitle,
+      supervisor:sec.supervisor??'',
+      note:sec.note??'',
+      monthlyLimit:sec.monthlyLimit??null,
+      months:sec.months??null,
+      prevYearAmount:Number(sec.amount||0),
+      amount:copyAmounts?Number(sec.amount||0):0,
+     };
+    }),
+   };
+  }
+  let promoBreakdown;
+  if(promoBreakdownMode!=='none'&&srcDoc.promoBreakdown){
+   promoBreakdown=promoBreakdownMode==='structure'
+    ?zeroPromoBreakdownStructure(srcDoc.promoBreakdown,allocations)
+    :JSON.parse(JSON.stringify(srcDoc.promoBreakdown));
+  }
+  const hasProjects=includeProjects&&Array.isArray(srcDoc.projects)&&srcDoc.projects.length>0;
+  const projects=hasProjects
+   ?srcDoc.projects.map(p=>({
+     ...p,
+     validFrom:shiftDateYear(p.validFrom,targetCe),
+     validTo:shiftDateYear(p.validTo,targetCe),
+     budgetAmount:copyAmounts?Number(p.budgetAmount||0):0,
+    }))
+   :[];
+  const lines=(hasProjects||(includeProjects&&Array.isArray(source.lines)&&source.lines.length>0&&!(srcDoc.projects||[]).length))
+   ?(source.lines||[]).map(l=>({
+     projectKey:hasProjects?(l.ProjectKey||null):null,
+     region:l.Region,
+     category:l.Category,
+     itemName:l.ItemName,
+     amount:copyAmounts?Number(l.Amount||0):0,
+     quantity:l.Quantity==null?null:(copyAmounts?Number(l.Quantity):0),
+     unitPrice:l.UnitPrice==null?null:(copyAmounts?Number(l.UnitPrice):0),
+     note:l.Note||'',
+    }))
+   :[];
+  const clonedDoc={
+   version:1,
+   projects,
+   ...(annualBudget?{annualBudget}:{}),
+   ...(promoBreakdown?{promoBreakdown}:{}),
+  };
+  const body=validate({
+   periodYear:targetBe,
+   channel:targetChannel,
+   branchPositionCode:targetBranch,
+   title:targetTitle,
+   note:targetNote,
+   assignedReviewerId:annualBudget?(resolvedSigners?.reviewerId||null):null,
+   assignedApproverId:annualBudget?(resolvedSigners?.approverId||null):null,
+   document:clonedDoc,
+   lines,
+   allocations,
+  });
+  const newId=(await q(`INSERT INTO wf.BudgetPlan(PeriodYear,Channel,BranchPositionCode,Title,Status,PreparedBy,PreparedActorId,Note) OUTPUT INSERTED.PlanId VALUES(@periodYear,@channel,@branchPositionCode,@title,'DRAFT',@preparedBy,@preparedActorId,@note)`,params(db.sql,{periodYear:body.periodYear,channel:body.channel,branchPositionCode:body.branchPositionCode,title:body.title,note:body.note,preparedBy:ids.effective,preparedActorId:ids.actor}))).recordset[0].PlanId;
+  const values=params(db.sql,{id:newId,title:body.title,note:body.note,periodYear:body.periodYear,channel:body.channel,branchPositionCode:body.branchPositionCode,reviewer:body.assignedReviewerId,approver:body.assignedApproverId,document:JSON.stringify(body.document)});
+  await q(`UPDATE wf.BudgetPlan SET PeriodYear=@periodYear,Channel=@channel,BranchPositionCode=@branchPositionCode,Title=@title,Note=@note,DocumentJson=@document,AssignedReviewerId=@reviewer,AssignedApproverId=@approver,Status='DRAFT',ReviewedBy=NULL,ReviewedActorId=NULL,ReviewedAt=NULL,ApprovedBy=NULL,ApprovedActorId=NULL,ApprovedAt=NULL,RejectNote=NULL,EditVersion=EditVersion+1,UpdatedAt=GETUTCDATE() WHERE PlanId=@id`,values);
+  for(const a of body.allocations)await q('INSERT INTO wf.PromotionBudgetAllocation(PlanId,Region,Amount) VALUES(@id,@region,@amount)',params(db.sql,{id:newId,...a}));
+  for(const l of body.lines)await q(`INSERT INTO wf.PromotionBudgetLine(PlanId,SortOrder,Region,Category,ItemName,Quantity,UnitPrice,Amount,Note,ProjectKey) VALUES(@id,@sortOrder,@region,@category,@itemName,@quantity,@unitPrice,@amount,@note,@projectKey)`,params(db.sql,{id:newId,...l}));
+  const after=await load(q,newId,false,false);
+  await require('./policy-contract').logChangeEvent(tx,{
+   entityType:'PROMOTION_BUDGET',
+   entityId:newId,
+   action:'CLONE',
+   beforeJson:{
+    clonedFromPlanId:source.PlanId,
+    clonedFromPeriodYear:sourceBe,
+    clonedFromBranchPositionCode:source.BranchPositionCode,
+    clonedFromStatus:source.Status,
+    options:{copyAmounts,promoBreakdownMode,includeProjects},
+   },
+   afterJson:after,
+   reasonCode:'BUDGET_CLONE',
+   reasonText,
+   userId:ids.effective,
+   ipAddress:ip,
+  });
+  return {...after,clonedFromPlanId:source.PlanId};
+ },{isolationLevel:db.sql.ISOLATION_LEVEL.SERIALIZABLE});
+}
+
+module.exports={year,validate,load,query,write,clonePlan,savePromoBreakdown,canRead,bad,resolveAnnualSignersFull,formatResolvedPositionTitle,shiftDateYear,replaceYearInTitle,zeroPromoBreakdownStructure};

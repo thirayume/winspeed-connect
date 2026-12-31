@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, Printer, RefreshCw, FileSpreadsheet, FileText, History, Trash2, RotateCcw, Eye, Pencil } from 'lucide-react';
+import { Plus, Printer, RefreshCw, FileSpreadsheet, FileText, History, Trash2, RotateCcw, Eye, Pencil, Copy } from 'lucide-react';
 import { req, exportBudget, fetchSystemSettings, type ReportData, type ResolvedReportTemplateDto } from '../../services/api';
 import { useAuthStore } from '../../store/auth-store';
 import { appConfirm } from '../ui/AppAlert';
 import { LegacyReportPdfModal } from './LegacyReportPdfModal';
 import { BudgetPlanEditor } from './BudgetPlanEditor';
+import { BudgetPlanCloneModal } from './BudgetPlanCloneModal';
 import { AnnualBudgetMemoModal } from './AnnualBudgetMemoModal';
 import { PromoBreakdownWorkspace } from './PromoBreakdownWorkspace';
 import { BudgetDisbursementWorkspace } from './BudgetDisbursementWorkspace';
@@ -66,6 +67,7 @@ export function BudgetPlanPage() {
   const [orgDirectory, setOrgDirectory] = useState<BudgetOrgDirectory | null>(null);
   const [budgetDefaults, setBudgetDefaults] = useState<BudgetSettingsDefaults>(() => parseBudgetSettingsDefaults({}));
   const [editor, setEditor] = useState<{ form: BudgetForm; isNew: boolean; database?: string } | null>(null);
+  const [cloneSource, setCloneSource] = useState<any | null>(null);
   const [print, setPrint] = useState<{ data: ReportData; template: ResolvedReportTemplateDto } | null>(null);
   const [memoPreview, setMemoPreview] = useState(false);
   const [exportingDocx, setExportingDocx] = useState(false);
@@ -394,14 +396,27 @@ export function BudgetPlanPage() {
                     <td className="p-3">{p.deletedAt ? 'ลบร่างแล้ว' : statusLabel[p.status] || p.status}</td>
                     <td className="p-3">{p.preparedByName || '—'}</td>
                     <td className="p-3 text-right">
-                      <button
-                        aria-label={`เปิดแผน ${p.planId}`}
-                        disabled={busy}
-                        className="text-[#0C447C] border rounded-lg px-3 py-1 font-semibold hover:bg-blue-50"
-                        onClick={() => choose(p.planId)}
-                      >
-                        เปิดแผน
-                      </button>
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {canCreate && !p.deletedAt && (
+                          <button
+                            type="button"
+                            aria-label={`Clone แผน ${p.planId}`}
+                            disabled={busy}
+                            className="inline-flex items-center gap-1 text-[#0C447C] border border-blue-200 bg-blue-50/70 rounded-lg px-2.5 py-1 text-xs font-semibold hover:bg-blue-100 disabled:opacity-40 whitespace-nowrap"
+                            onClick={() => setCloneSource(p)}
+                          >
+                            <Copy size={13} /> Clone แผน
+                          </button>
+                        )}
+                        <button
+                          aria-label={`เปิดแผน ${p.planId}`}
+                          disabled={busy}
+                          className="text-[#0C447C] border rounded-lg px-3 py-1 font-semibold hover:bg-blue-50 whitespace-nowrap"
+                          onClick={() => choose(p.planId)}
+                        >
+                          เปิดแผน
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -427,6 +442,16 @@ export function BudgetPlanPage() {
             </div>
             {!annualBudget && (
               <div className="flex flex-wrap items-center gap-2 print:hidden">
+                {canCreate && !current.DeletedAt && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setCloneSource(current)}
+                    className="border border-blue-200 bg-blue-50 text-[#0C447C] rounded-lg px-3 py-2 text-sm flex gap-1.5 items-center font-semibold hover:bg-blue-100"
+                  >
+                    <Copy size={16} /> Clone แผน
+                  </button>
+                )}
                 <button
                   className="border border-[#0C447C] text-[#0C447C] rounded-lg px-3 py-2 text-sm flex gap-1.5 items-center font-semibold hover:bg-blue-50"
                   disabled={busy}
@@ -556,6 +581,16 @@ export function BudgetPlanPage() {
                   >
                     <FileText size={14} /> {exportingDocx ? 'กำลังสร้าง .docx...' : 'Export Word (.docx)'}
                   </button>
+                  {canCreate && !current.DeletedAt && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setCloneSource(current)}
+                      className="border border-blue-200 bg-blue-50 text-[#0C447C] hover:bg-blue-100 rounded-lg px-3 py-1.5 text-xs flex gap-1.5 items-center font-semibold disabled:opacity-60"
+                    >
+                      <Copy size={14} /> Clone แผน
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="border border-[#0C447C] bg-white text-[#0C447C] rounded-lg px-3 py-1.5 text-xs flex gap-1.5 items-center font-semibold hover:bg-blue-50"
@@ -838,6 +873,38 @@ export function BudgetPlanPage() {
               await list();
             } catch {
               setError('บันทึกแล้ว แต่โหลดรายชื่อใหม่ไม่สำเร็จ กรุณารีเฟรช');
+            }
+          }}
+        />
+      )}
+      {cloneSource && (
+        <BudgetPlanCloneModal
+          sourcePlan={cloneSource}
+          branches={branches}
+          existingPlans={plans}
+          database={cloneSource._budgetDatabase ?? budgetContext?.database}
+          onClose={() => setCloneSource(null)}
+          onCloned={(cloned, sourceId) => {
+            const nextStatus = status !== 'ALL' && status !== 'DRAFT' ? 'ALL' : status;
+            setCloneSource(null);
+            setYear(beYear(Number(cloned.PeriodYear)));
+            if (nextStatus !== status) setStatus(nextStatus);
+            if (branch && branch !== cloned.BranchPositionCode) setBranch('');
+            setSearch('');
+            const hydrated = { ...cloned, _budgetDatabase: budgetContext?.database };
+            setCurrent(hydrated);
+            setPlanSectionTab('annual');
+            setHistory(null);
+            setReason('');
+            setNotice(`Clone แผนสำเร็จ: คัดลอกแผน #${sourceId} → แผนใหม่ #${cloned.PlanId} (ร่าง)`);
+            setEditor({
+              form: readBudgetForm(cloned, budgetDefaults),
+              isNew: false,
+              database: budgetContext?.database,
+            });
+            // If status changed, the useEffect([status]) triggers list() cleanly.
+            if (nextStatus === status) {
+              list().catch(e => setError(e.message));
             }
           }}
         />

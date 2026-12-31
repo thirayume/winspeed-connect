@@ -272,6 +272,15 @@ router.put('/plans/:id/promo-breakdown',async(req,res)=>{
   res.status(e.status||500).json({message:e.message,code:e.code});
  }
 });
+router.post('/plans/:id/clone',async(req,res)=>{
+ try{
+  const result=await budget.clonePlan(require('../db'),req.user,Number(req.params.id),req.body||{},req.ip);
+  res.status(201).json(result);
+ }catch(e){
+  if((e.status||500)>=500)console.error('[budget/clone]',e.code||e.name);
+  res.status(e.status||500).json({message:e.message,code:e.code});
+ }
+});
 router.get('/plans/:id/promo-breakdown/export',async(req,res)=>{
  try{
   const id=Number(req.params.id);

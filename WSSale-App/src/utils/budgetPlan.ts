@@ -863,3 +863,34 @@ export type BudgetReportProject = Omit<BudgetProject, 'budgetAmount' | 'netPrice
   budgetAmount: number | null;
   netPrice: number | null;
 };
+
+export function suggestClonedPlanTitle(sourceTitle: string, sourceYear: number, targetYear: number): string {
+  const srcBe = String(beYear(Number(sourceYear)));
+  const tgtBe = String(beYear(Number(targetYear)));
+  const title = String(sourceTitle || '').trim();
+  if (title && srcBe && title.includes(srcBe)) {
+    return title.split(srcBe).join(tgtBe);
+  }
+  return `แผนงบประมาณประจำปี พ.ศ. ${tgtBe}`;
+}
+
+export function findBudgetPlanSlotConflict(
+  plans: any[],
+  targetBeYear: number,
+  branchPositionCode: string,
+  channel: string
+): any | null {
+  if (!Array.isArray(plans)) return null;
+  const tgtBe = beYear(Number(targetBeYear));
+  const tgtBranch = String(branchPositionCode || '').trim();
+  const tgtChannel = String(channel || 'ทั่วไป').trim() || 'ทั่วไป';
+  return (
+    plans.find(p => {
+      if (!p) return false;
+      const pYear = Number(p.periodYear ?? p.PeriodYear);
+      const pBranch = String(p.branchPositionCode ?? p.BranchPositionCode ?? '').trim();
+      const pChannel = String(p.channel ?? p.Channel ?? 'ทั่วไป').trim() || 'ทั่วไป';
+      return beYear(pYear) === tgtBe && pBranch === tgtBranch && pChannel === tgtChannel;
+    }) || null
+  );
+}
