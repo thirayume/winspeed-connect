@@ -103,6 +103,11 @@ function isSameGoodForMatch(inv,adj){
  if(inv.GoodID!=null&&adj.GoodID!=null)return Number(inv.GoodID)===Number(adj.GoodID);
  return true;
 }
+function tagFreeGiveawayName(name, isFreeGiveaway) {
+  const s = String(name || '');
+  if (!isFreeGiveaway) return s;
+  return s.includes('(แถม ฿0)') ? s : `${s} (แถม ฿0)`.trim();
+}
 function normalize(rows){
  const documents=new Map();
  for(const row of rows){const key=String(row.SOInvID);if(!documents.has(key))documents.set(key,[]);documents.get(key).push(row);}
@@ -117,6 +122,7 @@ function normalize(rows){
    const cls=classifyDocument(l);
    const rawQty=Math.abs(Number(l.QtyTon||0));
    const rawPrice=l.PricePerTon!=null&&Number.isFinite(Number(l.PricePerTon))?Number(l.PricePerTon):null;
+   const isFreeGiveaway=type===107&&Number(l.IsFreeGiveaway||0)===1&&Number(l.PricePerTon||0)===0&&Number(l.LineGross||0)===0;
    const absPerTon=rawQty>0?Number((Math.abs(net[i])/rawQty).toFixed(2)):(rawPrice!=null&&rawPrice!==0?Number(Math.abs(rawPrice).toFixed(2)):null);
    const amountPerTon=(type===109&&!cls.isPhysicalReturn)?(absPerTon!=null&&absPerTon!==0?-absPerTon:0):absPerTon;
    const refNoClean=String(l.RefNo||'').trim();
@@ -126,6 +132,8 @@ function normalize(rows){
    const isCreditRow=type===109&&!cls.isPhysicalReturn;
    const isDebitRow=type===110;
    result.push({...l,
+    GoodName:tagFreeGiveawayName(l.GoodName,isFreeGiveaway),
+    ...(isFreeGiveaway?{isFreeGiveaway:true}:{}),
     StockEffc:stockEffc,
     DocBook:docNoClean.split(/\d/)[0],
     SalesName:l.SalesName||'',
@@ -304,7 +312,15 @@ async function run(kind,params={},options={}){
  SELECT h.SOInvID,h.RefSOID,h.DocuType,h.Sign,h.ReturnType,ISNULL(h.StockEffc,N'N') AS StockEffc,LTRIM(RTRIM(ISNULL(h.SONo,N''))) AS SONo,COALESCE(NULLIF(LTRIM(RTRIM(h.RefNo)),N''),NULLIF(LTRIM(RTRIM(h.SONo)),N'')) AS RefNo,h.NetAmnt,h.VATAmnt,h.BillDiscAmnt,h.DocuNo,
  CONVERT(varchar(10),h.DocuDate,120) DocuDate,h.CustID,c.CustCode,COALESCE(c.CustName,h.CustName) CustName,
  h.EmpID,e.EmpCode,e.EmpName SalesName,
- d.ListNo,d.GoodID,g.GoodCode,g.GoodGroupID AS GoodGroupId,RTRIM(ISNULL(gg.GoodGroupName,N'')) AS GoodGroupName,d.GoodName,d.GoodQty2 QtyTon,d.GoodPrice2 PricePerTon,d.GoodAmnt LineGross${adjColsSql}
+ d.ListNo,d.GoodID,g.GoodCode,g.GoodGroupID AS GoodGroupId,RTRIM(ISNULL(gg.GoodGroupName,N'')) AS GoodGroupName,d.GoodName,d.GoodQty2 QtyTon,d.GoodPrice2 PricePerTon,d.GoodAmnt LineGross,
+ CASE WHEN h.DocuType=107 AND ISNULL(d.GoodPrice2,0)=0 AND ISNULL(d.GoodAmnt,0)=0 AND g.GoodGroupID IN (1003,1004)
+   AND EXISTS (
+     SELECT 1 FROM dbo.SODT d104 WITH (NOLOCK)
+     JOIN wf.SalesOrderLineExt le WITH (NOLOCK) ON le.SOID=CONVERT(VARCHAR(50),d104.RefSOID) AND le.ListNo=d104.RefListNo
+     LEFT JOIN wf.SalesOrderExt soe WITH (NOLOCK) ON soe.SOID=CONVERT(VARCHAR(50),d104.RefSOID)
+     WHERE d104.SOID=d.RefID AND d104.ListNo=d.RefListNo AND d104.DocuType=104
+       AND ISNULL(le.IsGiveaway,0)=1 AND ISNULL(soe.IsPromoZeroControlTicket,0)=0
+   ) THEN 1 ELSE 0 END AS IsFreeGiveaway${adjColsSql}
  FROM headers h LEFT JOIN dbo.SOInvDT d ON d.SOInvID=h.SOInvID
  LEFT JOIN dbo.EMCust c ON c.CustID=h.CustID LEFT JOIN dbo.EMGood g ON g.GoodID=d.GoodID
  LEFT JOIN dbo.EMGoodGroup gg WITH (NOLOCK) ON gg.GoodGroupID=g.GoodGroupID

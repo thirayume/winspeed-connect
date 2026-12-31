@@ -16,6 +16,7 @@ import { SODetailsPanel } from '../sales/SODetailsPanel';
 import { appAlert, appConfirm } from '../ui/AppAlert';
 import { formatThaiDate } from '../../utils/date';
 import { formatMoney, formatQty } from '../../utils/number';
+import { formatTonTrimmed } from '../../utils/giveaway';
 import { useAuthStore } from '../../store/auth-store';
 import {
   useHoldCapability, HoldCapabilityBanner, HoldScopeChip,
@@ -1122,12 +1123,25 @@ export function UnlockReviewModal({
           }) : giveaways.map(g => {
             const gwId = `gw-${g.SoId}-${g.LineNum}`;
             const isActionActive = actionState?.id === gwId;
+            const groupId = Number(g.goodGroupId ?? 0);
+            const isFertGw = Boolean(g.isFertilizerGiveaway || groupId === 1003 || groupId === 1004);
+            const tonVal = g.qtyTon ?? g.QtyTon;
+            const bagVal = g.qtyBag ?? g.QtyBag;
+            const hasCostPreview = g.estimatedCost != null;
 
             return (
               <div key={gwId} className="border border-gray-100 rounded-xl p-3">
                 <div className="flex items-center justify-between mb-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[9px] px-1.5 py-0.5 rounded font-bold bg-purple-100 text-purple-800">อนุมัติของแถม</span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {isFertGw ? (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                        แถมปุ๋ย · ออกบิล 103→107 (฿0)
+                      </span>
+                    ) : (
+                      <span className="text-[9px] px-1.5 py-0.5 rounded font-bold bg-purple-100 text-purple-800">
+                        อนุมัติของแถม
+                      </span>
+                    )}
                     <button
                       onClick={() => openDetails(g.SoId)}
                       disabled={loadingSoId === g.SoId}
@@ -1141,7 +1155,42 @@ export function UnlockReviewModal({
                 </div>
                 <div className="text-sm font-semibold text-gray-800 mb-1">{g.GoodName}</div>
                 <div className="text-xs text-gray-600 mb-1">ลูกค้า: {g.CustName}</div>
-                <div className="text-[11px] text-gray-400 mb-2">โดย: {g.CreatedByName || '-'} · จำนวน {g.QtyBag ? `${g.QtyBag} ชิ้น` : ''}{g.QtyTon ? ` (${g.QtyTon} ตัน)` : ''}</div>
+                <div className="text-[11px] text-gray-400 mb-2">
+                  โดย: {g.CreatedByName || '-'} · จำนวน{' '}
+                  {isFertGw
+                    ? `${formatTonTrimmed(tonVal)} ตัน${bagVal ? ` (${Number(bagVal).toLocaleString()} กระสอบ)` : ''}`
+                    : `${bagVal ? `${Number(bagVal).toLocaleString()} ชิ้น` : ''}${tonVal ? ` (${formatTonTrimmed(tonVal)} ตัน)` : ''}`}
+                </div>
+
+                {hasCostPreview && (
+                  <div className={`mb-2 rounded-lg border px-2.5 py-2 text-[11px] space-y-1 ${
+                    g.passesCostFloor === false
+                      ? 'border-red-200 bg-red-50 text-red-900'
+                      : 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+                  }`}>
+                    <div className="flex items-center justify-between gap-2 font-bold">
+                      <span>ประมาณการต้นทุนแถมปุ๋ย:</span>
+                      <span className="tabular-nums">฿{formatMoney(Number(g.estimatedCost))}</span>
+                    </div>
+                    {g.totalPaidNetRevenue != null && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span>รายได้สุทธิบิลผสม:</span>
+                        <span className="tabular-nums">฿{formatMoney(Number(g.totalPaidNetRevenue))}</span>
+                      </div>
+                    )}
+                    {g.blendedMargin != null && (
+                      <div className="flex items-center justify-between gap-2 border-t border-current/15 pt-1 font-bold">
+                        <span>กำไรขั้นต้นรวมทั้งบิล:</span>
+                        <span className="tabular-nums">฿{formatMoney(Number(g.blendedMargin))}</span>
+                      </div>
+                    )}
+                    {g.passesCostFloor != null && (
+                      <div className="text-[10px] font-bold">
+                        {g.passesCostFloor ? '✓ ผ่านเกณฑ์ต้นทุนรวมทั้งบิล' : '⚠ ต่ำกว่าเกณฑ์ต้นทุนรวมทั้งบิล'}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {isActionActive ? (
                   <div className="mt-3 pt-3 border-t border-gray-100 animate-in fade-in slide-in-from-top-2 duration-200">

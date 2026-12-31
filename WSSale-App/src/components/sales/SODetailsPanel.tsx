@@ -454,9 +454,17 @@ export function SODetailsPanel({
                             </span>
                           </div>
                         )}
-                        {l.isGiveaway && (
+                        {l.isGiveaway && (() => {
+                          const isFertGw = isFertilizerGiveaway(l);
+                          return (
                           <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                            <span className="text-[9px] text-green-600 font-bold">ของแถม</span>
+                            {isFertGw ? (
+                              <span className="rounded-full border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9px] font-bold text-blue-700">
+                                แถมปุ๋ย · ออกบิล 103→107 (฿0)
+                              </span>
+                            ) : (
+                              <span className="text-[9px] text-green-600 font-bold">ของแถม</span>
+                            )}
                             <span className={`rounded border px-1.5 py-0.5 text-[9px] font-bold ${
                               giveawayApproved
                                 ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
@@ -474,8 +482,14 @@ export function SODetailsPanel({
                                 อนุมัติ
                               </button>
                             )}
+                            {isFertGw && !giveawayApproved && (
+                              <div className="w-full text-[9px] font-semibold text-amber-700 whitespace-normal">
+                                รออนุมัติผู้จัดการ/ผู้บริหารก่อนยืนยันและออก 103→107
+                              </div>
+                            )}
                           </div>
-                        )}
+                          );
+                        })()}
                         {l.isGiveaway && giveawayApproved && (l.giveawayApprovedByName || l.giveawayApprovedAt) && (
                           <div className="mt-0.5 text-[9px] text-gray-400">
                             {l.giveawayApprovedByName || 'Manager'} {l.giveawayApprovedAt ? formatDateTime(l.giveawayApprovedAt) : ''}

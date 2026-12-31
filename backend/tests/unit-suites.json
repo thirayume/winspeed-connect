@@ -297,7 +297,8 @@
     "tests/papertrail-qr-flag.test.js",
     "tests/giveaway-strict-zero-negative.test.js",
     "tests/giveaway-ic-sync-quarantine.test.js",
-    "tests/native-giveaway-ic-703.test.js"
+    "tests/native-giveaway-ic-703.test.js",
+    "tests/fertilizer-giveaway-103-to-107.test.js"
   ],
   "test:unit": [
     "tests/cors-preflight.test.js",
@@ -487,6 +488,7 @@
     "tests/papertrail-qr-flag.test.js",
     "tests/giveaway-strict-zero-negative.test.js",
     "tests/giveaway-ic-sync-quarantine.test.js",
-    "tests/native-giveaway-ic-703.test.js"
+    "tests/native-giveaway-ic-703.test.js",
+    "tests/fertilizer-giveaway-103-to-107.test.js"
   ]
 }

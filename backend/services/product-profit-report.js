@@ -702,7 +702,15 @@ async function run(params = {}, options = {}) {
       RTRIM(ISNULL(e.EmpName, N'')) AS SalesName,
       CAST(ISNULL(d.GoodQty2, 0) AS FLOAT) AS GoodQty2,
       CAST(ISNULL(d.GoodAmnt, 0) AS FLOAT) AS LineGross,
-      CAST(ISNULL(d.GoodDiscAmnt, 0) AS FLOAT) AS GoodDiscAmnt
+      CAST(ISNULL(d.GoodDiscAmnt, 0) AS FLOAT) AS GoodDiscAmnt,
+      CASE WHEN h.Docutype = 107 AND ISNULL(d.GoodPrice2, 0) = 0 AND ISNULL(d.GoodAmnt, 0) = 0 AND g.GoodGroupID IN (1003, 1004)
+        AND EXISTS (
+          SELECT 1 FROM dbo.SODT d104 WITH (NOLOCK)
+          JOIN wf.SalesOrderLineExt le WITH (NOLOCK) ON le.SOID = CONVERT(VARCHAR(50), d104.RefSOID) AND le.ListNo = d104.RefListNo
+          LEFT JOIN wf.SalesOrderExt soe WITH (NOLOCK) ON soe.SOID = CONVERT(VARCHAR(50), d104.RefSOID)
+          WHERE d104.SOID = d.RefID AND d104.ListNo = d.RefListNo AND d104.DocuType = 104
+            AND ISNULL(le.IsGiveaway, 0) = 1 AND ISNULL(soe.IsPromoZeroControlTicket, 0) = 0
+        ) THEN 1 ELSE 0 END AS IsFreeGiveaway
     FROM dbo.SOInvHD h WITH (NOLOCK)
     JOIN dbo.SOInvDT d WITH (NOLOCK) ON d.SOInvID = h.SOInvID
     LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = d.GoodID
@@ -771,13 +779,15 @@ async function run(params = {}, options = {}) {
   const priceDiffByLine = await readPriceDiffByInvoiceLine(q, invoiceIds);
   const expenseSummary = await readExpenseSummaryForRange(q, f.from, f.to);
 
-  // Aggregate by (GroupKey, ItemCode, GoodName, UnitName)
+  // Aggregate by (GroupKey, ItemCode, GoodName, UnitName, isFreeGiveaway)
   const itemBuckets = new Map();
   for (const line of lines) {
     const gMeta = groupMetaForLine(line, f.reportOption);
     const unitName = String(line.UnitName || '').trim() || 'ตัน';
-    const goodName = String(line.GoodName || '').trim();
-    const itemKey = `${gMeta.groupKey}\u0001${line.ItemCode}\u0001${unitName}`;
+    const isFreeGiveaway = Number(line.Docutype) === 107 && Number(line.IsFreeGiveaway || 0) === 1 && Number(line.LineGross || 0) === 0;
+    const rawGoodName = String(line.GoodName || '').trim();
+    const goodName = isFreeGiveaway && !rawGoodName.includes('(แถม ฿0)') ? `${rawGoodName} (แถม ฿0)`.trim() : rawGoodName;
+    const itemKey = `${gMeta.groupKey}\u0001${line.ItemCode}\u0001${unitName}\u0001${isFreeGiveaway ? 'FREE' : 'PAID'}`;
 
     if (!itemBuckets.has(itemKey)) {
       itemBuckets.set(itemKey, {
@@ -785,6 +795,7 @@ async function run(params = {}, options = {}) {
         ItemCode: line.ItemCode,
         GoodName: goodName,
         UnitName: unitName,
+        ...(isFreeGiveaway ? { isFreeGiveaway: true } : {}),
         _groupKey: gMeta.groupKey,
         _groupCode: gMeta.groupCode,
         _groupName: gMeta.groupName,

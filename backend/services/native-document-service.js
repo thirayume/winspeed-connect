@@ -78,7 +78,7 @@ async function readVerifiedPromoZeroDelivery(q, sourceId, user) {
   if (row.docType !== 103 || row.AppvFlag !== 'Y' || !row.AppvDocuNo) fail('ND_BOOKING_APPROVAL_REQUIRED');
   if (!(await isVerifiedPromoZeroOrder(q, row.soid))) fail('ND_ZERO_LINE_UNVERIFIED');
   for (const l of row.lines || []) {
-    if (Number(l.price) === 0) l.promoZeroControlTicketVerified = true;
+    if (Number(l.price) === 0 && !l.rebateTicketVerified && !l.fertilizerGiveawayVerified) l.promoZeroControlTicketVerified = true;
   }
   const origin = (await q('SELECT Fingerprint FROM wf.NativeBookingOrigin WITH(UPDLOCK,HOLDLOCK) WHERE SOID=@source', p)).recordset?.[0];
   const { confirmedFingerprint } = require('./initial-delivery');
@@ -133,7 +133,7 @@ async function readVerifiedPromoZeroInvoice(q, sourceId, user, selection, inputD
   row.docDate = require('./native-document-plan').date(inputData.docDate);
   if (row.docDate < (await source.dataWindow(q)).businessDate) fail('ND_SOURCE_BEFORE_CUTOFF', 404);
   for (const r of row.lines) {
-    if (Number(r.price) === 0) r.promoZeroControlTicketVerified = true;
+    if (Number(r.price) === 0 && !r.rebateTicketVerified && !r.fertilizerGiveawayVerified) r.promoZeroControlTicketVerified = true;
     const prior = (await q(`SELECT ${amount('ISNULL(SUM(d.GoodQty2),0)')} AS qty,${amount('ISNULL(SUM(d.GoodAmnt),0)')} AS gross
      FROM dbo.SOInvDT d WITH(UPDLOCK,HOLDLOCK) WHERE d.RefID=@source AND d.RefListNo=@line AND d.Docutype=107`, { ...p, line: input(sql.Int, r.lineNo) })).recordset[0];
     const priorDiscount = (await q(`SELECT ${amount('ISNULL(SUM(l.DiscountAmount),0)')} AS discount FROM wf.NativeDocumentReceiptLine l WITH(UPDLOCK,HOLDLOCK)

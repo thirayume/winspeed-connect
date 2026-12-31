@@ -49,7 +49,11 @@ async function order(q,source,user,{allowOpening=false}={}){
   CONVERT(bit,CASE WHEN EXISTS(SELECT 1 FROM wf.RebateTicketRedemptionReceipt r WITH(UPDLOCK,HOLDLOCK)
    JOIN wf.RebateTicketReceiptState s WITH(UPDLOCK,HOLDLOCK) ON s.ReceiptId=r.Id AND s.Status IN('RESERVED','FINAL')
    WHERE r.BookingSOID=CASE WHEN d.DocuType=103 THEN d.SOID ELSE d.RefSOID END
-    AND r.BookingLineNo=CASE WHEN d.DocuType=103 THEN d.ListNo ELSE d.RefListNo END AND r.Treatment='ZERO') THEN 1 ELSE 0 END) AS rebateTicketVerified
+    AND r.BookingLineNo=CASE WHEN d.DocuType=103 THEN d.ListNo ELSE d.RefListNo END AND r.Treatment='ZERO') THEN 1 ELSE 0 END) AS rebateTicketVerified,
+  CONVERT(bit,CASE WHEN g.GoodGroupID IN(1003,1004) AND EXISTS(SELECT 1 FROM wf.SalesOrderLineExt fle WITH(UPDLOCK,HOLDLOCK)
+   WHERE fle.SOID=CONVERT(varchar(50),CASE WHEN d.DocuType=103 THEN d.SOID ELSE d.RefSOID END)
+    AND fle.ListNo=CASE WHEN d.DocuType=103 THEN d.ListNo ELSE d.RefListNo END
+    AND ISNULL(fle.IsGiveaway,0)=1 AND fle.GiveawayApprovalStatus='APPROVED') THEN 1 ELSE 0 END) AS fertilizerGiveawayVerified
   FROM dbo.SODT d WITH(UPDLOCK,HOLDLOCK) JOIN dbo.EMGood g WITH(HOLDLOCK) ON g.GoodID=d.GoodID WHERE d.SOID=@source ORDER BY d.ListNo`,p)).recordset||[];
  const parts=[];
  for(const [table,key,sort] of [['SOHD','SOID','SOID'],['SODT','SOID','ListNo'],['SOHDRemark','SOID','ListNo'],['SODTRemark','SOID','ListNo,RefListNo'],
@@ -57,6 +61,7 @@ async function order(q,source,user,{allowOpening=false}={}){
   const schema=['SalesOrderExt','NativeBookingOrigin'].includes(table)?'wf':'dbo';
   parts.push(await snapshot(q,`SELECT * FROM ${schema}.${table} WITH(UPDLOCK,HOLDLOCK) WHERE ${key}=@source ORDER BY ${sort}`,p));
  }
+ parts.push(await snapshot(q,'SELECT * FROM wf.SalesOrderLineExt WITH(UPDLOCK,HOLDLOCK) WHERE SOID=CONVERT(varchar(50),@source) ORDER BY ListNo',p));
  parts.push(await snapshot(q,'SELECT g.* FROM dbo.EMGood g WITH(HOLDLOCK) WHERE g.GoodID IN(SELECT GoodID FROM dbo.SODT WHERE SOID=@source) ORDER BY g.GoodID',p));
  parts.push(await snapshot(q,`SELECT p.* FROM wf.PriceApproval p WITH(UPDLOCK,HOLDLOCK) JOIN wf.SalesOrderExt e ON e.SourceDraftId=p.SoId WHERE e.SOID=CONVERT(varchar(50),@source) ORDER BY p.Id`,p));
  return {row,parts,p};

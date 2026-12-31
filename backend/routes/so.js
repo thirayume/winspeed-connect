@@ -28,7 +28,7 @@ const {
 } = require('../services/native-plate-and-wghd');
 const { toHttpError } = require('../services/error-adapter');
 const { requireAuth, requireRole, requireCapability, requireRebateAmountAccess, canViewAllRebateAmounts } = require('../middleware/auth');
-const { hasPermission, canConfirmWithoutCounterVerify } = require('../services/role-capabilities');
+const { hasPermission, hasRole, canConfirmWithoutCounterVerify } = require('../services/role-capabilities');
 
 // Rebate on bills (amounts, discount at create/edit): the roles the bill editor shows it to. SALES lost rebate
 // visibility at go-live (frontend permissions.ts REBATE_OWN_ROLES = []); the API used the wider rebate-report rule
@@ -45,7 +45,7 @@ const { writeAudit, auditUser, SCREEN } = require('../services/winspeed-audit');
 const { evaluateLinePrice, readDiscountLimits, priceRuleError, PRICE_STEP_PER_TON, createPriceApprovalRequest, calculatePricingFingerprint, resolveAuthoritativePrice } = require('../services/price-authority');
 const { isManagerOrAbove, readApprovalEscalationSettings } = require('../services/approval-authority');
 const { normalizeRebatePricingMode } = require('../services/rebate-draft-mode');
-const { evaluateSellingPriceFloor, assertPricesAboveCost, assertPriceBookLinesSellable } = require('../services/cost-authority');
+const { evaluateSellingPriceFloor, evaluateFertilizerGiveawayCostSummary, assertPricesAboveCost, assertPriceBookLinesSellable } = require('../services/cost-authority');
 const {initialBookingAi,aiHttpError,assertInitialAiShipmentReady}=require('../services/initial-booking-ai');
 const {initialDelivery,deliveryHttpError}=require('../services/initial-delivery');
 const { supersedeStaleTripApprovalsOnMembershipChange } = require('../services/trip-multi-cust-approval');
@@ -259,16 +259,50 @@ async function hasGiveawayQtyTonColumn() {
   }
 }
 
+function isFertGiveawayDraftLine(l) {
+  if (!(l?.isGiveaway || l?.IsGiveaway)) return false;
+  return Boolean(
+    l?._isFertilizerGiveaway ||
+    l?.isFertilizerGiveaway ||
+    isFertilizerGiveawayGroup(l?._serverGoodGroupId ?? l?.goodGroupId ?? l?.GoodGroupId ?? l?.GoodGroupID)
+  );
+}
+
+function assertMixedBillForFertilizerGiveaway(lines = [], isPromoZeroValidated = false) {
+  if (isPromoZeroValidated) return;
+  const hasFertGw = (lines || []).some(isFertGiveawayDraftLine);
+  if (!hasFertGw) return;
+  const hasPaidCommercial = (lines || []).some(l =>
+    !(l?.isGiveaway || l?.IsGiveaway) &&
+    !isCutTicketLine(l) &&
+    !(l?.isRebateTicket || l?.IsRebateTicket) &&
+    Number(l?.pricePerTon ?? l?.PricePerTon ?? 0) > 0
+  );
+  if (!hasPaidCommercial) {
+    throw Object.assign(
+      new Error('บิลแถมปุ๋ย (฿0) ต้องเป็นบิลผสมที่มีรายการขายปกติอย่างน้อย 1 รายการ กรุณาใช้ "ตั๋วคุม 0 บาท" สำหรับบิลแถมล้วน'),
+      { status: 400, code: 'FERTILIZER_GIVEAWAY_REQUIRES_MIXED_BILL' }
+    );
+  }
+}
+
 function sortOrderLinesWithBuckets(lines, pairedItems = null) {
-  if (!isMixedCutTicketLines(lines)) {
+  const hasMixed = isMixedCutTicketLines(lines);
+  const hasFertGw = (lines || []).some(isFertGiveawayDraftLine);
+  if (!hasMixed && !hasFertGw) {
     return {
       lines: lines || [],
       paired: pairedItems ? [...pairedItems] : undefined,
     };
   }
+  // 4-bucket order matching Migration 329 (wf.sp_ConfirmSalesOrder):
+  //   0: paid commercial sale lines
+  //   1: 1003/1004 fertilizer giveaway lines (approved ones enter dbo.SODT @ ฿0)
+  //   2: excluded mixed cut-ticket lines
+  //   3: 1005/1000 promo/bag giveaway lines
   const bucketOf = (l) => {
-    if (l?.isGiveaway || l?.IsGiveaway) return 2;
-    if (isCutTicketLine(l)) return 1;
+    if (l?.isGiveaway || l?.IsGiveaway) return isFertGiveawayDraftLine(l) ? 1 : 3;
+    if (hasMixed && isCutTicketLine(l)) return 2;
     return 0;
   };
   const indexed = (lines || []).map((line, idx) => ({
@@ -2822,7 +2856,7 @@ router.get('/giveaways/pending', requireSoManagerOrAbove, async (req, res) => {
              l.GiveawayApprovalNote,
              g.GoodGroupID AS GoodGroupId,
              RTRIM(u2.GoodUnitName) AS UnitName,
-             s.WfRef, s.CustName, s.CreatedAt, u.DisplayName AS CreatedByName
+             s.WfRef, s.CustName, s.CreatedAt, s.DeliveryDate, s.RebateDiscountAmt, u.DisplayName AS CreatedByName
       FROM wf.SalesOrderLine l
       INNER JOIN wf.SalesOrder s ON s.Id = l.SoId
       LEFT JOIN wf.AppUser u ON u.Id = s.SalesUserId
@@ -2835,15 +2869,63 @@ router.get('/giveaways/pending', requireSoManagerOrAbove, async (req, res) => {
         AND ${sf.sql}
       ORDER BY s.CreatedAt ASC
     `, { ...sf.inputs, globalStartUtc: { type: sql.DateTime2, value: dataWindow.utcInstant } });
-    const rows = (r.recordset || []).map(row => {
+
+    // Strictly privileged cost & blended-margin preview for MANAGER / C_LEVEL / ADMIN only!
+    const actorUser = actorPerspective(req.user);
+    const canSeeCostPreview = hasRole(req.user, 'MANAGER', 'C_LEVEL', 'ADMIN')
+      && (actorUser === req.user || hasRole(actorUser, 'MANAGER', 'C_LEVEL', 'ADMIN'));
+    const costSummaryCache = new Map();
+
+    const rows = [];
+    for (const row of (r.recordset || [])) {
       const gwMeta = resolveGiveawayDisplayMeta({ ...row, IsGiveaway: 1 });
-      return {
+      const base = {
         ...row,
         GoodGroupId: gwMeta.goodGroupId,
+        goodGroupId: gwMeta.goodGroupId,
         isFertilizerGiveaway: gwMeta.isFertilizerGiveaway,
+        qtyTon: gwMeta.isFertilizerGiveaway ? Number(row.QtyTon || 0) : null,
+        qtyBag: Number(row.QtyBag || 0),
         giveawayUnit: gwMeta.giveawayUnit,
       };
-    });
+      // Strip header rebate/delivery helper fields from public shape unless needed
+      delete base.RebateDiscountAmt;
+      delete base.DeliveryDate;
+
+      if (canSeeCostPreview && gwMeta.isFertilizerGiveaway) {
+        const soKey = Number(row.SoId);
+        if (!costSummaryCache.has(soKey)) {
+          const allLinesRes = await wfQuery(`
+            SELECT l.LineNum, l.GoodId, l.GoodCode, l.GoodName, l.QtyTon, l.QtyBag,
+                   l.PricePerTon, l.IsGiveaway, l.IsCouponDrawn, l.CouponReservationId,
+                   l.RefCouponDocuNo, l.IsControlTicketDrawn, l.RefControlTicketNo, l.IsRebateTicket,
+                   g.GoodGroupID AS GoodGroupId
+            FROM wf.SalesOrderLine l WITH (NOLOCK)
+            LEFT JOIN dbo.EMGood g WITH (NOLOCK) ON g.GoodID = CASE
+              WHEN l.GoodId IS NOT NULL AND LTRIM(RTRIM(l.GoodId)) <> '' AND LTRIM(RTRIM(l.GoodId)) NOT LIKE '%[^0-9]%' AND LEN(LTRIM(RTRIM(l.GoodId))) <= 10 AND CONVERT(BIGINT, LTRIM(RTRIM(l.GoodId))) <= 2147483647
+              THEN CONVERT(INT, LTRIM(RTRIM(l.GoodId))) ELSE NULL END
+            WHERE l.SoId = @soId
+            ORDER BY l.LineNum
+          `, { soId: { type: sql.Int, value: soKey } });
+          const summary = await evaluateFertilizerGiveawayCostSummary({
+            lines: allLinesRes.recordset || [],
+            asOfDate: row.DeliveryDate || null,
+            rebateDiscountAmt: Number(row.RebateDiscountAmt || 0),
+            queryFn: wfQuery,
+          });
+          costSummaryCache.set(soKey, summary);
+        }
+        const summary = costSummaryCache.get(soKey);
+        const freeEntry = summary.freeLines.find(fl => Number(fl.lineNum) === Number(row.LineNum));
+        base.estimatedCost = freeEntry?.estimatedCost ?? null;
+        base.totalPaidNetRevenue = summary.totalPaidNetRevenue;
+        base.totalPaidCost = summary.totalPaidCost;
+        base.totalFreeFertilizerCost = summary.totalFreeFertilizerCost;
+        base.blendedMargin = summary.blendedMargin;
+        base.passesCostFloor = summary.passesFloor;
+      }
+      rows.push(base);
+    }
     res.json(rows);
   } catch (e) {
     res.status(500).json({ message: e.message });
@@ -2867,26 +2949,49 @@ router.patch('/:id/giveaway-lines/:lineNum/approve', requireSoManagerOrAbove, re
     const idType = isDraft ? sql.Int : sql.VarChar(50);
     const idValue = isDraft ? Number(so.Id) : String(so.Id);
 
-    // R11 U-7/U-8: ตรวจโควต้าอีกครั้งตอนอนุมัติภายใต้ SERIALIZABLE tx + per-GoodId lock
+    // R11 U-7/U-8 + WS2:
+    //  - 1003/1004 fertilizer giveaways skip 1005 promo quota check and enforce whole-bill blended cost floor (MANAGER/C_LEVEL/ADMIN).
+    //  - 1005 promo giveaways re-check quota inside SERIALIZABLE tx + per-GoodId lock.
     const { acquireGiveawayLocksTx } = require('../services/giveaway-quota');
     await wfTransaction(async tx => {
       const txQ = txQueryFn(tx);
       if (isDraft) {
         const draftLines = (await txQ(
-          `SELECT LineNum, GoodId, GoodName, QtyTon, QtyBag, IsGiveaway FROM wf.SalesOrderLine WITH (UPDLOCK, HOLDLOCK) WHERE SoId = @soId ORDER BY LineNum`,
+          `SELECT LineNum, GoodId, GoodCode, GoodName, QtyTon, QtyBag, PricePerTon, IsGiveaway,
+                  IsCouponDrawn, CouponReservationId, RefCouponDocuNo, IsControlTicketDrawn,
+                  RefControlTicketNo, IsRebateTicket
+           FROM wf.SalesOrderLine WITH (UPDLOCK, HOLDLOCK) WHERE SoId = @soId ORDER BY LineNum`,
           { soId: { type: sql.Int, value: Number(so.Id) } }
         )).recordset || [];
-        const gwGoodIds = draftLines.filter(l => l.IsGiveaway && l.GoodId).map(l => String(l.GoodId));
-        await acquireGiveawayLocksTx(txQ, { goodIds: gwGoodIds });
-        const quota = await checkGiveawayQuota({ queryFn: txQ, salesUserId: so.SalesUserId, lines: draftLines, excludeSoId: so.Id });
-        if (!quota.ok) {
-          const p = quota.problems[0] || {};
-          throw Object.assign(new Error(quotaErrorMessage(quota.problems)), {
-            status: 400,
-            code: p.reason === 'CENTRAL_STOCK_INSUFFICIENT' ? 'GIVEAWAY_CENTRAL_STOCK_INSUFFICIENT' : 'GIVEAWAY_OVER_QUOTA',
-            canBorrow: Boolean(p.canBorrow),
-            problems: quota.problems,
+        const targetLine = draftLines.find(l => Number(l.LineNum) === lineNum && l.IsGiveaway);
+        const targetCat = targetLine ? await classifyGiveawayCatalogGood(txQ, targetLine.GoodId) : { found: false };
+        const isFertTarget = Boolean(targetCat.found && targetCat.isFertilizerGood);
+
+        if (isFertTarget) {
+          const actorUser = actorPerspective(req.user);
+          if (!hasRole(req.user, 'MANAGER', 'C_LEVEL', 'ADMIN') || (actorUser !== req.user && !hasRole(actorUser, 'MANAGER', 'C_LEVEL', 'ADMIN'))) {
+            throw Object.assign(new Error('เฉพาะ MANAGER / C_LEVEL / ADMIN เท่านั้นที่อนุมัติของแถมปุ๋ย (103→107) ได้'), { status: 403 });
+          }
+          await assertPricesAboveCost({
+            lines: draftLines,
+            asOfDate: so.DeliveryDate || null,
+            rebateDiscountAmt: Number(so.RebateDiscountAmt || 0),
+            queryFn: txQ,
+            isPromoZeroControlTicketValidated: Boolean(so.IsPromoZeroControlTicket),
           });
+        } else {
+          const gwGoodIds = draftLines.filter(l => l.IsGiveaway && l.GoodId).map(l => String(l.GoodId));
+          await acquireGiveawayLocksTx(txQ, { goodIds: gwGoodIds });
+          const quota = await checkGiveawayQuota({ queryFn: txQ, salesUserId: so.SalesUserId, lines: draftLines, excludeSoId: so.Id });
+          if (!quota.ok) {
+            const p = quota.problems[0] || {};
+            throw Object.assign(new Error(quotaErrorMessage(quota.problems)), {
+              status: 400,
+              code: p.reason === 'CENTRAL_STOCK_INSUFFICIENT' ? 'GIVEAWAY_CENTRAL_STOCK_INSUFFICIENT' : 'GIVEAWAY_OVER_QUOTA',
+              canBorrow: Boolean(p.canBorrow),
+              problems: quota.problems,
+            });
+          }
         }
       }
 
@@ -3229,6 +3334,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
           lines,
         });
         const isPromoZeroValidated = promoResolved.isPromoZeroControlTicket;
+        assertMixedBillForFertilizerGiveaway(lines, isPromoZeroValidated);
         const rawTruckInput = String(truckPlate || '').trim();
         const isControlTicket = Boolean(order.isControlTicket || isControlTicketPlate(rawTruckInput) || soPrefix === 'AI' || isPromoZeroValidated);
         if (isControlTicket && !isPromoZeroValidated && !hasPermission(req.user, 'so.control-ticket')) {
@@ -3296,6 +3402,7 @@ router.post('/', requireCapability('so.create'), async (req, res) => {
             ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput.slice(0, 100) : 'ตั๋วคุม')
             : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
         const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
+      assertMixedBillForFertilizerGiveaway(lines, isPromoZeroValidated);
         if (!isControlTicket && !effectiveNoTruckRequired && !effectiveTruckPlate && order.tripId) {
           const tripPlateRow = (await tx.request().input('tid', sql.Int, Number(order.tripId)).query(`
             SELECT TransRegistration FROM wf.SalesTrip WHERE TripId = @tid AND Status = 'DRAFT'
@@ -3971,17 +4078,19 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           lines,
         });
         const isPromoZeroValidated = promoResolved.isPromoZeroControlTicket;
+        assertMixedBillForFertilizerGiveaway(lines, isPromoZeroValidated);
         let checked = await checkUnlockedNativeEdit(tx, req, so, order, beforeLines, {
           isPromoZeroControlTicketValidated: isPromoZeroValidated,
         });
         ({ lines, paired: checked } = sortOrderLinesWithBuckets(lines, checked));
 
-        // D1/D2/D3/D5: For snapshot-backed 103s, compute authoritative InvoicePrice per line
-        // and stage SnapshotRevision = prevMax + 1 AFTER sorting so LineNo matches dbo.SODT.ListNo.
+        // D1/D2/D3/D5: For snapshot-backed 103s OR any order containing 1003/1004 fertilizer giveaways,
+        // enforce whole-bill blended cost floor neutrally.
         const preIsMixedOrder = isMixedCutTicketLines(lines);
         const skipMixedCutLine = l => preIsMixedOrder && isCutTicketLine(l);
+        const hasNativeFertGw = (lines || []).some(isFertGiveawayDraftLine);
         let stagedBooking = null;
-        if (hasBookingSnapshot) {
+        if (hasBookingSnapshot || hasNativeFertGw) {
           const bookingSaleDate = sohdLockRow?.SaleDate || deliveryDate || null;
           await assertPricesAboveCost({
             lines,
@@ -3990,6 +4099,9 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             queryFn: txQueryFn(tx),
             isPromoZeroControlTicketValidated: isPromoZeroValidated,
           });
+        }
+        if (hasBookingSnapshot) {
+          const bookingSaleDate = sohdLockRow?.SaleDate || deliveryDate || null;
           stagedBooking = await stageNativeEditInvoicePrices(rebateTxQ, {
             custId,
             saleDate: bookingSaleDate,
@@ -4036,6 +4148,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             ? (isControlTicketPlate(rawTruckInput) ? rawTruckInput.slice(0, 100) : 'ตั๋วคุม')
             : (!isPlaceholderPlate(rawTruckInput) ? rawTruckInput || null : null);
         const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
+      assertMixedBillForFertilizerGiveaway(lines, isPromoZeroValidated);
         const targetTripId = order.tripId ? Number(order.tripId) : (so.TripId ? Number(so.TripId) : null);
         if (!isControlTicket && !effectiveNoTruckRequired && !effectiveTruckPlate && targetTripId) {
           const tripPlateRow = (await tx.request().input('tid', sql.Int, targetTripId).query(`
@@ -4280,19 +4393,25 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         const hasExcludedCols = await hasExcludedCutTicketColumns();
         const hasGiveawayQtyTon = await hasGiveawayQtyTonColumn();
         const isMixedOrder = isMixedCutTicketLines(lines);
-        // sale lines keep 1..n in dbo.SODT; excluded mixed cut-ticket lines and giveaways stay out of dbo.SODT in wf.SalesOrderLineExt
-        const sodtCount = lines.filter(l => !l.isGiveaway && (!isMixedOrder || !isCutTicketLine(l))).length;
+        // 4-bucket ListNo order matching Migration 329 (wf.sp_ConfirmSalesOrder):
+        //   0: paid commercial sale lines -> dbo.SODT + SalesOrderLineExt
+        //   1: approved 1003/1004 fertilizer giveaway lines -> dbo.SODT (฿0, FreeFlag='N') + SalesOrderLineExt (IsGiveaway=1)
+        //   2: excluded mixed cut-ticket lines -> SalesOrderLineExt only
+        //   3: promo 1005 / bag 1000 (and unapproved fert giveaways) -> SalesOrderLineExt only
+        const isApprovedFertGwLine = (l, idx) =>
+          isFertGiveawayDraftLine(l) && String(checked[idx]?.giveaway?.status || '').toUpperCase() === 'APPROVED';
+        const paidCount = lines.filter(l => !l.isGiveaway && (!isMixedOrder || !isCutTicketLine(l))).length;
+        const approvedFertCount = lines.filter((l, idx) => isApprovedFertGwLine(l, idx)).length;
         const excludedCutCount = isMixedOrder ? lines.filter(l => !l.isGiveaway && isCutTicketLine(l)).length : 0;
-        let nextSodtNo = 0;
-        let nextExcludedCutNo = sodtCount;
-        let nextGiveawayNo = sodtCount + excludedCutCount;
+        let nextPaidNo = 0;
+        let nextFertSodtNo = paidCount;
+        let nextExcludedCutNo = paidCount + approvedFertCount;
+        let nextGiveawayExtNo = paidCount + approvedFertCount + excludedCutCount;
         let saleSeq = 0;
         for (let i = 0; i < lines.length; i++) {
           const l = lines[i];
-          const isFertGw = Boolean(l.isGiveaway) && (
-            Boolean(l._isFertilizerGiveaway || l.isFertilizerGiveaway) ||
-            isFertilizerGiveawayGroup(l._serverGoodGroupId ?? l.goodGroupId ?? l.GoodGroupId)
-          );
+          const isFertGw = isFertGiveawayDraftLine(l);
+          const isApprovedFertGw = isApprovedFertGwLine(l, i);
           const gwQty = l.isGiveaway
             ? resolveGiveawayQuantities(l, {
                 found: l._serverGoodGroupId !== undefined,
@@ -4300,9 +4419,11 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
                 goodGroupId: l._serverGoodGroupId ?? l.goodGroupId ?? l.GoodGroupId ?? null,
               })
             : null;
-          const lineListNo = l.isGiveaway
-            ? ++nextGiveawayNo
-            : (isMixedOrder && isCutTicketLine(l) ? ++nextExcludedCutNo : ++nextSodtNo);
+          const lineListNo = isApprovedFertGw
+            ? ++nextFertSodtNo
+            : l.isGiveaway
+              ? ++nextGiveawayExtNo
+              : (isMixedOrder && isCutTicketLine(l) ? ++nextExcludedCutNo : ++nextPaidNo);
           const lr = tx.request();
           lr.input('soId', sql.VarChar(50), so.Id);
           lr.input('lineNum', sql.Int, lineListNo);
@@ -4317,13 +4438,15 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
           lr.input('childQty', sql.Decimal(12,3), lineChildQty);
           lr.input('salesMasterQty', sql.Decimal(12,3), ((!l.isGiveaway || isFertGw) && splitSpecified) ? lineMasterQty : null);
           lr.input('salesChildQty', sql.Decimal(12,3), ((!l.isGiveaway || isFertGw) && splitSpecified) ? lineChildQty : null);
-          const effectiveInvoicePrice = stagedBooking && !l.isGiveaway && (!isMixedOrder || !isCutTicketLine(l))
-            ? (stagedBooking.invoicePriceByLineNo.get(lineListNo) ?? Number(l.pricePerTon))
-            : Number(l.pricePerTon);
+          const effectiveInvoicePrice = isApprovedFertGw
+            ? 0
+            : (stagedBooking && !l.isGiveaway && (!isMixedOrder || !isCutTicketLine(l))
+              ? (stagedBooking.invoicePriceByLineNo.get(lineListNo) ?? Number(l.pricePerTon))
+              : Number(l.pricePerTon));
           lr.input('pricePerTon', sql.Decimal(12,2), effectiveInvoicePrice);
           lr.input('netPricePerTon', sql.Decimal(12,2), checked[i].net);
           lr.input('isGiveaway', sql.Bit, l.isGiveaway ? 1 : 0);
-          lr.input('freeFlag', sql.NVarChar(1), l.isGiveaway ? 'Y' : 'N');
+          lr.input('freeFlag', sql.NVarChar(1), isApprovedFertGw ? 'N' : (l.isGiveaway ? 'Y' : 'N'));
           lr.input('refControlTicketNo', sql.NVarChar(30), l.refControlTicketNo || null);
           lr.input('isControlTicketDrawn', sql.Bit, l.isControlTicketDrawn ? 1 : 0);
           lr.input('isCouponDrawn', sql.Bit, l.isCouponDrawn ? 1 : 0);
@@ -4345,7 +4468,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
                 : (l.loadSequence || null)));
           lr.input('loadSequence', sql.Int, lineLoadSeq);
 
-          if (l.isGiveaway) {
+          if (l.isGiveaway && !isApprovedFertGw) {
             lr.input('pieces', sql.Int, gwQty.qtyBag);
             if (hasGiveawayQtyTon) {
               lr.input('giveawayQtyTon', sql.Decimal(12, 3), isFertGw && gwQty.qtyTon > 0 ? gwQty.qtyTon : null);
@@ -4400,6 +4523,12 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             continue;
           }
 
+          if (isApprovedFertGw) {
+            lr.input('pieces', sql.Int, gwQty.qtyBag);
+            if (hasGiveawayQtyTon) {
+              lr.input('giveawayQtyTon', sql.Decimal(12, 3), gwQty.qtyTon > 0 ? gwQty.qtyTon : null);
+            }
+          }
           await lr.query(`
             INSERT INTO dbo.SODT (
               SOID, ListNo, GoodID, GoodName, InveID, LocaID,
@@ -4424,8 +4553,12 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
             CROSS JOIN dbo.SOHD h
             WHERE g.GoodID = @goodId AND h.SOID = @soId;
 
-            INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, SalesMasterQty, SalesChildQty, LoadSequence${hasExcludedCols ? ', IsCouponDrawn, CouponReservationId, RefCouponDocuNo' : ''}${giveawayApprovalInsertColumns(hasGiveawayApproval)})
-            VALUES (@soId, @lineNum, @netPricePerTon, @isGiveaway, 0, @refControlTicketNo, @isControlTicketDrawn, @masterQty, @childQty, @salesMasterQty, @salesChildQty, @loadSequence${hasExcludedCols ? ', @isCouponDrawn, @couponReservationId, @refCouponDocuNo' : ''}${giveawayApprovalInsertValues(hasGiveawayApproval)});
+            ${isApprovedFertGw
+              ? `INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, SalesMasterQty, SalesChildQty, LoadSequence, GiveawayGoodId, GiveawayGoodCode, GiveawayGoodName, GiveawayPieces${hasGiveawayQtyTon ? ', GiveawayQtyTon' : ''}${hasExcludedCols ? ', IsCouponDrawn, CouponReservationId, RefCouponDocuNo' : ''}${giveawayApprovalInsertColumns(hasGiveawayApproval)})
+            SELECT @soId, @lineNum, @netPricePerTon, 1, 0, @refControlTicketNo, @isControlTicketDrawn, @masterQty, @childQty, @salesMasterQty, @salesChildQty, @loadSequence, @goodId, g.GoodCode, COALESCE(NULLIF(@goodName, ''), g.GoodName1), @pieces${hasGiveawayQtyTon ? ', @giveawayQtyTon' : ''}${hasExcludedCols ? ', @isCouponDrawn, @couponReservationId, @refCouponDocuNo' : ''}${giveawayApprovalInsertValues(hasGiveawayApproval)}
+            FROM dbo.EMGood g WHERE g.GoodID = @goodId;`
+              : `INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, NetPricePerTon, IsGiveaway, RebateBooked, RefControlTicketNo, IsControlTicketDrawn, MasterQty, ChildQty, SalesMasterQty, SalesChildQty, LoadSequence${hasExcludedCols ? ', IsCouponDrawn, CouponReservationId, RefCouponDocuNo' : ''}${giveawayApprovalInsertColumns(hasGiveawayApproval)})
+            VALUES (@soId, @lineNum, @netPricePerTon, @isGiveaway, 0, @refControlTicketNo, @isControlTicketDrawn, @masterQty, @childQty, @salesMasterQty, @salesChildQty, @loadSequence${hasExcludedCols ? ', @isCouponDrawn, @couponReservationId, @refCouponDocuNo' : ''}${giveawayApprovalInsertValues(hasGiveawayApproval)});`}
           `);
           if (l.couponReservationId) {
             const bindRes = await tx.request()
@@ -4662,6 +4795,7 @@ router.put('/:id', requireCapability('so.edit'), requireSoInScope, async (req, r
         effectiveTruckPlate = formatPlateForBillLines(effectiveTruckPlate, lines, 30);
       }
       const effectiveNoTruckRequired = isControlTicket ? 1 : toBit(noTruckRequired);
+      assertMixedBillForFertilizerGiveaway(lines, isPromoZeroValidated);
 
       // R11 U-7/U-8: แก้จำนวนของแถมต้องตรวจโควต้าใหม่ (ไม่นับบรรทัดเดิมของบิลนี้) + per-GoodId lock
       const editGwGoodIds = (lines || []).filter(l => l.isGiveaway && (l.goodId || l.GoodId)).map(l => String(l.goodId || l.GoodId));

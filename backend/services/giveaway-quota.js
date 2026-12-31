@@ -366,13 +366,22 @@ function isLineBagGiveaway(cat, line = {}) {
   return Boolean(line.isBagGiveaway || Number(line.goodGroupId ?? line.GoodGroupId) === 1000);
 }
 
+function isLineFertilizerGiveaway(cat, line = {}) {
+  if (cat?.found) return Boolean(cat.isFertilizerGood);
+  return Boolean(
+    line._isFertilizerGiveaway ||
+    line.isFertilizerGiveaway ||
+    isFertilizerGiveawayGroup(line._serverGoodGroupId ?? line.goodGroupId ?? line.GoodGroupId ?? line.GoodGroupID)
+  );
+}
+
 async function findUncataloguedGiveawayLines(queryFn, lines = []) {
   const uncataloguedLines = [];
   for (let idx = 0; idx < (lines || []).length; idx++) {
     const l = lines[idx];
     if (!Boolean(l.isGiveaway ?? l.IsGiveaway)) continue;
     const cat = await classifyGiveawayCatalogGood(queryFn, l.goodId ?? l.GoodId);
-    if (isLineBagGiveaway(cat, l)) continue;
+    if (isLineBagGiveaway(cat, l) || isLineFertilizerGiveaway(cat, l)) continue;
     if (cat.found && !cat.isCatalogGiveaway) {
       uncataloguedLines.push({
         lineNum: idx + 1,
@@ -427,7 +436,7 @@ async function checkGiveawayQuota({ queryFn, salesUserId, lines = [], excludeSoI
   for (const { l, idx } of gwLines) {
     const goodIdRaw = l.goodId ?? l.GoodId;
     const cat = await classifyGiveawayCatalogGood(queryFn, goodIdRaw);
-    if (isLineBagGiveaway(cat, l)) {
+    if (isLineBagGiveaway(cat, l) || isLineFertilizerGiveaway(cat, l)) {
       continue;
     }
     if (cat.found && !cat.isCatalogGiveaway) {

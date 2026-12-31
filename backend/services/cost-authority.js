@@ -40,6 +40,136 @@ function isNonCommercialLine(line = {}) {
   );
 }
 
+function isFertilizerGroupId(groupId) {
+  const n = Number(groupId);
+  return n === 1003 || n === 1004;
+}
+
+async function resolveLineGoodGroupId(line = {}, queryFn = wfQuery, cache = null) {
+  const explicit = line._serverGoodGroupId ?? line.goodGroupId ?? line.GoodGroupId ?? line.GoodGroupID;
+  if (explicit !== undefined && explicit !== null && explicit !== '' && Number.isFinite(Number(explicit))) {
+    return Number(explicit);
+  }
+  if (line._isFertilizerGiveaway || line.isFertilizerGiveaway) return 1003;
+  const rawGid = line.goodId ?? line.GoodId ?? null;
+  if (rawGid == null || !/^\d+$/.test(String(rawGid).trim())) return null;
+  const key = String(rawGid).trim();
+  if (cache && cache.has(key)) return cache.get(key);
+  try {
+    const r = await queryFn(`
+      SELECT TOP 1 GoodGroupID
+      FROM dbo.EMGood WITH (NOLOCK)
+      WHERE GoodID = @gidInt
+    `, { gidInt: { type: sql.Int, value: Number(key) } });
+    const val = r?.recordset?.[0]?.GoodGroupID;
+    const out = val !== undefined && val !== null && Number.isFinite(Number(val)) ? Number(val) : null;
+    if (cache) cache.set(key, out);
+    return out;
+  } catch {
+    if (cache) cache.set(key, null);
+    return null;
+  }
+}
+
+/**
+ * Computes privileged whole-bill cost & blended margin summary for orders containing
+ * approved/pending 1003/1004 fertilizer giveaway lines.
+ * SECURITY: For MANAGER / C_LEVEL / ADMIN approval views ONLY — never expose to sales!
+ */
+async function evaluateFertilizerGiveawayCostSummary({
+  lines = [],
+  asOfDate = null,
+  rebateDiscountAmt = 0,
+  queryFn = wfQuery,
+} = {}) {
+  const checkLines = Array.isArray(lines) ? lines : [];
+  const groupCache = new Map();
+  const costCache = new Map();
+  const freeLines = [];
+  const paidLines = [];
+
+  for (let idx = 0; idx < checkLines.length; idx++) {
+    const line = checkLines[idx];
+    if (!line) continue;
+    const isGw = Boolean(line.isGiveaway || line.IsGiveaway);
+    if (isGw) {
+      const groupId = await resolveLineGoodGroupId(line, queryFn, groupCache);
+      if (isFertilizerGroupId(groupId)) {
+        freeLines.push({ line, idx, groupId });
+      }
+      continue;
+    }
+    if (!isNonCommercialLine(line)) {
+      paidLines.push({ line, idx });
+    }
+  }
+
+  let totalPaidNetRevenue = 0;
+  let totalPaidCost = 0;
+  for (const { line } of paidLines) {
+    const qtyTon = Number(line.qtyTon ?? line.QtyTon ?? 0);
+    const unitPrice = Number(line.pricePerTon ?? line.PricePerTon ?? line.price ?? line.Price ?? 0);
+    if (Number.isFinite(qtyTon) && qtyTon > 0 && Number.isFinite(unitPrice) && unitPrice > 0) {
+      totalPaidNetRevenue += qtyTon * unitPrice;
+    }
+    const goodId = line.goodId ?? line.GoodId ?? null;
+    const goodCode = line.goodCode ?? line.GoodCode ?? null;
+    const cacheKey = `${goodId || ''}|${goodCode || ''}`;
+    let costInfo = costCache.get(cacheKey);
+    if (!costInfo) {
+      costInfo = await resolveAuthoritativeCost({ goodId, goodCode, asOfDate, queryFn });
+      costCache.set(cacheKey, costInfo);
+    }
+    if (costInfo?.hasCost && costInfo.costPrice > 0 && Number.isFinite(qtyTon) && qtyTon > 0) {
+      totalPaidCost += qtyTon * costInfo.costPrice;
+    }
+  }
+  totalPaidNetRevenue = Math.max(0, totalPaidNetRevenue - Math.max(0, Number(rebateDiscountAmt || 0)));
+
+  let totalFreeFertilizerCost = 0;
+  const freeSummaries = [];
+  for (const { line, idx } of freeLines) {
+    const qtyTon = Number(line.qtyTon ?? line.QtyTon ?? 0);
+    const goodId = line.goodId ?? line.GoodId ?? null;
+    const goodCode = line.goodCode ?? line.GoodCode ?? null;
+    const goodName = line.goodName ?? line.GoodName ?? null;
+    const cacheKey = `${goodId || ''}|${goodCode || ''}`;
+    let costInfo = costCache.get(cacheKey);
+    if (!costInfo) {
+      costInfo = await resolveAuthoritativeCost({ goodId, goodCode, asOfDate, queryFn });
+      costCache.set(cacheKey, costInfo);
+    }
+    const unitCost = costInfo?.hasCost && costInfo.costPrice > 0 ? Number(costInfo.costPrice) : null;
+    const estimatedCost = unitCost != null && Number.isFinite(qtyTon) && qtyTon > 0
+      ? Number((qtyTon * unitCost).toFixed(2))
+      : null;
+    if (estimatedCost != null) totalFreeFertilizerCost += estimatedCost;
+    freeSummaries.push({
+      lineNum: Number(line.lineNum ?? line.LineNum ?? (idx + 1)),
+      goodId: goodId != null ? String(goodId) : (costInfo?.goodId || null),
+      goodCode: goodCode ? String(goodCode) : (costInfo?.goodCode || null),
+      goodName: goodName ? String(goodName) : (costInfo?.goodName || null),
+      qtyTon: Number.isFinite(qtyTon) ? Number(qtyTon.toFixed(3)) : 0,
+      estimatedCost,
+    });
+  }
+
+  const rPaidRev = Number(totalPaidNetRevenue.toFixed(2));
+  const rPaidCost = Number(totalPaidCost.toFixed(2));
+  const rFreeCost = Number(totalFreeFertilizerCost.toFixed(2));
+  const blendedMargin = Number((rPaidRev - (rPaidCost + rFreeCost)).toFixed(2));
+  const passesFloor = Math.round(rPaidRev * 100) >= Math.round((rPaidCost + rFreeCost) * 100);
+
+  return {
+    totalPaidNetRevenue: rPaidRev,
+    totalPaidCost: rPaidCost,
+    totalFreeFertilizerCost: rFreeCost,
+    blendedMargin,
+    passesFloor,
+    freeLines: freeSummaries,
+  };
+}
+
 /**
  * Resolves the authoritative CostPrice for a product as of targetDate.
  * Prefer an ACTIVE CostBook covering targetDate; otherwise use the latest
@@ -208,6 +338,77 @@ async function evaluateSellingPriceFloor({
     }
   }
 
+  // Whole-bill blended cost guard for non-PromoZero orders containing 1003/1004 fertilizer giveaways:
+  // totalPaidNetRevenue >= totalPaidCost + totalFreeFertilizerCost (strictly neutral error, ZERO cost leak!)
+  if (!isPromoZeroControlTicketValidated && violations.length === 0) {
+    const groupCache = new Map();
+    const freeFertLines = [];
+    for (let idx = 0; idx < checkLines.length; idx++) {
+      const line = checkLines[idx];
+      if (!line || !(line.isGiveaway || line.IsGiveaway)) continue;
+      const groupId = await resolveLineGoodGroupId(line, queryFn, groupCache);
+      if (isFertilizerGroupId(groupId)) {
+        freeFertLines.push({ line, idx });
+      }
+    }
+    if (freeFertLines.length > 0) {
+      let totalPaidNetRevenue = 0;
+      let totalPaidCost = 0;
+      for (const { line } of commercialLines) {
+        const qtyTon = Number(line.qtyTon ?? line.QtyTon ?? 0);
+        const rawUnitPrice = line.pricePerTon ?? line.PricePerTon ?? line.price ?? line.Price ?? line.approvedPrice ?? line.requestedPrice;
+        const unitPrice = Number(rawUnitPrice);
+        if (Number.isFinite(qtyTon) && qtyTon > 0 && Number.isFinite(unitPrice) && unitPrice > 0) {
+          totalPaidNetRevenue += qtyTon * unitPrice;
+        }
+        const goodId = line.goodId ?? line.GoodId ?? null;
+        const goodCode = line.goodCode ?? line.GoodCode ?? null;
+        const cacheKey = `${goodId || ''}|${goodCode || ''}`;
+        let costInfo = costCache.get(cacheKey);
+        if (!costInfo) {
+          costInfo = await resolveAuthoritativeCost({ goodId, goodCode, asOfDate, queryFn });
+          costCache.set(cacheKey, costInfo);
+        }
+        if (costInfo?.hasCost && costInfo.costPrice > 0 && Number.isFinite(qtyTon) && qtyTon > 0) {
+          totalPaidCost += qtyTon * costInfo.costPrice;
+        }
+      }
+      totalPaidNetRevenue = Math.max(0, totalPaidNetRevenue - Math.max(0, Number(rebateDiscountAmt || 0)));
+
+      let totalFreeFertilizerCost = 0;
+      for (const { line, idx } of freeFertLines) {
+        const qtyTon = Number(line.qtyTon ?? line.QtyTon ?? 0);
+        const goodId = line.goodId ?? line.GoodId ?? null;
+        const goodCode = line.goodCode ?? line.GoodCode ?? null;
+        const cacheKey = `${goodId || ''}|${goodCode || ''}`;
+        let costInfo = costCache.get(cacheKey);
+        if (!costInfo) {
+          costInfo = await resolveAuthoritativeCost({ goodId, goodCode, asOfDate, queryFn });
+          costCache.set(cacheKey, costInfo);
+        }
+        if (!costInfo?.hasCost || !(costInfo.costPrice > 0)) {
+          missingCost.push({ lineIndex: idx, key: line.key ?? null });
+          continue;
+        }
+        if (Number.isFinite(qtyTon) && qtyTon > 0) {
+          totalFreeFertilizerCost += qtyTon * costInfo.costPrice;
+        }
+      }
+
+      if (Math.round(totalPaidNetRevenue * 100) < Math.round((totalPaidCost + totalFreeFertilizerCost) * 100)) {
+        for (const { line, idx } of freeFertLines) {
+          violations.push({
+            lineIndex: idx,
+            key: line.key ?? null,
+            goodId: (line.goodId ?? line.GoodId) != null ? String(line.goodId ?? line.GoodId) : null,
+            goodCode: (line.goodCode ?? line.GoodCode) ? String(line.goodCode ?? line.GoodCode) : null,
+            goodName: (line.goodName ?? line.GoodName) ? String(line.goodName ?? line.GoodName) : null,
+          });
+        }
+      }
+    }
+  }
+
   if (violations.length === 0) {
     return { blocked: false, violations: [], missingCost, message: null };
   }
@@ -290,6 +491,7 @@ module.exports = {
   isNonCommercialLine,
   resolveAuthoritativeCost,
   evaluateSellingPriceFloor,
+  evaluateFertilizerGiveawayCostSummary,
   assertPricesAboveCost,
   assertPriceBookLinesSellable,
 };

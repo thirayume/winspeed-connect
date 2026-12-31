@@ -10,6 +10,7 @@ const {matchGiveawayItem,findMatchingQuota}=require('./giveaway-matcher');
 const {
   linePieces,
   classifyGiveawayCatalogGood,
+  isFertilizerGiveawayGroup,
   checkGiveawayQuota,
   quotaErrorMessage,
   acquireGiveawayLocksTx,
@@ -117,6 +118,38 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
    });
  }
  if(lines.every(l=>l.IsGiveaway))fail('บิลต้องมีสินค้าขายอย่างน้อย 1 รายการ ของแถมอย่างเดียวออกใบสั่งจองไม่ได้');
+ // Classify 1003/1004 fertilizer giveaways server-side for mixed-bill rule, approval gate, blended cost & 4-bucket ListNo
+ const fertGiveawaySet = new Set();
+ for (const l of lines) {
+   if (!l.IsGiveaway) continue;
+   const gid = l.GoodId ?? l.goodId;
+   const cat = await classifyGiveawayCatalogGood(confirmationQuery, gid);
+   const isFert = cat.found
+     ? Boolean(cat.isFertilizerGood)
+     : isFertilizerGiveawayGroup(l.GoodGroupId ?? l.goodGroupId ?? l.GoodGroupID ?? l._serverGoodGroupId);
+   if (isFert) {
+     fertGiveawaySet.add(l);
+     l._serverGoodGroupId = cat.found ? cat.goodGroupId : Number(l.GoodGroupId ?? l.goodGroupId ?? 1003);
+     l._isFertilizerGiveaway = true;
+   }
+ }
+ if (!isPromoZeroValidated && fertGiveawaySet.size > 0) {
+   const hasPaidCommercialLine = lines.some(l =>
+     !l.IsGiveaway && !isCutTicketLine(l) && !l.IsRebateTicket && Number(l.PricePerTon || 0) > 0
+   );
+   if (!hasPaidCommercialLine) {
+     fail('บิลแถมปุ๋ย (฿0) ต้องเป็นบิลผสมที่มีรายการขายปกติอย่างน้อย 1 รายการ กรุณาใช้ "ตั๋วคุม 0 บาท" สำหรับบิลแถมล้วน', 400);
+   }
+   const unapprovedFert = lines.some(l =>
+     fertGiveawaySet.has(l) && String(l.GiveawayApprovalStatus || '').toUpperCase() !== 'APPROVED'
+   );
+   if (unapprovedFert) {
+     throw Object.assign(new Error('รายการแถมปุ๋ย (103→107) ต้องได้รับอนุมัติจากผู้จัดการ/ผู้บริหารก่อนยืนยัน'), {
+       status: 409,
+       code: 'FERTILIZER_GIVEAWAY_APPROVAL_REQUIRED',
+     });
+   }
+ }
  if(lines.some(l=>l.IsGiveaway && l.GiveawayApprovalStatus!=='APPROVED'))fail('ของแถมยังไม่ได้รับอนุมัติ');
  const credit=(await confirmationQuery('SELECT CreditHold FROM wf.CreditMaster WITH (UPDLOCK,HOLDLOCK) WHERE CustId=@c',{c:{type:sql.NVarChar(20),value:String(so.CustId)}})).recordset[0];
  if(credit?.CreditHold) {const policy=await resolveApprovalPolicy('CREDIT_OVERRIDE');if(user.role!=='ADMIN' && user.role!==policy?.RequiredRole)fail('ลูกค้าถูกระงับเครดิต ต้องอนุมัติก่อน');}
@@ -203,9 +236,24 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
  await assertPriceBookLinesSellable({ lines, asOfDate: so.DeliveryDate || null, queryFn: confirmationQuery });
  await assertPricesAboveCost({ lines, asOfDate: so.DeliveryDate || null, rebateDiscountAmt, queryFn: confirmationQuery, isPromoZeroControlTicketValidated: isPromoZeroValidated });
  const isMixedOrder = isMixedCutTicketLines(lines);
- const sodtDraftLines = lines
+ // 4-bucket ListNo order matching Migration 329 (wf.sp_ConfirmSalesOrder):
+ //   Bucket 0: Paid commercial sale lines (dbo.SODT + SalesOrderLineExt)
+ //   Bucket 1: Approved 1003/1004 fertilizer giveaway lines (dbo.SODT @ ฿0, FreeFlag='N' + SalesOrderLineExt IsGiveaway=1)
+ //   Bucket 2: Excluded mixed cut-ticket lines (SalesOrderLineExt only)
+ //   Bucket 3: Promo 1005 / Bag 1000 giveaway lines (SalesOrderLineExt only)
+ const bucket0PaidLines = lines
    .filter(l => !l.IsGiveaway && (!isMixedOrder || !isCutTicketLine(l)))
    .sort((a, b) => Number(a.LineNum) - Number(b.LineNum));
+ const bucket1FertGwLines = lines
+   .filter(l => fertGiveawaySet.has(l) && String(l.GiveawayApprovalStatus || '').toUpperCase() === 'APPROVED')
+   .sort((a, b) => Number(a.LineNum) - Number(b.LineNum));
+ const bucket2ExcludedCutLines = isMixedOrder
+   ? lines.filter(l => !l.IsGiveaway && isCutTicketLine(l)).sort((a, b) => Number(a.LineNum) - Number(b.LineNum))
+   : [];
+ const bucket3PromoBagLines = lines
+   .filter(l => l.IsGiveaway && !bucket1FertGwLines.includes(l))
+   .sort((a, b) => Number(a.LineNum) - Number(b.LineNum));
+ const sodtDraftLines = [...bucket0PaidLines, ...bucket1FertGwLines];
  const sodtLineNoMap = new Map(sodtDraftLines.map((l, idx) => [l, idx + 1]));
  let rebatePriceDecisions=null, rebateQuery=null;
  if(process.env.REBATE_POOL_103_ENABLED==='true') {
@@ -281,7 +329,18 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
       const spReq = new sql.Request(confirmationTx);
       spReq.input('SoId', sql.Int, so.Id);
       spReq.output('NewSoid', sql.VarChar(50));
-      const spRes = await spReq.execute('wf.sp_ConfirmSalesOrder');
+      let spRes;
+      try {
+        spRes = await spReq.execute('wf.sp_ConfirmSalesOrder');
+      } catch (spErr) {
+        if (/FERTILIZER_GIVEAWAY_APPROVAL_REQUIRED/i.test(String(spErr?.message || ''))) {
+          throw Object.assign(new Error('รายการแถมปุ๋ย (103→107) ต้องได้รับอนุมัติจากผู้จัดการ/ผู้บริหารก่อนยืนยัน'), {
+            status: 409,
+            code: 'FERTILIZER_GIVEAWAY_APPROVAL_REQUIRED',
+          });
+        }
+        throw spErr;
+      }
       
       newSoid = spRes.output.NewSoid;
       if (!newSoid) throw new Error('ย้ายข้อมูลไปยัง Winspeed ไม่สำเร็จ (ไม่ได้ SOID กลับมา)');
@@ -311,9 +370,9 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
       }
       if(rebatePriceDecisions && rebatePriceDecisions.length) {
         const {finalizeBookingPriceSnapshots}=require('./rebate-booking-transaction');
-        // Ticket / drawn lines (price 0) in dbo.SODT have no price decision; excluded mixed cut-ticket lines never enter dbo.SODT.
+        // Ticket / drawn / approved ฿0 fertilizer giveaway lines in dbo.SODT have no price decision.
         const ticketLineNos = sodtDraftLines
-          .map((l, i) => (l.IsRebateTicket || (!isMixedOrder && isCutTicketLine(l))) ? i + 1 : null)
+          .map((l, i) => (l.IsRebateTicket || (!isMixedOrder && isCutTicketLine(l)) || fertGiveawaySet.has(l)) ? i + 1 : null)
           .filter(Boolean);
         await finalizeBookingPriceSnapshots(rebateQuery,{bookingId:newSoid,decisions:rebatePriceDecisions,ticketLineNos});
       }
@@ -371,21 +430,16 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
         updatedActor: { type: sql.Int, value: confirmStamp.actorUserId }
       });
 
-      const normalDraftLines = lines
-        .filter(l => !l.IsGiveaway)
-        .sort((a, b) => {
-          const bucketA = (isMixedOrder && isCutTicketLine(a)) ? 1 : 0;
-          const bucketB = (isMixedOrder && isCutTicketLine(b)) ? 1 : 0;
-          return bucketA !== bucketB ? bucketA - bucketB : Number(a.LineNum) - Number(b.LineNum);
-        });
-      const giveawayDraftLines = lines
-        .filter(l => l.IsGiveaway)
-        .sort((a, b) => Number(a.LineNum) - Number(b.LineNum));
-      const allSortedDraftLines = [...normalDraftLines, ...giveawayDraftLines];
+      const allSortedDraftLines = [
+        ...bucket0PaidLines,
+        ...bucket1FertGwLines,
+        ...bucket2ExcludedCutLines,
+        ...bucket3PromoBagLines,
+      ];
       const isSplitSpecified = Boolean(so.SplitSpecified);
       for (let idx = 0; idx < allSortedDraftLines.length; idx++) {
         const dl = allSortedDraftLines[idx];
-        const isFertGiveaway = Boolean(dl.IsGiveaway) && Number(dl.QtyTon || 0) > 0;
+        const isFertGiveaway = fertGiveawaySet.has(dl) || (Boolean(dl.IsGiveaway) && Number(dl.QtyTon || 0) > 0);
         if (dl.IsGiveaway && !isFertGiveaway) continue;
         const listNo = idx + 1;
         const masterQty = dl.MasterQty == null && dl.ChildQty == null
@@ -400,7 +454,8 @@ async function confirmDraft({tx:confirmationTx,draftId,user,ip,expectedRevision,
             SET MasterQty = @masterQty,
                 ChildQty = @childQty,
                 SalesMasterQty = @salesMasterQty,
-                SalesChildQty = @salesChildQty
+                SalesChildQty = @salesChildQty,
+                IsGiveaway = CASE WHEN @isGiveaway = 1 THEN 1 ELSE IsGiveaway END
             WHERE SOID = @soid AND ListNo = @listNo;
           ELSE
             INSERT INTO wf.SalesOrderLineExt (SOID, ListNo, IsGiveaway, MasterQty, ChildQty, SalesMasterQty, SalesChildQty)
@@ -694,7 +749,7 @@ async function deductGiveawayWithdrawalsAtConfirm({ confirmationQuery, lines = [
   for (const gl of giveawayLines) {
     const goodId = gl.GoodId || gl.goodId;
     const cat = await classifyGiveawayCatalogGood(confirmationQuery, goodId);
-    if (cat.found && (!cat.isCatalogGiveaway || cat.isBagGiveaway)) {
+    if (cat.found && (!cat.isCatalogGiveaway || cat.isBagGiveaway || cat.isFertilizerGood)) {
       // Non-catalog giveaways (e.g., fertilizer 1003/1004) and bag giveaways (1000) never deduct regional giveaway quota.
       continue;
     }

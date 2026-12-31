@@ -1730,6 +1730,16 @@ export interface PendingGiveaway {
   CustName: string;
   CreatedAt: string;
   CreatedByName: string;
+  isFertilizerGiveaway?: boolean;
+  goodGroupId?: number | null;
+  qtyTon?: number | null;
+  qtyBag?: number | null;
+  estimatedCost?: number | null;
+  totalPaidNetRevenue?: number | null;
+  totalPaidCost?: number | null;
+  totalFreeFertilizerCost?: number | null;
+  blendedMargin?: number | null;
+  passesCostFloor?: boolean | null;
 }
 
 // ── ยอดสะสมรีเบท (อ่านจาก WINSpeed โดยตรง — ไม่มีสำเนาในแอป) ──────────────────

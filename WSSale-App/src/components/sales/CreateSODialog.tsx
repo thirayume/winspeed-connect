@@ -442,22 +442,33 @@ export function CreateSODialog({
             pSling: !!q.PSling,
             splitSpecified: qSplitSpecified,
             lines: normalizeHydratedBillLines(
-              (q.lines || []).map((l, i) => ({
-                tempId: `${l.GoodId}-${i}`,
-                lineNo: i + 1,
-                goodId: l.GoodId,
-                goodCode: l.GoodCode,
-                goodName: l.GoodName,
-                qtyTon: l.QtyTon,
-                qtyBag: Math.round(l.QtyTon * 20),
-                pricePerTon: l.PricePerTon,
-                netPricePerTon: l.NetPricePerTon,
-                isGiveaway: !!l.IsGiveaway,
-                isControlTicketDrawn: false,
-                masterQty: l.IsGiveaway ? 0 : (l.MasterQty ?? l.QtyTon),
-                childQty: l.IsGiveaway ? 0 : (l.ChildQty ?? 0),
-                loadSequence: l.LoadSequence
-              })),
+              (q.lines || []).map((l, i) => {
+                const isGw = !!l.IsGiveaway;
+                const isFertGw = isGw && isFertilizerGiveaway({
+                  isGiveaway: isGw,
+                  isFertilizerGiveaway: (l as any).IsFertilizerGiveaway ?? (l as any).isFertilizerGiveaway,
+                  goodGroupId: (l as any).GoodGroupID ?? (l as any).goodGroupId,
+                  unitName: (l as any).UnitName ?? (l as any).unitName,
+                  qtyTon: l.QtyTon,
+                });
+                return {
+                  tempId: `${l.GoodId}-${i}`,
+                  lineNo: i + 1,
+                  goodId: l.GoodId,
+                  goodCode: l.GoodCode,
+                  goodName: l.GoodName,
+                  qtyTon: l.QtyTon,
+                  qtyBag: Math.round(l.QtyTon * 20),
+                  pricePerTon: l.PricePerTon,
+                  netPricePerTon: l.NetPricePerTon,
+                  isGiveaway: isGw,
+                  isFertilizerGiveaway: isFertGw || undefined,
+                  isControlTicketDrawn: false,
+                  masterQty: (isGw && !isFertGw) ? 0 : (l.MasterQty ?? l.QtyTon),
+                  childQty: (isGw && !isFertGw) ? 0 : (l.ChildQty ?? 0),
+                  loadSequence: l.LoadSequence
+                };
+              }),
               hasLoadSequence
             )
           }]);
@@ -2211,7 +2222,13 @@ export function CreateSODialog({
         onClose();
       }
     } catch (e: unknown) {
-      setError((e as Error).message || 'เกิดข้อผิดพลาด');
+      const errObj = e as { message?: string; data?: { code?: string }; code?: string };
+      const code = errObj?.data?.code || errObj?.code;
+      if (code === 'FERTILIZER_GIVEAWAY_APPROVAL_REQUIRED' || String(errObj?.message || '').includes('FERTILIZER_GIVEAWAY_APPROVAL_REQUIRED')) {
+        setError('มีรายการแถมปุ๋ยที่ยังรอผู้จัดการ/ผู้บริหารอนุมัติก่อนยืนยันออกบิล 103→107');
+      } else {
+        setError(errObj?.message || 'เกิดข้อผิดพลาด');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -3266,7 +3283,8 @@ export function CreateSODialog({
                           Number(good?.GoodGroupID) === 1000
                         )
                       );
-                      const isUncataloguedGiveaway = Boolean(l.isGiveaway && !gwCatalogMatch && !isBagGw);
+                      const isFertGwBadge = Boolean(l.isGiveaway && isFertilizerGiveawayLine(l, good));
+                      const isUncataloguedGiveaway = Boolean(l.isGiveaway && !gwCatalogMatch && !isBagGw && !isFertGwBadge);
                       const unitLabel = l.isGiveaway
                         ? (isBagGw
                             ? (l.unitName || good?.UnitName || 'ใบ')
@@ -3449,6 +3467,15 @@ export function CreateSODialog({
                                 title={`จับคู่จากสินค้า "${l.matchedGiveawayFromName}" เข้ารหัสของแถมในระบบ`}
                               >
                                 ใช้รหัสของแถมแทนอัตโนมัติ
+                              </span>
+                            )}
+                            {isFertGwBadge && (
+                              <span
+                                data-testid="cart-fertilizer-giveaway-tag"
+                                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold border bg-blue-50 text-blue-700 border-blue-200 shrink-0"
+                                title="แถมปุ๋ยหมวด 1003/1004 ต้องได้รับการอนุมัติจากผู้จัดการ/ผู้บริหารก่อนยืนยันและออกบิล 103→107 (฿0)"
+                              >
+                                แถมปุ๋ย · ออกบิล 103→107 (฿0)
                               </span>
                             )}
                             {isUncataloguedGiveaway && (
@@ -3962,6 +3989,17 @@ export function CreateSODialog({
                       </div>
                     </>
                   )}
+                </div>
+              );
+            })()}
+            {activeBill && !activeBill.isPromoZeroControlTicket && (() => {
+              const hasFertGw = activeBill.lines.some(l => isFertilizerGiveawayLine(l, goods.find(g => String(g.GoodID) === String(l.goodId))));
+              const hasPaidLine = activeBill.lines.some(l => !l.isGiveaway && !l.isControlTicketDrawn && !l.isCouponDrawn && !l.isRebateTicket && Number(l.pricePerTon) > 0);
+              if (!hasFertGw || hasPaidLine) return null;
+              return (
+                <div role="status" className="text-blue-800 text-[10px] sm:text-xs font-semibold bg-blue-50 px-2.5 py-1.5 rounded-lg border border-blue-200 flex items-center gap-1.5">
+                  <Info size={13} className="shrink-0 text-blue-600" />
+                  <span>แถมปุ๋ย 103→107 รองรับเฉพาะบิลผสม (ต้องมีรายการขายปกติอย่างน้อย 1 รายการ) · หากเป็นบิลแจกฟรี ฿0 ล้วน กรุณาใช้ &quot;ตั๋วคุม 0 บาท&quot;</span>
                 </div>
               );
             })()}

@@ -34,12 +34,13 @@ const ERROR_MESSAGES = {
   ND_DELIVERY_SOURCE_CHANGED: 'ข้อมูลหัวเอกสารใบสั่งจองมีการเปลี่ยนแปลง กรุณาตรวจสอบเอกสารอีกครั้ง',
   ND_DELIVERY_LINES_CHANGED: 'ข้อมูลรายการสินค้าในใบสั่งจองไม่พร้อมออก 104 (ตรวจสอบหน่วยตัน/บรรจุภัณฑ์/ExpnID)',
   ND_TARGET_NOT_READY: 'ระบบฐานข้อมูลปลายทางยังไม่พร้อมใช้งานการออก 104 อัตโนมัติ',
+  FERTILIZER_GIVEAWAY_APPROVAL_REQUIRED: 'รายการของแถมปุ๋ย (1003/1004) ยังไม่ได้รับการอนุมัติจากผู้จัดการ/ผู้บริหาร จึงยังไม่สามารถออกใบสั่งขาย (104) ได้',
 };
 
 function pickingErrorToHttp(err) {
   if (!err) return { status: 500, code: 'PICKING_FAILED', message: 'เกิดข้อผิดพลาดในการเริ่มรับสินค้า' };
   const text = String(err.message || '');
-  const matched = err.code || /\b((?:PICKING|ND|PRICE)_[A-Z0-9_]+)\b/.exec(text)?.[1];
+  const matched = err.code || /\b((?:PICKING|ND|PRICE|FERTILIZER)_[A-Z0-9_]+)\b/.exec(text)?.[1];
   if (matched && ERROR_MESSAGES[matched]) {
     const status = err.status || (matched === 'ND_TARGET_NOT_READY' ? 503 : 409);
     return {
@@ -206,14 +207,21 @@ async function startPickingAndIssue104({ soid, wfRef, createdAt, user, ip }, dep
                JOIN wf.RebateTicketReceiptState s WITH (UPDLOCK, HOLDLOCK)
                  ON s.ReceiptId = r.Id AND s.Status IN ('RESERVED', 'FINAL')
                WHERE r.BookingSOID = d.SOID AND r.BookingLineNo = d.ListNo AND r.Treatment = 'ZERO'
-             ) THEN 1 ELSE 0 END) AS rebateTicketVerified
+             ) THEN 1 ELSE 0 END) AS rebateTicketVerified,
+             CONVERT(bit, CASE WHEN g.GoodGroupID IN (1003, 1004) AND EXISTS (
+               SELECT 1 FROM wf.SalesOrderLineExt fle WITH (UPDLOCK, HOLDLOCK)
+               WHERE fle.SOID = CONVERT(varchar(50), d.SOID)
+                 AND fle.ListNo = d.ListNo
+                 AND ISNULL(fle.IsGiveaway, 0) = 1
+                 AND fle.GiveawayApprovalStatus = 'APPROVED'
+             ) THEN 1 ELSE 0 END) AS fertilizerGiveawayVerified
       FROM dbo.SODT d WITH (UPDLOCK, HOLDLOCK)
       JOIN dbo.EMGood g WITH (HOLDLOCK) ON g.GoodID = d.GoodID
       WHERE d.SOID = @soid
       ORDER BY d.ListNo`, { soid: input(sql.Int, idNum) })).recordset || [];
 
     let isVerifiedPromoZero = false;
-    if (row.lines.some(l => Number(l.price) === 0 && !l.rebateTicketVerified)) {
+    if (row.lines.some(l => Number(l.price) === 0 && !l.rebateTicketVerified && !l.fertilizerGiveawayVerified)) {
       let hasPromoZeroFlag = Boolean(row.isPromoZeroControlTicket);
       if (!hasPromoZeroFlag && await hasColumn(q, 'wf.SalesOrderExt', 'IsPromoZeroControlTicket')) {
         const promoRes = await q(
@@ -237,7 +245,7 @@ async function startPickingAndIssue104({ soid, wfRef, createdAt, user, ip }, dep
       }
     }
 
-    if (row.lines.length > 0 && row.lines.every(l => Number(l.price) === 0 && !l.rebateTicketVerified && !l.promoZeroControlTicketVerified)) {
+    if (row.lines.length > 0 && row.lines.every(l => Number(l.price) === 0 && !l.rebateTicketVerified && !l.promoZeroControlTicketVerified && !l.fertilizerGiveawayVerified)) {
       const bookingPlate = String(row.transRegistration || '').trim() || String(
         (await q(`SELECT TOP 1 TransRegistration FROM dbo.SOHD WITH (NOLOCK) WHERE SOID = @soid`, { soid: input(sql.Int, idNum) })).recordset?.[0]?.TransRegistration || ''
       ).trim();
